@@ -59,54 +59,47 @@ class AudioProcessor:
 
     def process(self, audio_path: str) -> Optional[Dict]:
         """
-        Runs the full pipeline:
-        1. Detects spoken language.
-        2. Dynamically selects Whisper model.
-        3. Transcribes (and translates to English if needed).
-        4. Calculates speech ratio.
+        Runs the full, I/O-optimized pipeline.
         """
         logger.info(f"Starting audio processing for: {audio_path}")
         if not os.path.exists(audio_path):
             logger.error(f"Audio file not found: {audio_path}")
             return None
 
+        # --- Pre-checks (still fine to load twice here, as they are fast checks) ---
         if not self._has_speech(audio_path):
             logger.warning("No clear speech detected. Skipping transcription.")
             return {"transcript": None, "speech_ratio": 0.0}
-        
-        speech_ratio = self._estimate_speech_ratio(audio_path)
-        if speech_ratio < 0.2:
+
+        speech_ratio_estimate = self._estimate_speech_ratio(audio_path)
+        if speech_ratio_estimate < 0.2:
             logger.info("Low speech ratio detected, skipping transcription.")
-            return {"transcript": None, "speech_ratio": speech_ratio}
-        
+            return {"transcript": None, "speech_ratio": speech_ratio_estimate}
+
         try:
-            # Step 1: Load small/base model for language detection
-            detection_model = self._get_model("base")
-
-            # Load the audio
+            # --- Load Audio ONCE ---
+            # This handles resampling to 16kHz for Whisper
             audio = whisper.load_audio(audio_path)
-            audio = whisper.pad_or_trim(audio) 
-            mel = whisper.log_mel_spectrogram(audio).to(detection_model.device)
 
-            # Step 2: Detect language
+            # Get total duration in seconds from the numpy array
+            total_duration_s = audio.shape[0] / whisper.audio.SAMPLE_RATE
+
+            # --- Language Detection ---
+            detection_model = self._get_model("base")
+            mel = whisper.log_mel_spectrogram(whisper.pad_or_trim(audio)).to(detection_model.device)
             _, lang_probs = detection_model.detect_language(mel)
             detected_language = max(lang_probs, key=lang_probs.get)
             logger.info(f"Detected language: {detected_language}")
 
-            # Step 3: Choose transcription model
-            if detected_language == "en":
-                model_size = "small"
-                task_type = "transcribe"
-            else:
-                model_size = "medium"
-                task_type = "translate"
-
+            # --- Model Selection ---
+            model_size = "small" if detected_language == "en" else "medium"
+            task_type = "transcribe" if detected_language == "en" else "translate"
             transcription_model = self._get_model(model_size)
             logger.info(f"Using '{model_size}' model for {task_type} task.")
 
-            # Step 4: Transcribe
+            # --- Transcribe from the in-memory audio array ---
             result = transcription_model.transcribe(
-                audio_path,
+                audio,  # <--- Pass the loaded audio array, NOT the path
                 task=task_type,
                 temperature=0.0,
                 beam_size=5,
@@ -115,8 +108,7 @@ class AudioProcessor:
 
             english_transcript = result.get("text", "").strip()
 
-            # Step 5: Calculate speech ratio
-            total_duration_s = len(AudioSegment.from_file(audio_path)) / 1000.0
+            # --- Calculate accurate speech ratio from segments ---
             speech_duration_s = sum(
                 seg.get("end", 0) - seg.get("start", 0)
                 for seg in result.get("segments", [])

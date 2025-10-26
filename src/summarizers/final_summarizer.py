@@ -67,7 +67,8 @@ class FinalSummarizer:
             content_blocks.append("--- IMAGE ANALYSIS ---\n" + summary_data["image_summary"])
 
         if summary_data.get("audio_transcripts"):
-            # This part can be enhanced if audio transcripts are added later
+            transcript_text = "\n".join(summary_data["audio_transcripts"])
+            content_blocks.append("--- AUDIO TRANSCRIPTION ---\n" + transcript_text)
             pass 
 
         if summary_data.get("video_summaries"):

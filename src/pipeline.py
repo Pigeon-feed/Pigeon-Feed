@@ -11,17 +11,16 @@ from src.processors.evaluator import Evaluator
 from src.processors.image import ImageProcessor
 from src.config import logger
 from src.summarizers.final_summarizer import FinalSummarizer
+from src.database.schemas import ContentItemSchema
 
 # --- Module Instantiation ---
 downloader = InstagramDownloader()
 audio_processor = AudioProcessor()
-video_processor = VideoProcessor()
 evaluator = Evaluator()
-image_processor = ImageProcessor()
 summarizer = FinalSummarizer()
 
 
-def run_pipeline(url: str) -> Dict[str, Any]:
+def run_pipeline(job: ContentItemSchema, video_processor, image_processor) -> Dict[str, Any]:
     """
     Runs the full processing pipeline for a given Instagram URL.
 
@@ -39,8 +38,8 @@ def run_pipeline(url: str) -> Dict[str, Any]:
     
     try:
         # STEP 1: Download content from Instagram
-        logger.info(f"🚀 Starting pipeline for URL: {url}")
-        download_result = downloader.download(url)
+        logger.info(f"🚀 Starting pipeline for URL: {job.source_url}")
+        download_result = downloader.download(job.source_url)
         if not download_result:
             raise RuntimeError("Download failed, cannot proceed.")
         
@@ -58,19 +57,19 @@ def run_pipeline(url: str) -> Dict[str, Any]:
 
         # STEP 2: Initialize the data object for the final summarizer
         summary_data = {
-            "description": None,
+            "caption": None,
             "image_summary": None,
             "audio_transcripts": [],
             "video_summaries": [],
         }
 
-        # STEP 3: Extract caption/description from the text file
+        # STEP 3: Extract caption from the text file
         # The main text file usually has the same name as the shortcode.
         shortcode = folder_path.name.split('_')[-1]
-        description_file = folder_path / f"{shortcode}.txt"
-        if description_file.exists():
-            summary_data["description"] = description_file.read_text(encoding="utf-8")
-            logger.info("📝 Description extracted successfully.")
+        caption_file = folder_path / f"{shortcode}.txt"
+        if caption_file.exists():
+            summary_data["caption"] = caption_file.read_text(encoding="utf-8")
+            logger.info("📝 Caption extracted successfully.")
 
         # STEP 4: Process images if the content is a post
         # This will run for image-only posts and mixed-media posts.
@@ -132,7 +131,7 @@ def run_pipeline(url: str) -> Dict[str, Any]:
             logger.error("Final summarization failed. No report generated.")
 
     except Exception as e:
-        logger.error(f"❌ Pipeline failed for URL {url}: {e}", exc_info=True)
+        logger.error(f"❌ Pipeline failed for URL {job.source_url}: {e}", exc_info=True)
         # Re-raise the exception to be handled by the calling script if needed
         raise
 

@@ -1,5 +1,3 @@
-# src/fetchers/instagram_downloader.py
-
 import instaloader
 import time
 import shutil
@@ -8,6 +6,7 @@ from typing import Dict, Optional
 from src.config import Config, logger
 from src.fetchers.base import BaseDownloader
 from src.database.db import Database
+from src.database.schemas import ContentItemSchema
 
 class InstagramDownloader(BaseDownloader):
     
@@ -17,12 +16,12 @@ class InstagramDownloader(BaseDownloader):
             download_video_thumbnails=False,
             download_geotags=False,
             download_comments=False,
-            save_metadata=False,  # We already have metadata
+            save_metadata=False,
             quiet=False,
         )
         self.db = Database()
 
-    def download(self, job_data: Dict) -> Optional[Dict[str, str]]:
+    def download(self, job: ContentItemSchema) -> Optional[Dict[str, str]]:
         """
         Downloads media for a job.
         All metadata and checks are now handled by the discoverer and worker.
@@ -30,16 +29,16 @@ class InstagramDownloader(BaseDownloader):
         
         # Get data directly from the job object
         try:
-            shortcode = job_data["_id"]
-            content_type = job_data.get("post_type", "post") # Default to "post" if missing
+            shortcode = job.id
+            content_type = job.post_type or "post"  # Default to "post" if missing
         except KeyError:
             raise ValueError("Job data is missing required fields like '_id'.")
         
         # Check if DB already has a path (from a previous failed run)
-        if job_data.get("local_media_path"):
+        if job.local_media_path:
             logger.info(f"✅ Item {shortcode} already downloaded. Skipping.")
             return {
-                "folder_path": job_data["local_media_path"], 
+                "folder_path": job.local_media_path,
                 "content_type": content_type
             }
 
@@ -67,7 +66,7 @@ class InstagramDownloader(BaseDownloader):
             time.sleep(1)
 
             # Clean up non-media files
-            media_extensions = {".mp4", ".mov", ".jpg", ".jpeg", ".png", ".webp"}
+            media_extensions = {".mp4", ".mov", ".jpg", ".jpeg", ".png", ".webp", ".txt", ".gif"}
             media_files_found = False
             for file in download_dir.iterdir():
                 if file.suffix.lower() not in media_extensions:

@@ -1,6 +1,7 @@
 import moviepy
 from src.config import logger
 from typing import Optional
+from pathlib import Path
 
 def extract_audio(video_path: str) -> Optional[str]:
     """
@@ -9,7 +10,8 @@ def extract_audio(video_path: str) -> Optional[str]:
     Returns:
         The path to the audio file, or None if no audio track is found.
     """
-    audio_path = f"{video_path.split('.')[0]}.wav"
+    audio_path_obj = Path(video_path).with_suffix('.wav')
+    audio_path = str(audio_path_obj)
     clip = None 
     
     try:

@@ -11,15 +11,13 @@ class ImageProcessor:
     Processes a collection of images from a single post, sending them
     all in a single API call to Google Gemini to generate a cohesive summary.
     """
-    def __init__(self):
+    def __init__(self, gemini_model):
         # Configure the Gemini API client
-        try:
-            genai.configure(api_key=Config.GOOGLE_API_KEY)
-            self.model = genai.GenerativeModel("gemini-2.0-flash-lite")
-            logger.info("Initialized image processor with gemini-2.0-flash-lite.")
-        except Exception as e:
-            logger.error(f"Failed to configure Google Gemini client: {e}")
-            self.model = None
+        self.model = gemini_model
+        if self.model:
+             logger.info("Image processor initialized with Gemini 2.0 flash-lite.")
+        else:
+             logger.error("Image processor received no Gemini model!")
 
         self.supported_extensions = ['.jpg', '.jpeg', '.png', '.webp']
 

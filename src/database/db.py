@@ -101,7 +101,7 @@ class Database:
             channels = list(
                 self.channels.find({"is_active": True}).sort("priority", DESCENDING)
             )
-        return channels
+        return [ChannelSchema(**c) for c in channels]
 
     def update_channel_after_fetch(
         self, channel_id: str, last_shortcode: Optional[str]

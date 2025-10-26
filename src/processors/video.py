@@ -5,23 +5,19 @@ from typing import List
 from src.config import Config, logger
 import os
 
-genai.configure(api_key=Config.GOOGLE_API_KEY)
-
 class VideoProcessor:
     """
     Processes video by extracting keyframes and generating a visual summary
     using the cost-effective Gemini 1.5 Flash model.
     """
 
-    def __init__(self):
+    def __init__(self, gemini_model):
         """Initializes the Gemini model client."""
-        try:
-            genai.configure(api_key=Config.GOOGLE_API_KEY)
-            self.model = genai.GenerativeModel("gemini-2.0-flash-lite")
-            logger.info("Initialized video processor with gemini-2.0-flash-lite.")
-        except Exception as e:
-            logger.error(f"Failed to configure Google Gemini client: {e}")
-            self.model = None
+        self.model = gemini_model
+        if self.model:
+             logger.info("Video processor initialized with Gemini 2.0 flash-lite.")
+        else:
+             logger.error("Video processor received no Gemini model!")
 
     def _extract_smart_keyframes(self, video_path: str, threshold: float = 5.0, max_frames: int = 10) -> List[np.ndarray]:
         frames = []
