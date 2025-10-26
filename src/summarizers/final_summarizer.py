@@ -69,7 +69,6 @@ class FinalSummarizer:
         if summary_data.get("audio_transcripts"):
             transcript_text = "\n".join(summary_data["audio_transcripts"])
             content_blocks.append("--- AUDIO TRANSCRIPTION ---\n" + transcript_text)
-            pass 
 
         if summary_data.get("video_summaries"):
             video_section = ["--- VIDEO FRAME SUMMARIES ---"]

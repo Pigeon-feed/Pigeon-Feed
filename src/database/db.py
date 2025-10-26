@@ -93,14 +93,6 @@ class Database:
         }
         channels = list(self.channels.find(query).sort("priority", DESCENDING))
         logger.info(f"get_due_channels: found {len(channels)} due channels.")
-        # Debug fallback: if none found, return all active channels for inspection
-        if not channels:
-            logger.warning(
-                "No due channels found. Returning all active channels for debugging."
-            )
-            channels = list(
-                self.channels.find({"is_active": True}).sort("priority", DESCENDING)
-            )
         return [ChannelSchema(**c) for c in channels]
 
     def update_channel_after_fetch(
