@@ -3,7 +3,7 @@ from telegram.ext import Application, CommandHandler, ContextTypes
 
 # Import your database and schema
 from src.database.db import Database
-from src.database.schemas import TelegramUserSchema
+from src.database.schemas import TelegramUserSchema, ChannelSchema
 from src.config import Config, logger
 
 
@@ -49,6 +49,34 @@ async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     )
 
 
+async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    Handles /add <username> command to add a new channel to the database.
+    """
+    if not update.message:
+        return
+
+    args = context.args
+    if not args:
+        await update.message.reply_text("Usage: /add <channel_username>")
+        return
+
+    username = args[0].strip().lstrip("@")
+    db = Database()
+    try:
+        new_channel = ChannelSchema(id=username)
+        db.add_channel(new_channel)
+        logger.info(f"✅ Successfully queued new channel: @{username}")
+        await update.message.reply_text(
+            f"✅ Channel '@{username}' has been added and queued for processing."
+        )
+    except Exception as e:
+        logger.error(f"❌ Failed to add channel @{username}. Error: {e}")
+        await update.message.reply_text(
+            f"❌ Failed to add channel '@{username}'. Error: {e}"
+        )
+
+
 def main() -> None:
     """Main function to run the bot listener."""
     if not Config.TELEGRAM_BOT_TOKEN:
@@ -59,6 +87,7 @@ def main() -> None:
 
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("stop", stop_command))
+    application.add_handler(CommandHandler("add", add_command))
 
     logger.info("🤖 Telegram bot listener is starting...")
     application.run_polling()

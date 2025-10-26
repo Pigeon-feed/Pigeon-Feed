@@ -88,7 +88,7 @@ class InstagramDownloader(BaseDownloader):
             media_files_found = False
             for file in download_dir.iterdir():
                 if file.suffix.lower() not in media_extensions:
-                    file.unlink()  # Delete .txt, .json, etc.
+                    file.unlink()  # Delete .json, etc.
                 else:
                     media_files_found = True
 

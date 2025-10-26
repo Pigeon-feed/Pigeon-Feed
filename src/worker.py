@@ -86,7 +86,7 @@ class WorkerService:
                 )
 
             # Step 2: Parse the report
-            structured_data = parse_report(final_report)
+            structured_data, hashtags = parse_report(final_report)
 
             # Step 3: Record metadata and complete
             end_time = time.time()
@@ -95,14 +95,22 @@ class WorkerService:
                 "processing_time_sec": round(end_time - start_time, 2),
             }
 
-            self.db.complete_item(post_id, final_report, structured_data, metadata)
+            self.db.complete_item(
+                post_id, final_report, structured_data, metadata, hashtags
+            )
             logger.info(
                 f"✅ [{self.worker_id}] Job {post_id} completed in {metadata['processing_time_sec']}s."
             )
 
             try:
-                completed_job_data = {**job, "structured_summary": structured_data}
-                logger.info(f"Sending Telegram notification for completed job {post_id}. And here are the data: {completed_job_data}")
+                completed_job_data = {
+                    **job,
+                    "structured_summary": structured_data,
+                    "hashtags": hashtags,
+                }
+                logger.info(
+                    f"Sending Telegram notification for completed job {post_id}. And here are the data: {completed_job_data}"
+                )
                 self.telegram_service.send_pipeline_completion_message(
                     completed_job_data
                 )

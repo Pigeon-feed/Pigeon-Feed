@@ -216,19 +216,26 @@ class Database:
         logger.info(f"📝 Updated item '{post_id}' with metadata.")
 
     def complete_item(
-        self, post_id: str, final_report: str, structured_data: Dict, metadata: Dict
+        self,
+        post_id: str,
+        final_report: str,
+        structured_data: Dict,
+        metadata: Dict,
+        hashtags: list = None,
     ):
+        update_fields = {
+            "status": "completed",
+            "final_summary_report": final_report,
+            "structured_summary": structured_data,
+            "processing_metadata": metadata,
+            "processed_at": datetime.now(timezone.utc),
+        }
+        if hashtags is not None:
+            update_fields["hashtags"] = hashtags
+
         self.content_items.update_one(
             {"_id": post_id},
-            {
-                "$set": {
-                    "status": "completed",
-                    "final_summary_report": final_report,
-                    "structured_summary": structured_data,
-                    "processing_metadata": metadata,
-                    "processed_at": datetime.now(timezone.utc),
-                }
-            },
+            {"$set": update_fields},
         )
 
     def fail_item(self, post_id: str, error_message: str):

@@ -5,8 +5,9 @@ from telegram import Bot
 from telegram.constants import ParseMode
 from telegram.error import TelegramError, Forbidden
 from src.config import Config, logger
-from src.database.db import Database 
+from src.database.db import Database
 from typing import Dict, Any
+from datetime import datetime
 
 
 class TelegramService:
@@ -16,16 +17,13 @@ class TelegramService:
 
     def __init__(self):
         self.token = Config.TELEGRAM_BOT_TOKEN
-        self.db = Database() # Initialize database connection
+        self.db = Database()  # Initialize database connection
 
         if not self.token:
             logger.warning("TELEGRAM_BOT_TOKEN not set. TelegramService is disabled.")
             self.bot = None
         else:
             self.bot = Bot(token=self.token)
-
-    # _escape, _format_bullet_list, and _format_message methods are unchanged.
-    # I am including them here for completeness.
 
     def _escape(self, text: str) -> str:
         """Escape HTML special characters for Telegram."""
@@ -38,12 +36,26 @@ class TelegramService:
         lines = []
         for item in items:
             clean_item = (item or "").replace("\n", " ").strip()
-            # Bold the first **...** if present
             formatted_item = re.sub(
                 r"\*\*(.*?)\*\*", r"<b>\1</b>", self._escape(clean_item), count=1
             )
             lines.append(f"• {formatted_item}")
         return "\n".join(lines)
+
+    def _format_datetime(self, dt_val):
+        """
+        Formats a datetime object or string to 'YYYY-MM-DD HH:MM' (local time).
+        """
+        if not dt_val:
+            return "N/A"
+        if isinstance(dt_val, datetime):
+            return dt_val.strftime("%Y-%m-%d %H:%M")
+        # Try parsing string
+        try:
+            parsed = datetime.fromisoformat(str(dt_val))
+            return parsed.strftime("%Y-%m-%d %H:%M")
+        except Exception:
+            return str(dt_val)
 
     def _format_message(self, job_data: Dict[str, Any]) -> str:
         """
@@ -66,7 +78,10 @@ class TelegramService:
             dev_points_text = self._format_bullet_list(dev_points)
 
             # Additional fields
-            caption = self._escape(job_data.get("caption", ""))
+            priority = self._escape(str(job_data.get("priority", "")))
+            added_at = self._format_datetime(job_data.get("added_at", ""))
+            processed_at = self._format_datetime(job_data.get("processed_at", ""))
+            uploaded_at = self._format_datetime(job_data.get("upload_date", ""))
             likes = job_data.get("likes", 0)
             post_type = self._escape(job_data.get("post_type", "N/A"))
             video_duration = job_data.get("video_duration", None)
@@ -75,51 +90,53 @@ class TelegramService:
             else:
                 video_duration = "N/A"
 
+            caption = self._escape(job_data.get("caption", ""))
+            # Dynamic main title
+            main_title = f"📢 <b>New {post_type.capitalize()} from @{username}</b>"
+
             message_parts = [
-                "<b>✅ New Instagram Content Processed!</b>",
+                main_title,
                 "",
-                f"<b>Channel:</b> @{username}",
-                f"<b>Type:</b> {post_type}",
-                f"<b>Likes:</b> {likes}",
+                f"<b>Caption:</b> {caption}" if caption else "",
+                f"<b>Likes:</b> {likes}   <b>Priority:</b> {priority}",
+                f"<b>Uploaded:</b> {uploaded_at}   <b>Added:</b> {added_at}   <b>Processed:</b> {processed_at}",
                 f"<b>Duration:</b> {video_duration}",
-                f"<b>Source:</b> <a href='{html.escape(url)}'>Original Post</a>",
-            ]
-
-            if caption:
-                message_parts += [
-                    "",
-                    "<b><u>Caption</u></b>",
-                    caption,
-                ]
-
-            message_parts += [
+                f"<b>Source:</b> <a href='{html.escape(url)}'>Instagram Post</a>",
                 "",
-                "<b><u>Core Summary</u></b>",
+                "<b>───────────────</b>",
+                "<b>Core Summary</b>",
                 core_summary,
             ]
 
             if insights_text:
                 message_parts += [
                     "",
-                    "<b><u>Technical Insights</u></b>",
+                    "<b>Technical Insights</b>",
                     insights_text,
                 ]
             if dev_points_text:
                 message_parts += [
                     "",
-                    "<b><u>Developer Perspective</u></b>",
+                    "<b>Developer Perspective</b>",
                     dev_points_text,
                 ]
             if broader_impact:
                 message_parts += [
                     "",
-                    "<b><u>Broader Impact</u></b>",
+                    "<b>Broader Impact</b>",
                     broader_impact,
                 ]
 
+            hashtags = job_data.get("hashtags", [])
             # Remove empty lines at the end
             while message_parts and not message_parts[-1]:
                 message_parts.pop()
+
+            # Add hashtags at the end, if present
+            if hashtags:
+                hashtags_line = " ".join(self._escape(tag) for tag in hashtags)
+                message_parts.append("")
+                message_parts.append(hashtags_line)
 
             return "\n".join(message_parts)
 
@@ -153,7 +170,9 @@ class TelegramService:
                     disable_web_page_preview=True,
                 )
             elif "Can't parse entities" in str(e):
-                logger.error(f"Telegram entity parse error for {chat_id}: {e}. Sending plain.")
+                logger.error(
+                    f"Telegram entity parse error for {chat_id}: {e}. Sending plain."
+                )
                 # Fallback: send as plain text (no HTML)
                 await self.bot.send_message(
                     chat_id=chat_id,
@@ -176,7 +195,9 @@ class TelegramService:
             logger.info("No active Telegram subscribers to notify.")
             return
 
-        logger.info(f"Formatting message for job {job_data.get('_id')} to be sent to {len(chat_ids)} users...")
+        logger.info(
+            f"Formatting message for job {job_data.get('_id')} to be sent to {len(chat_ids)} users..."
+        )
         message = self._format_message(job_data)
 
         async def broadcast():
@@ -186,6 +207,8 @@ class TelegramService:
 
         try:
             asyncio.run(broadcast())
-            logger.info(f"✅ Finished broadcasting Telegram notification for job {job_data.get('_id')}")
+            logger.info(
+                f"✅ Finished broadcasting Telegram notification for job {job_data.get('_id')}"
+            )
         except Exception as e:
             logger.error(f"Failed to run Telegram broadcast: {e}")

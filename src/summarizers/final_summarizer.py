@@ -23,19 +23,24 @@ Follow these core principles for your analysis:
 4.  **Focus on Signal, Not Noise:** Ignore promotional language ("DM for link," "join our newsletter") and focus on the technical, meaningful points.
 5.  **Provide a Forward-Looking Perspective:** Briefly explain why this development is significant and what it might indicate for future tech trends.
 
+**Additionally, at the end of your output, generate 2 or 3 relevant hashtags based on the content type (e.g., news, learning, job post, etc.). The hashtags should be highly relevant and concise.**
+
 Your final output must be structured exactly as follows, using Markdown for formatting:
 
 ### Core Summary
-(A 1-2 sentence executive summary capturing the essence of the content.)
+(A 3-4 sentence executive summary capturing the essence of the content.)
 
 ### Technical Insights
-(Bulleted list of the key technical details, unique features, or what makes the technology special.)
+(Bulleted list of the key technical details, unique features, what makes the technology special and more.)
 
 ### Developer Perspective
 (Bulleted list of practical applications, use-cases, and actionable steps for developers, students, or researchers.)
 
 ### Broader Impact
-(A brief 1-2 sentence analysis on why this matters for the tech industry or the future.)
+(A brief 2-3 sentence analysis on why this matters for the tech industry or the future.)
+
+### Hashtags
+(A list of 2 or 3 relevant hashtags, each starting with '#', separated by spaces.)
 """
 
 
@@ -43,6 +48,7 @@ class FinalSummarizer:
     """
     Synthesizes multimodal data into a final, developer-focused analytical report.
     """
+
     def __init__(self):
         try:
             api_key = Config.GOOGLE_API_KEY
@@ -50,10 +56,12 @@ class FinalSummarizer:
                 raise ValueError("GOOGLE_API_KEY environment variable not set.")
             genai.configure(api_key=api_key)
             # Use a more powerful model for the final, complex reasoning step.
-            self.model = genai.GenerativeModel('gemini-2.5-flash')
+            self.model = genai.GenerativeModel("gemini-2.5-flash")
             logger.info("Final Summarizer initialized with Gemini 2.5 Flash.")
         except Exception as e:
-            logger.error(f"Failed to configure Google Gemini client for FinalSummarizer: {e}")
+            logger.error(
+                f"Failed to configure Google Gemini client for FinalSummarizer: {e}"
+            )
             self.model = None
 
     def _prepare_input_text(self, summary_data: Dict[str, Any]) -> str:
@@ -64,7 +72,9 @@ class FinalSummarizer:
             content_blocks.append("--- CAPTION ---\n" + summary_data["caption"])
 
         if summary_data.get("image_summary"):
-            content_blocks.append("--- IMAGE ANALYSIS ---\n" + summary_data["image_summary"])
+            content_blocks.append(
+                "--- IMAGE ANALYSIS ---\n" + summary_data["image_summary"]
+            )
 
         if summary_data.get("audio_transcripts"):
             transcript_text = "\n".join(summary_data["audio_transcripts"])
@@ -73,9 +83,9 @@ class FinalSummarizer:
         if summary_data.get("video_summaries"):
             video_section = ["--- VIDEO FRAME SUMMARIES ---"]
             for i, summary in enumerate(summary_data["video_summaries"]):
-                video_section.append(f"Frame Group {i+1}:\n{summary}")
+                video_section.append(f"Frame Group {i + 1}:\n{summary}")
             content_blocks.append("\n".join(video_section))
-        
+
         return "\n\n".join(content_blocks)
 
     def process(self, summary_data: Dict[str, Any]) -> Optional[str]:
@@ -84,7 +94,7 @@ class FinalSummarizer:
 
         Args:
             summary_data: A dictionary containing caption, image_summary, etc.
-        
+
         Returns:
             A string containing the formatted analytical report, or None if an error occurs.
         """
@@ -101,11 +111,7 @@ class FinalSummarizer:
             return "No content was provided to summarize."
 
         # 2. Construct the prompt for the API call
-        prompt = [
-            SYSTEM_PROMPT,
-            "Here is the data you need to analyze:",
-            user_content
-        ]
+        prompt = [SYSTEM_PROMPT, "Here is the data you need to analyze:", user_content]
 
         # 3. Make the API call
         try:
