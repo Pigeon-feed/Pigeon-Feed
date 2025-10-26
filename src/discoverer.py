@@ -334,11 +334,11 @@ class DiscovererService:
             return
 
         try:
-            if Config.FORCE_CHECK_ALL:
+            if Config.FORCE_CHECK_ALL == 1:
                 logger.info("⚡ FORCE_CHECK_ALL is enabled. Fetching all channels for testing.")
-                channels_to_check = (self.db.get_all_channels())  
+                channels_to_check = self.db.get_all_channels()  
             else:
-                channels_to_check = (self.db.get_due_channels())
+                channels_to_check = self.db.get_due_channels()
         except Exception as e:
             logger.error(f"❌ Failed to get channels from DB: {e}")
             return
@@ -348,20 +348,20 @@ class DiscovererService:
             return
 
         logger.info(f"📂 Found {len(channels_to_check)} channels to process...")
-        for channel_data in channels_to_check:
+        for channel in channels_to_check:
             try:
-                channel = ChannelSchema(**channel_data)
+                # This is the "smart" logic!
+                if not channel.is_bootstrapped:
+                    self.run_bootstrap_for_channel(channel)
+                else:
+                    self.run_scheduled_check(channel)
+
+                logger.info(f"--- Completed processing for @{channel.id} ---")
+                time.sleep(random.uniform(5, 15))
+            
             except Exception as e:
-                logger.error(f"Invalid channel data for '{channel_data.get('_id')}'. Skipping. Error: {e}")
+                # Assuming 'id' is a field in your ChannelSchema to identify the channel
+                logger.error(f"Error processing channel '{getattr(channel, 'id', 'N/A')}'. Skipping. Error: {e}")
                 continue
-
-            # This is the "smart" logic!
-            if not channel.is_bootstrapped:
-                self.run_bootstrap_for_channel(channel)
-            else:
-                self.run_scheduled_check(channel)
-
-            logger.info(f"--- Completed processing for @{channel.id} ---")
-            time.sleep(random.uniform(5, 15))
 
         logger.info("\n🎉 Discoverer service run complete.")

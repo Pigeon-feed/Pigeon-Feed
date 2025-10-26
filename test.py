@@ -5,6 +5,8 @@
 # from src.processors.video import VideoProcessor
 # from src.processors.evaluator import Evaluator
 # from src.processors.image import ImageProcessor
+from src.discoverer import DiscovererService
+from src.config import logger
 
 # downloader = InstagramDownloader()
 # audio_processor = AudioProcessor()
@@ -48,3 +50,13 @@
   ]
 }
 '''
+
+logger.info("*"*50)
+logger.info("Running DiscovererService in standalone test mode.")
+logger.info("*"*50)
+
+try:
+    discoverer = DiscovererService()
+    discoverer.run_once()
+except Exception as e:
+    logger.critical(f"A critical error occurred during the standalone run: {e}", exc_info=True)

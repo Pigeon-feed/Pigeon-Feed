@@ -6,9 +6,7 @@ from typing import Dict, Any
 from src.fetchers.instagram import InstagramDownloader
 from src.extractors.audio import extract_audio
 from src.processors.audio import AudioProcessor
-from src.processors.video import VideoProcessor
 from src.processors.evaluator import Evaluator
-from src.processors.image import ImageProcessor
 from src.config import logger
 from src.summarizers.final_summarizer import FinalSummarizer
 from src.database.schemas import ContentItemSchema

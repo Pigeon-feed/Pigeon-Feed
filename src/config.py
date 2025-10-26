@@ -9,7 +9,7 @@ class Config:
     INSTA_USERNAME = os.getenv("INSTA_USERNAME")
     INSTA_PASSWORD = os.getenv("INSTA_PASSWORD")
     GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
-    FORCE_CHECK_ALL = os.getenv("FORCE_CHECK_ALL")
+    FORCE_CHECK_ALL = 0
     MONGO_URI = os.getenv("MONGO_URI")
     TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
     TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
