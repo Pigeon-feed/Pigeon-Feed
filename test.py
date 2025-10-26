@@ -7,6 +7,7 @@
 # from src.processors.image import ImageProcessor
 from src.discoverer import DiscovererService
 from src.config import logger
+from src.notifier.bot_listener import main as run_bot_listener 
 
 # downloader = InstagramDownloader()
 # audio_processor = AudioProcessor()
@@ -51,17 +52,17 @@ from src.config import logger
 }
 """
 
-logger.info("*" * 50)
-logger.info("Running DiscovererService in standalone test mode.")
-logger.info("*" * 50)
+# logger.info("*" * 50)
+# logger.info("Running DiscovererService in standalone test mode.")
+# logger.info("*" * 50)
 
-try:
-    discoverer = DiscovererService()
-    discoverer.run_once()
-except Exception as e:
-    logger.critical(
-        f"A critical error occurred during the standalone run: {e}", exc_info=True
-    )
+# try:
+#     discoverer = DiscovererService()
+#     discoverer.run_once()
+# except Exception as e:
+#     logger.critical(
+#         f"A critical error occurred during the standalone run: {e}", exc_info=True
+#     )
 
 
 # create_session.py
@@ -141,3 +142,8 @@ except Exception as e:
     "video_duration": 12.166,
 }
 '''
+
+
+
+
+run_bot_listener()

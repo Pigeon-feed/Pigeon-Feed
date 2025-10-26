@@ -3,28 +3,29 @@ import html
 import re
 from telegram import Bot
 from telegram.constants import ParseMode
-from telegram.error import TelegramError
+from telegram.error import TelegramError, Forbidden
 from src.config import Config, logger
+from src.database.db import Database 
 from typing import Dict, Any
 
 
 class TelegramService:
     """
-    Handles formatting and sending messages to Telegram.
+    Handles formatting and sending messages to all active Telegram subscribers.
     """
 
     def __init__(self):
         self.token = Config.TELEGRAM_BOT_TOKEN
-        self.chat_id = Config.TELEGRAM_CHAT_ID
+        self.db = Database() # Initialize database connection
 
         if not self.token:
             logger.warning("TELEGRAM_BOT_TOKEN not set. TelegramService is disabled.")
             self.bot = None
-        elif not self.chat_id:
-            logger.error("TELEGRAM_CHAT_ID not set. TelegramService is disabled.")
-            self.bot = None
         else:
             self.bot = Bot(token=self.token)
+
+    # _escape, _format_bullet_list, and _format_message methods are unchanged.
+    # I am including them here for completeness.
 
     def _escape(self, text: str) -> str:
         """Escape HTML special characters for Telegram."""
@@ -128,54 +129,63 @@ class TelegramService:
             )
             return f"Error processing job {job_data.get('_id')}. See logs."
 
-    async def _send_message_async(self, message: str):
-        """Async helper to send the message."""
+    async def _send_message_async(self, message: str, chat_id: int):
+        """Async helper to send the message to a single chat and handle errors."""
         try:
             await self.bot.send_message(
-                chat_id=self.chat_id,
+                chat_id=chat_id,
                 text=message,
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
             )
+        except Forbidden:
+            # This is key for scalability: if a user blocks the bot, we deactivate them.
+            logger.warning(f"Bot was blocked by user {chat_id}. Deactivating.")
+            self.db.set_telegram_user_active_status(chat_id, is_active=False)
         except TelegramError as e:
-            # Handle messages that are too long
             if "message is too long" in str(e):
-                logger.warning("Message too long. Sending truncated version.")
+                logger.warning(f"Message for {chat_id} is too long. Truncating.")
                 truncated_msg = message[:4000] + "\n\n... (message truncated)"
                 await self.bot.send_message(
-                    chat_id=self.chat_id,
+                    chat_id=chat_id,
                     text=truncated_msg,
                     parse_mode=ParseMode.HTML,
                     disable_web_page_preview=True,
                 )
             elif "Can't parse entities" in str(e):
-                logger.error(
-                    f"Telegram entity parse error: {e}. Attempting to send as plain text."
-                )
+                logger.error(f"Telegram entity parse error for {chat_id}: {e}. Sending plain.")
                 # Fallback: send as plain text (no HTML)
                 await self.bot.send_message(
-                    chat_id=self.chat_id,
+                    chat_id=chat_id,
                     text=html.unescape(message),
-                    parse_mode=None,
                     disable_web_page_preview=True,
                 )
             else:
-                logger.error(f"Telegram send error: {e}")
-                raise e
+                logger.error(f"Telegram send error for {chat_id}: {e}")
 
     def send_pipeline_completion_message(self, job_data: Dict[str, Any]):
         """
-        Public, synchronous method to send the notification.
-        This hides the async logic from the worker.
+        Public, synchronous method to broadcast the notification to all active subscribers.
         """
         if not self.bot:
             return  # Service is disabled
 
-        logger.info(f"Formatting Telegram message for job {job_data.get('_id')}...")
+        # 1. Fetch all active users from the database
+        chat_ids = self.db.get_all_active_chat_ids()
+        if not chat_ids:
+            logger.info("No active Telegram subscribers to notify.")
+            return
+
+        logger.info(f"Formatting message for job {job_data.get('_id')} to be sent to {len(chat_ids)} users...")
         message = self._format_message(job_data)
 
+        async def broadcast():
+            tasks = [self._send_message_async(message, chat_id) for chat_id in chat_ids]
+            # Use gather to run all sending tasks concurrently
+            await asyncio.gather(*tasks)
+
         try:
-            asyncio.run(self._send_message_async(message))
-            logger.info(f"Sent Telegram notification for job {job_data.get('_id')}")
+            asyncio.run(broadcast())
+            logger.info(f"✅ Finished broadcasting Telegram notification for job {job_data.get('_id')}")
         except Exception as e:
-            logger.error(f"Failed to send Telegram message: {e}")
+            logger.error(f"Failed to run Telegram broadcast: {e}")

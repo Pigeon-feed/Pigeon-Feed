@@ -1,8 +1,8 @@
 from pymongo import MongoClient, ASCENDING, DESCENDING, ReturnDocument, UpdateOne
 from datetime import datetime, timezone
-from typing import Optional, List, Dict
+from typing import Optional, List, Dict, Set
 from src.config import logger, Config
-from src.database.schemas import ContentItemSchema, ChannelSchema
+from src.database.schemas import ContentItemSchema, ChannelSchema, TelegramUserSchema
 
 
 class Database:
@@ -26,6 +26,7 @@ class Database:
             cls._instance.db = cls._instance.client["content_pipeline"]
             cls._instance.channels = cls._instance.db["channels"]
             cls._instance.content_items = cls._instance.db["content_items"]
+            cls._instance.telegram_users = cls._instance.db["telegram_users"]
             cls._instance._create_indexes()
             logger.info("✅ Database initialized and indexes ensured.")
         return cls._instance
@@ -40,6 +41,7 @@ class Database:
             ]
         )
         self.content_items.create_index([("channel_username", ASCENDING)])
+        # self.telegram_users.create_index([("_id", ASCENDING)], unique=True)
         # Do not attempt to create a unique _id index — MongoDB provides that by default.
         logger.debug("Indexes ensured on channels and content_items collections.")
 
@@ -53,6 +55,37 @@ class Database:
         if isinstance(model, dict):
             return model
         raise TypeError("Unsupported model type for dumping to dict.")
+
+    # Telegram User Methods
+    def add_telegram_user(self, user: TelegramUserSchema):
+        """Adds a new Telegram user or updates their details if they already exist."""
+        user_dict = self._dump_model(user)
+
+        if "subscribed_at" in user_dict:
+            del user_dict["subscribed_at"]
+
+        self.telegram_users.update_one(
+            {"_id": user.chat_id},
+            {
+                "$set": user_dict,
+                "$setOnInsert": {"subscribed_at": datetime.now(timezone.utc)},
+            },
+            upsert=True,
+        )
+        logger.info(f"💾 Telegram user '{user.chat_id}' saved/updated.")
+
+    def set_telegram_user_active_status(self, chat_id: int, is_active: bool):
+        """Sets a user's active status (e.g., to False if they block the bot)."""
+        self.telegram_users.update_one(
+            {"_id": chat_id}, {"$set": {"is_active": is_active}}
+        )
+        status = "activated" if is_active else "deactivated"
+        logger.info(f"User {chat_id} has been {status}.")
+
+    def get_all_active_chat_ids(self) -> Set[int]:
+        """Returns a set of all chat_ids for active users."""
+        cursor = self.telegram_users.find({"is_active": True}, {"_id": 1})
+        return {user["_id"] for user in cursor}
 
     def add_channel(self, channel: ChannelSchema):
         """Adds a new channel or updates an existing one."""

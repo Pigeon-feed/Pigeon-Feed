@@ -1,13 +1,22 @@
+import threading
 from src.config import Config, logger
 from apscheduler.schedulers.blocking import BlockingScheduler
 from src.discoverer import DiscovererService
 from src.worker import WorkerService
+from src.notifier.bot_listener import main as run_bot_listener 
 
 if __name__ == "__main__":
     # 1. Validate config first
     logger.info("Validating configuration...")
     Config.validate()
     logger.info("Configuration valid.")
+
+    # Start the Telegram bot listener in a background thread
+    logger.info("Starting Telegram bot listener in a background thread...")
+    bot_thread = threading.Thread(target=run_bot_listener)
+    bot_thread.daemon = True  # This allows the main script to exit even if this thread is running
+    bot_thread.start()
+    logger.info("Telegram bot listener is running.")
 
     # 2. Instantiate services
     logger.info("Initializing services...")
@@ -38,6 +47,7 @@ if __name__ == "__main__":
     print("Scheduler is now running.")
     print("  - Discoverer (Scout) runs every 30 minutes.")
     print("  - Worker (Factory) runs every 5 minutes.")
+    print("  - Telegram Bot Listener is active.")
     print("Press Ctrl+C to exit.")
     print("=" * 50)
 

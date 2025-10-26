@@ -7,7 +7,7 @@ from src.extractors.report_parser import parse_report
 from src.config import logger, Config
 from src.processors.image import ImageProcessor
 from src.processors.video import VideoProcessor
-from src.notifier.telegram import TelegramService
+from notifier.telegram_service import TelegramService
 
 from src.fetchers.instagram import InstagramDownloader
 from src.processors.audio import AudioProcessor

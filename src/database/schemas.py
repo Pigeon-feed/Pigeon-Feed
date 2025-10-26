@@ -56,3 +56,12 @@ class ContentItemSchema(BaseModel):
     structured_summary: Optional[Dict[str, Any]] = None
     error_message: Optional[str] = None
     processing_metadata: Optional[ProcessingMetadata] = None
+    
+class TelegramUserSchema(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    chat_id: int = Field(..., alias="_id")
+    username: Optional[str] = None
+    first_name: Optional[str] = None
+    is_active: bool = Field(default=True, description="False if the user has blocked the bot")
+    subscribed_at: datetime = Field(default_factory=datetime.utcnow)
