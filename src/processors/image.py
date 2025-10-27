@@ -6,20 +6,23 @@ from pathlib import Path
 from typing import List, Optional
 from src.config import logger, Config
 
+
 class ImageProcessor:
     """
     Processes a collection of images from a single post, sending them
     all in a single API call to Google Gemini to generate a cohesive summary.
     """
-    def __init__(self, gemini_model):
-        # Configure the Gemini API client
-        self.model = gemini_model
-        if self.model:
-             logger.info("Image processor initialized with Gemini 2.0 flash-lite.")
-        else:
-             logger.error("Image processor received no Gemini model!")
 
-        self.supported_extensions = ['.jpg', '.jpeg', '.png', '.webp']
+    def __init__(self):
+        # Configure the Gemini API client
+        genai.configure(api_key=Config.GOOGLE_API_KEY)
+        self.model = genai.GenerativeModel("gemini-2.0-flash-lite")
+        if self.model:
+            logger.info("Image processor initialized with Gemini 2.0 flash-lite.")
+        else:
+            logger.error("Image processor received no Gemini model!")
+
+        self.supported_extensions = [".jpg", ".jpeg", ".png", ".webp"]
 
     def _find_images(self, folder_path: str) -> List[Path]:
         """
@@ -28,9 +31,10 @@ class ImageProcessor:
         if not os.path.isdir(folder_path):
             logger.warning(f"Provided path is not a directory: {folder_path}")
             return []
-            
+
         image_paths = [
-            p for p in Path(folder_path).iterdir()
+            p
+            for p in Path(folder_path).iterdir()
             if p.suffix.lower() in self.supported_extensions
         ]
         # Sort images by name to maintain carousel order
@@ -44,7 +48,7 @@ class ImageProcessor:
 
         Args:
             post_folder_path: The path to the folder containing the post's images.
-        
+
         Returns:
             A string containing the generated summary, or None if an error occurs.
         """
@@ -78,15 +82,17 @@ class ImageProcessor:
             except Exception as e:
                 logger.warning(f"Could not process image {path}: {e}")
                 continue
-        
+
         if not image_objects:
             return "Could not read any of the image files."
-        
+
         prompt_parts.extend(image_objects)
 
         # 2. Make the single, efficient API call
         try:
-            logger.info(f"Making a single API call to Gemini with {len(image_objects)} images...")
+            logger.info(
+                f"Making a single API call to Gemini with {len(image_objects)} images..."
+            )
             response = self.model.generate_content(prompt_parts)
             return response.text.strip()
         except Exception as e:

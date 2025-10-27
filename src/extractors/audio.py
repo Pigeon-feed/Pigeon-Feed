@@ -1,4 +1,4 @@
-import moviepy
+from moviepy.editor import VideoFileClip
 from src.config import logger
 from typing import Optional
 from pathlib import Path
@@ -15,7 +15,7 @@ def extract_audio(video_path: str) -> Optional[str]:
     clip = None 
     
     try:
-        clip = moviepy.VideoFileClip(video_path)
+        clip = VideoFileClip(video_path)
         if clip.audio:
             clip.audio.write_audiofile(
                 audio_path, 

@@ -1,6 +1,5 @@
 import time
 import os
-import google.generativeai as genai
 from src.database.db import Database
 from src.pipeline import run_pipeline
 from src.extractors.report_parser import parse_report
@@ -13,8 +12,7 @@ from src.fetchers.instagram import InstagramDownloader
 from src.processors.audio import AudioProcessor
 from src.processors.evaluator import Evaluator
 from src.summarizers.final_summarizer import FinalSummarizer
-
-genai.configure(api_key=Config.GOOGLE_API_KEY)
+import shutil
 
 
 class WorkerService:
@@ -27,12 +25,11 @@ class WorkerService:
         self.telegram_service = TelegramService()
         self.worker_id = f"worker_{os.getpid()}"
         self.downloader = InstagramDownloader()
-        self.audio_processor = AudioProcessor()
         self.evaluator = Evaluator()
         self.summarizer = FinalSummarizer()
-        shared_gemini_model = genai.GenerativeModel("gemini-2.0-flash-lite")
-        self.image_processor = ImageProcessor(gemini_model=shared_gemini_model)
-        self.video_processor = VideoProcessor(gemini_model=shared_gemini_model)
+        self.audio_processor = AudioProcessor()
+        self.image_processor = ImageProcessor()
+        self.video_processor = VideoProcessor()
         logger.info(f"Worker {self.worker_id} initialized.")
 
     def run_once(self):
@@ -121,3 +118,24 @@ class WorkerService:
             error_msg = f"Job {post_id} failed: {e}"
             logger.error(f"❌ [{self.worker_id}] {error_msg}", exc_info=True)
             self.db.fail_item(post_id, str(e))
+
+
+def cleanup_stuck_jobs_and_temp_files():
+    logger.info("Running janitor process to find stuck jobs and clean temp files...")
+    db = Database()
+    db.cleanup_stuck_items(timeout_hours=1)
+
+    temp_dir = Config.TEMP_DIR
+    for entry in os.listdir(temp_dir):
+        entry_path = os.path.join(temp_dir, entry)
+        if entry == "session.json":
+            continue
+        try:
+            if os.path.isfile(entry_path) or os.path.islink(entry_path):
+                os.remove(entry_path)
+                logger.info(f"Removed temp file: {entry_path}")
+            elif os.path.isdir(entry_path):
+                shutil.rmtree(entry_path)
+                logger.info(f"Removed temp directory: {entry_path}")
+        except Exception as e:
+            logger.warning(f"Failed to remove {entry_path}: {e}")

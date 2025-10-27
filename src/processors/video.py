@@ -5,21 +5,36 @@ from typing import List
 from src.config import Config, logger
 import os
 
+
 class VideoProcessor:
     """
     Processes video by extracting keyframes and generating a visual summary
-    using the cost-effective Gemini 1.5 Flash model.
+    using the cost-effective Gemini 2.0 Flash-lite model.
     """
 
-    def __init__(self, gemini_model):
+    def __init__(self):
         """Initializes the Gemini model client."""
-        self.model = gemini_model
-        if self.model:
-             logger.info("Video processor initialized with Gemini 2.0 flash-lite.")
-        else:
-             logger.error("Video processor received no Gemini model!")
+        try:
+            api_key = Config.GOOGLE_API_KEY
 
-    def _extract_smart_keyframes(self, video_path: str, threshold: float = 5.0, max_frames: int = 10) -> List[np.ndarray]:
+            if isinstance(api_key, list):
+                logger.warning("Config.GOOGLE_API_KEY is a list. Using the first key.")
+                api_key = api_key[0]
+
+            if not isinstance(api_key, str) or not api_key:
+                raise ValueError("Google API Key must be a non-empty string.")
+
+            genai.configure(api_key=api_key)
+            self.model = genai.GenerativeModel("gemini-2.0-flash-lite")
+            logger.info("Video processor initialized with Gemini 2.0 flash-lite.")
+
+        except Exception as e:
+            logger.error(f"Failed to initialize Gemini model: {e}")
+            self.model = None
+
+    def _extract_smart_keyframes(
+        self, video_path: str, threshold: float = 5.0, max_frames: int = 10
+    ) -> List[np.ndarray]:
         frames = []
         cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
@@ -27,7 +42,9 @@ class VideoProcessor:
             return []
 
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        interval = max(total_frames // (max_frames * 2), 1)  # balance scene + distribution
+        interval = max(
+            total_frames // (max_frames * 2), 1
+        )  # balance scene + distribution
 
         prev_gray = None
         frame_id = 0
@@ -41,7 +58,10 @@ class VideoProcessor:
                 frame_resized = cv2.resize(frame, (512, 512))
                 gray = cv2.cvtColor(frame_resized, cv2.COLOR_BGR2GRAY)
 
-                if prev_gray is None or np.mean(cv2.absdiff(prev_gray, gray)) > threshold:
+                if (
+                    prev_gray is None
+                    or np.mean(cv2.absdiff(prev_gray, gray)) > threshold
+                ):
                     frames.append(frame_resized)
                     prev_gray = gray
 
@@ -52,7 +72,6 @@ class VideoProcessor:
         cap.release()
         logger.info(f"Extracted {len(frames)} distributed keyframes across video.")
         return frames
-
 
     def _generate_visual_summary(self, frames: List[np.ndarray]) -> str:
         """

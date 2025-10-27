@@ -1,6 +1,6 @@
 from pydantic import BaseModel, Field, ConfigDict
 from typing import Optional, Dict, Any, List
-from datetime import datetime
+from datetime import datetime, timezone
 
 
 # --- Channel Schema (Expanded) ---
@@ -30,7 +30,9 @@ class ChannelSchema(BaseModel):
     biography: Optional[str] = None
 
     # --- State Tracking Fields ---
-    last_checked_at: Optional[datetime] = None
+    last_checked_at: Optional[datetime] = Field(
+        default_factory=lambda: datetime.now(timezone.utc)
+    )
     last_fetched_shortcode: Optional[str] = None
 
 
@@ -50,7 +52,7 @@ class ContentItemSchema(BaseModel):
     status: str = Field(
         default="pending", description="pending|processing|completed|failed"
     )
-    added_at: datetime = Field(default_factory=datetime.utcnow)
+    added_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     processed_at: Optional[datetime] = None
     priority: int = Field(
         default=1, description="Copied from the channel for worker prioritization"
@@ -78,4 +80,4 @@ class TelegramUserSchema(BaseModel):
     is_active: bool = Field(
         default=True, description="False if the user has blocked the bot"
     )
-    subscribed_at: datetime = Field(default_factory=datetime.utcnow)
+    subscribed_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

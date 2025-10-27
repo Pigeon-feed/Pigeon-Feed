@@ -7,7 +7,8 @@ from telegram.error import TelegramError, Forbidden
 from src.config import Config, logger
 from src.database.db import Database
 from typing import Dict, Any
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+
 
 class TelegramService:
     def __init__(self):
@@ -15,35 +16,49 @@ class TelegramService:
         self.db = Database()
         if not self.token:
             logger.warning("TELEGRAM_BOT_TOKEN not set. TelegramService is disabled.")
-            self.bot = None
-        else:
-            self.bot = Bot(token=self.token)
 
-    # HELPER FUNCTIONS
+    # --- HELPER FUNCTIONS (No changes needed here) ---
     def _escape(self, text: str) -> str:
         return html.escape(str(text or ""))
 
-    def _format_bullet_list(self, items: list) -> str:
-        if not items: return ""
-        lines = [f"• {re.sub(r'\\*\\*(.*?)\\*\\*', r'<b>\\1</b>', self._escape(item.replace('\\n', ' ').strip()), count=1)}" for item in items]
-        return "\n".join(lines)
-
-    def _format_datetime(self, dt_val):
-        if not dt_val: return "N/A"
-        dt = dt_val if isinstance(dt_val, datetime) else datetime.fromisoformat(str(dt_val))
+    def _format_datetime(self, toIST: bool, dt_val):
+        if not dt_val:
+            return "N/A"
+        dt = (
+            dt_val
+            if isinstance(dt_val, datetime)
+            else datetime.fromisoformat(str(dt_val))
+        )
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        if toIST:
+            # Convert to IST (UTC+5:30)
+            ist = timezone(timedelta(hours=5, minutes=30))
+            dt = dt.astimezone(ist)
         return dt.strftime("%Y-%m-%d %H:%M")
 
+    def _format_bullet_list(self, items: list) -> str:
+        if not items:
+            return ""
+        lines = []
+        for item in items:
+            escaped_item = self._escape(item.replace("\n", " ").strip())
+            formatted_item = re.sub(
+                r"\*\*(.*?)\*\*", r"<b>\1</b>", escaped_item, count=1
+            )
+            lines.append(f"• {formatted_item}")
+        return "\n".join(lines)
 
+    # --- MESSAGE FORMATTING (Primary message is unchanged) ---
     def _format_primary_message(self, job_data: Dict[str, Any]) -> str:
-        """Formats the main, high-level summary message."""
         username = self._escape(job_data.get("channel_username", "N/A"))
         url = job_data.get("source_url", "#")
         summary = job_data.get("structured_summary", {})
-        core_summary = self._escape(summary.get("core_summary", "No summary available."))
+        core_summary = self._escape(
+            summary.get("core_summary", "No summary available.")
+        )
         post_type = self._escape(job_data.get("post_type", "N/A"))
-        
-        main_title = f"📢 <b>New {post_type.capitalize()} from @{username}</b>"
-
+        main_title = f"📢  <b>New {post_type.capitalize()} from @{username}</b>"
         message_parts = [
             main_title,
             "",
@@ -51,122 +66,119 @@ class TelegramService:
             core_summary,
             "",
             "<b>───────────────</b>",
-            f"<b>Likes:</b> {job_data.get('likes', 0)}",
+            f"<b>Likes:</b> {job_data.get('likes', 0):,}",
             f"<b>Priority:</b> {self._escape(str(job_data.get('priority', '')))}",
             f"<b>Source:</b> <a href='{html.escape(url)}'>View on Instagram</a>",
+            f"<b>Uploaded At:</b> {self._format_datetime(True, job_data.get('upload_date'))}",
+            f"<b>Added At:</b> {self._format_datetime(True, job_data.get('added_at'))}",
+            f"<b>Processed At:</b> {self._format_datetime(True, job_data.get('processed_at'))}",
+            "<b>───────────────</b>",
         ]
         return "\n".join(filter(None, message_parts))
 
-    def _format_details_message(self, job_data: Dict[str, Any]) -> str:
-        """Formats the detailed, secondary message sent as a reply."""
-        summary = job_data.get("structured_summary", {})
-        insights = summary.get("technical_insights", [])
-        dev_points = summary.get("developer_perspective", [])
-        broader_impact = self._escape(summary.get("broader_impact", ""))
-
-        insights_text = self._format_bullet_list(insights)
-        dev_points_text = self._format_bullet_list(dev_points)
-
-        message_parts = []
-
-        if insights_text:
-            message_parts.extend(["<b>Technical Insights</b>", insights_text, ""])
-        if dev_points_text:
-            message_parts.extend(["<b>Developer Perspective</b>", dev_points_text, ""])
-        if broader_impact:
-            message_parts.extend(["<b>Broader Impact</b>", broader_impact])
-
-        return "\n".join(filter(None, message_parts)).strip()
-
-    def _format_full_message(self, job_data: Dict[str, Any]) -> str:
-        """Combines primary and details into one for the initial send attempt."""
-        primary = self._format_primary_message(job_data)
-        details = self._format_details_message(job_data)
-        return f"{primary}\n\n{details}"
-
-    # --- NEW: REBUILT SENDING LOGIC ---
-
-    async def _send_message_async(self, job_data: Dict[str, Any], chat_id: int):
+    # --- NEW: ROBUST, MULTI-PART SENDING LOGIC ---
+    async def _send_message_async(
+        self, bot: Bot, job_data: Dict[str, Any], chat_id: int
+    ):
         """
-        Async helper to send a message, with automatic splitting for long messages.
+        Sends the report as a multi-part threaded message to avoid length limits.
+        1. Sends a primary message.
+        2. Sends each detailed section as a separate reply to the primary message.
         """
-        full_message = self._format_full_message(job_data)
-
         try:
-            # --- Attempt 1: Send everything in a single message ---
-            await self.bot.send_message(
+            # 1. Send the primary message and get its ID to create a thread
+            primary_msg_text = self._format_primary_message(job_data)
+            sent_message = await bot.send_message(
                 chat_id=chat_id,
-                text=full_message,
+                text=primary_msg_text,
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
             )
+            reply_to_id = sent_message.message_id
+
+            # 2. Prepare all the detailed sections that will be sent as replies
+            summary = job_data.get("structured_summary", {})
+
+            # Create a list of content blocks to send. Each block is a separate message.
+            detail_blocks = [
+                (
+                    "Technical Insights",
+                    self._format_bullet_list(summary.get("technical_insights", [])),
+                ),
+                (
+                    "Developer Perspective",
+                    self._format_bullet_list(summary.get("developer_perspective", [])),
+                ),
+                ("Broader Impact", self._escape(summary.get("broader_impact", ""))),
+            ]
+
+            # 3. Loop through and send each block as a threaded reply
+            for title, content in detail_blocks:
+                if not content:
+                    continue
+
+                message_text = f"<b>{title}</b>\n\n{content}"
+
+                # Safety truncation for the individual block, just in case one is massive
+                if len(message_text) > 4096:
+                    message_text = message_text[:4090] + "..."
+
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=message_text,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                    reply_to_message_id=reply_to_id,
+                )
+
+            # 4. Send hashtags as the final message in the thread
+            hashtags = job_data.get("hashtags", [])
+            if hashtags:
+                hashtags_line = " ".join(self._escape(tag) for tag in hashtags)
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=hashtags_line,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                    reply_to_message_id=reply_to_id,
+                )
+
         except Forbidden:
             logger.warning(f"Bot was blocked by user {chat_id}. Deactivating.")
             self.db.set_telegram_user_active_status(chat_id, is_active=False)
         except TelegramError as e:
-            if "message is too long" in str(e):
-                # --- Attempt 2: The message is too long, so split it ---
-                logger.warning(f"Message for {chat_id} is too long. Splitting into a thread.")
-                try:
-                    # Send the primary "teaser" message first and get its ID
-                    primary_msg = self._format_primary_message(job_data)
-                    sent_message = await self.bot.send_message(
-                        chat_id=chat_id,
-                        text=primary_msg,
-                        parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=True,
-                    )
-                    
-                    # Send the detailed message as a REPLY to the first message
-                    details_msg = self._format_details_message(job_data)
-                    # Safety truncation for the details message, just in case
-                    if len(details_msg) > 4096:
-                         details_msg = details_msg[:4090] + "..."
-                    
-                    if details_msg: # Only send details if there are any
-                        await self.bot.send_message(
-                            chat_id=chat_id,
-                            text=details_msg,
-                            parse_mode=ParseMode.HTML,
-                            disable_web_page_preview=True,
-                            reply_to_message_id=sent_message.message_id
-                        )
-
-                except Exception as split_e:
-                    logger.error(f"Failed to send split message to {chat_id}: {split_e}")
-
-            elif "Can't parse entities" in str(e):
-                # Fallback for bad HTML formatting
-                logger.error(f"Telegram entity parse error for {chat_id}: {e}. Sending plain.")
-                await self.bot.send_message(
-                    chat_id=chat_id,
-                    text=html.unescape(full_message[:4090]),
-                    disable_web_page_preview=True,
-                )
-            else:
-                logger.error(f"Telegram send error for {chat_id}: {e}")
+            # This is now a fallback for unexpected errors, not the main logic
+            logger.error(
+                f"An unexpected Telegram error occurred for chat {chat_id}: {e}"
+            )
 
     def send_pipeline_completion_message(self, job_data: Dict[str, Any]):
         """
         Public, synchronous method to broadcast the notification to all active subscribers.
         """
-        if not self.bot:
+        if not self.token:
             return
-
         chat_ids = self.db.get_all_active_chat_ids()
         if not chat_ids:
             logger.info("No active Telegram subscribers to notify.")
             return
 
-        logger.info(f"Broadcasting message for job {job_data.get('_id')} to {len(chat_ids)} users...")
-        
+        logger.info(
+            f"Broadcasting message for job {job_data.get('_id')} to {len(chat_ids)} users..."
+        )
+
+        bot = Bot(token=self.token)
+
         async def broadcast():
-            # Pass the full job_data to the async sender, which now handles all formatting
-            tasks = [self._send_message_async(job_data, chat_id) for chat_id in chat_ids]
+            tasks = [
+                self._send_message_async(bot, job_data, chat_id) for chat_id in chat_ids
+            ]
             await asyncio.gather(*tasks)
 
         try:
             asyncio.run(broadcast())
-            logger.info(f"✅ Finished broadcasting Telegram notification for job {job_data.get('_id')}")
+            logger.info(
+                f"✅ Finished broadcasting Telegram notification for job {job_data.get('_id')}"
+            )
         except Exception as e:
             logger.error(f"Failed to run Telegram broadcast: {e}")

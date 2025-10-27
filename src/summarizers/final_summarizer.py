@@ -53,7 +53,7 @@ class FinalSummarizer:
         try:
             api_key = Config.GOOGLE_API_KEY
             if not api_key:
-                raise ValueError("GOOGLE_API_KEY environment variable not set.")
+                raise ValueError("GOOGLE_API_KEYS environment variable not set.")
             genai.configure(api_key=api_key)
             # Use a more powerful model for the final, complex reasoning step.
             self.model = genai.GenerativeModel("gemini-2.5-flash")

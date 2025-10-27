@@ -1,5 +1,5 @@
 from pymongo import MongoClient, ASCENDING, DESCENDING, ReturnDocument, UpdateOne
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Set
 from src.config import logger, Config
 from src.database.schemas import ContentItemSchema, ChannelSchema, TelegramUserSchema
@@ -275,3 +275,17 @@ class Database:
         Returns all channels in the database.
         """
         return list(self.channels.find({}))
+
+    def cleanup_stuck_items(self, timeout_hours: int):
+        one_hour_ago = datetime.now(timezone.utc) - timedelta(hours=timeout_hours)
+        result = self.content_items.update_many(
+            {
+                "status": "processing",
+                "processed_at": {"$lt": one_hour_ago}
+            },
+            {
+                "$set": {"status": "failed", "error_message": "Job stuck in processing (timeout)."}
+            }
+        )
+        if result.modified_count > 0:
+            logger.warning(f"Janitor found and failed {result.modified_count} stuck jobs.")

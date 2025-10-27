@@ -30,7 +30,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     logger.info(f"User {user_info.username} ({chat_id}) started the bot.")
     await update.message.reply_text(
-        "✅ Welcome! You are now subscribed to receive content notifications."
+        "✅ Welcome to Pigeon Feed! You are now subscribed to receive content notifications."
     )
 
 
