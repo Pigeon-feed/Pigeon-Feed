@@ -11,9 +11,9 @@ class VideoProcessor:
     using the cost-effective Gemini 1.5 Flash model.
     """
 
-    def __init__(self, gemini_model):
+    def __init__(self, api_keys: list):
         """Initializes the Gemini model client."""
-        self.model = gemini_model
+        self.model = genai.GenerativeModel("gemini-2.0-flash-lite", api_keys=api_keys)
         if self.model:
              logger.info("Video processor initialized with Gemini 2.0 flash-lite.")
         else:

@@ -1,9 +1,9 @@
 import google.generativeai as genai
-from typing import Dict, Any, Optional
+import random
+from typing import Dict, Any, Optional, List
 from src.config import logger, Config
 
 # --- Merged and Refined System Prompt ---
-# This combines the best elements of both your prompts into a single, effective instruction.
 SYSTEM_PROMPT = """
 You are an expert technology analyst and AI researcher with a deep understanding of software development, artificial intelligence, and emerging tech trends.
 
@@ -26,35 +26,45 @@ Follow these core principles for your analysis:
 Your final output must be structured exactly as follows, using Markdown for formatting:
 
 ### Core Summary
-(A 1-2 sentence executive summary capturing the essence of the content.)
+(A 3-4 sentence executive summary capturing the essence of the content.)
 
 ### Technical Insights
-(Bulleted list of the key technical details, unique features, or what makes the technology special.)
+(Bulleted list of the key technical details, unique features, what makes the technology special and more.)
 
 ### Developer Perspective
 (Bulleted list of practical applications, use-cases, and actionable steps for developers, students, or researchers.)
 
 ### Broader Impact
-(A brief 1-2 sentence analysis on why this matters for the tech industry or the future.)
+(A brief 2-3 sentence analysis on why this matters for the tech industry or the future.)
+
+### Hashtags
+(A list of 2 or 3 relevant hashtags, each starting with '#', separated by spaces.)
 """
 
 
 class FinalSummarizer:
     """
     Synthesizes multimodal data into a final, developer-focused analytical report.
+    Uses API key rotation.
     """
-    def __init__(self):
-        try:
-            api_key = Config.GOOGLE_API_KEY
-            if not api_key:
-                raise ValueError("GOOGLE_API_KEY environment variable not set.")
-            genai.configure(api_key=api_key)
-            # Use a more powerful model for the final, complex reasoning step.
-            self.model = genai.GenerativeModel('gemini-2.5-flash')
-            logger.info("Final Summarizer initialized with Gemini 2.5 Flash.")
-        except Exception as e:
-            logger.error(f"Failed to configure Google Gemini client for FinalSummarizer: {e}")
-            self.model = None
+    def __init__(self, api_keys: List[str]):
+        """
+        Initializes the summarizer with a list of API keys.
+        """
+        if not api_keys:
+            logger.error("FinalSummarizer received no API keys.")
+            raise ValueError("FinalSummarizer requires at least one API key.")
+        self.api_keys = api_keys
+        self.model_name = "gemini-1.5-flash"  # Use 1.5-flash for reasoning
+        logger.info("Final Summarizer initialized for API key rotation.")
+
+    def _get_gemini_model(self) -> genai.GenerativeModel:
+        """
+        Selects a random API key and configures a Gemini model instance for this call.
+        """
+        chosen_key = random.choice(self.api_keys)
+        genai.configure(api_key=chosen_key)
+        return genai.GenerativeModel(self.model_name)
 
     def _prepare_input_text(self, summary_data: Dict[str, Any]) -> str:
         """Formats the summary dictionary into a clean string for the AI model."""
@@ -88,10 +98,7 @@ class FinalSummarizer:
         Returns:
             A string containing the formatted analytical report, or None if an error occurs.
         """
-        if not self.model:
-            logger.error("FinalSummarizer model not initialized. Cannot process.")
-            return None
-
+        
         logger.info("Starting final synthesis of all collected data...")
 
         # 1. Format the input dictionary into a single text block
@@ -107,9 +114,12 @@ class FinalSummarizer:
             user_content
         ]
 
-        # 3. Make the API call
+        # 3. Make the API call with a rotated key
         try:
-            response = self.model.generate_content(prompt)
+            # Get a model instance with a randomly rotated key FOR THIS CALL
+            model = self._get_gemini_model()
+            
+            response = model.generate_content(prompt)
             logger.info("✅ Final analytical report generated successfully.")
             return response.text.strip()
         except Exception as e:

@@ -8,7 +8,7 @@ load_dotenv()
 class Config:
     INSTA_USERNAME = os.getenv("INSTA_USERNAME")
     INSTA_PASSWORD = os.getenv("INSTA_PASSWORD")
-    GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
+    GOOGLE_API_KEYS = os.getenv("GOOGLE_API_KEYS", "").split(",")
     FORCE_CHECK_ALL = 0
     MONGO_URI = os.getenv("MONGO_URI")
     TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
