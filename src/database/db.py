@@ -127,6 +127,32 @@ class Database:
         channels = list(self.channels.find(query).sort("priority", DESCENDING))
         logger.info(f"get_due_channels: found {len(channels)} due channels.")
         return [ChannelSchema(**c) for c in channels]
+    
+    def filter_existing_shortcodes(self, shortcodes: List[str]) -> Set[str]:
+        """
+        Checks a list of shortcodes against the database.
+        Returns a set of the shortcodes that ALREADY EXIST.
+        Args:
+            shortcodes: A list of post shortcodes (e.g., ['Cq...','Cr...'])
+        Returns:
+            A set containing only the shortcodes from the input list that
+            are already present in the 'content_items' collection.
+        """
+        if not shortcodes:
+            return set()
+        
+        try:
+            # The query finds all documents where the _id is in our list of shortcodes.
+            # The projection {'_id': 1} makes this very fast as it only returns the ID field.
+            cursor = self.db.content_items.find(
+                {"_id": {"$in": shortcodes}},
+                {"_id": 1}
+            )
+            existing_codes = {item['_id'] for item in cursor}
+            return existing_codes
+        except Exception as e:
+            logger.error(f"Failed to filter existing shortcodes from database. Error: {e}")
+            return set()
 
     def update_channel_after_fetch(
         self, channel_id: str, last_shortcode: Optional[str]

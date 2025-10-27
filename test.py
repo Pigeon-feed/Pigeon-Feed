@@ -52,60 +52,18 @@ from src.notifier.bot_listener import main as run_bot_listener
 }
 """
 
-# logger.info("*" * 50)
-# logger.info("Running DiscovererService in standalone test mode.")
-# logger.info("*" * 50)
+logger.info("*" * 50)
+logger.info("Running DiscovererService in standalone test mode.")
+logger.info("*" * 50)
 
-# try:
-#     discoverer = DiscovererService()
-#     discoverer.run_once()
-# except Exception as e:
-#     logger.critical(
-#         f"A critical error occurred during the standalone run: {e}", exc_info=True
-#     )
+try:
+    discoverer = DiscovererService()
+    discoverer.run_once()
+except Exception as e:
+    logger.critical(
+        f"A critical error occurred during the standalone run: {e}", exc_info=True
+    )
 
-
-# create_session.py
-# import os
-# from instagrapi import Client
-# from src.config import Config, logger  # Assuming your config is here
-
-# SESSION_FILE = "temp_files/session.json"
-# USERNAME = Config.INSTA_USERNAME
-# PASSWORD = Config.INSTA_PASSWORD
-
-# def create_instagram_session():
-#     """
-#     Performs a fresh login to Instagram to create a trusted session file.
-#     Handle any challenges (e.g., email/SMS codes) manually in your terminal.
-#     """
-#     if os.path.exists(SESSION_FILE):
-#         logger.info(f"'{SESSION_FILE}' already exists. Deleting it to force a fresh login.")
-#         os.remove(SESSION_FILE)
-
-#     cl = Client()
-#     cl.delay_range = [1, 3]
-
-#     try:
-#         logger.info(f"Attempting to log in as '{USERNAME}'...")
-
-#         # This is where the magic happens. Instagrapi might prompt you
-#         # in the console if a challenge is required.
-#         cl.login(USERNAME, PASSWORD)
-
-#         # If login is successful, immediately save the session
-#         os.makedirs(os.path.dirname(SESSION_FILE), exist_ok=True)
-#         cl.dump_settings(SESSION_FILE)
-
-#         logger.info(f"✅ Successfully logged in and saved session to '{SESSION_FILE}'")
-#         logger.info("You can now run your main discoverer script.")
-
-#     except Exception as e:
-#         logger.error(f"❌ An error occurred during login: {e}")
-#         logger.error("Please try again. If you received a challenge, you might need to check your email or SMS for a code.")
-
-# if __name__ == "__main__":
-#     create_instagram_session()
 
 '''
 {
@@ -146,4 +104,4 @@ from src.notifier.bot_listener import main as run_bot_listener
 
 
 
-run_bot_listener()
+# run_bot_listener()
