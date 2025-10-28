@@ -1,4 +1,5 @@
 from telegram import Update
+from telegram.error import Forbidden
 from telegram.ext import Application, CommandHandler, ContextTypes
 
 # Import your database and schema
@@ -21,7 +22,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         _id=chat_id,
         username=user_info.username,
         first_name=user_info.first_name,
-        is_active=True,  # Ensure user is marked active when they /start
+        is_active=True,
     )
 
     # Save to the database
@@ -29,9 +30,18 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     db.add_telegram_user(user)
 
     logger.info(f"User {user_info.username} ({chat_id}) started the bot.")
-    await update.message.reply_text(
-        "✅ Welcome to Pigeon Feed! You are now subscribed to receive content notifications."
-    )
+
+    # 2. Add error handling for the reply message
+    try:
+        await update.message.reply_text(
+            "✅ Welcome to Pigeon Feed! You are now subscribed to receive content notifications."
+        )
+    except Forbidden:
+        logger.warning(
+            f"Bot was blocked by user {chat_id}. Could not send welcome message. Deactivating user."
+        )
+        # If we can't reply, they've blocked the bot, so ensure they are inactive
+        db.set_telegram_user_active_status(chat_id, is_active=False)
 
 
 async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -42,27 +52,41 @@ async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     chat_id = update.message.chat_id
     db = Database()
     db.set_telegram_user_active_status(chat_id, is_active=False)
-
     logger.info(f"User ({chat_id}) unsubscribed via /stop.")
-    await update.message.reply_text(
-        "You have been unsubscribed from notifications. Type /start to subscribe again."
-    )
+
+    # 3. Add error handling for the confirmation message
+    try:
+        await update.message.reply_text(
+            "You have been unsubscribed from notifications. Type /start to subscribe again."
+        )
+    except Forbidden:
+        logger.warning(
+            f"Bot was blocked by user {chat_id}. Could not send /stop confirmation."
+        )
+        # The user is already marked as inactive, so we just log the error.
 
 
 async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """
-    Handles /add <username> command to add a new channel to the database.
-    """
+    """Handles /add <username> command to add a new channel to the database."""
     if not update.message:
         return
 
+    # 4. Add comprehensive error handling for all replies in this command
+    chat_id = update.message.chat_id
+    db = Database()
     args = context.args
+
     if not args:
-        await update.message.reply_text("Usage: /add <channel_username>")
+        try:
+            await update.message.reply_text("Usage: /add <channel_username>")
+        except Forbidden:
+            logger.warning(
+                f"Bot was blocked by user {chat_id}. Could not send usage instructions for /add."
+            )
+            db.set_telegram_user_active_status(chat_id, is_active=False)
         return
 
     username = args[0].strip().lstrip("@")
-    db = Database()
     try:
         new_channel = ChannelSchema(id=username)
         db.add_channel(new_channel)
@@ -72,9 +96,15 @@ async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
     except Exception as e:
         logger.error(f"❌ Failed to add channel @{username}. Error: {e}")
-        await update.message.reply_text(
-            f"❌ Failed to add channel '@{username}'. Error: {e}"
-        )
+        try:
+            await update.message.reply_text(
+                f"❌ Failed to add channel '@{username}'. Error: {e}"
+            )
+        except Forbidden:
+            logger.warning(
+                f"Bot was blocked by user {chat_id}. Could not send error message for /add."
+            )
+            db.set_telegram_user_active_status(chat_id, is_active=False)
 
 
 def main() -> None:

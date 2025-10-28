@@ -30,10 +30,10 @@ if __name__ == "__main__":
     logger.info("🚀 Starting the Content Processing Scheduler.")
 
     # Job 1: The Discoverer (Scout)
-    scheduler.add_job(discoverer.run_once, "interval", minutes=33, id="discoverer_job")
+    scheduler.add_job(discoverer.run_once, "interval", minutes=50, id="discoverer_job")
 
     # Job 2: The Worker (Factory)
-    scheduler.add_job(worker.run_once, "interval", minutes=10, id="worker_job")
+    scheduler.add_job(worker.run_once, "interval", minutes=20, id="worker_job")
 
     # Job 3: The Janitor (Cleanup)
     scheduler.add_job(
@@ -42,9 +42,9 @@ if __name__ == "__main__":
 
     print("=" * 50)
     print("Scheduler is now running.")
-    print("  - Discoverer (Scout) runs every 30 minutes.")
-    print("  - Worker (Factory) runs every 5 minutes.")
-    print("  - Janitor (Cleanup) runs every 1 hour.")
+    print("  - Discoverer (Scout) runs every 50 minutes.")
+    print("  - Worker (Factory) runs every 20 minutes.")
+    print("  - Janitor (Cleanup) runs every 6 hours.")
     print("  - Telegram Bot Listener is active.")
     print("Press Ctrl+C to exit.")
     print("=" * 50)
