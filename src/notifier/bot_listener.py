@@ -120,7 +120,7 @@ def main() -> None:
     application.add_handler(CommandHandler("add", add_command))
 
     logger.info("🤖 Telegram bot listener is starting...")
-    application.run_polling()
+    application.run_polling(stop_signals=None)
 
 
 if __name__ == "__main__":

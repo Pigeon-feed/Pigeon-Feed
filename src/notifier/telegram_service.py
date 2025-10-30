@@ -182,3 +182,52 @@ class TelegramService:
             )
         except Exception as e:
             logger.error(f"Failed to run Telegram broadcast: {e}")
+
+    def send_login_failure_alert(self):
+        """
+        Sends a critical alert to all active subscribers that the Instagram
+        login has failed and manual intervention is required.
+        """
+        if not self.token:
+            logger.error("Cannot send alert because TELEGRAM_BOT_TOKEN is not set.")
+            return
+        
+        chat_ids = self.db.get_all_active_chat_ids()
+        if not chat_ids:
+            logger.info("No active Telegram subscribers to send alert to.")
+            return
+
+        logger.info(f"Sending login failure alert to {len(chat_ids)} users...")
+        
+        bot = Bot(token=self.token)
+        
+        message_text = (
+            "<b>🚨 CRITICAL ALERT: INSTAGRAM LOGIN FAILED 🚨</b>\n\n"
+            "The Discoverer service could not log into Instagram.\n\n"
+            "• The saved session is invalid or expired.\n"
+            "• All fallback password login attempts failed (due to challenges, blocks, or bad passwords).\n\n"
+            "<b>ACTION REQUIRED:</b> The service will be stopped until you manually create a new session file."
+        )
+
+        async def _send_alert(chat_id: int):
+            try:
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=message_text,
+                    parse_mode=ParseMode.HTML,
+                )
+            except Forbidden:
+                logger.warning(f"Bot was blocked by user {chat_id}. Deactivating.")
+                self.db.set_telegram_user_active_status(chat_id, is_active=False)
+            except TelegramError as e:
+                logger.error(f"Failed to send alert to chat {chat_id}: {e}")
+
+        async def broadcast():
+            tasks = [_send_alert(chat_id) for chat_id in chat_ids]
+            await asyncio.gather(*tasks)
+
+        try:
+            asyncio.run(broadcast())
+            logger.info("✅ Login failure alert broadcast complete.")
+        except Exception as e:
+            logger.error(f"Failed to run Telegram alert broadcast: {e}")

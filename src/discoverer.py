@@ -2,177 +2,185 @@ import os
 import time
 import random
 from datetime import datetime
-from functools import wraps 
-from instagrapi import Client
-from instagrapi.types import User
+from functools import wraps
+import itertools
+import instaloader
+from instaloader import Profile, Post
+from instaloader.exceptions import (
+    BadCredentialsException,
+    TwoFactorAuthRequiredException,
+    PrivateProfileNotFollowedException,
+    ConnectionException,
+)
 from typing import List, Optional, Dict, Any
 from pydantic import ValidationError
 
 from src.database.db import Database
 from src.database.schemas import ContentItemSchema, ChannelSchema
 from src.config import Config, logger
-from instagrapi.exceptions import ChallengeRequired, LoginRequired, BadPassword
 
+# Import the Telegram Service to send alerts
+from src.notifier.telegram_service import TelegramService
 
+# The single, high-trust session file created by your manual script
 SESSION_FILE = "temp_files/session.json"
 MAX_LOGIN_ATTEMPTS = 3
 
-# --- NEW: DECORATOR FOR SELF-HEALING API CALLS ---
+# Use a consistent User-Agent to prevent mismatch errors
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36"
+
+
 def handle_login_required(func):
-    """
-    Decorator that catches LoginRequired exceptions, triggers a re-login,
-    and retries the original function once.
-    """
     @wraps(func)
     def wrapper(self, *args, **kwargs):
         try:
             return func(self, *args, **kwargs)
-        except LoginRequired:
-            logger.warning(f"Login required during call to '{func.__name__}'. Attempting to re-login...")
-            self._relogin()
-            if not self.client:
-                logger.error("Re-login failed. Could not continue with the operation.")
-                return None
-            logger.info("Re-login successful. Retrying the original operation...")
-            try:
-                return func(self, *args, **kwargs)
-            except Exception as e:
-                logger.error(f"Operation '{func.__name__}' failed even after a successful re-login. Error: {e}")
-                return None
+        except Exception as e:
+            # If the error message indicates login required, handle it
+            if "login required" in str(e).lower():
+                logger.warning(
+                    f"Login required during call to '{func.__name__}'. Attempting to re-login..."
+                )
+                self._relogin()
+                if not self.client:
+                    logger.error(
+                        "Re-login failed. Could not continue with the operation."
+                    )
+                    return None
+                logger.info("Re-login successful. Retrying the original operation...")
+                try:
+                    return func(self, *args, **kwargs)
+                except Exception as e2:
+                    logger.error(
+                        f"Operation '{func.__name__}' failed even after a successful re-login. Error: {e2}"
+                    )
+                    return None
+            else:
+                raise
+
     return wrapper
 
-def login_to_instagram() -> Optional[Client]:
-    """
-    Handles Instagram login with session reuse and credential rotation.
-    This function is now more robust with a post-login check.
-    """
-    time.sleep(random.uniform(3, 7))
-    cl = Client()
-    cl.delay_range = [1, 3]
 
-    if os.path.exists(SESSION_FILE):
-        try:
-            logger.info(f"Attempting to load session from '{SESSION_FILE}'...")
-            cl.load_settings(SESSION_FILE)
-            cl.get_timeline_feed()
-            logger.info("✅ Reused saved Instagram session!")
-            return cl
-        except (LoginRequired, ChallengeRequired) as e:
-            logger.warning(
-                f"⚠️ Session is invalid ({e}). Deleting session file and attempting a fresh login."
-            )
-            os.remove(SESSION_FILE)
-        except Exception as e:
-            logger.warning(
-                f"⚠️ Could not load session due to an unexpected error: {e}. Deleting session file."
-            )
+def login_to_instagram() -> Optional[instaloader.Instaloader]:
+    """
+    Handles Instagram login with a robust, multi-stage process. This version
+    is "hardened" with longer delays to avoid triggering security blocks.
+    """
+    L = instaloader.Instaloader(
+        user_agent=USER_AGENT,
+        request_timeout=30.0,
+        fatal_status_codes=[400, 403, 429] 
+    )
+    L.compress_json = False
+    
+    try:
+        if not os.path.exists(SESSION_FILE):
+            raise FileNotFoundError
+
+        username_for_load = Config.INSTA_ACCOUNTS[0][0]
+        logger.info(f"Attempting to load high-trust session from '{SESSION_FILE}'...")
+        L.load_session_from_file(username_for_load, SESSION_FILE)
+
+        logger.info("Validating loaded session...")
+        L.context.get_json('api/v1/accounts/current_user/', params={'edit': 'true'})
+        logger.info(f"✅ Session is valid for user '{L.context.username}'. Ready to go!")
+        return L
+
+    except (FileNotFoundError, ConnectionException, instaloader.exceptions.ConnectionException) as e:
+        if isinstance(e, FileNotFoundError):
+            logger.warning("No session file found. Proceeding to password login.")
+        else:
+            logger.warning(f"Session from '{SESSION_FILE}' is invalid or expired ({e}). Deleting it and attempting password login.")
+            if os.path.exists(SESSION_FILE):
+                os.remove(SESSION_FILE)
+    except Exception as e:
+        logger.error(f"An unexpected error occurred loading the session: {e}. Proceeding to password login.")
+        if os.path.exists(SESSION_FILE):
             os.remove(SESSION_FILE)
 
-    logger.info("No valid session found. Attempting a fresh login with account rotation.")
+    logger.info("--- Attempting fallback login with credentials ---")
     accounts_to_try = random.sample(Config.INSTA_ACCOUNTS, len(Config.INSTA_ACCOUNTS))
 
     for attempt, (username, password) in enumerate(accounts_to_try):
-        if attempt >= MAX_LOGIN_ATTEMPTS:
-            logger.error(f"❌ Reached max login attempts ({MAX_LOGIN_ATTEMPTS}). Stopping.")
-            break
+        sleep_duration = random.uniform(15, 30)
+        logger.info(f"Waiting for {sleep_duration:.1f} seconds before login attempt...")
+        time.sleep(sleep_duration)
 
-        logger.info(f"Login attempt #{attempt + 1} with username: '{username}'")
+        logger.info(f"Login attempt #{attempt + 1}/{len(accounts_to_try)} with username: '{username}'")
         try:
-            os.makedirs(os.path.dirname(SESSION_FILE), exist_ok=True)
-            cl.login(username, password)
-            # --- CRITICAL POST-LOGIN VALIDATION ---
-            logger.info(f"Validating new session for '{username}'...")
-            cl.get_timeline_feed()
-            cl.dump_settings(SESSION_FILE)
-            logger.info(f"✅ Login and session validation successful for '{username}'. Saved new session!")
-            return cl
-        except (LoginRequired, ChallengeRequired) as e:
-            logger.error(f"❌ Login for '{username}' was a 'ghost' success and failed validation ({e}). This account might be locked or require a challenge response. Please run `create_session.py`. Trying next account.")
+            L.login(username, password)
+            logger.info(f"✅ Login successful for '{username}'.")
+            
+            L.save_session_to_file(SESSION_FILE)
+            logger.info(f"✅ Saved new, valid session to '{SESSION_FILE}' for future runs.")
+            return L
+
+        except (BadCredentialsException, TwoFactorAuthRequiredException) as e:
+            logger.error(f"❌ Login for '{username}' failed: {e}. This account needs manual intervention. Trying next account.")
             continue
-        except BadPassword:
-            logger.error(f"❌ Login failed for '{username}': Incorrect password. Trying next account.")
+        except (ConnectionException, instaloader.exceptions.ConnectionException) as e:
+            logger.error(f"❌ A connection error occurred with '{username}': {e}")
             continue
         except Exception as e:
             logger.error(f"❌ An unexpected error occurred while logging in with '{username}': {e}")
-            time.sleep(5)
 
-    logger.error("❌ All login attempts failed.")
+    logger.error("❌ All session and password login attempts have failed.")
     return None
 
 
-def _create_content_item_from_raw_post(
-    post_dict: Dict[str, Any], channel_id: str, channel_priority: int
+# --- ALL OTHER FUNCTIONS (No changes needed) ---
+def _create_content_item_from_post(
+    post: Post, channel_id: str, channel_priority: int
 ) -> Optional[ContentItemSchema]:
-    """
-    Creates a ContentItemSchema from a raw post dictionary returned by the V1 API.
-    This bypasses the broken instagrapi Media model.
-    """
     try:
-        media_type = post_dict.get("media_type")
         post_type = "unknown"
         prefix = "p"
-        if media_type == 1:
-            post_type = "post"
-        elif media_type == 8:
-            post_type = "album"
-        elif media_type == 2:
+        if post.is_video:
             post_type = "video"
-            if post_dict.get("product_type") == "clips":
+            if post.video_duration < 90:
                 post_type = "reel"
                 prefix = "reel"
+        elif post.mediacount > 1:
+            post_type = "album"
+        else:
+            post_type = "post"
 
         return ContentItemSchema(
-            id=post_dict.get("code"),
-            source_url=f"https://www.instagram.com/{prefix}/{post_dict.get('code')}/",
+            id=post.shortcode,
+            source_url=f"https://www.instagram.com/{prefix}/{post.shortcode}/",
             channel_username=channel_id,
             priority=channel_priority,
             status="pending",
-            upload_date=datetime.fromtimestamp(post_dict.get("taken_at")),
-            caption=post_dict.get("caption", {}).get("text")
-            if post_dict.get("caption")
-            else "",
-            likes=post_dict.get("like_count", 0),
-            video_duration=post_dict.get("video_duration"),
+            upload_date=post.date,
+            caption=post.caption if post.caption else "",
+            likes=post.likes,
+            video_duration=post.video_duration if post.is_video else None,
             post_type=post_type,
         )
     except (ValidationError, KeyError, TypeError) as e:
         logger.warning(
-            f"Skipping post due to parsing error on raw data for code {post_dict.get('code')}. Error: {e}"
+            f"Skipping post due to parsing error for shortcode {post.shortcode}. Error: {e}"
         )
         return None
 
 
-# --- Keep your analysis functions as they are ---
-def analyze_channel_info(user_info: User) -> Dict[str, Any]:
-    """
-    Analyzes a user_info object to create a dict of "smart" fields
-    to update in our database, focusing on tech, study, and job news.
-    """
-    # Ensure user_info is not None and has expected attributes
+def analyze_channel_info(user_info: Profile) -> Dict[str, Any]:
     if not user_info:
         logger.error("Received None for user_info in analyze_channel_info.")
         return {}
-
     smart_data = {
-        "follower_count": getattr(user_info, "follower_count", 0),
-        "media_count": getattr(user_info, "media_count", 0),
-        "biography": getattr(user_info, "biography", ""),
-        "is_active": not getattr(
-            user_info, "is_private", True
-        ),  
+        "follower_count": user_info.followers,
+        "media_count": user_info.mediacount,
+        "biography": user_info.biography,
+        "is_active": not user_info.is_private,
     }
-
-    # --- 1. Topic & Category Analysis ---
-    base_priority = 1 
+    base_priority = 1
     category = "General"
-
-    # Combine bio and username for a better search, handle None gracefully
     search_text = (
         (user_info.biography if user_info.biography else "")
         + " "
         + (user_info.username if user_info.username else "")
     ).lower()
-
     tech_keywords = [
         "tech",
         "software",
@@ -202,7 +210,6 @@ def analyze_channel_info(user_info: User) -> Dict[str, Any]:
         "notes",
     ]
     news_keywords = ["news", "updates", "daily", "breaking"]
-
     if any(kw in search_text for kw in tech_keywords):
         base_priority = 5
         category = "Tech"
@@ -212,28 +219,19 @@ def analyze_channel_info(user_info: User) -> Dict[str, Any]:
     elif any(kw in search_text for kw in study_keywords):
         base_priority = 4
         category = "Study"
-
     if any(kw in search_text for kw in news_keywords):
         base_priority += 2
-
-    # --- 2. Authority & Activity Modifiers ---
-    if getattr(user_info, "is_verified", False):  # Safely access is_verified
+    if user_info.is_verified:
         base_priority = int(base_priority * 1.5)
-
     if smart_data["follower_count"] > 500_000:
         base_priority += 2
     elif smart_data["follower_count"] > 100_000:
         base_priority += 1
-
-    if smart_data["media_count"] < 50:  # Use media_count from smart_data
+    if smart_data["media_count"] < 50:
         base_priority = 1
-
-    # --- 3. Finalize Smart Settings ---
     final_priority = min(max(base_priority, 1), 10)
     smart_data["priority"] = final_priority
     smart_data["category"] = category
-
-    # Set fetch frequency based on final priority
     if final_priority >= 8:
         smart_data["fetch_frequency_hours"] = 2
         smart_data["max_posts_to_fetch"] = 20
@@ -243,21 +241,12 @@ def analyze_channel_info(user_info: User) -> Dict[str, Any]:
     else:
         smart_data["fetch_frequency_hours"] = 12
         smart_data["max_posts_to_fetch"] = 10
-
     return smart_data
 
 
 def analyze_post_priority(post_item: ContentItemSchema) -> int:
-    """
-    Analyzes a newly created ContentItemSchema to adjust its priority
-    based on signals for "important" content.
-    """
     new_priority = post_item.priority
-
-    # If hashtags were fetched, they would be in post_item.hashtags, but now only use caption
-    search_text = (
-        post_item.caption or "").lower()
-
+    search_text = (post_item.caption or "").lower()
     urgent_keywords = [
         "breaking",
         "announcement",
@@ -277,22 +266,18 @@ def analyze_post_priority(post_item: ContentItemSchema) -> int:
         "cheatsheet",
         "interview tips",
     ]
-
     if any(kw in search_text for kw in urgent_keywords):
         new_priority += 3
     elif any(kw in search_text for kw in value_keywords):
         new_priority += 2
-
     if post_item.likes and post_item.likes > 20000:
         new_priority += 2
     elif post_item.likes and post_item.likes > 5000:
         new_priority += 1
-
     if post_item.post_type == "album":
         new_priority += 1
     elif post_item.post_type == "reel":
         new_priority -= 1
-
     return min(max(new_priority, 1), 10)
 
 
@@ -303,63 +288,47 @@ class DiscovererService:
 
     def _relogin(self):
         """A dedicated method to handle re-authentication."""
-        logger.info("Session expired or invalid. Attempting to establish a new session.")
+        logger.info(
+            "Session expired or invalid. Attempting to establish a new session."
+        )
         self.client = login_to_instagram()
 
     @handle_login_required
-    def _fetch_user_id(self, username: str) -> Optional[str]:
-        """Fetches a user's PK (ID). Wrapped with our self-healing decorator."""
+    def _get_user_info(self, username: str) -> Optional[Profile]:
         try:
-            user = self.client.user_info_by_username_v1(username)
-            return user.pk
+            profile = instaloader.Profile.from_username(self.client.context, username)
+            return profile
+        except PrivateProfileNotFollowedException:
+            logger.warning(f"⚠ Profile @{username} is private and not followed.")
+            return None
         except Exception as e:
-            logger.error(f"⚠ Failed to fetch user_id for '{username}': {e}")
+            logger.error(f"Failed to fetch user info for @{username}. Error: {e}")
             return None
 
     @handle_login_required
-    def _get_user_info(self, username: str) -> Optional[User]:
-        """Fetches a user's full info object. Wrapped with our self-healing decorator."""
+    def _fetch_posts(self, profile: Profile, amount: int) -> List[Post]:
+        logger.info(f"Fetching {amount} posts for user {profile.username}.")
         try:
-            return self.client.user_info_by_username_v1(username)
-        except Exception as e:
-            logger.error(
-                f"Failed to fetch user info for @{username}. Error: {e}"
-            )
-            return None
-
-    @handle_login_required
-    def _fetch_raw_posts_from_v1_api(self, user_id: str, amount: int) -> List[Dict[str, Any]]:
-        """Fetches raw post data. Wrapped with our self-healing decorator."""
-        logger.info(f"Fetching {amount} posts for user {user_id} using direct V1 API call.")
-        try:
-            result = self.client.private_request(
-                f"feed/user/{user_id}/", params={"count": amount}
-            )
-            posts = result.get("items", [])
-            logger.info(f"Successfully fetched {len(posts)} raw posts from V1 API.")
+            posts = list(itertools.islice(profile.get_posts(), amount))
+            logger.info(f"Successfully fetched {len(posts)} posts.")
             return posts
         except Exception as e:
-            logger.error(f"Failed to fetch posts via direct V1 API call. Error: {e}")
+            logger.error(f"Failed to fetch posts for {profile.username}. Error: {e}")
             return []
 
     def run_bootstrap_for_channel(self, channel: ChannelSchema):
         logger.info(f"🚀 BOOTSTRAPPING new channel: @{channel.id}")
-
         user_info = self._get_user_info(channel.id)
         if not user_info:
             logger.error(f"Could not fetch info for @{channel.id}. Skipping bootstrap.")
             self.db.mark_channel_checked(channel.id)
             return
-        
-        user_id = user_info.pk
-
         smart_data = analyze_channel_info(user_info)
         posts_to_fetch = smart_data.get(
             "posts_to_fetch", getattr(channel, "max_posts_to_fetch", 10)
         )
         self.db.update_channel_info(channel.id, smart_data)
         logger.info(f"Updated @{channel.id} with new channel info.")
-        # Ensure channel is a ChannelSchema object
         if isinstance(channel, dict):
             channel = ChannelSchema(**channel)
         channel = channel.model_copy(update=smart_data)
@@ -367,31 +336,20 @@ class DiscovererService:
             logger.warning(f"Channel @{channel.id} is private. Deactivating.")
             self.db.mark_channel_bootstrapped(channel.id, None)
             return
-
-        if not user_id:
-            self.db.mark_channel_checked(channel.id)
-            return
-
         logger.info(
-            f"Fetching posts for @{channel.id} (user_id={user_id}) with posts_to_fetch={posts_to_fetch}"
+            f"Fetching posts for @{channel.id} with posts_to_fetch={posts_to_fetch}"
         )
-        raw_posts = self._fetch_raw_posts_from_v1_api(user_id, posts_to_fetch)
-        logger.debug(f"Raw posts fetched for @{channel.id}: {raw_posts}")
-
-        if not raw_posts:
+        posts = self._fetch_posts(user_info, posts_to_fetch)
+        if not posts:
             logger.info(f"No posts found for @{channel.id}. Marking as bootstrapped.")
             self.db.mark_channel_bootstrapped(channel.id, None)
             return
-
         items_to_add: List[ContentItemSchema] = []
-        for post_dict in raw_posts:
-            item = _create_content_item_from_raw_post(
-                post_dict, channel.id, channel.priority
-            )
+        for post in posts:
+            item = _create_content_item_from_post(post, channel.id, channel.priority)
             if item:
                 item.priority = analyze_post_priority(item)
                 items_to_add.append(item)
-
         if items_to_add:
             added_count = self.db.add_content_items(items_to_add)
             latest_shortcode = items_to_add[0].id
@@ -403,69 +361,68 @@ class DiscovererService:
             logger.warning(
                 f"Could not process any posts for @{channel.id} after fetching. Will retry bootstrap later."
             )
-            self.db.mark_channel_checked(
-                channel.id
-            )  # Mark as checked so it doesn't run immediately again
+            self.db.mark_channel_checked(channel.id)
 
     def run_scheduled_check(self, channel: ChannelSchema):
-        """
-        Performs a regular check for new content, now robustly handling pinned posts.
-        """
         logger.info(f"📸 REGULAR CHECK for @{channel.id}")
-
-        user_id = self._fetch_user_id(channel.id)
-        if not user_id:
+        user_info = self._get_user_info(channel.id)
+        if not user_info:
             self.db.mark_channel_checked(channel.id)
             return
-
-        # 1. COLLECT: Always fetch a consistent number of recent posts.
-        posts_to_fetch = channel.max_posts_to_fetch + 3 
-        logger.info(f"Fetching latest {posts_to_fetch} posts for @{channel.id} to check for new content.")
-        raw_posts = self._fetch_raw_posts_from_v1_api(user_id, posts_to_fetch)
-
-        if not raw_posts:
+        posts_to_fetch = channel.max_posts_to_fetch + 3
+        logger.info(
+            f"Fetching latest {posts_to_fetch} posts for @{channel.id} to check for new content."
+        )
+        posts = self._fetch_posts(user_info, posts_to_fetch)
+        if not posts:
             logger.info(f"No posts found for @{channel.id} in scheduled check.")
             self.db.mark_channel_checked(channel.id)
             return
-
-        # 2. FILTER: Identify which of the fetched posts are already in our database.
-        all_fetched_shortcodes = [post.get('code') for post in raw_posts if post.get('code')]
+        all_fetched_shortcodes = [post.shortcode for post in posts]
         existing_shortcodes = self.db.filter_existing_shortcodes(all_fetched_shortcodes)
-        
-        logger.info(f"Found {len(existing_shortcodes)} posts that are already in the DB.")
-
-        # 3. ADD: Process and add only the genuinely new posts.
+        logger.info(
+            f"Found {len(existing_shortcodes)} posts that are already in the DB."
+        )
         new_items_to_add: List[ContentItemSchema] = []
-        for post_dict in raw_posts:
-            # If the post's code is NOT in the set of existing codes, it's new.
-            if post_dict.get('code') not in existing_shortcodes:
-                item = _create_content_item_from_raw_post(
-                    post_dict, channel.id, channel.priority
+        for post in posts:
+            if post.shortcode not in existing_shortcodes:
+                item = _create_content_item_from_post(
+                    post, channel.id, channel.priority
                 )
                 if item:
                     item.priority = analyze_post_priority(item)
                     new_items_to_add.append(item)
-        
         if new_items_to_add:
             added_count = self.db.add_content_items(new_items_to_add)
-            
-            # The newest post is the first one in our list. Update the channel with its shortcode.
             latest_shortcode = new_items_to_add[0].id
             self.db.update_channel_after_fetch(channel.id, latest_shortcode)
-            
-            logger.info(f"✅ Found and added {added_count} new posts for @{channel.id}.")
+            logger.info(
+                f"✅ Found and added {added_count} new posts for @{channel.id}."
+            )
         else:
             logger.info(f"✅ No new posts found for @{channel.id}.")
             self.db.mark_channel_checked(channel.id)
 
     def run_once(self):
+        """
+        Main entry point for the service. Now sends a Telegram alert on total login failure.
+        """
         logger.info("🚀 Starting discoverer service run...")
         if not self.client:
-            logger.error("Stopping run: Instagram login failed on startup.")
-            self._relogin()
-            if not self.client:
-                logger.error("Startup re-login attempt also failed. Aborting run.")
-                return
+            logger.critical(
+                "Instagram client not initialized. All login methods failed."
+            )
+            logger.info("Sending Telegram alert about login failure...")
+            try:
+                telegram_notifier = TelegramService()
+                telegram_notifier.send_login_failure_alert()
+                logger.info("✅ Telegram alert sent successfully.")
+            except Exception as e:
+                logger.error(f"❌ Failed to send Telegram alert: {e}")
+            logger.critical(
+                "Aborting service run. Please manually create a new session file."
+            )
+            return
 
         try:
             if Config.FORCE_CHECK_ALL == 1:
@@ -484,7 +441,6 @@ class DiscovererService:
 
         for channel in channels_to_check:
             try:
-                # Ensure channel is always a ChannelSchema object
                 if isinstance(channel, dict):
                     channel = ChannelSchema(**channel)
                 if not getattr(channel, "is_bootstrapped", False):
@@ -499,6 +455,7 @@ class DiscovererService:
                     f"CRITICAL ERROR processing channel '{channel_id}'. Error: {e}",
                     exc_info=True,
                 )
-                self.db.mark_channel_checked(channel_id)
+                if channel_id != "N/A":
+                    self.db.mark_channel_checked(channel_id)
                 continue
         logger.info("\n🎉 Discoverer service run complete.")
