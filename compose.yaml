@@ -2,6 +2,7 @@ services:
   server:
     build:
       context: .
-
     env_file:
       - .env
+    volumes:
+      - ./temp_files:/app/temp_files

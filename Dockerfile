@@ -2,14 +2,14 @@
 ARG PYTHON_VERSION=3.12.3
 FROM python:${PYTHON_VERSION}-slim as base
 
-# Install Tesseract-OCR AND the missing OpenGL library for OpenCV
+# Install Tesseract-OCR, ffmpeg (for moviepy), AND the OpenGL library (for OpenCV)
 RUN apt-get update && apt-get install -y \
     tesseract-ocr \
+    ffmpeg \
     libgl1 \
     && rm -rf /var/lib/apt/lists/*
 
 ENV PYTHONDONTWRITEBYTECODE=1
-
 ENV PYTHONUNBUFFERED=1
 
 WORKDIR /app
