@@ -137,6 +137,7 @@ def run_pipeline(
             else:
                 logger.info("Skipping visual summarization based on evaluation.")
 
+        logger.info(f"Summary data collected: {summary_data}")
         logger.info("✅ Pipeline processing complete.")
 
         final_report = summarizer.process(summary_data)

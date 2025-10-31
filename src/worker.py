@@ -40,7 +40,6 @@ class WorkerService:
             return
 
         logger.info(f"job type: {type(job)}")
-        # logger.info(f"job contents: {job}")
         try:
             post_id = job["_id"]
             url = job["source_url"]
@@ -106,7 +105,7 @@ class WorkerService:
                     "hashtags": hashtags,
                 }
                 logger.info(
-                    f"Sending Telegram notification for completed job {post_id}. And here are the data: {completed_job_data}"
+                    f"Sending Telegram notification for completed job {post_id}."
                 )
                 self.telegram_service.send_pipeline_completion_message(
                     completed_job_data

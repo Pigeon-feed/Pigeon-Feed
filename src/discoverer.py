@@ -67,12 +67,10 @@ def login_to_instagram() -> Optional[instaloader.Instaloader]:
     is "hardened" with longer delays to avoid triggering security blocks.
     """
     L = instaloader.Instaloader(
-        user_agent=USER_AGENT,
-        request_timeout=30.0,
-        fatal_status_codes=[400, 403, 429] 
+        user_agent=USER_AGENT, request_timeout=30.0, fatal_status_codes=[400, 403, 429]
     )
     L.compress_json = False
-    
+
     try:
         if not os.path.exists(SESSION_FILE):
             raise FileNotFoundError
@@ -82,19 +80,42 @@ def login_to_instagram() -> Optional[instaloader.Instaloader]:
         L.load_session_from_file(username_for_load, SESSION_FILE)
 
         logger.info("Validating loaded session...")
-        L.context.get_json('api/v1/accounts/current_user/', params={'edit': 'true'})
-        logger.info(f"✅ Session is valid for user '{L.context.username}'. Ready to go!")
-        return L
+        # --- Use web endpoint for validation instead of API ---
+        test_url = "https://www.instagram.com/accounts/edit/"
+        resp = L.context._session.get(test_url)
+        logger.info(f"Direct GET to {test_url}: status {resp.status_code}")
+        if resp.status_code == 200 and "profilePage" in resp.text:
+            logger.info(
+                f"✅ Session is valid for user '{L.context.username}'. Ready to go!"
+            )
+            return L
+        elif resp.status_code == 200:
+            logger.warning(
+                "Received 200 OK but could not find profilePage marker. Check if session is really valid."
+            )
+            return L
+        else:
+            raise Exception(
+                "Session validation failed: likely redirected to login or error page."
+            )
 
-    except (FileNotFoundError, ConnectionException, instaloader.exceptions.ConnectionException) as e:
+    except (
+        FileNotFoundError,
+        ConnectionException,
+        instaloader.exceptions.ConnectionException,
+    ) as e:
         if isinstance(e, FileNotFoundError):
             logger.warning("No session file found. Proceeding to password login.")
         else:
-            logger.warning(f"Session from '{SESSION_FILE}' is invalid or expired ({e}). Deleting it and attempting password login.")
+            logger.warning(
+                f"Session from '{SESSION_FILE}' is invalid or expired ({e}). Deleting it and attempting password login."
+            )
             if os.path.exists(SESSION_FILE):
                 os.remove(SESSION_FILE)
     except Exception as e:
-        logger.error(f"An unexpected error occurred loading the session: {e}. Proceeding to password login.")
+        logger.error(
+            f"An unexpected error occurred loading the session: {e}. Proceeding to password login."
+        )
         if os.path.exists(SESSION_FILE):
             os.remove(SESSION_FILE)
 
@@ -106,23 +127,31 @@ def login_to_instagram() -> Optional[instaloader.Instaloader]:
         logger.info(f"Waiting for {sleep_duration:.1f} seconds before login attempt...")
         time.sleep(sleep_duration)
 
-        logger.info(f"Login attempt #{attempt + 1}/{len(accounts_to_try)} with username: '{username}'")
+        logger.info(
+            f"Login attempt #{attempt + 1}/{len(accounts_to_try)} with username: '{username}'"
+        )
         try:
             L.login(username, password)
             logger.info(f"✅ Login successful for '{username}'.")
-            
+
             L.save_session_to_file(SESSION_FILE)
-            logger.info(f"✅ Saved new, valid session to '{SESSION_FILE}' for future runs.")
+            logger.info(
+                f"✅ Saved new, valid session to '{SESSION_FILE}' for future runs."
+            )
             return L
 
         except (BadCredentialsException, TwoFactorAuthRequiredException) as e:
-            logger.error(f"❌ Login for '{username}' failed: {e}. This account needs manual intervention. Trying next account.")
+            logger.error(
+                f"❌ Login for '{username}' failed: {e}. This account needs manual intervention. Trying next account."
+            )
             continue
         except (ConnectionException, instaloader.exceptions.ConnectionException) as e:
             logger.error(f"❌ A connection error occurred with '{username}': {e}")
             continue
         except Exception as e:
-            logger.error(f"❌ An unexpected error occurred while logging in with '{username}': {e}")
+            logger.error(
+                f"❌ An unexpected error occurred while logging in with '{username}': {e}"
+            )
 
     logger.error("❌ All session and password login attempts have failed.")
     return None
