@@ -29,6 +29,8 @@ class Config:
     MONGO_URI = os.getenv("MONGO_URI")
     TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
     TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+    PORT = int(os.getenv("PORT", 8443))
+    WEBHOOK_URL = os.getenv("WEBHOOK_URL")
     TEMP_DIR = "temp_files"
     LOG_LEVEL = logging.INFO
 

@@ -122,9 +122,22 @@ def main() -> None:
     application.add_handler(CommandHandler("stop", stop_command))
     application.add_handler(CommandHandler("add", add_command))
 
-    logger.info("🤖 Telegram bot listener is starting...")
-    application.run_polling(stop_signals=None)
+    # logger.info("🤖 Telegram bot listener is starting...")
+    # application.run_polling(stop_signals=None)
 
 
 if __name__ == "__main__":
-    main()
+    app = main()
+    if app:
+
+        if not Config.WEBHOOK_URL:
+            logger.error("WEBHOOK_URL environment variable not set. Cannot start.")
+        else:
+            logger.info(f"🤖 Telegram bot listener starting on port {Config.PORT}...")
+            # This starts the web server and tells Telegram where to send updates
+            app.run_webhook(
+                listen="0.0.0.0",
+                port=Config.PORT,
+                url_path=Config.TELEGRAM_BOT_TOKEN.split(":")[-1], # Use a secret path
+                webhook_url=f"{Config.WEBHOOK_URL}/{Config.TELEGRAM_BOT_TOKEN.split(':')[-1]}"
+            )
