@@ -1,5 +1,9 @@
 import time
 import os
+import sys
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 from src.database.db import Database
 from src.pipeline import run_pipeline
 from src.extractors.report_parser import parse_report
@@ -138,3 +142,21 @@ def cleanup_stuck_jobs_and_temp_files():
                 logger.info(f"Removed temp directory: {entry_path}")
         except Exception as e:
             logger.warning(f"Failed to remove {entry_path}: {e}")
+
+if __name__ == "__main__":
+    logger.info("Starting a single worker run...")
+    
+    # 1. Validate config first
+    logger.info("Validating configuration...")
+    Config.validate()
+    logger.info("Configuration valid.")
+
+    # 2. Run the janitor process first
+    # (This is a good idea before a worker run)
+    cleanup_stuck_jobs_and_temp_files()
+
+    # 3. Instantiate and run the worker
+    worker = WorkerService()
+    worker.run_once()
+    
+    logger.info("Worker run finished.")

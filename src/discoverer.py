@@ -1,4 +1,5 @@
 import os
+import sys
 import time
 import random
 from datetime import datetime
@@ -14,6 +15,8 @@ from instaloader.exceptions import (
 )
 from typing import List, Optional, Dict, Any
 from pydantic import ValidationError
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.database.db import Database
 from src.database.schemas import ContentItemSchema, ChannelSchema
@@ -488,3 +491,17 @@ class DiscovererService:
                     self.db.mark_channel_checked(channel_id)
                 continue
         logger.info("\n🎉 Discoverer service run complete.")
+
+if __name__ == "__main__":
+    logger.info("Starting single Discoverer Service run...")
+
+    # validate config first
+    logger.info("Validating configuration...")
+    Config.validate()
+    logger.info("Configuration valid.")
+
+    # instiantiate and run the service
+    discoverer = DiscovererService()
+    discoverer.run_once()
+
+    logger.info("Discoverer Service run finished.")

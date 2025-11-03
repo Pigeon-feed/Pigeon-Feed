@@ -1,6 +1,10 @@
+import sys
+import os
 from telegram import Update
 from telegram.error import Forbidden
 from telegram.ext import Application, CommandHandler, ContextTypes
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # Import your database and schema
 from src.database.db import Database
@@ -13,7 +17,6 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     """Handles the /start command, saves the user to the DB, and makes them active."""
     if not update.message or not update.message.from_user:
         return
-
     user_info = update.message.from_user
     chat_id = update.message.chat_id
 
