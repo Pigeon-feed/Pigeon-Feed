@@ -7,9 +7,9 @@ from telegram.ext import Application, CommandHandler, ContextTypes
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # Import your database and schema
-from database.db import Database
-from database.schemas import TelegramUserSchema, ChannelSchema
-from config import Config, logger
+from src.database.db import Database
+from src.database.schemas import TelegramUserSchema, ChannelSchema
+from src.config import Config, logger
 
 
 # --- Command Handlers ---

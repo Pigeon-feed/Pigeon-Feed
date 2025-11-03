@@ -4,17 +4,18 @@ import sys
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from database.db import Database
-from pipeline import run_pipeline
-from extractors.report_parser import parse_report
-from config import logger, Config
-from processors.image import ImageProcessor
-from processors.video import VideoProcessor
-from notifier.telegram_service import TelegramService
-from fetchers.instagram import InstagramDownloader
-from processors.audio import AudioProcessor
-from processors.evaluator import Evaluator
-from summarizers.final_summarizer import FinalSummarizer
+from src.database.db import Database
+from src.pipeline import run_pipeline
+from src.extractors.report_parser import parse_report
+from src.config import logger, Config
+from src.processors.image import ImageProcessor
+from src.processors.video import VideoProcessor
+from src.notifier.telegram_service import TelegramService
+
+from src.fetchers.instagram import InstagramDownloader
+from src.processors.audio import AudioProcessor
+from src.processors.evaluator import Evaluator
+from src.summarizers.final_summarizer import FinalSummarizer
 import shutil
 
 
