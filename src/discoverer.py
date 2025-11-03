@@ -18,12 +18,12 @@ from pydantic import ValidationError
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.database.db import Database
-from src.database.schemas import ContentItemSchema, ChannelSchema
-from src.config import Config, logger
+from database.db import Database
+from database.schemas import ContentItemSchema, ChannelSchema
+from config import Config, logger
 
 # Import the Telegram Service to send alerts
-from src.notifier.telegram_service import TelegramService
+from notifier.telegram_service import TelegramService
 
 # The single, high-trust session file created by your manual script
 SESSION_FILE = "temp_files/session.json"
