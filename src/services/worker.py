@@ -1,7 +1,7 @@
 import time
 import os
 from src.database.db import Database
-from src.pipeline import run_pipeline
+from src.services.pipeline import run_pipeline
 from src.extractors.report_parser import parse_report
 from src.config import logger, Config
 from src.processors.image import ImageProcessor

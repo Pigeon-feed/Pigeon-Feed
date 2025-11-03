@@ -157,6 +157,26 @@ def login_to_instagram() -> Optional[instaloader.Instaloader]:
     return None
 
 
+def _extract_media_urls_from_post(post: Post) -> List[str]:
+    """Extracts media URLs from an Instaloader Post object."""
+    urls = []
+    if post.is_video:
+        if post.video_url:
+            urls.append(post.video_url)
+    elif post.mediacount > 1:  # Album
+        for node in post.get_sidecar_nodes():
+            if node.is_video:
+                if node.video_url:
+                    urls.append(node.video_url)
+            else:
+                if node.display_url:
+                    urls.append(node.display_url)
+    else:  # Single image
+        if post.url:
+            urls.append(post.url)
+    return urls
+
+
 # --- ALL OTHER FUNCTIONS (No changes needed) ---
 def _create_content_item_from_post(
     post: Post, channel_id: str, channel_priority: int
@@ -176,14 +196,18 @@ def _create_content_item_from_post(
 
         return ContentItemSchema(
             id=post.shortcode,
+            platform="instagram",
             source_url=f"https://www.instagram.com/{prefix}/{post.shortcode}/",
             channel_username=channel_id,
             priority=channel_priority,
             status="pending",
+            discovery_source=f"channel:{channel_id}",
             upload_date=post.date,
-            caption=post.caption if post.caption else "",
+            text_content=post.caption if post.caption else "",
+            reply_count=post.comments,
             likes=post.likes,
-            video_duration=post.video_duration if post.is_video else None,
+            media_urls=_extract_media_urls_from_post(post),
+            view_count=post.video_view_count if post.is_video else None,
             post_type=post_type,
         )
     except (ValidationError, KeyError, TypeError) as e:
@@ -262,14 +286,17 @@ def analyze_channel_info(user_info: Profile) -> Dict[str, Any]:
     smart_data["priority"] = final_priority
     smart_data["category"] = category
     if final_priority >= 8:
-        smart_data["fetch_frequency_hours"] = 2
-        smart_data["max_posts_to_fetch"] = 20
-    elif final_priority >= 5:
         smart_data["fetch_frequency_hours"] = 6
-        smart_data["max_posts_to_fetch"] = 10
-    else:
+        smart_data["max_posts_to_fetch"] = 50
+        smart_data["posts_to_fetch"] = 20
+    elif final_priority >= 5:
         smart_data["fetch_frequency_hours"] = 12
-        smart_data["max_posts_to_fetch"] = 10
+        smart_data["max_posts_to_fetch"] = 25
+        smart_data["posts_to_fetch"] = 15
+    else:
+        smart_data["fetch_frequency_hours"] = 24
+        smart_data["max_posts_to_fetch"] = 15
+        smart_data["posts_to_fetch"] = 10
     return smart_data
 
 
@@ -398,7 +425,7 @@ class DiscovererService:
         if not user_info:
             self.db.mark_channel_checked(channel.id)
             return
-        posts_to_fetch = channel.max_posts_to_fetch + 3
+        posts_to_fetch = channel.posts_to_fetch + 3
         logger.info(
             f"Fetching latest {posts_to_fetch} posts for @{channel.id} to check for new content."
         )

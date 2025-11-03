@@ -3,38 +3,25 @@ from typing import Optional, Dict, Any, List
 from datetime import datetime, timezone
 
 
-# --- Channel Schema (Expanded) ---
 class ChannelSchema(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     id: str = Field(..., alias="_id")
-    platform: str = "instagram"
+    platform: str 
     is_active: bool = True
-
-    priority: int = Field(default=1, description="Priority for fetching (1-10)")
+    priority: int = Field(default=5, description="Base priority for all content from this channel (1-10)")
     category: Optional[str] = None
-    posts_to_fetch: int = Field(
-        default=10, description="Number of recent posts to fetch in scheduled scrapes."
-    )
     max_posts_to_fetch: Optional[int] = Field(
-        default=50, description="Max posts to fetch during the initial bootstrap."
-    )
-    fetch_frequency_hours: int = Field(default=6, description="How often to re-fetch.")
-
-    is_bootstrapped: bool = Field(
-        default=False, description="True if the initial deep scrape is complete."
-    )
-
+            default=50, description="Max posts to fetch during the initial bootstrap."
+        )    
+    posts_to_fetch: int = Field(default=20)
+    fetch_frequency_hours: int = Field(default=6)
+    is_bootstrapped: bool = Field(default=False)
     follower_count: Optional[int] = None
     media_count: Optional[int] = None
     biography: Optional[str] = None
-
-    # --- State Tracking Fields ---
-    last_checked_at: Optional[datetime] = Field(
-        default_factory=lambda: datetime.now(timezone.utc)
-    )
-    last_fetched_shortcode: Optional[str] = None
-
+    last_checked_at: Optional[datetime] = Field(default_factory=lambda: datetime.now(timezone.utc))
+    last_fetched_id: Optional[str] = None # Renamed for generic use
 
 # --- Content Item and Metadata Schemas ---
 class ProcessingMetadata(BaseModel):
@@ -46,30 +33,39 @@ class ProcessingMetadata(BaseModel):
 class ContentItemSchema(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
-    id: str = Field(..., alias="_id")  # The post's unique shortcode
+    id: str = Field(..., alias="_id")  # Tweet ID or Instagram shortcode
     source_url: str
+    platform: str
     channel_username: str
-    status: str = Field(
-        default="pending", description="pending|processing|completed|failed"
-    )
+    status: str = Field(default="pending", description="pending|processing|completed|failed")
+    priority: int = Field(default=1)
+
+    # --- Core Content & Metadata ---
+    upload_date: datetime
+    text_content: Optional[str] = None
+    hashtags: Optional[List[str]] = None
+    post_type: Optional[str] = None  # 'tweet', 'quote', 'reel', 'post'
+    
+    # --- Media (Crucial for Downloader) ---
+    media_urls: List[str] = Field(default_factory=list, description="List of direct URLs to images or videos")
+
+    # --- Engagement Metrics (For Priority Analysis) ---
+    likes: Optional[int] = None
+    retweet_count: Optional[int] = None
+    reply_count: Optional[int] = None
+    quote_count: Optional[int] = None
+    view_count: Optional[int] = None
+    
+    discovery_source: Optional[str] = Field(None, description="e.g., 'channel:OpenAI' or 'keyword:AI research'")
+
+
+    # --- Processing Fields ---
     added_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     processed_at: Optional[datetime] = None
-    priority: int = Field(
-        default=1, description="Copied from the channel for worker prioritization"
-    )
-
-    upload_date: Optional[datetime] = None
-    caption: Optional[str] = None
-    likes: Optional[int] = None
-    video_duration: Optional[float] = None
-    hashtags: Optional[List[str]] = None
-    post_type: Optional[str] = None  # 'reel' or 'post'
-
+    
     final_summary_report: Optional[str] = None
     structured_summary: Optional[Dict[str, Any]] = None
     error_message: Optional[str] = None
-    processing_metadata: Optional[ProcessingMetadata] = None
-
 
 class TelegramUserSchema(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
@@ -81,3 +77,14 @@ class TelegramUserSchema(BaseModel):
         default=True, description="False if the user has blocked the bot"
     )
     subscribed_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class KeywordSchema(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str = Field(..., alias="_id", description="The search keyword or phrase itself")
+    is_active: bool = True
+    priority: int = Field(default=1, description="Priority for fetching this keyword (1-10)")
+    posts_to_fetch: int = Field(default=50, description="Number of recent tweets to fetch.")
+    fetch_frequency_hours: int = Field(default=4, description="How often to re-fetch.")
+    last_checked_at: Optional[datetime] = Field(default_factory=lambda: datetime.now(timezone.utc))

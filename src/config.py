@@ -30,7 +30,7 @@ class Config:
     TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
     TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
     TEMP_DIR = "temp_files"
-    LOG_LEVEL = logging.INFO
+    LOG_LEVEL = logging.DEBUG
 
     @staticmethod
     def get_random_account():

@@ -2,7 +2,12 @@ from pymongo import MongoClient, ASCENDING, DESCENDING, ReturnDocument, UpdateOn
 from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Set
 from src.config import logger, Config
-from src.database.schemas import ContentItemSchema, ChannelSchema, TelegramUserSchema
+from src.database.schemas import (
+    ContentItemSchema,
+    ChannelSchema,
+    TelegramUserSchema,
+    KeywordSchema,
+)
 
 
 class Database:
@@ -26,6 +31,7 @@ class Database:
             cls._instance.db = cls._instance.client["content_pipeline"]
             cls._instance.channels = cls._instance.db["channels"]
             cls._instance.content_items = cls._instance.db["content_items"]
+            cls._instance.keywords = cls._instance.db["keywords"]
             cls._instance.telegram_users = cls._instance.db["telegram_users"]
             cls._instance._create_indexes()
             logger.info("✅ Database initialized and indexes ensured.")
@@ -41,9 +47,12 @@ class Database:
             ]
         )
         self.content_items.create_index([("channel_username", ASCENDING)])
-        # self.telegram_users.create_index([("_id", ASCENDING)], unique=True)
-        # Do not attempt to create a unique _id index — MongoDB provides that by default.
-        logger.debug("Indexes ensured on channels and content_items collections.")
+        self.keywords.create_index(
+            [("is_active", DESCENDING), ("last_checked_at", DESCENDING)]
+        )
+        logger.debug(
+            "Indexes ensured on channels, content_items, and keywords collections."
+        )
 
     def _dump_model(self, model):
         # Support both Pydantic v2 (model_dump) and v1 (dict)
@@ -99,10 +108,11 @@ class Database:
         )
         logger.info(f"💾 Channel '{channel_id}' saved/updated.")
 
-    def get_due_channels(self) -> List[Dict]:
+    def get_due_channels(self, platform: str = "instagram") -> List[ChannelSchema]:
         """Gets all active channels due for a check."""
         now = datetime.now(timezone.utc)
         query = {
+            "platform": platform,
             "is_active": True,
             "$or": [
                 {"last_checked_at": None},
@@ -125,40 +135,39 @@ class Database:
             ],
         }
         channels = list(self.channels.find(query).sort("priority", DESCENDING))
-        logger.info(f"get_due_channels: found {len(channels)} due channels.")
+        logger.info(
+            f"get_due_channels: found {len(channels)} due '{platform}' channels."
+        )
         return [ChannelSchema(**c) for c in channels]
-    
-    def filter_existing_shortcodes(self, shortcodes: List[str]) -> Set[str]:
+
+    def filter_existing_ids(self, item_ids: List[str]) -> Set[str]:
         """
-        Checks a list of shortcodes against the database.
-        Returns a set of the shortcodes that ALREADY EXIST.
+        Checks a list of item IDs against the database.
+        Returns a set of the IDs that ALREADY EXIST.
         Args:
-            shortcodes: A list of post shortcodes (e.g., ['Cq...','Cr...'])
+            item_ids: A list of post item IDs (e.g., ['Cq...','Cr...'])
         Returns:
-            A set containing only the shortcodes from the input list that
+            A set containing only the item IDs from the input list that
             are already present in the 'content_items' collection.
         """
-        if not shortcodes:
-            return set()
-        
-        try:
-            # The query finds all documents where the _id is in our list of shortcodes.
-            # The projection {'_id': 1} makes this very fast as it only returns the ID field.
-            cursor = self.db.content_items.find(
-                {"_id": {"$in": shortcodes}},
-                {"_id": 1}
-            )
-            existing_codes = {item['_id'] for item in cursor}
-            return existing_codes
-        except Exception as e:
-            logger.error(f"Failed to filter existing shortcodes from database. Error: {e}")
+        if not item_ids:
             return set()
 
-    def update_channel_after_fetch(
-        self, channel_id: str, last_shortcode: Optional[str]
-    ):
+        try:
+            # The query finds all documents where the _id is in our list of item IDs.
+            # The projection {'_id': 1} makes this very fast as it only returns the ID field.
+            cursor = self.db.content_items.find({"_id": {"$in": item_ids}}, {"_id": 1})
+            existing_codes = {item["_id"] for item in cursor}
+            return existing_codes
+        except Exception as e:
+            logger.error(
+                f"Failed to filter existing item IDs from database. Error: {e}"
+            )
+            return set()
+
+    def update_channel_after_fetch(self, channel_id: str, last_item_id: Optional[str]):
         """Update channel with last fetch info."""
-        if last_shortcode is None:
+        if last_item_id is None:
             self.mark_channel_checked(channel_id)
             return
 
@@ -167,7 +176,7 @@ class Database:
             {
                 "$set": {
                     "last_checked_at": datetime.now(timezone.utc),
-                    "last_fetched_shortcode": last_shortcode,
+                    "last_fetched_id": last_item_id,
                 }
             },
         )
@@ -216,7 +225,7 @@ class Database:
             "last_checked_at": datetime.now(timezone.utc),
         }
         if latest_shortcode:
-            update_data["last_fetched_shortcode"] = latest_shortcode
+            update_data["last_fetched_id"] = latest_shortcode  # Use standardized field
 
         self.channels.update_one({"_id": channel_id}, {"$set": update_data})
 
@@ -270,22 +279,58 @@ class Database:
             {"$set": {"status": "failed", "error_message": error_message}},
         )
 
-    def get_all_channels(self) -> List[Dict]:
+    def get_all_channels(self) -> List[ChannelSchema]:
         """
-        Returns all channels in the database.
+        Returns all channels in the database as ChannelSchema objects.
         """
-        return list(self.channels.find({}))
+        return [ChannelSchema(**c) for c in self.channels.find({})]
 
     def cleanup_stuck_items(self, timeout_hours: int):
         one_hour_ago = datetime.now(timezone.utc) - timedelta(hours=timeout_hours)
         result = self.content_items.update_many(
+            {"status": "processing", "processed_at": {"$lt": one_hour_ago}},
             {
-                "status": "processing",
-                "processed_at": {"$lt": one_hour_ago}
+                "$set": {
+                    "status": "failed",
+                    "error_message": "Job stuck in processing (timeout).",
+                }
             },
-            {
-                "$set": {"status": "failed", "error_message": "Job stuck in processing (timeout)."}
-            }
         )
         if result.modified_count > 0:
-            logger.warning(f"Janitor found and failed {result.modified_count} stuck jobs.")
+            logger.warning(
+                f"Janitor found and failed {result.modified_count} stuck jobs."
+            )
+
+    def get_due_keywords(self) -> List[KeywordSchema]:
+        """Gets all active keywords that are due for a search."""
+        now = datetime.now(timezone.utc)
+        query = {
+            "is_active": True,
+            "$or": [
+                {"last_checked_at": None},
+                {
+                    "$expr": {
+                        "$lte": [
+                            {
+                                "$dateAdd": {
+                                    "startDate": "$last_checked_at",
+                                    "unit": "hour",
+                                    "amount": "$fetch_frequency_hours",
+                                }
+                            },
+                            now,
+                        ]
+                    }
+                },
+            ],
+        }
+        keywords = list(self.keywords.find(query).sort("priority", DESCENDING))
+        logger.info(f"get_due_keywords: found {len(keywords)} due keywords.")
+        return [KeywordSchema(**k) for k in keywords]
+
+    def mark_keyword_checked(self, keyword_id: str):
+        """Updates the last_checked_at timestamp for a keyword."""
+        self.keywords.update_one(
+            {"_id": keyword_id},
+            {"$set": {"last_checked_at": datetime.now(timezone.utc)}},
+        )
