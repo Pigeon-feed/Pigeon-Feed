@@ -1,8 +1,5 @@
-import os
-import cv2
 import google.generativeai as genai
 from PIL import Image
-from pathlib import Path
 from typing import List, Optional
 from src.config import logger, Config
 
@@ -11,6 +8,7 @@ class ImageProcessor:
     """
     Processes a collection of images from a single post, sending them
     all in a single API call to Google Gemini to generate a cohesive summary.
+    This processor now accepts a list of paths, not a folder.
     """
 
     def __init__(self):
@@ -22,32 +20,13 @@ class ImageProcessor:
         else:
             logger.error("Image processor received no Gemini model!")
 
-        self.supported_extensions = [".jpg", ".jpeg", ".png", ".webp"]
 
-    def _find_images(self, folder_path: str) -> List[Path]:
+    def process(self, image_paths: List[str]) -> Optional[str]:
         """
-        Scans a directory and returns a sorted list of image file paths.
-        """
-        if not os.path.isdir(folder_path):
-            logger.warning(f"Provided path is not a directory: {folder_path}")
-            return []
-
-        image_paths = [
-            p
-            for p in Path(folder_path).iterdir()
-            if p.suffix.lower() in self.supported_extensions
-        ]
-        # Sort images by name to maintain carousel order
-        image_paths.sort()
-        logger.info(f"Found {len(image_paths)} images in '{folder_path}'.")
-        return image_paths
-
-    def process(self, post_folder_path: str) -> Optional[str]:
-        """
-        Analyzes all images in a post folder and returns a single summary using Gemini.
+        Analyzes all images in a provided list and returns a single summary.
 
         Args:
-            post_folder_path: The path to the folder containing the post's images.
+            image_paths: A list of absolute string paths to the image files.
 
         Returns:
             A string containing the generated summary, or None if an error occurs.
@@ -56,9 +35,9 @@ class ImageProcessor:
             logger.error("Gemini model is not initialized. Cannot process images.")
             return None
 
-        image_paths = self._find_images(post_folder_path)
+        # The list of paths is now the argument
         if not image_paths:
-            logger.warning("No images found to process in the specified folder.")
+            logger.warning("No image paths provided to process.")
             return "No images were found in this post."
 
         # 1. Prepare the prompt and images for the single API call
@@ -76,7 +55,6 @@ class ImageProcessor:
         image_objects = []
         for path in image_paths:
             try:
-                # The Gemini API can handle various image formats directly.
                 img = Image.open(path)
                 image_objects.append(img)
             except Exception as e:
@@ -84,6 +62,7 @@ class ImageProcessor:
                 continue
 
         if not image_objects:
+            logger.warning(f"Could not read any of the {len(image_paths)} image files.")
             return "Could not read any of the image files."
 
         prompt_parts.extend(image_objects)

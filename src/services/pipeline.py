@@ -1,183 +1,249 @@
 import os
 import shutil
 from pathlib import Path
-from typing import Dict, Any
+from typing import Dict, Any, List, Optional
+from dataclasses import dataclass
 
-from src.extractors.audio import extract_audio
 from src.config import logger
-from src.database.schemas import ContentItemSchema
+from src.fetchers.base import BaseDownloader, DownloadManifest
+from src.processors.image import ImageProcessor
+from src.processors.video import VideoProcessor
+from src.processors.audio import AudioProcessor
+from src.processors.evaluator import Evaluator
+from src.summarizers.final_summarizer import FinalSummarizer
 
 
-def run_pipeline(
-    job: ContentItemSchema,
-    downloader,
-    video_processor,
-    image_processor,
-    audio_processor,
-    evaluator,
-    summarizer,
-) -> Dict[str, Any]:
+@dataclass
+class ProcessingServices:
     """
-    Runs the full processing pipeline for a given Instagram URL.
-
-    This function handles downloading, content analysis (image/video),
-    transcription, evaluation, and summarization, then cleans up all artifacts.
-
-    Args:
-        url: The Instagram post or reel URL.
-
-    Returns:
-        A dictionary containing all the generated content for final summarization.
+    A simple container to bundle all processing services.
+    This simplifies dependency injection.
     """
-    logger.info(f"run_pipeline() received job of type: {type(job)}")
-    logger.info(f"run_pipeline() job contents: {job}")
+    video: VideoProcessor
+    image: ImageProcessor
+    audio: AudioProcessor
+    evaluator: Evaluator
+    summarizer: FinalSummarizer
 
-    if not isinstance(job, dict):
-        logger.error("Pipeline job must be a dict. Received: %s", type(job))
-        raise TypeError("Pipeline job must be a dict with keys like 'source_url', etc.")
 
-    download_result = None
-    temp_audio_paths = []
+class PipelineOrchestrator:
+    """
+    This class replaces the `run_pipeline` function.
+    
+    It orchestrates the flow of a job from download to final report,
+    using a DownloadManifest as the contract for media files.
+    """
 
-    try:
-        # STEP 1: Download content from Instagram
-        logger.info(f"🚀 Starting pipeline for URL: {job['source_url']}")
-        download_result = downloader.download(job)
-        if not download_result:
-            raise RuntimeError("Download failed, cannot proceed.")
+    def __init__(self, services: ProcessingServices):
+        self.services = services
+        self.manifest: Optional[DownloadManifest] = None
 
-        if download_result.get("folder_path") == "skip":
-            logger.info(
-                "⏩ Content already downloaded previously. Skipping all processing steps."
-            )
-            return {
-                "status": "skipped",
-                "reason": "Content already downloaded and processed previously.",
-                "content_type": download_result.get("content_type"),
-            }
+    def run(
+        self, job: Dict[str, Any], downloader: Optional[BaseDownloader]
+    ) -> str:
+        """
+        Main entry point. Runs the full pipeline for a job.
+        
+        This method handles the top-level try/except/finally block
+        to ensure cleanup is always performed.
+        """
+        self.manifest = None # Reset manifest for this run
 
-        folder_path = Path(download_result["folder_path"])
-        content_type = download_result["content_type"]
-        logger.info(f"✅ Content downloaded to '{folder_path}' (Type: {content_type})")
+        try:
+            # --- STEP 1: Handle Text-Only Fast Path ---
+            if job.get("platform") == "twitter" and not job.get("media_urls"):
+                logger.info(f"⏩ Text-only tweet {job['_id']}. Skipping download.")
+                return self._handle_text_only(job)
 
-        # STEP 2: Initialize the data object for the final summarizer
-        summary_data = {
-            "caption": None,
-            "image_summary": None,
-            "audio_transcripts": [],
-            "video_summaries": [],
-        }
+            # --- STEP 2: Handle Media-Based Content ---
+            logger.info(f"🚀 Starting media pipeline for URL: {job['source_url']}")
+            return self._handle_media_post(job, downloader)
 
-        # STEP 3: Extract caption from the text file
-        # The main text file usually has the same name as the shortcode.
-        shortcode = folder_path.name.split("_")[-1]
-        caption_file = folder_path / f"{shortcode}.txt"
-        if caption_file.exists():
-            summary_data["caption"] = caption_file.read_text(encoding="utf-8")
-            logger.info("📝 Caption extracted successfully.")
+        except Exception as e:
+            logger.error(f"❌ Pipeline failed for URL {job['source_url']}: {e}", exc_info=True)
+            raise # Re-raise for the worker to catch and fail the job
 
-        # STEP 4: Process images if the content is a post
-        # This will run for image-only posts and mixed-media posts.
-        if content_type == "post":
-            logger.info("🖼️ This is a post. Analyzing images...")
-            image_summary_text = image_processor.process(str(folder_path))
-            summary_data["image_summary"] = image_summary_text
-            logger.info("✅ Image analysis complete.")
+        finally:
+            # --- FINAL STEP: Cleanup ---
+            logger.info("--- 🧹 Starting Cleanup ---")
+            self._cleanup(self.manifest)
+            logger.info("--- Cleanup Finished ---")
 
-        # STEP 5: Process all videos found in the folder (works for Reels and Posts)
-        video_files = list(folder_path.glob("*.mp4"))
-        if not video_files:
-            logger.info("No videos found in this post. Skipping video processing.")
+    def _handle_text_only(self, job: Dict[str, Any]) -> str:
+        """Processes a text-only tweet."""
+        summary_data = {"caption": job.get("text_content", "")}
+        logger.info("Sending text-only content to summarizer.")
+        final_report = self.services.summarizer.process(summary_data)
+        
+        if not final_report:
+             raise RuntimeError("Final summarization failed for text-only post.")
+        return final_report
+
+    def _handle_media_post(
+        self, job: Dict[str, Any], downloader: Optional[BaseDownloader]
+    ) -> str:
+        """Downloads and processes a media post."""
+        
+        if not downloader:
+            raise ValueError(f"Job {job['_id']} has media but no downloader was provided.")
+
+        # --- Download (Returns the new manifest) ---
+        self.manifest = downloader.download(job)
+        if not self.manifest:
+            raise RuntimeError("Download failed, manifest was None.")
+        
+        logger.info(f"✅ Content downloaded to '{self.manifest.folder_path}'")
+
+        # --- Build Summary Data (using the manifest) ---
+        summary_data = self._build_summary_data(job, self.manifest)
+
+        # --- Final Summarization ---
+        logger.info(f"Summary data keys collected: {list(summary_data.keys())}")
+        logger.info("✅ Pipeline processing complete. Sending to final summarizer.")
+        
+        final_report = self.services.summarizer.process(summary_data)
+        if not final_report:
+            raise RuntimeError("Final summarization failed. No report generated.")
+            
+        return final_report
+
+    def _build_summary_data(
+        self, job: Dict[str, Any], manifest: DownloadManifest
+    ) -> Dict[str, Any]:
+        """Orchestrates all processors based on the manifest content."""
+        summary_data = {}
+
+        # 1. Caption
+        summary_data["caption"] = self._extract_caption(
+            manifest, job.get("text_content", "")
+        )
+
+        # 2. Images
+        image_summary = self._process_images(manifest.image_paths)
+        if image_summary:
+            summary_data["image_summary"] = image_summary
+
+        # 3. Videos
+        video_results = self._process_videos(manifest.video_paths)
+        if video_results:
+            summary_data.update(video_results)
+
+        return summary_data
+
+    def _extract_caption(self, manifest: DownloadManifest, job_text: str) -> str:
+        """
+        Extracts caption from the manifest's caption_path.
+        Falls back to the job's text_content if not found.
+        """
+        caption = job_text # Default to job text
+        
+        if manifest.caption_path and Path(manifest.caption_path).exists():
+            try:
+                file_caption = Path(manifest.caption_path).read_text(encoding="utf-8")
+                caption = file_caption or job_text
+                logger.info("📝 Caption extracted successfully from file.")
+            except Exception as e:
+                logger.warning(f"Could not read caption file {manifest.caption_path}: {e}")
         else:
-            logger.info(
-                f"🎥 Found {len(video_files)} video(s). Starting processing loop."
-            )
+            logger.info("📝 No caption file in manifest, using 'text_content' from job.")
+            
+        return caption.strip()
 
-        for i, video_path in enumerate(video_files):
-            logger.info(
-                f"--- Processing Video {i + 1}/{len(video_files)}: {video_path.name} ---"
-            )
+    def _process_images(self, image_paths: List[str]) -> Optional[str]:
+        """
+        Processes a list of image paths.
+        NOTE: This assumes `image_processor.process` now accepts a List[str].
+              If it still expects a folder path, use `self.manifest.folder_path`.
+        """
+        if not image_paths:
+            logger.info("No static images found in manifest.")
+            return None
 
-            # 5a. Extract Audio
-            audio_path = extract_audio(str(video_path))
-            temp_audio_paths.append(audio_path)  # Mark for cleanup
+        logger.info(f"🖼️ Found {len(image_paths)} images. Analyzing...")
+        try:
+            # Assuming image_processor is updated to take a list of paths
+            # If not, change this to:
+            # image_summary_text = self.services.image.process(self.manifest.folder_path)
+            image_summary_text = self.services.image.process(image_paths) 
+            
+            if image_summary_text:
+                logger.info("✅ Image analysis complete.")
+                return image_summary_text
+            else:
+                logger.warning("Image processing ran but returned no summary.")
+                return None
+        except Exception as e:
+            logger.error(f"Image processing failed: {e}", exc_info=True)
+            return None
 
-            if audio_path:
-                logger.info(f"🎤 Audio extracted to: {audio_path}")
-                audio_result = audio_processor.process(audio_path)
+    def _process_videos(self, video_paths: List[str]) -> Optional[Dict[str, Any]]:
+        """
+        Processes a list of video paths, including audio and evaluation.
+        """
+        if not video_paths:
+            logger.info("No videos found in manifest.")
+            return None
 
-                # Check if transcription was successful before proceeding
+        logger.info(f"🎥 Found {len(video_paths)} video(s). Starting processing loop.")
+        audio_transcripts = []
+        video_summaries = []
+
+        for i, video_path in enumerate(video_paths):
+            logger.info(f"--- Processing Video {i + 1}/{len(video_paths)}: {Path(video_path).name} ---")
+            speech_ratio = 0.0
+
+            # 5a. Process Audio (Now fully encapsulated!)
+            try:
+                # This one call does: extract, pre-check, transcribe, cleanup
+                audio_result = self.services.audio.process(video_path) 
+                
                 if audio_result and audio_result.get("transcript"):
-                    summary_data["audio_transcripts"].append(audio_result["transcript"])
+                    audio_transcripts.append(audio_result["transcript"])
                     speech_ratio = audio_result.get("speech_ratio", 0.0)
-                    logger.info(
-                        f"🗣️ Transcription complete. Speech Ratio: {speech_ratio:.2f}"
-                    )
+                    logger.info(f"🗣️ Transcription complete. Speech Ratio: {speech_ratio:.2f}")
                 else:
                     logger.warning("Audio processing failed or yielded no transcript.")
-                    speech_ratio = 0.0  # Default value for the evaluator
-            else:
-                # This block runs for SILENT videos
-                logger.warning(
-                    "No audio track found in video. Skipping audio processing."
-                )
-                speech_ratio = 0.0  # No audio means 0% speech
+            except Exception as e:
+                 logger.error(f"Audio processing failed for {video_path}: {e}", exc_info=True)
 
-            # 5c. Evaluate if visual summary is needed
-            evaluation = evaluator.decide(str(video_path), speech_ratio)
-            logger.info(
-                f"⚖️ Evaluator decision: {evaluation['decision']}. Reason: {evaluation['reason']}"
-            )
+            # 5b. Evaluate & Process Video Frames
+            try:
+                evaluation = self.services.evaluator.decide(str(video_path), speech_ratio)
+                logger.info(f"⚖️ Evaluator decision: {evaluation['decision']}. Reason: {evaluation['reason']}")
 
-            # 5d. Generate visual summary if evaluator approves
-            if evaluation["decision"]:
-                video_summary = video_processor.process(str(video_path))
-                summary_data["video_summaries"].append(video_summary)
-                logger.info("✨ Visual summary generated for the video.")
-            else:
-                logger.info("Skipping visual summarization based on evaluation.")
+                if evaluation["decision"]:
+                    video_summary = self.services.video.process(str(video_path))
+                    if video_summary:
+                        video_summaries.append(video_summary)
+                        logger.info("✨ Visual summary generated for the video.")
+                    else:
+                        logger.warning("Video processor ran but returned no summary.")
+                else:
+                    logger.info("Skipping visual summarization based on evaluation.")
+            except Exception as e:
+                 logger.error(f"Video/Evaluator processing failed for {video_path}: {e}", exc_info=True)
 
-        logger.info(f"Summary data collected: {summary_data}")
-        logger.info("✅ Pipeline processing complete.")
+        # Build final dictionary
+        results = {}
+        if audio_transcripts:
+            results["audio_transcripts"] = audio_transcripts
+        if video_summaries:
+            results["video_summaries"] = video_summaries
+            
+        return results if results else None
 
-        final_report = summarizer.process(summary_data)
-        if final_report:
-            return final_report
-        else:
-            logger.error("Final summarization failed. No report generated.")
-
-    except Exception as e:
-        logger.error(
-            f"❌ Pipeline failed for URL {job['source_url']}: {e}", exc_info=True
-        )
-        # Re-raise the exception to be handled by the calling script if needed
-        raise
-
-    finally:
-        # STEP 6: Cleanup
-        logger.info("--- 🧹 Starting Cleanup ---")
-
-        # Clean up temporary audio files
-        for path in temp_audio_paths:
-            if path and os.path.exists(path):
-                try:
-                    os.remove(path)
-                    logger.debug(f"Cleaned temp file: {path}")
-                except Exception as e:
-                    logger.warning(f"Cleanup failed for temp file {path}: {e}")
-
-        # Clean up the entire download directory
-        if download_result and download_result.get("folder_path"):
-            folder_to_delete = download_result["folder_path"]
+    def _cleanup(self, manifest: Optional[DownloadManifest]):
+        """
+        Cleans up the downloaded media folder.
+        No longer needs to clean up audio files.
+        """
+        if manifest and manifest.folder_path:
+            folder_to_delete = manifest.folder_path
             if os.path.exists(folder_to_delete):
                 try:
                     shutil.rmtree(folder_to_delete)
-                    logger.info(
-                        f"✅ Successfully cleaned up download directory: {folder_to_delete}"
-                    )
+                    logger.info(f"✅ Successfully cleaned up download directory: {folder_to_delete}")
                 except Exception as e:
-                    logger.warning(
-                        f"Cleanup failed for directory {folder_to_delete}: {e}"
-                    )
-
-        logger.info("--- Cleanup Finished ---")
+                    logger.warning(f"Cleanup failed for directory {folder_to_delete}: {e}")
+        else:
+            logger.info("No manifest or folder path found, nothing to clean up.")

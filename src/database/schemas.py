@@ -51,9 +51,9 @@ class ContentItemSchema(BaseModel):
 
     # --- Engagement Metrics (For Priority Analysis) ---
     likes: Optional[int] = None
-    retweet_count: Optional[int] = None
-    reply_count: Optional[int] = None
-    quote_count: Optional[int] = None
+    # retweet_count: Optional[int] = None
+    # reply_count: Optional[int] = None
+    # quote_count: Optional[int] = None
     view_count: Optional[int] = None
     
     discovery_source: Optional[str] = Field(None, description="e.g., 'channel:OpenAI' or 'keyword:AI research'")

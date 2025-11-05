@@ -107,6 +107,18 @@ class Database:
             {"_id": channel_id}, {"$set": channel_dict}, upsert=True
         )
         logger.info(f"💾 Channel '{channel_id}' saved/updated.")
+        
+    def add_keyword(self, keyword: KeywordSchema):
+        """Adds a new keyword or updates an existing one."""
+        keyword_dict = self._dump_model(keyword)
+        keyword_id = keyword_dict.get("_id")
+        if keyword_id is None:
+            raise ValueError("Keyword object must provide an '_id' field.")
+
+        self.keywords.update_one(
+            {"_id": keyword_id}, {"$set": keyword_dict}, upsert=True
+        )
+        logger.info(f"💾 Keyword '{keyword_id}' saved/updated.")
 
     def get_due_channels(self, platform: str = "instagram") -> List[ChannelSchema]:
         """Gets all active channels due for a check."""

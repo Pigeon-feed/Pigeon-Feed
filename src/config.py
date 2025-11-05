@@ -26,11 +26,19 @@ class Config:
     )
 
     FORCE_CHECK_ALL = 0
-    MONGO_URI = os.getenv("MONGO_URI")
-    TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+    MONGO_URI = (
+        os.getenv("MONGO_URI_DEV")
+        if os.getenv("DEVELOPMENT_MODE") == "1"
+        else os.getenv("MONGO_URI")
+    )
+    TELEGRAM_BOT_TOKEN = (
+        os.getenv("TELEGRAM_BOT_TOKEN_DEV")
+        if os.getenv("DEVELOPMENT_MODE") == "1"
+        else os.getenv("TELEGRAM_BOT_TOKEN")
+    )
     TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
     TEMP_DIR = "temp_files"
-    LOG_LEVEL = logging.DEBUG
+    LOG_LEVEL = logging.DEBUG if os.getenv("LOG_LEVEL") == "DEBUG" else logging.INFO
 
     @staticmethod
     def get_random_account():

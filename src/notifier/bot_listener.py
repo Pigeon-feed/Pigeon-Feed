@@ -1,10 +1,11 @@
+import re
 from telegram import Update
 from telegram.error import Forbidden
 from telegram.ext import Application, CommandHandler, ContextTypes
 
 # Import your database and schema
 from src.database.db import Database
-from src.database.schemas import TelegramUserSchema, ChannelSchema
+from src.database.schemas import TelegramUserSchema, ChannelSchema, KeywordSchema
 from src.config import Config, logger
 
 
@@ -66,19 +67,30 @@ async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         # The user is already marked as inactive, so we just log the error.
 
 
+import re
+
 async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handles /add <username> command to add a new channel to the database."""
+    """
+    Handles:
+    /add <platform> channel <channel_username>
+    /add keyword "<keyword>" <fetch_frequency_hours> <posts_to_fetch> <priority>
+    """
     if not update.message:
         return
 
-    # 4. Add comprehensive error handling for all replies in this command
     chat_id = update.message.chat_id
     db = Database()
     args = context.args
 
-    if not args:
+    usage_msg = (
+        "Usage:\n"
+        "/add <platform> channel <channel_username>\n"
+        "/add keyword \"<keyword>\" <fetch_frequency_hours> <posts_to_fetch> <priority>"
+    )
+
+    if not args or (args[0].lower() not in ["instagram", "twitter", "keyword"]):
         try:
-            await update.message.reply_text("Usage: /add <channel_username>")
+            await update.message.reply_text(usage_msg)
         except Forbidden:
             logger.warning(
                 f"Bot was blocked by user {chat_id}. Could not send usage instructions for /add."
@@ -86,19 +98,80 @@ async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             db.set_telegram_user_active_status(chat_id, is_active=False)
         return
 
-    username = args[0].strip().lstrip("@")
+    if args[0].lower() == "keyword":
+        # /add keyword "<keyword>" <fetch_frequency_hours> <posts_to_fetch> <priority>
+        if len(args) < 5:
+            await update.message.reply_text(usage_msg)
+            return
+
+        # Extract keyword in double quotes
+        keyword_match = re.match(r'^"(.+)"$', args[1])
+        if not keyword_match:
+            await update.message.reply_text(
+                "Keyword must be enclosed in double quotes, e.g. \"artificial intelligence\""
+            )
+            return
+        keyword = keyword_match.group(1)
+
+        try:
+            fetch_frequency_hours = int(args[2])
+            posts_to_fetch = int(args[3])
+            priority = int(args[4])
+        except ValueError:
+            await update.message.reply_text(
+                "fetch_frequency_hours, posts_to_fetch, and priority must be integers."
+            )
+            return
+
+        try:
+            new_keyword = KeywordSchema(
+                id=keyword,
+                fetch_frequency_hours=fetch_frequency_hours,
+                posts_to_fetch=posts_to_fetch,
+                priority=priority,
+                is_active=True,
+            )
+            db.add_keyword(new_keyword)
+            logger.info(f"✅ Successfully added new keyword: '{keyword}'")
+            await update.message.reply_text(
+                f"✅ Keyword '{keyword}' has been added and queued for processing."
+            )
+        except Exception as e:
+            logger.error(f"❌ Failed to add keyword '{keyword}'. Error: {e}")
+            try:
+                await update.message.reply_text(
+                    f"❌ Failed to add keyword '{keyword}'. Error: {e}"
+                )
+            except Forbidden:
+                logger.warning(
+                    f"Bot was blocked by user {chat_id}. Could not send error message for /add keyword."
+                )
+                db.set_telegram_user_active_status(chat_id, is_active=False)
+        return
+
+    # /add <platform> channel <channel_username>
+    if len(args) < 3 or args[1].lower() != "channel":
+        await update.message.reply_text(usage_msg)
+        return
+
+    platform = args[0].lower()
+    if platform not in ["instagram", "twitter"]:
+        await update.message.reply_text("Platform must be 'instagram' or 'twitter'.")
+        return
+
+    username = args[2].strip().lstrip("@")
     try:
-        new_channel = ChannelSchema(id=username)
+        new_channel = ChannelSchema(id=username, platform=platform)
         db.add_channel(new_channel)
-        logger.info(f"✅ Successfully queued new channel: @{username}")
+        logger.info(f"✅ Successfully queued new channel: @{username} on {platform}")
         await update.message.reply_text(
-            f"✅ Channel '@{username}' has been added and queued for processing."
+            f"✅ Channel '@{username}' on {platform} has been added and queued for processing."
         )
     except Exception as e:
-        logger.error(f"❌ Failed to add channel @{username}. Error: {e}")
+        logger.error(f"❌ Failed to add channel @{username} on {platform}. Error: {e}")
         try:
             await update.message.reply_text(
-                f"❌ Failed to add channel '@{username}'. Error: {e}"
+                f"❌ Failed to add channel '@{username}' on {platform}. Error: {e}"
             )
         except Forbidden:
             logger.warning(

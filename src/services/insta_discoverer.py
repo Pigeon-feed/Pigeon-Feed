@@ -110,6 +110,12 @@ def login_to_instagram() -> Optional[instaloader.Instaloader]:
             logger.warning(
                 f"Session from '{SESSION_FILE}' is invalid or expired ({e}). Deleting it and attempting password login."
             )
+            try:
+                telegram_notifier = TelegramService()
+                telegram_notifier.send_session_failure_alert()
+                logger.info("✅ Telegram alert sent successfully.")
+            except Exception as e:
+                logger.error(f"❌ Failed to send Telegram alert: {e}")
             if os.path.exists(SESSION_FILE):
                 os.remove(SESSION_FILE)
     except Exception as e:
@@ -252,7 +258,16 @@ def analyze_channel_info(user_info: Profile) -> Dict[str, Any]:
         "cloud",
         "programming",
     ]
-    job_keywords = ["jobs", "hiring", "career", "internship", "recruiting", "job alert"]
+    job_keywords = [
+        "jobs",
+        "hiring",
+        "career",
+        "internship",
+        "recruiting",
+        "job alert",
+        "opportunity",
+        "opportunities",
+    ]
     study_keywords = [
         "studygram",
         "learn",
@@ -286,17 +301,17 @@ def analyze_channel_info(user_info: Profile) -> Dict[str, Any]:
     smart_data["priority"] = final_priority
     smart_data["category"] = category
     if final_priority >= 8:
-        smart_data["fetch_frequency_hours"] = 6
-        smart_data["max_posts_to_fetch"] = 50
-        smart_data["posts_to_fetch"] = 20
+        smart_data["fetch_frequency_hours"] = 8
+        smart_data["max_posts_to_fetch"] = 10
+        smart_data["posts_to_fetch"] = 9
     elif final_priority >= 5:
         smart_data["fetch_frequency_hours"] = 12
-        smart_data["max_posts_to_fetch"] = 25
-        smart_data["posts_to_fetch"] = 15
+        smart_data["max_posts_to_fetch"] = 20
+        smart_data["posts_to_fetch"] = 7
     else:
         smart_data["fetch_frequency_hours"] = 24
-        smart_data["max_posts_to_fetch"] = 15
-        smart_data["posts_to_fetch"] = 10
+        smart_data["max_posts_to_fetch"] = 30
+        smart_data["posts_to_fetch"] = 5
     return smart_data
 
 
@@ -309,9 +324,14 @@ def analyze_post_priority(post_item: ContentItemSchema) -> int:
         "now hiring",
         "urgent",
         "alert",
-        "job alert",
-        "new post",
+        "job opening",
         "important update",
+        "opportunity",
+        "apply now",
+        "deadline",
+        "full-time",
+        "internship",
+        "job alert",
     ]
     value_keywords = [
         "tutorial",
@@ -321,9 +341,34 @@ def analyze_post_priority(post_item: ContentItemSchema) -> int:
         "deep dive",
         "cheatsheet",
         "interview tips",
+        "how to",
+        "explained",
+        "case study",
+        "common mistakes",
+        "vs",
+        "best practices",
+    ]
+    NEGATIVE_KEYWORDS = [
+        "giveaway",
+        "comment to win",
+        "tag a friend",
+        "personal update",
+        "merch",
+        "collab",
+        "sponsored",
+        "DM me",
+        "comment",
+        "holiday",
+        "personal update",
+        "discount",
+        "sale",
+        "coupon",
+        "link in bio",
     ]
     if any(kw in search_text for kw in urgent_keywords):
         new_priority += 3
+    elif any(kw in search_text for kw in NEGATIVE_KEYWORDS):
+        new_priority -= 3
     elif any(kw in search_text for kw in value_keywords):
         new_priority += 2
     if post_item.likes and post_item.likes > 20000:
@@ -334,10 +379,12 @@ def analyze_post_priority(post_item: ContentItemSchema) -> int:
         new_priority += 1
     elif post_item.post_type == "reel":
         new_priority -= 1
+    else:
+        new_priority -= 2
     return min(max(new_priority, 1), 10)
 
 
-class DiscovererService:
+class InstaDiscovererService:
     def __init__(self):
         self.db = Database()
         self.client = login_to_instagram()
@@ -504,7 +551,11 @@ class DiscovererService:
                 else:
                     self.run_scheduled_check(channel)
                 logger.info(f"--- Completed processing for @{channel.id} ---")
-                time.sleep(random.uniform(5, 15))
+                pause_duration = random.uniform(180, 480)
+                logger.info(
+                    f"Pausing for {pause_duration:.0f} seconds to look human..."
+                )
+                time.sleep(pause_duration)
             except Exception as e:
                 channel_id = getattr(channel, "id", "N/A")
                 logger.error(
