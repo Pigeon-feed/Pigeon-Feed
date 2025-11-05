@@ -1,0 +1,546 @@
+import os
+import asyncio
+import random
+import time
+from datetime import datetime, timezone, timedelta
+from typing import List, Optional, Set
+from twscrape import API, gather, Tweet
+
+from src.database.db import Database
+from src.database.schemas import ContentItemSchema, ChannelSchema, KeywordSchema
+from src.config import logger
+
+SESSION_FILE = os.path.join("temp_files", "accounts.db")
+
+# ------------------- CONFIGURABLE CATEGORIES & KEYWORDS ------------------- #
+
+# Refined keywords for higher precision and impact.
+CATEGORY_KEYWORDS = {
+    "jobs": [
+        "hiring", "job alert", "career opportunity", "internship", "recruiting",
+        "job opening", "apply now", "full-time role", "tech jobs"
+    ],
+    "news": [
+        "announcement", "important update", "breaking news", "product release",
+        "launch event", "now available", "new feature"
+    ],
+    "education": [
+        "tutorial", "ultimate guide", "free resource", "in-depth thread", "dev tips",
+        "deep dive", "how it works", "explained", "coding roadmap", "cheatsheet",
+        "case study", "project breakdown"
+    ],
+}
+
+# Consolidated and strengthened relevant keywords. Removed redundancies.
+RELEVANT_KEYWORDS = list({kw for kws in CATEGORY_KEYWORDS.values() for kw in kws}) + [
+    "ai", "artificial intelligence", "machine learning", "deep learning", "llm",
+    "openai", "gpt", "python programming", "javascript tutorial", "reactjs", "devops",
+    "cloud computing", "rest api", "github repo", "learn to code", "computer science",
+    "cybersecurity", "backend development", "frontend development", "web development",
+    "data engineering", "product update"
+]
+
+# Added more specific negative keywords to filter out noise.
+NEGATIVE_KEYWORDS = [
+    "giveaway", "comment to win", "tag a friend", "follow me for", "crypto", "nft",
+    "web3", "merch", "collaboration", "sponsored post", "personal news", "dm me for",
+    "link in bio", "coupon code", "discount", "flash sale", "join my newsletter",
+    "subscribe to my channel", "my new video"
+]
+
+
+# ------------------- TEXT & CONTENT HELPERS ------------------- #
+
+
+def is_content_relevant(text: str) -> bool:
+    """Check if the tweet text contains any relevant keyword."""
+    search_text = (text or "").lower()
+    if any(nkw in search_text for nkw in NEGATIVE_KEYWORDS):
+        return False
+    return any(kw in search_text for kw in RELEVANT_KEYWORDS)
+
+
+def get_content_category(text: str) -> str:
+    """Classify tweet into jobs, news, education, or general."""
+    text = (text or "").lower()
+    for category, kws in CATEGORY_KEYWORDS.items():
+        if any(kw in text for kw in kws):
+            return category
+    return "general"
+
+
+def extract_media_urls(tweet: Tweet) -> List[str]:
+    """Extract media URLs from tweet (photos/videos)."""
+    urls = []
+    if getattr(tweet, "media", None):
+        for photo in getattr(tweet.media, "photos", []):
+            if hasattr(photo, "url"):
+                urls.append(photo.url)
+        for video in getattr(tweet.media, "videos", []):
+            variants = getattr(video, "variants", [])
+            best_variant = max(
+                variants,
+                key=lambda v: getattr(v, "bitrate", 0)
+                if hasattr(v, "bitrate")
+                else v.get("bitrate", 0),
+                default=None,
+            )
+            if best_variant:
+                url = (
+                    getattr(best_variant, "url", None)
+                    if hasattr(best_variant, "url")
+                    else best_variant.get("url")
+                )
+                if url:
+                    urls.append(url)
+    return urls
+
+
+# ------------------- PRIORITY SCORING ------------------- #
+
+
+def score_tweet(item: ContentItemSchema, tweet: Tweet) -> int:
+    """
+    Combined smart priority system for a POST:
+    Considers content category, engagement ratio, account popularity, and freshness.
+    This score is independent of the channel's base priority.
+    """
+    score = 5  # Start with a neutral base score of 5 for every post.
+    text = (item.text_content or "").lower()
+
+    # ---- CATEGORY BOOST ----
+    category = get_content_category(text)
+    if category == "jobs":
+        score += 2
+    elif category == "news":
+        score += 2
+    elif category == "education":
+        score += 1
+
+    # ---- ACCOUNT POPULARITY & VERIFICATION (of the post author) ----
+    followers = getattr(tweet.user, "followersCount", 0) or 0
+    if getattr(tweet.user, "verified", False):
+        score += 1  # Verified accounts often have higher signal content
+    if followers > 500_000:
+        score += 2
+    elif followers > 50_000:
+        score += 1
+
+    # ---- ENGAGEMENT METRICS ----
+    likes = item.likes or 0
+    retweets = getattr(tweet, "retweetCount", 0) or 0
+    replies = getattr(tweet, "replyCount", 0) or 0
+    quotes = getattr(tweet, "quoteCount", 0) or 0
+    views = item.view_count or 1
+    engagement_ratio = (likes + retweets + replies + quotes) / views
+
+    if engagement_ratio > 0.006:
+        score += 3
+    elif engagement_ratio > 0.002:
+        score += 2
+    elif engagement_ratio > 0.0005:
+        score += 1
+
+    # Absolute engagement thresholds for viral tweets
+    if likes > 10000:
+        score += 1
+    if retweets > 2000:
+        score += 1
+
+    # ---- FRESHNESS BOOST ----
+    if item.upload_date:
+        time_diff = datetime.now(timezone.utc) - item.upload_date
+        if time_diff < timedelta(hours=4):
+            score += 2
+        elif time_diff < timedelta(hours=18):
+            score += 1
+        elif time_diff > timedelta(days=3):
+            score -= 2 # Penalize older content more heavily
+
+    # Clamp to 1–10 range
+    return max(1, min(score, 10))
+
+
+# ------------------- OBJECT CONVERSION ------------------- #
+
+
+def create_content_item(
+    tweet: Tweet, discovery_source: str
+) -> Optional[ContentItemSchema]:
+    """Convert tweet → ContentItemSchema safely."""
+    try:
+        post_type = "tweet"
+        if getattr(tweet, "quotedTweet", None) is not None:
+            post_type = "quote"
+        elif getattr(tweet, "retweetedTweet", None) is not None:
+            post_type = "retweet"
+
+        return ContentItemSchema(
+            id=str(tweet.id),
+            source_url=getattr(tweet, "url", ""),
+            platform="twitter",
+            channel_username=getattr(tweet.user, "username", ""),
+            status="pending",
+            priority=5,
+            discovery_source=discovery_source,
+            upload_date=getattr(tweet, "date", None),
+            text_content=(getattr(tweet, "rawContent", "") or "").strip(),
+            likes=getattr(tweet, "likeCount", None),
+            hashtags=[],
+            # retweet_count=getattr(tweet, "retweetCount", None),
+            # reply_count=getattr(tweet, "replyCount", None),
+            # quote_count=getattr(tweet, "quoteCount", None),
+            view_count=getattr(tweet, "viewCount", None),
+            post_type=post_type,
+            media_urls=extract_media_urls(tweet),
+        )
+    except Exception as e:
+        logger.warning(
+            f"Skipping tweet {getattr(tweet, 'id', 'unknown')} due to error: {e}"
+        )
+        return None
+
+
+# ------------------- MAIN DISCOVERER SERVICE ------------------- #
+
+
+def analyze_twitter_channel_info(user_obj) -> dict:
+    """Analyze Twitter user info and return smart channel config."""
+    follower_count = getattr(user_obj, "followersCount", 0) or 0
+    tweet_count = getattr(user_obj, "statusesCount", 0) or 0
+    verified = getattr(user_obj, "verified", False)
+    username = getattr(user_obj, "username", "")
+    bio = getattr(user_obj, "rawDescription", "") or ""
+    media_count = getattr(user_obj, "mediaCount", 0) or 0
+    smart_data = {
+        "follower_count": follower_count,
+        "tweet_count": tweet_count,
+        "biography": bio,
+        "media_count": media_count,
+        "is_active": True,
+    }
+    
+    base_priority = 3
+    category = "General"
+    search_text = (bio + " " + username).lower()
+
+    tech_keywords = [
+        "tech", "software engineer", "developer", "coding", "python", "react",
+        "javascript", "data science", "ai", "ml", "artificial intelligence",
+        "machine learning", "cybersecurity", "devops", "cloud", "programming", "founder", "cto"
+    ]
+    job_keywords = [
+        "jobs", "hiring", "career", "internship", "recruiting", "job board",
+        "tech careers", "opportunities"
+    ]
+    news_keywords = ["news", "updates", "daily digest", "breaking tech"]
+
+    if any(kw in search_text for kw in job_keywords):
+        base_priority = 7
+        category = "Jobs"
+    elif any(kw in search_text for kw in tech_keywords):
+        base_priority = 6
+        category = "Tech"
+    
+    if any(kw in search_text for kw in news_keywords):
+        base_priority += 1
+    if verified:
+        base_priority += 1
+        
+    if follower_count > 1_000_000:
+        base_priority += 2
+    elif follower_count > 200_000:
+        base_priority += 1
+
+    if tweet_count < 100:
+        base_priority = max(1, base_priority - 3)
+        smart_data["is_active"] = False
+
+    final_priority = min(max(base_priority, 1), 10)
+    smart_data["priority"] = final_priority
+    smart_data["category"] = category
+    
+    if final_priority >= 8:
+        smart_data["fetch_frequency_hours"] = 6
+        smart_data["posts_to_fetch"] = 15
+    elif final_priority >= 6:
+        smart_data["fetch_frequency_hours"] = 8
+        smart_data["posts_to_fetch"] = 10
+    else:
+        smart_data["fetch_frequency_hours"] = 24
+        smart_data["posts_to_fetch"] = 7
+        
+    smart_data["max_posts_to_fetch"] = 20
+
+    return smart_data
+
+
+class TwitterDiscovererService:
+    def __init__(self):
+        self.db = Database()
+        self.api: Optional[API] = None
+
+    async def _initialize_api(self):
+        """Initialize twscrape API."""
+        if not os.path.exists(SESSION_FILE):
+            logger.critical(f"Session file not found: {SESSION_FILE}")
+            return
+
+        try:
+            self.api = API(SESSION_FILE)
+            accounts = await self.api.pool.get_all()
+            active_accounts = [a for a in accounts if a.active]
+            if not active_accounts:
+                logger.critical("No active Twitter accounts. Please re-authenticate.")
+                self.api = None
+                return
+            logger.info(
+                f"✅ API initialized with {len(active_accounts)} active accounts."
+            )
+        except Exception as e:
+            logger.critical(f"Failed to initialize Twitter API: {e}")
+            self.api = None
+
+    # ------------------- FETCH METHODS ------------------- #
+
+    def _build_keyword_query(self, keyword: str) -> str:
+        """Builds advanced keyword search query (fetches popular + recent)."""
+        since_date = (datetime.now(timezone.utc) - timedelta(days=2)).strftime(
+            "%Y-%m-%d"
+        )
+        return f'"{keyword}" lang:en -is:retweet since:{since_date} min_faves:50'
+
+    async def _fetch_user_tweets(self, username: str, limit: int) -> List[Tweet]:
+        try:
+            if not username.isdigit():
+                try:
+                    user_obj = await self.api.user_by_login(username)
+                    if not user_obj or not getattr(user_obj, "id", None):
+                        logger.error(
+                            f"Could not resolve username '{username}' to user ID."
+                        )
+                        return []
+                    user_id = str(user_obj.id)
+                except Exception as e:
+                    logger.error(
+                        f"Error resolving username '{username}' to user ID: {e}"
+                    )
+                    return []
+            else:
+                user_id = username
+
+            logger.info(f"Fetching {limit} tweets for user @{username} (ID: {user_id})")
+            return await gather(self.api.user_tweets(user_id, limit=limit))
+        except Exception as e:
+            logger.error(f"Error fetching tweets for @{username}: {e}")
+            return []
+
+    async def _search_tweets_by_keyword(self, keyword: str, limit: int) -> List[Tweet]:
+        try:
+            query = self._build_keyword_query(keyword)
+            logger.info(f"Searching for {limit} tweets with keyword query: {query}")
+            return await gather(self.api.search(query, limit=limit))
+        except Exception as e:
+            logger.error(f"Error searching for keyword '{keyword}': {e}")
+            return []
+
+    # ------------------- PROCESSING ------------------- #
+
+    async def _process_raw_tweets(
+        self, tweets: List[Tweet], discovery_source: str
+    ) -> List[ContentItemSchema]:
+        if not tweets:
+            return []
+
+        tweet_ids = [str(t.id) for t in tweets]
+        existing_ids = self.db.filter_existing_ids(tweet_ids)
+        new_tweets = [t for t in tweets if str(t.id) not in existing_ids]
+
+        logger.info(f"Filtered out {len(existing_ids)} existing tweets.")
+
+        items_to_add = []
+        skipped_irrelevant = 0
+
+        for tweet in new_tweets:
+            text = getattr(tweet, "rawContent", "")
+            relevant = is_content_relevant(text)
+            popular_account = getattr(tweet.user, "followersCount", 0) > 10_000
+
+            # For channel checks, we are more lenient if the account is popular.
+            is_keyword_source = discovery_source.startswith("keyword:")
+            if is_keyword_source and not relevant:
+                skipped_irrelevant += 1
+                continue
+            
+            # Skip irrelevant content from non-popular accounts
+            if not relevant and not popular_account:
+                skipped_irrelevant += 1
+                continue
+
+            item = create_content_item(tweet, discovery_source)
+            if not item:
+                continue
+
+            item.priority = score_tweet(item, tweet)
+            items_to_add.append(item)
+
+        logger.info(f"Skipped {skipped_irrelevant} irrelevant tweets.")
+        logger.info(f"✅ Found {len(items_to_add)} new relevant tweets.")
+        return items_to_add
+
+    # ------------------- RUNNERS ------------------- #
+
+    async def run_channel_check(self, channel: ChannelSchema):
+        logger.info(f"🐦 Checking Channel @{channel.id}")
+        tweets = [
+            t
+            for t in await self._fetch_user_tweets(channel.id, channel.posts_to_fetch)
+            if getattr(t, "retweetedTweet", None) is None
+        ]
+
+        # The channel's priority is NOT passed to the processing function.
+        new_items = await self._process_raw_tweets(
+            tweets, f"channel:{channel.id}"
+        )
+        if new_items:
+            self.db.add_content_items(new_items)
+            self.db.update_channel_after_fetch(channel.id, new_items[0].id)
+        else:
+            self.db.mark_channel_checked(channel.id)
+
+    async def run_keyword_check(self, keyword: KeywordSchema):
+        logger.info(f"🔍 Checking Keyword '{keyword.id}'")
+        tweets = await self._search_tweets_by_keyword(
+            keyword.id, keyword.posts_to_fetch
+        )
+        # The keyword's priority is NOT passed to the processing function.
+        new_items = await self._process_raw_tweets(
+            tweets, f"keyword:{keyword.id}"
+        )
+        if new_items:
+            self.db.add_content_items(new_items)
+        self.db.mark_keyword_checked(keyword.id)
+
+    async def run_bootstrap_for_channel(self, channel: ChannelSchema):
+        logger.info(f"🚀 BOOTSTRAPPING new Twitter channel: @{channel.id}")
+        try:
+            user_obj = await self.api.user_by_login(channel.id)
+        except Exception as e:
+            logger.error(f"Could not fetch user info for @{channel.id}: {e}")
+            self.db.mark_channel_checked(channel.id)
+            return
+            
+        if not user_obj:
+            logger.error(f"User info not found for @{channel.id}. Skipping bootstrap.")
+            self.db.mark_channel_checked(channel.id)
+            return
+
+        smart_data = analyze_twitter_channel_info(user_obj)
+        self.db.update_channel_info(channel.id, smart_data)
+        logger.info(f"Updated @{channel.id} with smart data: Priority={smart_data['priority']}, Category={smart_data['category']}")
+
+        if isinstance(channel, dict):
+            channel = ChannelSchema(**channel)
+        channel = channel.model_copy(update=smart_data)
+
+        if not smart_data.get("is_active", True):
+            logger.warning(f"Channel @{channel.id} is marked as inactive. Deactivating.")
+            self.db.mark_channel_bootstrapped(channel.id, None)
+            return
+
+        posts_to_fetch = smart_data.get("posts_to_fetch", 5)
+        logger.info(f"Fetching last {posts_to_fetch} tweets for @{channel.id}")
+        
+        tweets = [
+            t
+            for t in await self._fetch_user_tweets(channel.id, posts_to_fetch)
+            if getattr(t, "retweetedTweet", None) is None
+        ]
+        
+        if not tweets:
+            logger.info(f"No tweets found for @{channel.id}. Marking as bootstrapped.")
+            self.db.mark_channel_bootstrapped(channel.id, None)
+            return
+
+        items_to_add = await self._process_raw_tweets(tweets, f"channel:{channel.id}")
+
+        if items_to_add:
+            added_count = self.db.add_content_items(items_to_add)
+            latest_tweet = max(items_to_add, key=lambda item: item.upload_date)
+            self.db.mark_channel_bootstrapped(channel.id, latest_tweet.id)
+            logger.info(
+                f"✅ Bootstrap complete for @{channel.id}. Added {added_count} new tweets."
+            )
+        else:
+            logger.warning(f"No relevant tweets found for @{channel.id} during bootstrap.")
+            self.db.mark_channel_bootstrapped(channel.id, None)
+
+    # ------------------- ORCHESTRATOR ------------------- #
+
+    async def run_once(self):
+        logger.info("🚀 Starting Twitter discoverer service...")
+        await self._initialize_api()
+        if not self.api:
+            return
+
+        # Channels
+        channels = self.db.get_due_channels(platform="twitter")
+        if channels:
+            logger.info(f"📂 Processing {len(channels)} due channels...")
+            for c in channels:
+                if isinstance(c, dict):
+                    c = ChannelSchema(**c)
+                if not getattr(c, "is_bootstrapped", False):
+                    await self.run_bootstrap_for_channel(c)
+                else:
+                    await self.run_channel_check(c)
+                
+                pause_duration = random.uniform(30, 90)
+                logger.info(f"Pausing for {pause_duration:.0f} seconds...")
+                await asyncio.sleep(pause_duration) # Use asyncio.sleep
+        else:
+            logger.info("✅ No Twitter channels are due for checking.")
+
+        # Keywords
+        keywords = self.db.get_due_keywords()
+        if keywords:
+            logger.info(f"📂 Processing {len(keywords)} due keywords...")
+            for k in keywords:
+                if isinstance(k, dict):
+                    k = KeywordSchema(**k)
+                await self.run_keyword_check(k)
+                pause_duration = random.uniform(30, 90)
+                logger.info(f"Pausing for {pause_duration:.0f} seconds...")
+                await asyncio.sleep(pause_duration) # Use asyncio.sleep
+        else:
+            logger.info("✅ No keywords are due for checking.")
+
+        logger.info("\n🎉 Twitter discoverer run complete.")
+
+
+# ------------------- TEST ENTRY ------------------- #
+
+if __name__ == "__main__":
+
+    async def main():
+        db = Database()
+        # Set is_bootstrapped to False to test the bootstrap logic
+        db.channels.update_one(
+            {"_id": "OpenAI"},
+            {"$set": {"platform": "twitter", "is_bootstrapped": False}},
+            upsert=True,
+        )
+        db.keywords.update_one(
+            {"_id": "AI research"},
+            {
+                "$set": KeywordSchema(
+                    _id="AI research", priority=7, posts_to_fetch=15
+                ).model_dump(by_alias=True)
+            },
+            upsert=True,
+        )
+
+        service = TwitterDiscovererService()
+        await service.run_once()
+
+    asyncio.run(main())

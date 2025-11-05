@@ -15,11 +15,7 @@ class VideoProcessor:
     def __init__(self):
         """Initializes the Gemini model client."""
         try:
-            api_key = Config.GOOGLE_API_KEY
-
-            if isinstance(api_key, list):
-                logger.warning("Config.GOOGLE_API_KEY is a list. Using the first key.")
-                api_key = api_key[0]
+            api_key = Config.get_current_api_key()
 
             if not isinstance(api_key, str) or not api_key:
                 raise ValueError("Google API Key must be a non-empty string.")

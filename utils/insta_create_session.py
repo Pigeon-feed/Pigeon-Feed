@@ -2,7 +2,7 @@
 import instaloader
 import os
 import sys
-import browser_cookie3  # We are using this library
+import browser_cookie3 
 import requests
 
 # Add the project root to the Python path
@@ -12,12 +12,9 @@ from src.config import Config, logger
 
 SESSION_FILE = "temp_files/session.json"
 
-# --- IMPORTANT: PASTE YOUR EXACT FIREFOX USER-AGENT BELOW ---
-# Visit https://www.whatismybrowser.com/ in your logged-in Firefox and copy the User-Agent string.
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:144.0) Gecko/20100101 Firefox/144.0"
 )
-# --- END OF USER-AGENT FIX ---
 
 
 def create_session_from_firefox():
@@ -55,7 +52,6 @@ def create_session_from_firefox():
             "Sec-Fetch-Mode": "cors",
             "Sec-Fetch-Site": "same-site",
             "TE": "trailers",
-            # Do not include Cookie or Host
         }
 
         # Re-create Instaloader with correct User-Agent
@@ -80,7 +76,6 @@ def create_session_from_firefox():
                 )
 
         # 2. Manually copy all cookies into instaloader's session
-        # (This uses L.context._session, as you correctly found)
         logger.info(f"Found cookies. Importing them...")
         count = 0
         csrf_token_value = None  # Store the correct csrftoken value

@@ -1,7 +1,7 @@
 import time
 import os
 from src.database.db import Database
-from src.pipeline import run_pipeline
+from src.services.pipeline import ProcessingServices, PipelineOrchestrator
 from src.extractors.report_parser import parse_report
 from src.config import logger, Config
 from src.processors.image import ImageProcessor
@@ -9,6 +9,7 @@ from src.processors.video import VideoProcessor
 from src.notifier.telegram_service import TelegramService
 
 from src.fetchers.instagram import InstagramDownloader
+from src.fetchers.twitter import TwitterDownloader
 from src.processors.audio import AudioProcessor
 from src.processors.evaluator import Evaluator
 from src.summarizers.final_summarizer import FinalSummarizer
@@ -24,12 +25,19 @@ class WorkerService:
         self.db = Database()
         self.telegram_service = TelegramService()
         self.worker_id = f"worker_{os.getpid()}"
-        self.downloader = InstagramDownloader()
-        self.evaluator = Evaluator()
-        self.summarizer = FinalSummarizer()
-        self.audio_processor = AudioProcessor()
-        self.image_processor = ImageProcessor()
-        self.video_processor = VideoProcessor()
+        self.insta_downloader = InstagramDownloader()
+        self.twitter_downloader = TwitterDownloader()
+        
+        services = ProcessingServices(
+            video=VideoProcessor(),
+            image=ImageProcessor(),
+            audio=AudioProcessor(),
+            evaluator=Evaluator(),
+            summarizer=FinalSummarizer(),
+        )
+        
+        self.pipeline = PipelineOrchestrator(services)
+        
         logger.info(f"Worker {self.worker_id} initialized.")
 
     def run_once(self):
@@ -43,6 +51,8 @@ class WorkerService:
         try:
             post_id = job["_id"]
             url = job["source_url"]
+            platform = job.get("platform")
+            media_urls = job.get("media_urls", [])
         except Exception as e:
             logger.error(f"Job dict missing required keys: {e}")
             return
@@ -50,17 +60,22 @@ class WorkerService:
         start_time = time.time()
 
         try:
-            logger.info(f"⚙️ [{self.worker_id}] Processing job {post_id} for URL: {url}")
-
+            logger.info(f"⚙️ [{self.worker_id}] Processing {platform} job {post_id} for URL: {url}")
+            downloader = None
+            if platform == "instagram":
+                downloader = self.insta_downloader
+            elif platform == "twitter" and media_urls:
+                downloader = self.twitter_downloader
+                
+            if media_urls and not downloader:
+                raise ValueError(f"Unknown platform '{platform}' with media. No downloader available.")
+            elif not media_urls and platform == "twitter":
+                logger.info("Passing text-only tweet to pipeline (no downloader).")
+            
             # Step 1: Run the full pipeline (THE HEAVY WORK)
-            final_report = run_pipeline(
+            final_report = self.pipeline.run(
                 job=job,
-                audio_processor=self.audio_processor,
-                video_processor=self.video_processor,
-                image_processor=self.image_processor,
-                downloader=self.downloader,
-                evaluator=self.evaluator,
-                summarizer=self.summarizer,
+                downloader=downloader,
             )
 
             # This is great handling for skipping!

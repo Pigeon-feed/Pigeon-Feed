@@ -42,5 +42,5 @@ def parse_report(report_text: str) -> Tuple[Dict[str, Any], List[str]]:
         else:
             parsed_data[key] = content
 
-    logger.debug("Successfully parsed final report into a structured dictionary and hashtags.")
+    logger.info("Successfully parsed final report into a structured dictionary and hashtags.")
     return parsed_data, hashtags

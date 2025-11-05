@@ -2,39 +2,58 @@ import cv2
 import pytesseract
 import numpy as np
 from src.config import logger
+from typing import Optional, Dict
 
 class Evaluator:
     """
     Evaluates video and audio metrics to decide if running the expensive
     visual summarizer is justified.
+    
+    This new logic prioritizes audio content and only runs visual
+    processing if the visuals are essential (e.g., silent explainers
+    or dense tutorials).
     """
     def __init__(
         self,
-        # Visual thresholds
-        text_ratio_threshold: float = 0.2,
-        scene_diversity_threshold: float = 0.4,
-        # Audio threshold
-        speech_reliance_threshold: float = 0.75, # If speech is >75%, we can likely rely on it
-        # Internal settings
+        # --- Visual Thresholds ---
+        # The minimum % of frames that must have text to be considered "text-based"
+        min_text_threshold: float = 0.2,
+        # The % of frames that must have text to be considered a "tutorial"
+        # (i.e., visuals are critical even with audio)
+        visual_dependency_threshold: float = 0.4,
+        
+        # --- Audio Thresholds ---
+        # The minimum speech-to-total-duration ratio
+        min_speech_ratio_threshold: float = 0.4,
+        # The minimum number of characters for a transcript to be "sufficient"
+        min_transcript_length: int = 50,
+        
+        # --- Internal Settings ---
         min_text_length: int = 15,
         samples: int = 10
     ):
-        self.text_ratio_threshold = text_ratio_threshold
-        self.scene_diversity_threshold = scene_diversity_threshold
-        self.speech_reliance_threshold = speech_reliance_threshold
+        self.min_text_threshold = min_text_threshold
+        self.visual_dependency_threshold = visual_dependency_threshold
+        self.min_speech_ratio_threshold = min_speech_ratio_threshold
+        self.min_transcript_length = min_transcript_length
         self.min_text_length = min_text_length
         self.samples = samples
-        logger.info("Evaluator initialized with combined audio/visual thresholds.")
+        logger.info("Evaluator initialized with new 'audio-first' logic.")
 
     def _evaluate_visuals(self, video_path: str) -> dict:
         """
-        Private method to calculate only the visual metrics.
+        Private method to calculate visual metrics: text_ratio and scene_diversity.
+        
+        Note: scene_diversity is now only for logging, not for decision-making.
         """
         cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
             return {"text_ratio": 0, "scene_diversity": 0}
 
         frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if frame_count == 0:
+             return {"text_ratio": 0, "scene_diversity": 0}
+             
         step = max(1, frame_count // self.samples)
         num_samples_to_take = self.samples if frame_count >= self.samples else frame_count
 
@@ -65,50 +84,81 @@ class Evaluator:
             cap.release()
 
         avg_scene_diversity = np.mean(scene_diversity_scores) if scene_diversity_scores else 0
-        text_presence_ratio = text_frame_count / num_samples_to_take
+        text_presence_ratio = text_frame_count / num_samples_to_take if num_samples_to_take > 0 else 0
         
         return {
             "text_ratio": text_presence_ratio,
             "scene_diversity": avg_scene_diversity,
         }
 
-    def decide(self, video_path: str, speech_ratio: float) -> dict:
+    def decide(self, video_path: str, audio_result: Optional[Dict]) -> dict:
         """
         Makes a final decision based on both visual and audio metrics.
         
         Returns a dictionary with all metrics and the final decision.
         """
+        # --- 1. Evaluate Visuals ---
         visual_metrics = self._evaluate_visuals(video_path)
         text_ratio = visual_metrics["text_ratio"]
-        scene_diversity = visual_metrics["scene_diversity"]
+        scene_diversity = visual_metrics["scene_diversity"] # For logging
+        
+        # --- 2. Evaluate Audio ---
+        if audio_result:
+            transcript = audio_result.get("transcript")
+            speech_ratio = audio_result.get("speech_ratio", 0.0)
+        else:
+            transcript = None
+            speech_ratio = 0.0
+
+        has_transcript = bool(transcript and len(transcript) > self.min_transcript_length)
+        has_high_speech = speech_ratio >= self.min_speech_ratio_threshold
+        
+        # "Good Audio" means we have a solid transcript to rely on
+        has_good_audio = has_transcript and has_high_speech
+
+        # "Good Visuals" means text is present on a notable number of frames
+        has_min_visual_text = text_ratio >= self.min_text_threshold
+        # "High Visuals" means text is a *critical* part of the video
+        has_high_visual_text = text_ratio >= self.visual_dependency_threshold
         
         logger.info(
-            f"Final Evaluation Metrics - Speech Ratio: {speech_ratio:.2f}, "
-            f"Text Presence: {text_ratio:.2f}, Scene Diversity: {scene_diversity:.2f}"
+            f"Evaluation Metrics - Speech Ratio: {speech_ratio:.2f}, "
+            f"Has Transcript: {has_transcript}, Text Presence: {text_ratio:.2f}, "
+            f"(Scene Diversity: {scene_diversity:.2f})"
         )
 
-        # --- Decision Logic ---
-        # Rule 1: If visuals are clearly informative, always process them.
-        if text_ratio >= self.text_ratio_threshold:
-            reason = "High text presence detected. Visuals are critical."
+        # --- 3. Stricter Decision Logic ---
+        run_visual_summarizer = False
+        reason = ""
+
+        if has_high_visual_text:
+            # Rule 1: High visual text (e.g., tutorial, coding video)
+            # We run this REGARDLESS of audio. The visuals are critical.
             run_visual_summarizer = True
-        elif scene_diversity >= self.scene_diversity_threshold:
-            reason = "High scene diversity detected. Visuals are dynamic and important."
-            run_visual_summarizer = True
+            reason = "High-density visual text detected. Visual summary is critical (e.g., tutorial)."
         
-        # Rule 2: If visuals are NOT clearly informative, check the audio.
-        elif speech_ratio >= self.speech_reliance_threshold:
-            reason = "Visuals are static, but speech ratio is high. Relying on audio transcript."
+        elif has_min_visual_text and not has_good_audio:
+            # Rule 2: Silent Explainer
+            # There is some text, but no audio to explain it. Visuals are necessary.
+            run_visual_summarizer = True
+            reason = "Visual text detected, but no sufficient audio transcript. Visual summary is necessary."
+        
+        elif has_good_audio and not has_min_visual_text:
+            # Rule 3: Talking Head / Podcast
+            # We have a good transcript, and the visuals are just incidental.
             run_visual_summarizer = False
+            reason = "Sufficient audio transcript found with low visual text. Audio is sufficient."
         
-        # Rule 3: If visuals are low AND speech is low, there's not much information to get.
         else:
-            reason = "Low visual activity and low speech content. Likely not an informational video."
+            # Rule 4: Low Info / Fluff
+            # No good audio AND no significant visual text.
             run_visual_summarizer = False
+            reason = "Low audio content and low visual text. Likely not informational."
             
         return {
             "decision": run_visual_summarizer,
             "reason": reason,
             **visual_metrics,
             "speech_ratio": speech_ratio,
+            "has_good_audio": has_good_audio,
         }

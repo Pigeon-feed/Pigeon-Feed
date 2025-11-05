@@ -1,4 +1,4 @@
-# prime_session_cookie.py
+# twitter_create_session.py
 import asyncio
 import json
 import os
