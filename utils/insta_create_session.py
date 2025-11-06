@@ -1,4 +1,3 @@
-# In: utils/create_session.py
 import instaloader
 import os
 import sys

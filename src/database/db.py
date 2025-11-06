@@ -107,7 +107,7 @@ class Database:
             {"_id": channel_id}, {"$set": channel_dict}, upsert=True
         )
         logger.info(f"💾 Channel '{channel_id}' saved/updated.")
-        
+
     def add_keyword(self, keyword: KeywordSchema):
         """Adds a new keyword or updates an existing one."""
         keyword_dict = self._dump_model(keyword)
@@ -243,7 +243,10 @@ class Database:
 
     def claim_pending_item(self) -> Optional[Dict]:
         return self.content_items.find_one_and_update(
-            {"status": "pending"},
+            {
+                "status": "pending",
+                #  "platform": {"$ne": "twitter"}
+            },
             {
                 "$set": {
                     "status": "processing",
@@ -346,3 +349,22 @@ class Database:
             {"_id": keyword_id},
             {"$set": {"last_checked_at": datetime.now(timezone.utc)}},
         )
+
+    def replace_channel_id(self, old_id: str, new_id: str) -> bool:
+        """
+        Safely change a channel's _id by copying the document to the new _id and deleting the old one.
+        Returns True if replaced, False if not found.
+        """
+        old_doc = self.channels.find_one({"_id": old_id})
+        if not old_doc:
+            logger.warning(
+                f"replace_channel_id: Channel with _id '{old_id}' not found."
+            )
+            return False
+        old_doc["_id"] = new_id
+        self.channels.insert_one(old_doc)
+        self.channels.delete_one({"_id": old_id})
+        logger.info(
+            f"replace_channel_id: Changed channel _id from '{old_id}' to '{new_id}'."
+        )
+        return True

@@ -1,7 +1,6 @@
 import os
 import time
 import random
-from datetime import datetime
 from functools import wraps
 import itertools
 import instaloader
@@ -11,6 +10,7 @@ from instaloader.exceptions import (
     TwoFactorAuthRequiredException,
     PrivateProfileNotFollowedException,
     ConnectionException,
+    LoginRequiredException,
 )
 from typing import List, Optional, Dict, Any
 from pydantic import ValidationError
@@ -31,16 +31,32 @@ USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTM
 
 
 def handle_login_required(func):
+    """
+    A robust decorator that handles login-related exceptions, including
+    stale sessions that cause '401 Unauthorized' errors.
+    """
+
     @wraps(func)
     def wrapper(self, *args, **kwargs):
         try:
             return func(self, *args, **kwargs)
-        except Exception as e:
-            # If the error message indicates login required, handle it
-            if "login required" in str(e).lower():
+        except (LoginRequiredException, ConnectionException) as e:
+            error_str = str(e).lower()
+            if "login required" in error_str or "401 unauthorized" in error_str:
                 logger.warning(
-                    f"Login required during call to '{func.__name__}'. Attempting to re-login..."
+                    f"Session is stale or invalid during call to '{func.__name__}'. "
+                    f"Error: {e}. Attempting to re-login..."
                 )
+                try:
+                    telegram_notifier = TelegramService()
+                    telegram_notifier.send_session_stale_alert()
+                except Exception as alert_e:
+                    logger.error(
+                        f"❌ Failed to send Telegram 'stale session' alert: {alert_e}"
+                    )
+                if os.path.exists(SESSION_FILE):
+                    logger.info(f"Deleting stale session file: {SESSION_FILE}")
+                    os.remove(SESSION_FILE)
                 self._relogin()
                 if not self.client:
                     logger.error(
@@ -57,6 +73,11 @@ def handle_login_required(func):
                     return None
             else:
                 raise
+        except Exception as e:
+            logger.error(
+                f"An unexpected error occurred in '{func.__name__}': {e}", exc_info=True
+            )
+            raise
 
     return wrapper
 
@@ -80,7 +101,6 @@ def login_to_instagram() -> Optional[instaloader.Instaloader]:
         L.load_session_from_file(username_for_load, SESSION_FILE)
 
         logger.info("Validating loaded session...")
-        # --- Use web endpoint for validation instead of API ---
         test_url = "https://www.instagram.com/accounts/edit/"
         resp = L.context._session.get(test_url)
         logger.info(f"Direct GET to {test_url}: status {resp.status_code}")
@@ -89,21 +109,12 @@ def login_to_instagram() -> Optional[instaloader.Instaloader]:
                 f"✅ Session is valid for user '{L.context.username}'. Ready to go!"
             )
             return L
-        elif resp.status_code == 200:
-            logger.warning(
-                "Received 200 OK but could not find profilePage marker. Check if session is really valid."
-            )
-            return L
         else:
-            raise Exception(
+            raise ConnectionException(
                 "Session validation failed: likely redirected to login or error page."
             )
 
-    except (
-        FileNotFoundError,
-        ConnectionException,
-        instaloader.exceptions.ConnectionException,
-    ) as e:
+    except (FileNotFoundError, ConnectionException) as e:
         if isinstance(e, FileNotFoundError):
             logger.warning("No session file found. Proceeding to password login.")
         else:
@@ -112,10 +123,12 @@ def login_to_instagram() -> Optional[instaloader.Instaloader]:
             )
             try:
                 telegram_notifier = TelegramService()
-                telegram_notifier.send_session_failure_alert()
+                telegram_notifier.send_session_invalid_alert()
                 logger.info("✅ Telegram alert sent successfully.")
-            except Exception as e:
-                logger.error(f"❌ Failed to send Telegram alert: {e}")
+            except Exception as alert_e:
+                logger.error(
+                    f"❌ Failed to send Telegram 'session invalid' alert: {alert_e}"
+                )
             if os.path.exists(SESSION_FILE):
                 os.remove(SESSION_FILE)
     except Exception as e:
@@ -139,19 +152,17 @@ def login_to_instagram() -> Optional[instaloader.Instaloader]:
         try:
             L.login(username, password)
             logger.info(f"✅ Login successful for '{username}'.")
-
             L.save_session_to_file(SESSION_FILE)
             logger.info(
                 f"✅ Saved new, valid session to '{SESSION_FILE}' for future runs."
             )
             return L
-
         except (BadCredentialsException, TwoFactorAuthRequiredException) as e:
             logger.error(
                 f"❌ Login for '{username}' failed: {e}. This account needs manual intervention. Trying next account."
             )
             continue
-        except (ConnectionException, instaloader.exceptions.ConnectionException) as e:
+        except ConnectionException as e:
             logger.error(f"❌ A connection error occurred with '{username}': {e}")
             continue
         except Exception as e:
@@ -316,8 +327,7 @@ def analyze_channel_info(user_info: Profile) -> Dict[str, Any]:
 
 
 def analyze_post_priority(post_item: ContentItemSchema) -> int:
-    new_priority = post_item.priority
-    search_text = (post_item.caption or "").lower()
+    search_text = (post_item.text_content or "").lower()
     urgent_keywords = [
         "breaking",
         "announcement",
@@ -365,6 +375,7 @@ def analyze_post_priority(post_item: ContentItemSchema) -> int:
         "coupon",
         "link in bio",
     ]
+    new_priority = post_item.priority
     if any(kw in search_text for kw in urgent_keywords):
         new_priority += 3
     elif any(kw in search_text for kw in NEGATIVE_KEYWORDS):
@@ -406,7 +417,7 @@ class InstaDiscovererService:
             return None
         except Exception as e:
             logger.error(f"Failed to fetch user info for @{username}. Error: {e}")
-            return None
+            raise
 
     @handle_login_required
     def _fetch_posts(self, profile: Profile, amount: int) -> List[Post]:
@@ -417,7 +428,7 @@ class InstaDiscovererService:
             return posts
         except Exception as e:
             logger.error(f"Failed to fetch posts for {profile.username}. Error: {e}")
-            return []
+            raise
 
     def run_bootstrap_for_channel(self, channel: ChannelSchema):
         logger.info(f"🚀 BOOTSTRAPPING new channel: @{channel.id}")
@@ -508,17 +519,17 @@ class InstaDiscovererService:
 
     def run_once(self):
         """
-        Main entry point for the service. Now sends a Telegram alert on total login failure.
+        Main entry point for the service. Now sends specific Telegram alerts on failure.
         """
         logger.info("🚀 Starting discoverer service run...")
         if not self.client:
             logger.critical(
                 "Instagram client not initialized. All login methods failed."
             )
-            logger.info("Sending Telegram alert about login failure...")
+            logger.info("Sending Telegram alert about total login failure...")
             try:
                 telegram_notifier = TelegramService()
-                telegram_notifier.send_login_failure_alert()
+                telegram_notifier.send_total_login_failure_alert()
                 logger.info("✅ Telegram alert sent successfully.")
             except Exception as e:
                 logger.error(f"❌ Failed to send Telegram alert: {e}")

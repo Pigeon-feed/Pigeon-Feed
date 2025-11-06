@@ -1,123 +1,94 @@
 import os
-import instaloader
-import time
 import shutil
+import requests
 from pathlib import Path
 from typing import Dict, Any, List, Optional
+from urllib.parse import urlparse
+
 from src.config import Config, logger
 from src.fetchers.base import BaseDownloader, DownloadManifest
 
-SESSION_FILE = "temp_files/session.json"
-USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36"
-
 class InstagramDownloader(BaseDownloader):
     def __init__(self):
-        try:
-            self.L = instaloader.Instaloader(
-                download_videos=True,
-                download_video_thumbnails=False,
-                download_geotags=False,
-                download_comments=False,
-                save_metadata=False,
-                quiet=False,
-                user_agent=USER_AGENT
-            )
+        self.headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36"
+        }
+        logger.info("✅ InstagramDownloader initialized (requests-based).")
 
-            if not os.path.exists(SESSION_FILE):
-                logger.critical(f"Session file not found at {SESSION_FILE}!")
-                logger.critical("Create the session.json file first!")
-                raise FileNotFoundError(f"Session file not found: {SESSION_FILE}")
-
-            # 3. Load the session
-            username_for_load = Config.INSTA_ACCOUNTS[0][0]
-            
-            self.L.load_session_from_file(username_for_load, SESSION_FILE)
-            logger.info(f"✅ InstagramDownloader successfully loaded session for '{username_for_load}'.")
-            
-        except Exception as e:
-            logger.critical(f"Failed to initialize authenticated Instaloader: {e}", exc_info=True)
-            raise
-        
-        
     def download(self, job: Dict[str, Any]) -> DownloadManifest:
         """
-        Downloads media for an Instagram job and returns a structured
-        DownloadManifest.
+        Downloads media for an Instagram job using direct URLs from the database.
+        This method does NOT interact with the Instagram API.
         """
         logger.info(f"InstagramDownloader received job: {job.get('_id')}")
 
         if not isinstance(job, dict):
             logger.error("Job must be a dict. Received: %s", type(job))
-            raise TypeError("Job must be a dict with keys like '_id', 'post_type', etc.")
+            raise TypeError("Job must be a dict with keys like '_id', 'media_urls', etc.")
 
         try:
             shortcode = job["_id"]
-            content_type = job.get("post_type") or "post"
-        except KeyError:
-            raise ValueError("Job data is missing required field '_id'.")
+            content_type = job.get("post_type", "post")
+            media_urls = job["media_urls"]
+            caption_text = job.get("text_content", "")
+        except KeyError as e:
+            raise ValueError(f"Job data is missing a required field: {e}")
+
+        if not media_urls:
+            raise ValueError(f"Job for shortcode {shortcode} has no media_urls to download.")
 
         download_dir = Path(f"{Config.TEMP_DIR}/{content_type}_{shortcode}")
         
-        # We always delete and re-download. 
         if download_dir.exists():
             logger.warning(f"Found existing folder, removing: {download_dir}")
             shutil.rmtree(download_dir)
         download_dir.mkdir(parents=True, exist_ok=True)
 
+        image_paths: List[str] = []
+        video_paths: List[str] = []
+        
         try:
-            logger.info(f"Downloading content {shortcode} to {download_dir}")
-            post = instaloader.Post.from_shortcode(self.L.context, shortcode)
+            logger.info(f"Downloading {len(media_urls)} media items for {shortcode} to {download_dir}")
 
-            # Store old patterns to restore them later
-            old_dirname_pattern = self.L.dirname_pattern
-            old_filename_pattern = self.L.filename_pattern
+            for i, url in enumerate(media_urls):
+                # Determine file extension from URL path
+                parsed_path = urlparse(url).path
+                file_ext = os.path.splitext(parsed_path)[1]
+                if not file_ext: # Fallback for URLs without extension in path
+                    file_ext = ".jpg" if "jpg" in url else ".mp4"
 
-            # Set patterns for this download
-            self.L.dirname_pattern = str(download_dir)
-            # Use {shortcode} as basename, instaloader adds suffixes
-            # e.g., Cqasdasd.jpg, Cqasdasd_1.jpg, Cqasdasd.mp4
-            self.L.filename_pattern = "{shortcode}" 
+                # Create a simple, clean filename
+                filename = f"{shortcode}_{i+1}{file_ext}"
+                filepath = download_dir / filename
 
-            self.L.download_post(post, target=".")
-
-            # Restore original patterns for safety
-            self.L.dirname_pattern = old_dirname_pattern
-            self.L.filename_pattern = old_filename_pattern
-
-            time.sleep(1) # Small pause, as in original code
-
-            # --- Build Manifest and Clean Up ---
-            image_paths: List[str] = []
-            video_paths: List[str] = []
-            caption_path: Optional[str] = None
-            
-            # Define valid media/text extensions
-            image_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
-            video_exts = {".mp4", ".mov"}
-            text_exts = {".txt"}
-
-            logger.info(f"Building manifest for {download_dir}...")
-            for file in download_dir.iterdir():
-                suffix = file.suffix.lower()
+                # Download the file
+                with requests.get(url, headers=self.headers, stream=True) as r:
+                    r.raise_for_status() # Will raise an exception for 4xx/5xx errors
+                    with open(filepath, 'wb') as f:
+                        for chunk in r.iter_content(chunk_size=8192):
+                            f.write(chunk)
                 
-                if suffix in image_exts:
-                    image_paths.append(str(file))
-                elif suffix in video_exts:
-                    video_paths.append(str(file))
-                elif suffix in text_exts:
-                    # Instaloader saves {shortcode}.txt
-                    caption_path = str(file)
-                else:
-                    # This is a file we don't want, e.g., .json.xz
-                    logger.info(f"Cleaning up non-media file: {file.name}")
-                    file.unlink() 
+                logger.info(f"Successfully downloaded {filepath.name}")
+
+                # Add to the correct list for the manifest
+                if file_ext.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
+                    image_paths.append(str(filepath))
+                elif file_ext.lower() in {".mp4", ".mov"}:
+                    video_paths.append(str(filepath))
+
+            # --- Handle the Caption ---
+            caption_path: Optional[str] = None
+            if caption_text:
+                caption_filepath = download_dir / f"{shortcode}_caption.txt"
+                caption_filepath.write_text(caption_text, encoding='utf-8')
+                caption_path = str(caption_filepath)
+                logger.info(f"Saved caption to {caption_filepath.name}")
 
             if not image_paths and not video_paths:
-                raise FileNotFoundError(f"No media files were found in {download_dir}")
+                raise FileNotFoundError(f"No media files were successfully downloaded for {shortcode}")
 
-            logger.info(f"📁 Download complete! Manifest built.")
-            
-            # --- Return the Manifest Contract ---
+            logger.info(f"📁 Download complete for {shortcode}! Manifest built.")
+
             return DownloadManifest(
                 folder_path=str(download_dir),
                 content_id=shortcode,
@@ -129,7 +100,5 @@ class InstagramDownloader(BaseDownloader):
 
         except Exception as e:
             logger.error(f"Download error for {shortcode}: {e}", exc_info=True)
-            # Use the method from BaseDownloader
             self._cleanup_on_failure(str(download_dir))
-            # Re-raise the exception to fail the job in the worker
             raise RuntimeError(f"Instagram download failed: {str(e)}")

@@ -67,12 +67,10 @@ async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         # The user is already marked as inactive, so we just log the error.
 
 
-import re
-
 async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
     Handles:
-    /add <platform> channel <channel_username>
+    /add channel <platform> "<channel_username>"
     /add keyword "<keyword>" <fetch_frequency_hours> <posts_to_fetch> <priority>
     """
     if not update.message:
@@ -84,11 +82,11 @@ async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     usage_msg = (
         "Usage:\n"
-        "/add <platform> channel <channel_username>\n"
-        "/add keyword \"<keyword>\" <fetch_frequency_hours> <posts_to_fetch> <priority>"
+        '/add channel <platform> "<channel_username>"\n'
+        '/add keyword "<keyword>" <fetch_frequency_hours> <posts_to_fetch> <priority>'
     )
 
-    if not args or (args[0].lower() not in ["instagram", "twitter", "keyword"]):
+    if not args or args[0].lower() not in ["channel", "keyword"]:
         try:
             await update.message.reply_text(usage_msg)
         except Forbidden:
@@ -104,11 +102,10 @@ async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await update.message.reply_text(usage_msg)
             return
 
-        # Extract keyword in double quotes
         keyword_match = re.match(r'^"(.+)"$', args[1])
         if not keyword_match:
             await update.message.reply_text(
-                "Keyword must be enclosed in double quotes, e.g. \"artificial intelligence\""
+                'Keyword must be enclosed in double quotes, e.g. "artificial intelligence"'
             )
             return
         keyword = keyword_match.group(1)
@@ -149,17 +146,23 @@ async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 db.set_telegram_user_active_status(chat_id, is_active=False)
         return
 
-    # /add <platform> channel <channel_username>
-    if len(args) < 3 or args[1].lower() != "channel":
+    # /add channel <platform> "<channel_username>"
+    if len(args) < 3:
         await update.message.reply_text(usage_msg)
         return
 
-    platform = args[0].lower()
+    platform = args[1].lower()
     if platform not in ["instagram", "twitter"]:
         await update.message.reply_text("Platform must be 'instagram' or 'twitter'.")
         return
 
-    username = args[2].strip().lstrip("@")
+    username_match = re.match(r'^"(.+)"$', args[2])
+    if not username_match:
+        await update.message.reply_text(
+            'Channel username must be enclosed in double quotes, e.g. "some_channel"'
+        )
+        return
+    username = username_match.group(1).strip().lstrip("@")
     try:
         new_channel = ChannelSchema(id=username, platform=platform)
         db.add_channel(new_channel)

@@ -183,33 +183,23 @@ class TelegramService:
         except Exception as e:
             logger.error(f"Failed to run Telegram broadcast: {e}")
 
-    def send_login_failure_alert(self):
+    async def _send_alert_broadcast(self, message_text: str):
         """
-        Sends a critical alert to all active subscribers that the Instagram
-        login has failed and manual intervention is required.
+        A generic, reusable function to broadcast a message to all active users.
         """
         if not self.token:
             logger.error("Cannot send alert because TELEGRAM_BOT_TOKEN is not set.")
             return
-        
+
         chat_ids = self.db.get_all_active_chat_ids()
         if not chat_ids:
             logger.info("No active Telegram subscribers to send alert to.")
             return
 
-        logger.info(f"Sending login failure alert to {len(chat_ids)} users...")
-        
+        logger.info(f"Sending alert to {len(chat_ids)} users...")
         bot = Bot(token=self.token)
-        
-        message_text = (
-            "<b>🚨 CRITICAL ALERT: INSTAGRAM LOGIN FAILED 🚨</b>\n\n"
-            "The Discoverer service could not log into Instagram.\n\n"
-            "• The saved session is invalid or expired.\n"
-            "• All fallback password login attempts failed (due to challenges, blocks, or bad passwords).\n\n"
-            "<b>ACTION REQUIRED:</b> The service will be stopped until you manually create a new session file."
-        )
 
-        async def _send_alert(chat_id: int):
+        async def _send_to_one_user(chat_id: int):
             try:
                 await bot.send_message(
                     chat_id=chat_id,
@@ -222,61 +212,46 @@ class TelegramService:
             except TelegramError as e:
                 logger.error(f"Failed to send alert to chat {chat_id}: {e}")
 
-        async def broadcast():
-            tasks = [_send_alert(chat_id) for chat_id in chat_ids]
-            await asyncio.gather(*tasks)
+        tasks = [_send_to_one_user(chat_id) for chat_id in chat_ids]
+        await asyncio.gather(*tasks)
+        logger.info("✅ Alert broadcast complete.")
 
+    def send_session_invalid_alert(self):
+        """Alerts that the initial session file was invalid and fallback login is starting."""
+        message = (
+            "<b>⚠️ INSTAGRAM SESSION INVALID ⚠️</b>\n\n"
+            "The saved `session.json` file is invalid or expired. "
+            "The system will now attempt to log in using fallback credentials.\n\n"
+            "<i>If fallback fails, manual intervention will be required.</i>"
+        )
         try:
-            asyncio.run(broadcast())
-            logger.info("✅ Login failure alert broadcast complete.")
+            asyncio.run(self._send_alert_broadcast(message))
         except Exception as e:
             logger.error(f"Failed to run Telegram alert broadcast: {e}")
-            
-    def send_session_failure_alert(self):
-        """
-        Sends an alert to all active subscribers that the Instagram session
-        has failed and a new session file needs to be created.
-        """
-        if not self.token:
-            logger.error("Cannot send alert because TELEGRAM_BOT_TOKEN is not set.")
-            return
-        
-        chat_ids = self.db.get_all_active_chat_ids()
-        if not chat_ids:
-            logger.info("No active Telegram subscribers to send alert to.")
-            return
 
-        logger.info(f"Sending session failure alert to {len(chat_ids)} users...")
-        
-        bot = Bot(token=self.token)
-        
-        message_text = (
-            "<b>⚠️ ALERT: INSTAGRAM SESSION FAILURE ⚠️</b>\n\n"
-            "The Discoverer service detected that the Instagram session is invalid or expired.\n\n"
-            "• The existing session file could not be validated.\n"
-            "• A new session file needs to be created using the Firefox login method.\n\n"
-            "<b>ACTION REQUIRED:</b> Please create a new session file to restore service functionality."
+    def send_session_stale_alert(self):
+        """Alerts that an active session went stale (401 error) and a re-login is being attempted."""
+        message = (
+            "<b>🟡 INSTAGRAM SESSION STALE 🟡</b>\n\n"
+            "The previously valid session has expired (received a 401 Unauthorized error). "
+            "The system is deleting the stale session and attempting to re-login with fallback credentials.\n\n"
+            "<i>This is often an automatic recovery process.</i>"
         )
-
-        async def _send_alert(chat_id: int):
-            try:
-                await bot.send_message(
-                    chat_id=chat_id,
-                    text=message_text,
-                    parse_mode=ParseMode.HTML,
-                )
-            except Forbidden:
-                logger.warning(f"Bot was blocked by user {chat_id}. Deactivating.")
-                self.db.set_telegram_user_active_status(chat_id, is_active=False)
-            except TelegramError as e:
-                logger.error(f"Failed to send alert to chat {chat_id}: {e}")
-
-        async def broadcast():
-            tasks = [_send_alert(chat_id) for chat_id in chat_ids]
-            await asyncio.gather(*tasks)
-
         try:
-            asyncio.run(broadcast())
-            logger.info("✅ Session failure alert broadcast complete.")
+            asyncio.run(self._send_alert_broadcast(message))
         except Exception as e:
-            logger.error(f"Failed to run Telegram alert broadcast: {e}")    
+            logger.error(f"Failed to run Telegram alert broadcast: {e}")
+
+    def send_total_login_failure_alert(self):
+        """Sends a critical alert that all login attempts have failed."""
+        message = (
+            "<b>🚨 CRITICAL: INSTAGRAM LOGIN FAILED 🚨</b>\n\n"
+            "All login methods have failed:\n"
+            "• The saved session was invalid.\n"
+            "• All fallback password logins also failed.\n\n"
+            "<b>ACTION REQUIRED:</b> The discoverer cannot run. You must manually create a new `session.json` file to restore service."
+        )
+        try:
+            asyncio.run(self._send_alert_broadcast(message))
+        except Exception as e:
+            logger.error(f"Failed to run Telegram alert broadcast: {e}")

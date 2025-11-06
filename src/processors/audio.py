@@ -28,7 +28,7 @@ class AudioProcessor:
             raise ValueError("Google API Key must be a non-empty string.")
 
         genai.configure(api_key=api_key)
-        self.model = genai.GenerativeModel("gemini-1.5-flash") # Using 1.5-flash as in your other file
+        self.model = genai.GenerativeModel("gemini-2.0-flash-lite") # Using gemini-2.0-flash-lite as in your other file
         if self.model:
             logger.info("AudioProcessor initialized with Gemini model.")
         else:
