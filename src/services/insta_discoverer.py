@@ -492,14 +492,14 @@ class InstaDiscovererService:
             logger.info(f"No posts found for @{channel.id} in scheduled check.")
             self.db.mark_channel_checked(channel.id)
             return
-        all_fetched_shortcodes = [post.shortcode for post in posts]
-        existing_shortcodes = self.db.filter_existing_shortcodes(all_fetched_shortcodes)
+        all_fetched_ids = [post.shortcode for post in posts]
+        existing_ids = self.db.filter_existing_ids(all_fetched_ids)
         logger.info(
-            f"Found {len(existing_shortcodes)} posts that are already in the DB."
+            f"Found {len(existing_ids)} posts that are already in the DB."
         )
         new_items_to_add: List[ContentItemSchema] = []
         for post in posts:
-            if post.shortcode not in existing_shortcodes:
+            if post.id not in existing_ids:
                 item = _create_content_item_from_post(
                     post, channel.id, channel.priority
                 )

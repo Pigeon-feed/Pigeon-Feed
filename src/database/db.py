@@ -33,6 +33,7 @@ class Database:
             cls._instance.content_items = cls._instance.db["content_items"]
             cls._instance.keywords = cls._instance.db["keywords"]
             cls._instance.telegram_users = cls._instance.db["telegram_users"]
+            cls._instance.digests = cls._instance.db["digests"]
             cls._instance._create_indexes()
             logger.info("✅ Database initialized and indexes ensured.")
         return cls._instance
@@ -53,6 +54,23 @@ class Database:
         logger.debug(
             "Indexes ensured on channels, content_items, and keywords collections."
         )
+
+    def get_undigested_items_for_digest(self) -> List[Dict]:
+        """
+        Finds all content items that are 'completed', not yet digested,
+        and were processed in the last 36 hours.
+        """
+        thirty_six_hours_ago = datetime.now(timezone.utc) - timedelta(hours=36)
+        
+        query = {
+            "status": "completed",
+            "processed_at": {"$gte": thirty_six_hours_ago},
+            "is_digested": False,
+        }
+
+        items = list(self.content_items.find(query))
+        logger.info(f"Found {len(items)} items for the daily digest.")
+        return items
 
     def _dump_model(self, model):
         # Support both Pydantic v2 (model_dump) and v1 (dict)

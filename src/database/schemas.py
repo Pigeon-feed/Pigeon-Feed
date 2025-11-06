@@ -65,6 +65,8 @@ class ContentItemSchema(BaseModel):
     
     final_summary_report: Optional[str] = None
     structured_summary: Optional[Dict[str, Any]] = None
+        
+    is_digested: bool = Field(default=False, description="True if this item has been included in a digest")
     error_message: Optional[str] = None
 
 class TelegramUserSchema(BaseModel):
@@ -88,3 +90,18 @@ class KeywordSchema(BaseModel):
     posts_to_fetch: int = Field(default=50, description="Number of recent tweets to fetch.")
     fetch_frequency_hours: int = Field(default=4, description="How often to re-fetch.")
     last_checked_at: Optional[datetime] = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class DigestSchema(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str = Field(..., alias="_id", description="e.g., 'digest-2025-11-06-am'")
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    sent_at: Optional[datetime] = None
+    status: str = Field(default="pending", description="pending | generated | sent | failed")
+    
+    # This is the list of item IDs (from ContentItemSchema) included in this digest
+    content_item_ids: List[str] = Field(default_factory=list)
+    
+    # This is the final, big Markdown string you send to Telegram
+    final_digest_markdown: Optional[str] = None
+    error_message: Optional[str] = None

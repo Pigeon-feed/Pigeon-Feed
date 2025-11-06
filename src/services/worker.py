@@ -113,21 +113,6 @@ class WorkerService:
                 f"✅ [{self.worker_id}] Job {post_id} completed in {metadata['processing_time_sec']}s."
             )
 
-            try:
-                completed_job_data = {
-                    **job,
-                    "structured_summary": structured_data,
-                    "hashtags": hashtags,
-                }
-                logger.info(
-                    f"Sending Telegram notification for completed job {post_id}."
-                )
-                self.telegram_service.send_pipeline_completion_message(
-                    completed_job_data
-                )
-            except Exception as e:
-                logger.error(f"Telegram notification failed (but job is complete): {e}")
-
         except Exception as e:
             error_msg = f"Job {post_id} failed: {e}"
             logger.error(f"❌ [{self.worker_id}] {error_msg}", exc_info=True)

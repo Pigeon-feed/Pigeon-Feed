@@ -17,7 +17,7 @@ class TelegramService:
         if not self.token:
             logger.warning("TELEGRAM_BOT_TOKEN not set. TelegramService is disabled.")
 
-    # --- HELPER FUNCTIONS (No changes needed here) ---
+    # --- HELPER FUNCTIONS ---
     def _escape(self, text: str) -> str:
         return html.escape(str(text or ""))
 
@@ -151,71 +151,98 @@ class TelegramService:
             logger.error(
                 f"An unexpected Telegram error occurred for chat {chat_id}: {e}"
             )
-
-    def send_pipeline_completion_message(self, job_data: Dict[str, Any]):
+            
+    # Add this new method to TelegramService
+    def _escape_markdown_v2(self, text: str) -> str:
         """
-        Public, synchronous method to broadcast the notification to all active subscribers.
+        Escapes text for Telegram's MARKDOWN_V2 parse mode.
+
+        This is a custom escaper that leaves * and _ alone so that
+        AI-generated **bold** and _italic_ formatting is preserved.
+        It escapes other common reserved characters that appear in prose.
+        """
+        # Characters to escape (excluding * and _ which are used for formatting)
+        # We target punctuation and symbols that are common in prose.
+        # Full list: _ * [ ] ( ) ~ ` > # + - = | { } . !
+
+        # This regex finds any character in the set [!.,#+-={|}>()~]
+        # and replaces it with '\' + the character.
+        # We explicitly leave out * and _ from this set.
+        escape_chars = r'([\[\]()~`>#+=|{}.!-])'
+        return re.sub(escape_chars, r'\\\1', text)
+
+    # --- NEW DIGEST SENDER --- 
+    def send_digest_message(self, digest_text: str):
+        """
+        Public, synchronous method to broadcast the daily digest to all active subscribers.
         """
         if not self.token:
             return
-        chat_ids = self.db.get_all_active_chat_ids()
-        if not chat_ids:
-            logger.info("No active Telegram subscribers to notify.")
-            return
 
-        logger.info(
-            f"Broadcasting message for job {job_data.get('_id')} to {len(chat_ids)} users..."
-        )
-
-        bot = Bot(token=self.token)
-
-        async def broadcast():
-            tasks = [
-                self._send_message_async(bot, job_data, chat_id) for chat_id in chat_ids
-            ]
-            await asyncio.gather(*tasks)
-
+        logger.info("Broadcasting the daily digest to all active users...")
+        safe_digest_text = self._escape_markdown_v2(digest_text)
         try:
-            asyncio.run(broadcast())
-            logger.info(
-                f"✅ Finished broadcasting Telegram notification for job {job_data.get('_id')}"
+            # The digest is formatted in Markdown by the AI, so we specify the parse mode.
+            asyncio.run(
+                self._broadcast_message_async(
+                    safe_digest_text, parse_mode=ParseMode.MARKDOWN_V2
+                )
             )
+            logger.info("✅ Successfully broadcast the daily digest.")
         except Exception as e:
-            logger.error(f"Failed to run Telegram broadcast: {e}")
+            logger.error(f"Failed to run Telegram digest broadcast: {e}", exc_info=True)
 
-    async def _send_alert_broadcast(self, message_text: str):
+    # --- GENERIC BROADCAST HELPER (RENAMED AND IMPROVED) ---
+    async def _broadcast_message_async(
+        self, message_text: str, parse_mode: str = ParseMode.HTML
+    ):
         """
         A generic, reusable function to broadcast a message to all active users.
+        Accepts a parse_mode for flexibility (e.g., HTML for alerts, Markdown for digests).
         """
         if not self.token:
-            logger.error("Cannot send alert because TELEGRAM_BOT_TOKEN is not set.")
+            logger.error("Cannot send broadcast because TELEGRAM_BOT_TOKEN is not set.")
             return
 
         chat_ids = self.db.get_all_active_chat_ids()
         if not chat_ids:
-            logger.info("No active Telegram subscribers to send alert to.")
+            logger.info("No active Telegram subscribers to send broadcast to.")
             return
 
-        logger.info(f"Sending alert to {len(chat_ids)} users...")
+        logger.info(f"Sending message to {len(chat_ids)} users...")
         bot = Bot(token=self.token)
 
         async def _send_to_one_user(chat_id: int):
             try:
+                # Truncate message if it exceeds Telegram's limit
+                if len(message_text) > 4096:
+                    truncated_text = message_text[:4090] + "\n_[...]_"
+                else:
+                    truncated_text = message_text
+
                 await bot.send_message(
                     chat_id=chat_id,
-                    text=message_text,
-                    parse_mode=ParseMode.HTML,
+                    text=truncated_text,
+                    parse_mode=parse_mode,
+                    disable_web_page_preview=True,
                 )
             except Forbidden:
                 logger.warning(f"Bot was blocked by user {chat_id}. Deactivating.")
                 self.db.set_telegram_user_active_status(chat_id, is_active=False)
             except TelegramError as e:
-                logger.error(f"Failed to send alert to chat {chat_id}: {e}")
+                # Handle specific markdown errors if they occur
+                if "can't parse entities" in str(e):
+                    logger.error(
+                        f"Failed to send message to chat {chat_id} due to a parsing error: {e}. Consider checking the AI's markdown output."
+                    )
+                else:
+                    logger.error(f"Failed to send message to chat {chat_id}: {e}")
 
         tasks = [_send_to_one_user(chat_id) for chat_id in chat_ids]
         await asyncio.gather(*tasks)
-        logger.info("✅ Alert broadcast complete.")
+        logger.info("✅ Broadcast complete.")
 
+    # --- ALERT SENDERS (UPDATED TO USE NEW BROADCAST HELPER) ---
     def send_session_invalid_alert(self):
         """Alerts that the initial session file was invalid and fallback login is starting."""
         message = (
@@ -225,7 +252,8 @@ class TelegramService:
             "<i>If fallback fails, manual intervention will be required.</i>"
         )
         try:
-            asyncio.run(self._send_alert_broadcast(message))
+            # Defaults to HTML parse mode, which is correct for this message
+            asyncio.run(self._broadcast_message_async(message))
         except Exception as e:
             logger.error(f"Failed to run Telegram alert broadcast: {e}")
 
@@ -238,7 +266,7 @@ class TelegramService:
             "<i>This is often an automatic recovery process.</i>"
         )
         try:
-            asyncio.run(self._send_alert_broadcast(message))
+            asyncio.run(self._broadcast_message_async(message))
         except Exception as e:
             logger.error(f"Failed to run Telegram alert broadcast: {e}")
 
@@ -252,6 +280,6 @@ class TelegramService:
             "<b>ACTION REQUIRED:</b> The discoverer cannot run. You must manually create a new `session.json` file to restore service."
         )
         try:
-            asyncio.run(self._send_alert_broadcast(message))
+            asyncio.run(self._broadcast_message_async(message))
         except Exception as e:
             logger.error(f"Failed to run Telegram alert broadcast: {e}")
