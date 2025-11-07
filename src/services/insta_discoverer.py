@@ -20,7 +20,7 @@ from src.database.schemas import ContentItemSchema, ChannelSchema
 from src.config import Config, logger
 
 # Import the Telegram Service to send alerts
-from src.notifier.telegram_service import TelegramService
+from src.notifier.bot_api_client import BotApiClient
 
 # The single, high-trust session file created by your manual script
 SESSION_FILE = "temp_files/session.json"
@@ -48,8 +48,11 @@ def handle_login_required(func):
                     f"Error: {e}. Attempting to re-login..."
                 )
                 try:
-                    telegram_notifier = TelegramService()
-                    telegram_notifier.send_session_stale_alert()
+                    api_client = BotApiClient()
+                    if api_client.send_session_stale_alert(): # Method call looks the same!
+                        logger.info("✅ Telegram alert request sent successfully.")
+                    else:
+                        logger.error("❌ Failed to send Telegram alert request.")
                 except Exception as alert_e:
                     logger.error(
                         f"❌ Failed to send Telegram 'stale session' alert: {alert_e}"
@@ -122,9 +125,11 @@ def login_to_instagram() -> Optional[instaloader.Instaloader]:
                 f"Session from '{SESSION_FILE}' is invalid or expired ({e}). Deleting it and attempting password login."
             )
             try:
-                telegram_notifier = TelegramService()
-                telegram_notifier.send_session_invalid_alert()
-                logger.info("✅ Telegram alert sent successfully.")
+                api_client = BotApiClient()
+                if api_client.send_session_invalid_alert():
+                    logger.info("✅ Telegram alert request sent successfully.")
+                else:
+                    logger.error("❌ Failed to send Telegram alert request.")
             except Exception as alert_e:
                 logger.error(
                     f"❌ Failed to send Telegram 'session invalid' alert: {alert_e}"
@@ -528,9 +533,11 @@ class InstaDiscovererService:
             )
             logger.info("Sending Telegram alert about total login failure...")
             try:
-                telegram_notifier = TelegramService()
-                telegram_notifier.send_total_login_failure_alert()
-                logger.info("✅ Telegram alert sent successfully.")
+                api_client = BotApiClient()
+                if api_client.send_total_login_failure_alert(): # Method call looks the same!
+                    logger.info("✅ Telegram alert request sent successfully.")
+                else:
+                    logger.error("❌ Failed to send Telegram alert request.")
             except Exception as e:
                 logger.error(f"❌ Failed to send Telegram alert: {e}")
             logger.critical(

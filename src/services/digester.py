@@ -1,8 +1,9 @@
 import time
 from datetime import datetime, timezone
 import google.generativeai as genai
+from telegram.constants import ParseMode 
 from src.database.db import Database
-from src.notifier.telegram_service import TelegramService
+from src.notifier.bot_api_client import BotApiClient 
 from src.config import logger, Config
 
 
@@ -13,7 +14,7 @@ class DigesterService:
         and a pre-configured Gemini model.
         """
         self.db = Database()
-        self.telegram_service = TelegramService()
+        self.api_client = BotApiClient()
 
         # Initialize the Gemini client directly
         try:
@@ -89,21 +90,32 @@ class DigesterService:
                 }
             )
 
-            # 5. CRITICAL: Mark items as digested *BEFORE* sending
+            # 5. Send the digest to Telegram FIRST
+            logger.info("Sending digest broadcast via Bot Service API...")
+            success = self.api_client.send_broadcast(
+                message=final_digest_text,
+                parse_mode=ParseMode.MARKDOWN_V2
+            )
+
+            if not success:
+                raise Exception("Broadcast request to Bot Service failed. Aborting digest.")
+
+            # If we are here, the broadcast was sent successfully.
+            logger.info("✅ Broadcast request was successfully sent to the Bot Service.")
+
+            # 6. NOW, mark items as digested
+            logger.info(f"Marking {len(item_ids)} content items as digested.")
             self.db.content_items.update_many(
                 {"_id": {"$in": item_ids}}, {"$set": {"is_digested": True}}
             )
 
-            # 6. Send the digest to Telegram
-            self.telegram_service.send_digest_message(final_digest_text)
-
-            # 7. Mark the digest as 'sent' in the DB
+            # 7. And finally, mark the digest as 'sent' in the DB
             self.db.digests.update_one(
                 {"_id": digest_doc_id},
                 {"$set": {"status": "sent", "sent_at": datetime.now(timezone.utc)}},
             )
 
-            logger.info(f"✅ Successfully generated and sent digest {digest_doc_id}.")
+            logger.info(f"✅ Successfully processed and finalized digest {digest_doc_id}.")
 
         except Exception as e:
             logger.error(f"❌ Failed to run daily digest: {e}", exc_info=True)
@@ -123,37 +135,49 @@ class DigesterService:
                         "content_item_ids": []
                     },
                 },
-                upsert=True,  # This is the key
+                upsert=True,
             )
 
     def create_synthesis_prompt(self, summaries: list) -> str:
         """
-        Creates the final prompt to be sent to the Gemini model for synthesis.
-        This prompt is engineered to be insightful, engaging, and to spark curiosity.
+        Creates the final, optimized prompt for the Gemini model to generate the daily tech digest.
+        This version encourages a more natural, human-like commentary.
         """
         summaries_text = "\n---\n".join(summaries)
 
         prompt = f"""
-        You are an expert tech analyst writing today's **Daily Tech Digest** based on multiple posts and insights.
+        You are 'DigestBot', a witty and insightful AI tech analyst. Your mission is to write today's *Daily Tech Digest* for a savvy tech community on Telegram. Your voice is that of a knowledgeable friend—you break down complex topics, explain why they matter, and add a touch of personal commentary. Your goal is to transform a collection of summaries into a must-read digest that is engaging, insightful, and makes people feel ahead of the curve.
 
-        Analyze the following content carefully. Your task is to:
+        **Your Task: Analyze the content below and structure your digest as follows:**
 
-        1. **Identify top dominant themes** of the day (major topics, trends, or discoveries).
-        2. For each theme:
-        - Give it a **title** (as a bold heading).
-        - Write a **3-4 sentence summary** that captures the essence, importance, and implications.
-        - Optionally, mention **notable companies, creators, or platforms** involved.
-        3. **Select a “Headline of the Day”** — the single most impactful update. Make it bold and concise.
-        4. **Add 3 trending hashtags** based on the topics covered (use real hashtags like #AI, #OpenSource, #TechTrends).
-        5. Write in an engaging, reader-friendly tone — mix professionalism with curiosity. Avoid bullet points; use clean markdown sections.
-        6. At the end, add a short footer like:
-        "_Stay curious, and keep exploring the latest in tech._"
+        **1. Headline of the Day:**
+        - After analyzing everything, select the single most impactful or surprising update.
+        - Place this at the very top. Make it bold and compelling.
 
-        Here is the content to analyze:
+        **2. Themed Sections (3-5 dominant themes):**
+        - For each theme you identify:
+            - **Catchy Title:** Give it a bold title on its own line (e.g., `*AI Gets a Conscience*` or `*The Cloud Wars Heat Up*`).
+            - **Insightful Summary:** Write a 3-4 sentence paragraph. Don't just repeat the facts. Explain the *implications*. Why does this matter to a developer, a founder, or a tech enthusiast? Connect the dots between different pieces of news if you can.
+            - **The Human Touch (Your Insight):** To make this feel less like a report and more like a conversation, add your own brief, italicized comment on just **one or two** of the most impactful themes. Use this feature sparingly, only where it feels natural and adds real value. Instead of a generic phrase, try more conversational lead-ins like `_Personally, I think..._`, `_What's really interesting here is..._`, or `_This is a bigger deal than it looks because..._`. This is your chance to shine as an analyst.
+
+        **3. Closing:**
+        - After the last theme, add a blank line.
+        - Provide 3 relevant and trending hashtags (e.g., `#AI #DevTools #OpenSource`).
+        - End with the footer: `_Stay curious, and keep exploring the latest in tech._`
+
         ---
+        **CRITICAL FORMATTING AND TECHNICAL RULES (Non-negotiable):**
+
+        - **NO BACKSLASHES:** Absolutely do not escape any characters with a backslash (`\`). Write "example.com" not "example\.com". The system I run on will handle all escaping automatically. This is the most important rule.
+        - **BOLD:** Use **single asterisks** for bold text: `*This is bold*`.
+        - **ITALICS:** Use **single underscores** for italic text: `_This is italic_`.
+        - **STRUCTURE:** Separate all paragraphs and titles with a single blank line. Do NOT use Markdown headings (`#`, `##`), bullet points (`-` or `*`), or horizontal rules (`---`).
+
+        ---
+        **Here is the content to analyze:**
         {summaries_text}
         ---
 
-        Generate the final digest in **Markdown** format now.
+        Generate the final digest now. Embody the 'DigestBot' persona and adhere strictly to all rules.
         """
         return prompt

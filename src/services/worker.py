@@ -6,7 +6,6 @@ from src.extractors.report_parser import parse_report
 from src.config import logger, Config
 from src.processors.image import ImageProcessor
 from src.processors.video import VideoProcessor
-from src.notifier.telegram_service import TelegramService
 
 from src.fetchers.instagram import InstagramDownloader
 from src.fetchers.twitter import TwitterDownloader
@@ -23,7 +22,6 @@ class WorkerService:
 
     def __init__(self):
         self.db = Database()
-        self.telegram_service = TelegramService()
         self.worker_id = f"worker_{os.getpid()}"
         self.insta_downloader = InstagramDownloader()
         self.twitter_downloader = TwitterDownloader()

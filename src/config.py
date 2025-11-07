@@ -20,7 +20,7 @@ class Config:
 
     INSTA_ACCOUNTS = list(zip(INSTA_USERNAMES, INSTA_PASSWORDS))
 
-    _api_keys_str = os.getenv("GOOGLE_API_KEYS")
+    _api_keys_str = os.getenv("GOOGLE_API_KEYS") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GOOGLE_API_KEY_DEV")
     GOOGLE_API_KEY = (
         [k.strip() for k in _api_keys_str.split(",")] if _api_keys_str else []
     )
@@ -37,6 +37,10 @@ class Config:
         else os.getenv("TELEGRAM_BOT_TOKEN")
     )
     TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+    
+    BOT_SERVICE_URL = os.getenv("BOT_SERVICE_URL_DEV") if os.getenv("DEVELOPMENT_MODE") == "1" else os.getenv("BOT_SERVICE_URL")
+    WORKER_API_KEY = os.getenv("WORKER_API_KEY_DEV") if os.getenv("DEVELOPMENT_MODE") == "1" else os.getenv("WORKER_API_KEY")
+    
     TEMP_DIR = "temp_files"
     LOG_LEVEL = logging.DEBUG if os.getenv("LOG_LEVEL") == "DEBUG" else logging.INFO
 

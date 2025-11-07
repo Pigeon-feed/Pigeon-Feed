@@ -65,7 +65,7 @@ class Database:
         query = {
             "status": "completed",
             "processed_at": {"$gte": thirty_six_hours_ago},
-            "is_digested": False,
+            # "is_digested": False,
         }
 
         items = list(self.content_items.find(query))

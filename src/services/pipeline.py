@@ -208,7 +208,7 @@ class PipelineOrchestrator:
 
             # 5b. Evaluate & Process Video Frames
             try:
-                evaluation = self.services.evaluator.decide(str(video_path), speech_ratio)
+                evaluation = self.services.evaluator.decide(str(video_path), audio_result)
                 logger.info(f"⚖️ Evaluator decision: {evaluation['decision']}. Reason: {evaluation['reason']}")
 
                 if evaluation["decision"]:
