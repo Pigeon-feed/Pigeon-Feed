@@ -7,10 +7,9 @@ from apscheduler.executors.pool import ThreadPoolExecutor
 from src.services.insta_discoverer import InstaDiscovererService
 from src.services.worker import WorkerService as ContentWorkerService
 from src.services.worker import cleanup_stuck_jobs_and_temp_files
-from src.services.digester import DigesterService
+from src.summarizers.digester import DigesterService
 from src.services.twitter_discoverer import TwitterDiscovererService
-# REMOVED: bot_listener import
-
+from src.services.job_discoverer import JobDiscovererService
 # --- Service Instances & Wrappers ---
 
 try:
@@ -31,6 +30,24 @@ async def run_twitter_job():
             logger.error(f"Twitter discoverer job failed: {e}", exc_info=True)
     else:
         logger.error("Twitter discoverer is not initialized. Skipping job.")
+
+try:
+    job_discoverer = JobDiscovererService()
+except Exception as e:
+    logger.critical(f"Failed to initialize JobDiscovererService: {e}")
+    job_discoverer = None
+
+async def run_job_discoverer_job():
+    """Wrapper to run the async job discoverer."""
+    if job_discoverer:
+        try:
+            logger.info("--- 直 Starting Job discoverer job... ---")
+            await job_discoverer.run_once()
+            logger.info("--- 直 Job discoverer job complete. ---")
+        except Exception as e:
+            logger.error(f"Job discoverer job failed: {e}", exc_info=True)
+    else:
+        logger.error("Job discoverer is not initialized. Skipping job.")
 
 
 # --- DUMMY Placeholder functions for Job Alerter ---
@@ -63,7 +80,7 @@ async def main():
     
     # Job Alerts - Sync
     scheduler.add_job(
-        dummy_job_discoverer_run_once,
+        run_job_discoverer_job,
         trigger="interval",
         minutes=10,
         id="job_discoverer_job",
@@ -126,8 +143,6 @@ async def main():
     # 4. Run initial jobs and start the main loop
     try:
         # Run initial sync jobs
-        logger.info("--- Running initial Job discoverer job on startup... ---")
-        dummy_job_discoverer_run_once()
         logger.info("--- Running initial Insta discoverer job on startup... ---")
         insta_discoverer.run_once()
         logger.info("--- Running initial worker job on startup... ---")
@@ -138,6 +153,9 @@ async def main():
         # Run initial async job
         logger.info("--- Running initial Twitter discoverer job on startup... ---")
         await run_twitter_job()
+        
+        logger.info("--- Running initial Job discoverer job on startup... ---")
+        await run_job_discoverer_job()
 
         logger.info("--- Initial jobs complete. Starting scheduler... ---")
         

@@ -7,6 +7,8 @@ from src.database.schemas import (
     ChannelSchema,
     TelegramUserSchema,
     KeywordSchema,
+    RssFeedSchema,
+    JobSchema,
 )
 
 
@@ -34,6 +36,8 @@ class Database:
             cls._instance.keywords = cls._instance.db["keywords"]
             cls._instance.telegram_users = cls._instance.db["telegram_users"]
             cls._instance.digests = cls._instance.db["digests"]
+            cls._instance.rss_feeds = cls._instance.db["rss_feeds"]
+            cls._instance.jobs = cls._instance.db["jobs"]
             cls._instance._create_indexes()
             logger.info("✅ Database initialized and indexes ensured.")
         return cls._instance
@@ -51,6 +55,13 @@ class Database:
         self.keywords.create_index(
             [("is_active", DESCENDING), ("last_checked_at", DESCENDING)]
         )
+        self.rss_feeds.create_index(
+            [("is_active", DESCENDING), ("last_checked_at", ASCENDING)]
+        )
+        self.jobs.create_index([("job_url", ASCENDING)], unique=True)
+        self.jobs.create_index(
+            [("status", ASCENDING), ("priority", DESCENDING), ("published_time", DESCENDING)]
+        )
         logger.debug(
             "Indexes ensured on channels, content_items, and keywords collections."
         )
@@ -65,7 +76,7 @@ class Database:
         query = {
             "status": "completed",
             "processed_at": {"$gte": thirty_six_hours_ago},
-            # "is_digested": False,
+            "is_digested": False,
         }
 
         items = list(self.content_items.find(query))
@@ -386,3 +397,68 @@ class Database:
             f"replace_channel_id: Changed channel _id from '{old_id}' to '{new_id}'."
         )
         return True
+    
+    def upsert_rss_feed(self, feed: RssFeedSchema) -> Optional[Dict]:
+        """
+        Inserts or updates an RSS feed record in the rss_feeds collection.
+        Ensures unique feed IDs and keeps the record up to date.
+        """
+        data = feed.model_dump(by_alias=True)
+        data["updated_at"] = datetime.now(timezone.utc)
+
+        result = self.rss_feeds.find_one_and_update(
+            {"_id": data["_id"]},
+            {"$set": data},
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+        )
+
+        logger.info(f"📡 Upserted RSS feed: {feed.id} | Category: {feed.category} | Platform: {feed.platform}")
+        return result
+
+    
+    def get_all_active_rss_feeds(self) -> List[RssFeedSchema]:
+        """Gets all active RSS feeds from the database."""
+        query = {"is_active": True}
+        feeds = list(self.rss_feeds.find(query))
+        logger.info(f"get_all_active_rss_feeds: found {len(feeds)} active feeds.")
+        return [RssFeedSchema(**f) for f in feeds]
+
+    def mark_rss_feed_checked(self, feed_id: str):
+        """Updates the last_checked_at timestamp for an RSS feed."""
+        self.rss_feeds.update_one(
+            {"_id": feed_id},
+            {"$set": {"last_checked_at": datetime.now(timezone.utc)}},
+        )
+
+    def add_jobs(self, jobs: List[JobSchema]) -> int:
+        """Bulk insert new jobs if they don't already exist (based on job_url)."""
+        if not jobs:
+            return 0
+
+        operations = []
+        for job in jobs:
+            job_dict = self._dump_model(job)
+            job_id = job_dict.get("_id") # Use the ID we generated
+            
+            # Use job_url for uniqueness check
+            job_url = job_dict.get("job_url")
+            if not job_id or not job_url:
+                logger.debug("Skipping job without _id or job_url.")
+                continue
+
+            operations.append(
+                UpdateOne(
+                    {"job_url": job_url}, # Uniqueness constraint
+                    {"$setOnInsert": job_dict}, # Only insert if new
+                    upsert=True
+                )
+            )
+
+        if not operations:
+            return 0
+
+        result = self.jobs.bulk_write(operations, ordered=False)
+        inserted = getattr(result, "upserted_count", 0)
+        logger.info(f"🆕 Added {inserted} new jobs.")
+        return inserted

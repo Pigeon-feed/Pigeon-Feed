@@ -105,3 +105,39 @@ class DigestSchema(BaseModel):
     # This is the final, big Markdown string you send to Telegram
     final_digest_markdown: Optional[str] = None
     error_message: Optional[str] = None
+
+class RssFeedSchema(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str = Field(..., alias="_id", description="The RSS feed URL")
+    search_query: str
+    category: str
+    platform: str
+    is_active: bool = True
+    last_checked_at: Optional[datetime] = Field(
+        default_factory=lambda: datetime.now(timezone.utc)
+    )
+
+
+class JobSchema(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str = Field(..., alias="_id", description="A unique ID, e.g., hash of the job_url")
+    title: str = Field(..., description="Clean job title")
+    company: Optional[str] = Field(None, description="Clean company name")
+    location: Optional[str] = Field(None, description="Job location")
+    job_url: str = Field(..., description="The direct, clean URL to the job posting")
+    source_url: str = Field(..., description="The original URL from the RSS feed (for debugging)")
+    source: str = Field(..., description="The domain of the job, e.g., 'naukri.com'")
+    
+    # NEW: The category is passed down from the RssFeedSchema
+    category: Optional[str] = Field(None, description="Category detected from the source RSS feed, e.g., 'Development'")
+    
+    published_time: datetime = Field(..., description="When the job was published")
+    added_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    
+    description_text: Optional[str] = Field(None, description="The clean text of the job description")
+    
+    trust_score: float = Field(default=0.0, description="Score from 0.0 to 1.0 indicating trustworthiness and quality.")
+
+    status: str = Field(default="pending", description="pending | processed | sent")
