@@ -105,9 +105,8 @@ async def main():
     # Daily Digester - Sync
     scheduler.add_job(
         digester.run_daily_digest,
-        "cron",
-        hour=8,
-        minute=0,
+        trigger="interval",
+        hours=8,
         id="digester_job",
     )
     

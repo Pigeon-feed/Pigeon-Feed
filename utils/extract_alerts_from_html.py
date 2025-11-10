@@ -4,24 +4,6 @@ from src.database.db import Database
 from src.database.schemas import RssFeedSchema
 
 
-def detect_category(query: str) -> str:
-    q = query.lower()
-
-    if any(k in q for k in ["intern", "fresher", "entry level", "graduate", "trainee", "junior"]):
-        return "Internships / Entry Level"
-    if any(k in q for k in ["data", "machine learning", "ai", "analyst", "analytics", "scientist", "business intelligence"]):
-        return "Data & AI"
-    if any(k in q for k in ["devops", "cloud", "infrastructure", "platform", "aws", "azure", "gcp", "kubernetes", "docker", "sre"]):
-        return "Cloud & DevOps"
-    if any(k in q for k in ["frontend", "backend", "full stack", "developer", "programmer", "software", "engineer"]):
-        return "Development"
-    if any(k in q for k in ["mobile", "android", "ios", "security", "qa", "test", "blockchain", "cybersecurity"]):
-        return "Mobile / Security / QA"
-    if any(k in q for k in ["remote", "hybrid", "wfh", "work from home", "flexible"]):
-        return "Remote / Flexible"
-    return "General"
-
-
 def detect_platform(query: str) -> str:
     q = query.lower()
     if "linkedin.com" in q:
@@ -38,8 +20,8 @@ def detect_platform(query: str) -> str:
         return "Lever"
     if "greenhouse.io" in q:
         return "Greenhouse"
-    if "zohorecruit" in q:
-        return "ZohoRecruit"
+    if "wellfound.com" in q:
+        return "Wellfound"
     return "Other"
 
 
@@ -68,13 +50,11 @@ def extract_and_store_alerts_from_html(html_path="temp_files/alerts.html"):
         if not query or not rss_url:
             continue
 
-        category = detect_category(query)
         platform = detect_platform(query)
 
         feed = RssFeedSchema(
             _id=rss_url,
             search_query=query,
-            category=category,
             platform=platform,
             is_active=True,
             last_checked_at=datetime.now(timezone.utc),

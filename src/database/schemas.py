@@ -111,7 +111,6 @@ class RssFeedSchema(BaseModel):
 
     id: str = Field(..., alias="_id", description="The RSS feed URL")
     search_query: str
-    category: str
     platform: str
     is_active: bool = True
     last_checked_at: Optional[datetime] = Field(
@@ -141,3 +140,22 @@ class JobSchema(BaseModel):
     trust_score: float = Field(default=0.0, description="Score from 0.0 to 1.0 indicating trustworthiness and quality.")
 
     status: str = Field(default="pending", description="pending | processed | sent")
+
+
+class ContextStoreSchema(BaseModel):
+    """
+    Stores persistent conversational or contextual memory for long-lived AI agents
+    like the digest bot, summarizer, or planner.
+    """
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str = Field(..., alias="_id", description="Unique identifier, e.g. 'digestbot_chat'")
+    history: Optional[List[Dict[str, Any]]] = Field(
+        default_factory=list,
+        description="Structured list of chat messages or state data to resume context."
+    )
+    last_updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    metadata: Optional[Dict[str, Any]] = Field(
+        default_factory=dict,
+        description="Optional metadata, e.g., model name, token usage, version info."
+    )

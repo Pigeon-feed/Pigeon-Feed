@@ -51,14 +51,14 @@ class FinalSummarizer:
 
     def __init__(self):
         try:
-            api_key = Config.get_current_api_key()
+            api_key = Config.GOOGLE_API_KEY_FINAL_SUMMARIZER
 
             if not isinstance(api_key, str) or not api_key:
                 raise ValueError("Google API Key must be a non-empty string.")
 
             genai.configure(api_key=api_key)
-            self.model = genai.GenerativeModel("gemini-2.5-flash")
-            logger.info("Final Summarizer initialized with Gemini 2.5 Flash.")
+            self.model = genai.GenerativeModel("gemini-2.0-flash")
+            logger.info("Final Summarizer initialized with Gemini 2.0 Flash.")
         except Exception as e:
             logger.error(
                 f"Failed to configure Google Gemini client for FinalSummarizer: {e}"

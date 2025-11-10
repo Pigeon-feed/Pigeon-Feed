@@ -36,6 +36,7 @@ class Database:
             cls._instance.keywords = cls._instance.db["keywords"]
             cls._instance.telegram_users = cls._instance.db["telegram_users"]
             cls._instance.digests = cls._instance.db["digests"]
+            cls._instance.context_store = cls._instance.db["context_store"]
             cls._instance.rss_feeds = cls._instance.db["rss_feeds"]
             cls._instance.jobs = cls._instance.db["jobs"]
             cls._instance._create_indexes()
@@ -66,22 +67,67 @@ class Database:
             "Indexes ensured on channels, content_items, and keywords collections."
         )
 
-    def get_undigested_items_for_digest(self) -> List[Dict]:
+    def get_undigested_items_for_digest(self, 
+                                    max_items: int = 25, 
+                                    hours_back: int = 48,
+                                    min_per_platform: int = 5) -> List[Dict]:
         """
-        Finds all content items that are 'completed', not yet digested,
-        and were processed in the last 36 hours.
+        Selects a balanced set of completed, undigested content items for the next digest.
+
+        Strategy:
+        - Fetches items completed within the last `hours_back` hours.
+        - Balances between Twitter and Instagram.
+        - Prioritizes newer and higher-priority items.
+        - Capped to `max_items` total.
         """
-        thirty_six_hours_ago = datetime.now(timezone.utc) - timedelta(hours=36)
+
+        cutoff_time = datetime.now(timezone.utc) - timedelta(hours=hours_back)
         
-        query = {
+        query_base = {
             "status": "completed",
-            "processed_at": {"$gte": thirty_six_hours_ago},
+            "processed_at": {"$gte": cutoff_time},
             "is_digested": False,
         }
 
-        items = list(self.content_items.find(query))
-        logger.info(f"Found {len(items)} items for the daily digest.")
-        return items
+        # Fetch a mix of recent items by platform
+        platforms = ["twitter", "instagram"]
+        selected_items = []
+
+        for platform in platforms:
+            platform_query = {**query_base, "platform": platform}
+            platform_items = list(
+                self.content_items.find(platform_query)
+                .sort([("priority", DESCENDING), ("processed_at", DESCENDING)])
+                .limit(min_per_platform)
+            )
+            selected_items.extend(platform_items)
+            logger.info(f"Selected {len(platform_items)} '{platform}' items for digest sample.")
+
+        # Fill remaining slots with highest priority overall
+        if len(selected_items) < max_items:
+            remaining_slots = max_items - len(selected_items)
+            fill_query = {**query_base, "platform": {"$nin": [i["platform"] for i in selected_items]}}
+            filler_items = list(
+                self.content_items.find(fill_query)
+                .sort([("priority", DESCENDING), ("processed_at", DESCENDING)])
+                .limit(remaining_slots)
+            )
+            selected_items.extend(filler_items)
+            logger.info(f"Added {len(filler_items)} filler items from other platforms.")
+
+        # Deduplicate and clip to max_items
+        seen = set()
+        final_items = []
+        for item in selected_items:
+            if item["_id"] not in seen:
+                final_items.append(item)
+                seen.add(item["_id"])
+            if len(final_items) >= max_items:
+                break
+
+        logger.info(f"✅ Finalized {len(final_items)} items for daily digest.")
+        return final_items
+
 
     def _dump_model(self, model):
         # Support both Pydantic v2 (model_dump) and v1 (dict)
@@ -274,7 +320,6 @@ class Database:
         return self.content_items.find_one_and_update(
             {
                 "status": "pending",
-                #  "platform": {"$ne": "twitter"}
             },
             {
                 "$set": {
@@ -413,7 +458,7 @@ class Database:
             return_document=ReturnDocument.AFTER,
         )
 
-        logger.info(f"📡 Upserted RSS feed: {feed.id} | Category: {feed.category} | Platform: {feed.platform}")
+        logger.info(f"📡 Upserted RSS feed: {feed.id} | Platform: {feed.platform}")
         return result
 
     
@@ -462,3 +507,18 @@ class Database:
         inserted = getattr(result, "upserted_count", 0)
         logger.info(f"🆕 Added {inserted} new jobs.")
         return inserted
+    
+    def get_digestbot_chat_history(self):
+        """Fetches the stored Gemini chat history for DigestBot."""
+        doc = self.context_store.find_one({"_id": "digestbot_chat"})
+        if doc and "history" in doc:
+            return doc["history"]
+        return None
+
+    def save_digestbot_chat_history(self, history):
+        """Stores or updates the Gemini chat history for DigestBot."""
+        self.context_store.update_one(
+            {"_id": "digestbot_chat"},
+            {"$set": {"history": history, "updated_at": datetime.now(timezone.utc)}},
+            upsert=True
+        )

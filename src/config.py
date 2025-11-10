@@ -20,6 +20,8 @@ class Config:
 
     INSTA_ACCOUNTS = list(zip(INSTA_USERNAMES, INSTA_PASSWORDS))
 
+    GOOGLE_API_KEY_DIGEST = os.getenv("GOOGLE_API_KEY_DIGEST") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GOOGLE_API_KEY_DEV")
+    GOOGLE_API_KEY_FINAL_SUMMARIZER = os.getenv("GOOGLE_API_KEY_FINAL_SUMMARIZER") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GOOGLE_API_KEY_DEV")
     _api_keys_str = os.getenv("GOOGLE_API_KEYS") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GOOGLE_API_KEY_DEV")
     GOOGLE_API_KEY = (
         [k.strip() for k in _api_keys_str.split(",")] if _api_keys_str else []

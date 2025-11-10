@@ -21,7 +21,6 @@ class JobDiscovererService:
         }
         self.processor_map = {
             "google_alert": job_processor.process_rss_entry,
-            # "remoteok_api": job_processor.process_remoteok_entry,
         }
         # --- ROBUSTNESS: Add a semaphore for rate limiting ---
         self.scraper_semaphore = asyncio.Semaphore(MAX_CONCURRENT_SCRAPES)

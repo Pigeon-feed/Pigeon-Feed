@@ -504,7 +504,7 @@ class InstaDiscovererService:
         )
         new_items_to_add: List[ContentItemSchema] = []
         for post in posts:
-            if post.id not in existing_ids:
+            if post.shortcode not in existing_ids:
                 item = _create_content_item_from_post(
                     post, channel.id, channel.priority
                 )

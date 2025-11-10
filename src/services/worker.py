@@ -125,7 +125,7 @@ def cleanup_stuck_jobs_and_temp_files():
     temp_dir = Config.TEMP_DIR
     for entry in os.listdir(temp_dir):
         entry_path = os.path.join(temp_dir, entry)
-        if entry == "session.json":
+        if entry == "session.json" or entry == "accounts.db" or entry == "x_cookies.json":
             continue
         try:
             if os.path.isfile(entry_path) or os.path.islink(entry_path):
