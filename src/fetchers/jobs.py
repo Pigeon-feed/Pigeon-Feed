@@ -74,6 +74,11 @@ async def _process_single_entry(
         
         # 2. Extract and clean data
         platform = _detect_platform(real_url)
+        
+        # If the platform is Lever and the URL ends with /apply, remove it
+        if platform == "Lever" and real_url.endswith("/apply"):
+            real_url = real_url[:-len("/apply")]
+
         clean_title = BeautifulSoup(entry.get('title', ''), 'html.parser').get_text(strip=True)
         published_time = _parse_published_time(entry.get('published', ''))
         
