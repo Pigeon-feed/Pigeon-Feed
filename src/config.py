@@ -22,6 +22,8 @@ class Config:
 
     INSTA_ACCOUNTS = list(zip(INSTA_USERNAMES, INSTA_PASSWORDS))
 
+    GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+
     GEMINI_API_KEY_DIGEST = os.getenv("GEMINI_API_KEY_DIGEST") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GEMINI_API_KEY_DEV")
     GEMINI_API_KEY_FINAL_SUMMARIZER = os.getenv("GEMINI_API_KEY_FINAL_SUMMARIZER") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GEMINI_API_KEY_DEV")
     _api_keys_str = os.getenv("GEMINI_API_KEYS") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GEMINI_API_KEY_DEV")

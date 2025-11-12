@@ -1,4 +1,5 @@
 import cv2
+import time
 import numpy as np
 import google.generativeai as genai
 from google.api_core import exceptions
@@ -7,7 +8,7 @@ from src.config import Config, logger
 import os
 
 try:
-    from src.services.bot_api_client import BotApiClient
+    from src.notifier.bot_api_client import BotApiClient
 except ImportError:
     logger.warning("Could not import BotApiClient. Critical alerts will be disabled.")
     class BotApiClient:
@@ -94,6 +95,7 @@ class VideoProcessor:
         if not frames:
             return "No significant visual information was extracted from the video."
 
+        backoff_delay_seconds = 2
         # 1. Define the text part of the prompt
         prompt_text = """
                     You are a technical analyst. The following is a sequence of keyframes from an informational video.
@@ -128,6 +130,10 @@ class VideoProcessor:
             
             except exceptions.ResourceExhausted as e:
                 logger.warning(f"API key rate limit hit (429). Switching keys. Error: {e}")
+                logger.info(f"Backing off for {backoff_delay_seconds} seconds before retrying...")
+                time.sleep(backoff_delay_seconds)
+                backoff_delay_seconds *= 2
+
                 if not Config.switch_to_next_api_key():
                     logger.critical("ALL API KEYS ARE EXHAUSTED for VideoProcessor.")
                     keys_are_available = False

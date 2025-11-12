@@ -1,11 +1,12 @@
 import google.generativeai as genai
+import time
 from PIL import Image
 from typing import List, Optional
 from google.api_core import exceptions
 from src.config import logger, Config
 
 try:
-    from src.services.bot_api_client import BotApiClient
+    from src.notifier.bot_api_client import BotApiClient
 except ImportError:
     logger.warning("Could not import BotApiClient. Critical alerts will be disabled.")
     class BotApiClient:
@@ -21,14 +22,14 @@ class ImageProcessor:
 
     def __init__(self):
         # Configure the Gemini API client
-        genai.configure(api_key=Config.GEMINI_API_KEY)
+        genai.configure(api_key=Config.GEMINI_API_KEYS)
         self.model = genai.GenerativeModel("gemini-2.0-flash-lite")
         if self.model:
             logger.info("Image processor initialized with Gemini 2.0 flash-lite.")
         else:
             logger.error("Image processor received no Gemini model!")
 
-    def process(self, image_paths: List[str]) -> Optional[str]:
+    async def process(self, image_paths: List[str]) -> Optional[str]:
         """
         Analyzes all images in a provided list and returns a single summary.
 
@@ -41,6 +42,8 @@ class ImageProcessor:
         if not self.model:
             logger.error("Gemini model is not initialized. Cannot process images.")
             return None
+        
+        backoff_delay_seconds = 2
 
         # The list of paths is now the argument
         if not image_paths:
@@ -87,6 +90,10 @@ class ImageProcessor:
 
             except exceptions.ResourceExhausted as e:
                 logger.warning(f"API key rate limit hit (429). Switching keys. Error: {e}")
+                logger.info(f"Backing off for {backoff_delay_seconds} seconds before retrying...")
+                time.sleep(backoff_delay_seconds)
+                backoff_delay_seconds *= 2
+
                 if not Config.switch_to_next_api_key():
                     logger.critical("ALL API KEYS ARE EXHAUSTED for ImageProcessor.")
                     keys_are_available = False

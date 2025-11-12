@@ -1,9 +1,11 @@
 import asyncio
 import aiohttp
 import json
+import time
 from typing import Any, Dict, Optional
 import google.generativeai as genai
 from google.api_core import exceptions
+from openai import AsyncOpenAI, RateLimitError, APIError
 from google.generativeai.types import GenerationConfig
 from src.database.db import Database
 from src.database.schemas import JobSchema
@@ -18,7 +20,7 @@ WORKER_BATCH_SIZE = 20
 
 # --- IMPORT BOT API CLIENT FOR ALERTS ---
 try:
-    from src.services.bot_api_client import BotApiClient
+    from src.notifier.bot_api_client import BotApiClient
 except ImportError:
     # Create a dummy class if the import fails, so the app doesn't crash.
     logger.warning("Could not import BotApiClient. Critical alerts will be disabled.")
@@ -84,7 +86,6 @@ def configure_ai_model():
         if not api_key:
             logger.error("No Gemini API Key available for configuration.")
             return None
-
         genai.configure(api_key=api_key)
 
         generation_config = GenerationConfig(
@@ -106,8 +107,26 @@ def configure_ai_model():
         logger.error(f"Failed to configure AI model: {e}", exc_info=True)
         return None
 
+def configure_groq_client():
+    """Configures and returns the Groq OpenAI-compatible client."""
+    try:
+        if not Config.GROQ_API_KEY:
+            logger.warning("GROQ_API_KEY not found. Groq client will not be available.")
+            return None
+            
+        client = AsyncOpenAI(
+            api_key=Config.GROQ_API_KEY,
+            base_url="https://api.groq.com/openai/v1",
+        )
+        logger.info("✅ Groq AI client configured successfully.")
+        return client
+    except Exception as e:
+        logger.error(f"Failed to configure Groq client: {e}", exc_info=True)
+        return None
+
 
 ai_model = configure_ai_model()
+groq_client = configure_groq_client()
 
 AI_PROMPT_TEMPLATE = """
 Analyze the following job posting text.
@@ -213,57 +232,92 @@ class JobWorkerService:
             logger.error(f"Error fetching from Jina: {e}", exc_info=True)
             return None
 
+
     async def extract_details_with_ai(self, markdown_content: str) -> Optional[dict]:
-        """Sends markdown to Gemini and gets back structured JSON."""
-        global ai_model
-        if not ai_model:
-            logger.error("AI model is not configured. Cannot extract details.")
-            return None
-        
+        """
+        Extracts details using Groq as primary and Gemini as fallback.
+        """
+        global gemini_model # Allow modification on fallback
         prompt = AI_PROMPT_TEMPLATE.format(job_markdown=markdown_content)
-        max_retries = len(Config.GEMINI_API_KEYS)
-        keys_are_available = max_retries > 0
-        
-        for attempt in range(max_retries):
+
+        # --- STAGE 1: TRY PRIMARY (GROQ) ---
+        if groq_client:
             try:
-                logger.info(f"Sending content to AI model (Attempt {attempt + 1}/{max_retries})...")
-                response = await ai_model.generate_content_async(prompt)
-                
-                json_response = json.loads(response.text)
-                logger.info("AI extraction successful.")
+                logger.info("Sending content to AI model (Primary: Groq)...")
+                chat_completion = await groq_client.chat.completions.create(
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": "You are a helpful assistant designed to output JSON."
+                        },
+                        {
+                            "role": "user",
+                            "content": prompt,
+                        }
+                    ],
+                    model="llama-3.1-8b-instant",
+                    temperature=0.2,
+                    response_format={"type": "json_object"},
+                )
+                response_text = chat_completion.choices[0].message.content
+                json_response = json.loads(response_text)
+                logger.info("✅ AI extraction successful (Groq).")
                 return json_response
 
-            except exceptions.ResourceExhausted as e:
-                logger.warning(f"API key rate limit hit (429). Switching to the next key. Error: {e}")
-                if not Config.switch_to_next_api_key():
-                    logger.error("No more API keys to try. Aborting extraction.")
-                    break
-
-                # Re-configure the global ai_model instance with the new key
-                ai_model = configure_ai_model()
-                if not ai_model:
-                    logger.error("Failed to reconfigure AI model with new key. Aborting.")
-                    break
-
-            except json.JSONDecodeError as e:
-                # This is a content error, not a key error. No need to retry.
-                logger.error(f"AI returned invalid JSON: {e}. Response text: {getattr(response, 'text', 'N/A')}")
-                return None
-                
+            except (RateLimitError, APIError) as e:
+                logger.critical(f"Groq API Error: {e}. Triggering alert and falling back to Gemini.")
+                # Send a specific alert that the primary service failed
+                api_client = BotApiClient()
+                api_client.send_groq_api_key_failed_alert()
+                # Do not return; proceed to the fallback
             except Exception as e:
-                # Handle other unexpected errors (e.g., safety settings, network issues)
-                logger.error(f"An unexpected error occurred during AI extraction: {e}", exc_info=True)
-                break
-
-        if not keys_are_available:
-            logger.info("Triggering 'all API keys exhausted' alert...")
-            api_client = BotApiClient()
-            if api_client.send_all_api_keys_exhausted_alert():
-                logger.info("✅ 'All keys exhausted' alert sent to Telegram.")
-            else:
-                logger.error("❌ Failed to send 'all keys exhausted' alert.")
+                logger.error(f"An unexpected error occurred with Groq: {e}", exc_info=True)
+                logger.warning("Falling back to Gemini due to unexpected Groq error.")
+                # Proceed to fallback
         
-        logger.error("Failed to get a successful response from AI after all retries.")
+        # --- STAGE 2: FALLBACK TO GEMINI (if Groq failed or was not configured) ---
+        logger.warning("Attempting extraction with fallback (Gemini)...")
+        if not Config.GEMINI_API_KEYS:
+            logger.error("No Gemini API keys configured for fallback. Aborting.")
+            return None
+
+        max_retries = len(Config.GEMINI_API_KEYS)
+        backoff_delay = 5  # Start with a more patient 5-second backoff
+
+        for attempt in range(max_retries):
+            try:
+                if not gemini_model: # Ensure model is configured
+                    logger.error("Gemini fallback model not available.")
+                    break
+
+                logger.info(f"Sending content to Gemini (Attempt {attempt + 1}/{max_retries})...")
+                response = await gemini_model.generate_content_async(prompt)
+                
+                json_response = json.loads(response.text)
+                logger.info("✅ AI extraction successful (Gemini Fallback).")
+                return json_response
+
+            except gemini_exceptions.ResourceExhausted as e:
+                logger.warning(f"Gemini API key rate limit hit (429).")
+                if attempt >= max_retries - 1:
+                    logger.critical("ALL GEMINI FALLBACK KEYS FAILED.")
+                    break # Last attempt failed, exit loop to send final alert
+
+                logger.info(f"Backing off for {backoff_delay}s...")
+                await asyncio.sleep(backoff_delay)
+                backoff_delay *= 2  # Double delay for next time
+
+                Config.switch_to_next_api_key()
+                gemini_model = configure_gemini_model() # Reconfigure with new key
+
+            except Exception as e:
+                logger.error(f"Unexpected error during Gemini fallback: {e}", exc_info=True)
+                break # Stop on other unexpected errors
+
+        # This code is only reached if all fallback attempts fail
+        logger.error("All fallback attempts with Gemini failed.")
+        api_client = BotApiClient()
+        api_client.send_all_api_keys_exhausted_alert()
         return None
 
     async def process_one_job(self, job: JobSchema):

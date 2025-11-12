@@ -1,4 +1,5 @@
 import os
+import time
 import google.generativeai as genai
 from src.config import logger, Config
 from typing import Optional, Dict
@@ -7,7 +8,7 @@ from google.api_core import exceptions
 from moviepy.editor import VideoFileClip
 
 try:
-    from src.services.bot_api_client import BotApiClient
+    from src.notifier.bot_api_client import BotApiClient
 except ImportError:
     logger.warning("Could not import BotApiClient. Critical alerts will be disabled.")
     class BotApiClient:
@@ -108,6 +109,8 @@ class AudioProcessor:
 
         local_audio_path = None
         gemini_audio_file = None
+        backoff_delay_seconds = 2
+
 
         try:
             # --- Step 1: Extract Audio ---
@@ -152,6 +155,10 @@ class AudioProcessor:
                 
                 except exceptions.ResourceExhausted as e:
                     logger.warning(f"API key rate limit hit (429). Switching keys. Error: {e}")
+                    logger.info(f"Backing off for {backoff_delay_seconds} seconds before retrying...")
+                    time.sleep(backoff_delay_seconds)
+                    backoff_delay_seconds *= 2
+
                     if not Config.switch_to_next_api_key():
                         logger.critical("ALL API KEYS ARE EXHAUSTED for AudioProcessor.")
                         keys_are_available = False

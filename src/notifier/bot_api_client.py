@@ -93,3 +93,11 @@ class BotApiClient:
             "<b>ACTION REQUIRED:</b> You must add new GEMINI API keys to the configuration to restore AI functionality."
         )
         return self.send_broadcast(message=message, parse_mode="HTML")
+    
+    def send_groq_api_key_failed_alert(self) -> bool:
+        message = (
+            "<b>⚠️ WARNING: GROQ API FAILED ⚠️</b>\n\n"
+            "The primary Groq API key has failed (likely due to a rate limit or invalid key).\n\n"
+            "<b>ACTION:</b> The system is now falling back to the Gemini API keys. Check the Groq key or dashboard."
+        )
+        return self.send_broadcast(message=message, parse_mode="HTML")
