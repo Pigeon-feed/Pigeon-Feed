@@ -3,6 +3,7 @@ import aiohttp
 import json
 from typing import Any, Dict, Optional
 import google.generativeai as genai
+from google.api_core import exceptions
 from google.generativeai.types import GenerationConfig
 from src.database.db import Database
 from src.database.schemas import JobSchema
@@ -14,6 +15,16 @@ from src.config import logger, Config
 JINA_REQUEST_DELAY_SECONDS = 3.1
 # Process up to 20 jobs per run (one minute's worth of Jina quota)
 WORKER_BATCH_SIZE = 20
+
+# --- IMPORT BOT API CLIENT FOR ALERTS ---
+try:
+    from src.services.bot_api_client import BotApiClient
+except ImportError:
+    # Create a dummy class if the import fails, so the app doesn't crash.
+    logger.warning("Could not import BotApiClient. Critical alerts will be disabled.")
+    class BotApiClient:
+        def send_all_api_keys_exhausted_alert(self):
+            return False
 
 # --- AI CONFIGURATION ---
 
@@ -66,22 +77,37 @@ AI_JSON_SCHEMA = {
     "required": ["company_name", "location", "job_type", "experience_required", "salary_range", "tech_stack", "job_summary"]
 }
 
-# Configure the Gemini client
-genai.configure(api_key=Config.get_current_api_key())
+def configure_ai_model():
+    """Configures and returns the Gemini GenerativeModel."""
+    try:
+        api_key = Config.get_current_api_key()
+        if not api_key:
+            logger.error("No Gemini API Key available for configuration.")
+            return None
 
-generation_config = GenerationConfig(
-    temperature=0.2,
-    top_p=1,
-    top_k=1,
-    max_output_tokens=2048,
-    response_mime_type="application/json",
-    response_schema=AI_JSON_SCHEMA 
-)
+        genai.configure(api_key=api_key)
 
-ai_model = genai.GenerativeModel(
-    model_name="gemini-2.0-flash-lite", # Using the latest 2.0 Flash Lite
-    generation_config=generation_config
-)
+        generation_config = GenerationConfig(
+            temperature=0.2,
+            top_p=1,
+            top_k=1,
+            max_output_tokens=2048,
+            response_mime_type="application/json",
+            response_schema=AI_JSON_SCHEMA
+        )
+
+        model = genai.GenerativeModel(
+            model_name="gemini-2.0-flash-lite", # Using the latest 2.0 Flash Lite
+            generation_config=generation_config
+        )
+        logger.info("Gemini AI model configured successfully.")
+        return model
+    except Exception as e:
+        logger.error(f"Failed to configure AI model: {e}", exc_info=True)
+        return None
+
+
+ai_model = configure_ai_model()
 
 AI_PROMPT_TEMPLATE = """
 Analyze the following job posting text.
@@ -189,25 +215,56 @@ class JobWorkerService:
 
     async def extract_details_with_ai(self, markdown_content: str) -> Optional[dict]:
         """Sends markdown to Gemini and gets back structured JSON."""
-        prompt = AI_PROMPT_TEMPLATE.format(job_markdown=markdown_content)
+        global ai_model
+        if not ai_model:
+            logger.error("AI model is not configured. Cannot extract details.")
+            return None
         
-        try:
-            logger.info("Sending content to AI model for extraction...")
-            response = await ai_model.generate_content_async(prompt)
-            
-            json_response = json.loads(response.text)
-            logger.info("AI extraction successful.")
-            return json_response
-            
-        except json.JSONDecodeError as e:
-            logger.error(f"AI returned invalid JSON: {e}. Response text: {response.text}")
-            return None
-        except Exception as e:
-            # Handle cases where the model might refuse (e.g., safety settings)
-            logger.error(f"Error during AI extraction: {e}", exc_info=True)
-            if 'response' in locals():
-                logger.error(f"Full AI response: {response}")
-            return None
+        prompt = AI_PROMPT_TEMPLATE.format(job_markdown=markdown_content)
+        max_retries = len(Config.GEMINI_API_KEYS)
+        keys_are_available = max_retries > 0
+        
+        for attempt in range(max_retries):
+            try:
+                logger.info(f"Sending content to AI model (Attempt {attempt + 1}/{max_retries})...")
+                response = await ai_model.generate_content_async(prompt)
+                
+                json_response = json.loads(response.text)
+                logger.info("AI extraction successful.")
+                return json_response
+
+            except exceptions.ResourceExhausted as e:
+                logger.warning(f"API key rate limit hit (429). Switching to the next key. Error: {e}")
+                if not Config.switch_to_next_api_key():
+                    logger.error("No more API keys to try. Aborting extraction.")
+                    break
+
+                # Re-configure the global ai_model instance with the new key
+                ai_model = configure_ai_model()
+                if not ai_model:
+                    logger.error("Failed to reconfigure AI model with new key. Aborting.")
+                    break
+
+            except json.JSONDecodeError as e:
+                # This is a content error, not a key error. No need to retry.
+                logger.error(f"AI returned invalid JSON: {e}. Response text: {getattr(response, 'text', 'N/A')}")
+                return None
+                
+            except Exception as e:
+                # Handle other unexpected errors (e.g., safety settings, network issues)
+                logger.error(f"An unexpected error occurred during AI extraction: {e}", exc_info=True)
+                break
+
+        if not keys_are_available:
+            logger.info("Triggering 'all API keys exhausted' alert...")
+            api_client = BotApiClient()
+            if api_client.send_all_api_keys_exhausted_alert():
+                logger.info("✅ 'All keys exhausted' alert sent to Telegram.")
+            else:
+                logger.error("❌ Failed to send 'all keys exhausted' alert.")
+        
+        logger.error("Failed to get a successful response from AI after all retries.")
+        return None
 
     async def process_one_job(self, job: JobSchema):
         """

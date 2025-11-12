@@ -3,8 +3,7 @@ import asyncio
 import feedparser
 import hashlib
 from bs4 import BeautifulSoup
-
-from urllib.parse import urlparse, urlunparse, parse_qs
+from urllib.parse import urlparse, urlunparse ,parse_qs
 from typing import List, Dict, Any, Optional
 from src.config import logger
 from src.database.schemas import JobSchema, RssFeedSchema
@@ -99,25 +98,19 @@ async def _process_single_entry(
                 parsed_google_url = urlparse(google_url)
                 real_url = parse_qs(parsed_google_url.query)["url"][0]
             except (KeyError, IndexError):
-                logger.warning(
-                    f"Could not parse real URL from query: {google_url}. Falling back to HEAD request."
-                )
-                async with session.head(
-                    google_url, allow_redirects=True, timeout=15
-                ) as head_resp:
+                logger.warning(f"Could not parse real URL from query: {google_url}. Falling back to HEAD request.")
+                async with session.head(google_url, allow_redirects=True, timeout=15) as head_resp:
                     real_url = str(head_resp.url)
 
         # 2. Extract and clean data
         platform = _detect_platform(real_url)
-
+        
         if platform == "Lever":
             real_url = _clean_lever_url(real_url)
-
-        clean_title = BeautifulSoup(entry.get("title", ""), "html.parser").get_text(
-            strip=True
-        )
-        published_time = _parse_published_time(entry.get("published", ""))
-
+        
+        clean_title = BeautifulSoup(entry.get('title', ''), 'html.parser').get_text(strip=True)
+        published_time = _parse_published_time(entry.get('published', ''))
+        
         job_id = hashlib.md5(real_url.encode()).hexdigest()
 
         # 3. Construct the JobSchema object
