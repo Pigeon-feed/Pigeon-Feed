@@ -20,10 +20,10 @@ class Config:
 
     INSTA_ACCOUNTS = list(zip(INSTA_USERNAMES, INSTA_PASSWORDS))
 
-    GOOGLE_API_KEY_DIGEST = os.getenv("GOOGLE_API_KEY_DIGEST") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GOOGLE_API_KEY_DEV")
-    GOOGLE_API_KEY_FINAL_SUMMARIZER = os.getenv("GOOGLE_API_KEY_FINAL_SUMMARIZER") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GOOGLE_API_KEY_DEV")
-    _api_keys_str = os.getenv("GOOGLE_API_KEYS") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GOOGLE_API_KEY_DEV")
-    GOOGLE_API_KEY = (
+    GEMINI_API_KEY_DIGEST = os.getenv("GEMINI_API_KEY_DIGEST") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GEMINI_API_KEY_DEV")
+    GEMINI_API_KEY_FINAL_SUMMARIZER = os.getenv("GEMINI_API_KEY_FINAL_SUMMARIZER") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GEMINI_API_KEY_DEV")
+    _api_keys_str = os.getenv("GEMINI_API_KEYS") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GEMINI_API_KEY_DEV")
+    GEMINI_API_KEY = (
         [k.strip() for k in _api_keys_str.split(",")] if _api_keys_str else []
     )
 
@@ -56,22 +56,22 @@ class Config:
     @staticmethod
     def get_current_api_key():
         """
-        Returns a Google API key from the list, rotating every 6 hours.
+        Returns a GEMINI API key from the list, rotating every 6 hours.
         This provides a stable key for a 6-hour window.
         """
-        if not Config.GOOGLE_API_KEY:
-            logger.error("No GOOGLE_API_KEYS found in .env file!")
+        if not Config.GEMINI_API_KEY:
+            logger.error("No GEMINI_API_KEYS found in .env file!")
             return None
 
         current_interval = int((time.time() / 3600) / 6)
 
-        num_keys = len(Config.GOOGLE_API_KEY)
+        num_keys = len(Config.GEMINI_API_KEY)
 
         key_index = current_interval % num_keys
 
-        selected_key = Config.GOOGLE_API_KEY[key_index]
+        selected_key = Config.GEMINI_API_KEY[key_index]
         logger.info(
-            f"Using Google API Key at index {key_index} for this 6-hour interval."
+            f"Using GEMINI API Key at index {key_index} for this 6-hour interval."
         )
         return selected_key
 
@@ -81,14 +81,14 @@ class Config:
             [
                 Config.INSTA_USERNAMES,
                 Config.INSTA_PASSWORDS,
-                Config.GOOGLE_API_KEY,
+                Config.GEMINI_API_KEY,
                 Config.MONGO_URI,
                 Config.TELEGRAM_CHAT_ID,
                 Config.TELEGRAM_BOT_TOKEN,
             ]
         ):
             raise ValueError(
-                "Missing required env vars in .env (check GOOGLE_API_KEYS)"
+                "Missing required env vars in .env (check GEMINI_API_KEYS)"
             )
         if len(Config.INSTA_USERNAMES) != len(Config.INSTA_PASSWORDS):
             raise ValueError(

@@ -11,6 +11,7 @@ from src.database.schemas import (
     JobSchema,
 )
 
+AGE_THRESHOLD_MINUTES = 20
 
 class Database:
     """
@@ -61,8 +62,16 @@ class Database:
         )
         self.jobs.create_index([("job_url", ASCENDING)], unique=True)
         self.jobs.create_index(
-            [("status", ASCENDING), ("priority", DESCENDING), ("published_time", DESCENDING)]
+            [("status", ASCENDING), ("published_time", DESCENDING)]
         )
+        self.jobs.create_index(
+            [("status", ASCENDING), ("processing_started_at", ASCENDING)]
+        )
+        self.jobs.create_index(
+            [("status", ASCENDING), ("location", ASCENDING), ("job_type", ASCENDING)],
+            sparse=True
+        )
+        self.jobs.create_index([("status", ASCENDING), ("category", ASCENDING)])
         logger.debug(
             "Indexes ensured on channels, content_items, and keywords collections."
         )
@@ -522,3 +531,192 @@ class Database:
             {"$set": {"history": history, "updated_at": datetime.now(timezone.utc)}},
             upsert=True
         )
+
+
+    def update_job_status(self, job_id: str, new_status: str, error_message: Optional[str] = None):
+        """
+        Updates the status of a specific job (e.g., to 'failed' or 'processed').
+        Optionally attaches an error message.
+        """
+        update_doc = {
+            "status": new_status,
+            "updated_at": datetime.now(timezone.utc)
+        }
+        if error_message:
+            update_doc["error_message"] = error_message
+
+        result = self.jobs.update_one(
+            {"_id": job_id},
+            {"$set": update_doc}
+        )
+        
+        if result.matched_count:
+            logger.info(f"Updated status for job {job_id} to '{new_status}'.")
+        else:
+            logger.warning(f"Could not find job {job_id} to update status.")
+
+    def update_job_details(self, job_id: str, data_dict: Dict):
+        """
+        Updates a job with the extracted metadata from the AI worker.
+        The data_dict should include the new status (e.g., 'processed')
+        and the extracted fields (location, job_type, etc.).
+        """
+        
+        if "updated_at" not in data_dict:
+            data_dict["updated_at"] = datetime.now(timezone.utc)
+        
+        result = self.jobs.update_one(
+            {"_id": job_id},
+            {"$set": data_dict}
+        )
+        
+        if result.matched_count:
+            status = data_dict.get('status', 'unknown')
+            logger.info(f"Updated details for job {job_id}. Status set to: {status}")
+        else:
+            logger.warning(f"Could not find job {job_id} to update details.")
+    
+    def unlock_job(self, job_id: str):
+        """
+        Resets a 'processing' job back to 'pending'.
+        Used by the worker in an exception handler to release the job
+        if the worker script itself crashes.
+        """
+        result = self.jobs.update_one(
+            {"_id": job_id, "status": "processing"},
+            {
+                "$set": {"status": "pending"},
+                "$unset": {"processing_started_at": "", "error_message": ""}
+            }
+        )
+        if result.matched_count:
+            logger.info(f"Unlocked job {job_id}, reset to 'pending'.")
+
+    def get_and_lock_pending_job(self) -> Optional[JobSchema]:
+        """
+        Atomically finds and locks the "best" pending job using a
+        BALANCED QUEUE strategy with a conditional sort_key.
+        """
+        
+        max_retries = 5 
+        for _ in range(max_retries):
+            now = datetime.now(timezone.utc)
+            old_cutoff_time = now - timedelta(minutes=AGE_THRESHOLD_MINUTES)
+            
+            # 1. Aggregation pipeline to find the *single* best job
+            pipeline = [
+                {
+                    "$match": {"status": "pending"}
+                },
+                {
+                    # Correlated subquery to count pending jobs in the same category
+                    "$lookup": {
+                        "from": "jobs", 
+                        "let": {"job_category": "$category"},
+                        "pipeline": [
+                            {
+                                "$match": {
+                                    "$expr": {
+                                        "$and": [
+                                            {"$eq": ["$category", "$$job_category"]},
+                                            {"$eq": ["$status", "pending"]}
+                                        ]
+                                    }
+                                }
+                            },
+                            {"$count": "count"}
+                        ],
+                        "as": "category_info"
+                    }
+                },
+                {
+                    "$addFields": {
+                        "category_pending_count": {
+                            "$ifNull": [{"$arrayElemAt": ["$category_info.count", 0]}, 0]
+                        },
+                        "is_urgent_priority": {
+                            "$cond": {
+                                "if": { "$lt": ["$published_time", old_cutoff_time] },
+                                "then": 1,
+                                "else": 0
+                            }
+                        },
+                        "sort_key": {
+                            "$cond": {
+                                "if": { "$eq": ["$is_urgent_priority", 1] },
+                                "then": { "$toLong": "$published_time" }, # Urgent: smaller = older = higher priority
+                                "else": { "$multiply": [-1, {"$toLong": "$published_time"}] } # New: smaller = newer = higher priority
+                            }
+                        }
+                    }
+                },
+                {
+                    "$sort": {
+                        "is_urgent_priority": -1,
+                        "category_pending_count": 1,
+                        "sort_key": 1
+                    }
+                },
+                {
+                    "$limit": 1
+                },
+                {
+                    "$project": {"_id": 1}
+                }
+            ]
+
+            best_job_list = list(self.jobs.aggregate(pipeline))
+
+            if not best_job_list:
+                logger.info("No pending jobs found for locking.")
+                return None
+
+            best_job_id = best_job_list[0]["_id"]
+
+            # 2. Attempt to atomically lock *this specific job*
+            locked_job_doc = self.jobs.find_one_and_update(
+                {
+                    "_id": best_job_id,
+                    "status": "pending"
+                },
+                {
+                    "$set": {
+                        "status": "processing",
+                        "processing_started_at": datetime.now(timezone.utc)
+                    }
+                },
+                return_document=ReturnDocument.AFTER,
+            )
+
+            if locked_job_doc:
+                logger.info(f"Locked job {locked_job_doc['_id']} for processing (Strategy: Balanced Queue).")
+                return JobSchema(**locked_job_doc)
+            
+            logger.warning(f"Race condition: Job {best_job_id} was locked by another worker. Retrying...")
+
+        logger.error(f"Failed to lock a pending job after {max_retries} retries due to high contention.")
+        return None
+
+    def cleanup_stuck_jobs(self, timeout_hours: int = 1):
+        """
+        Finds jobs stuck in 'processing' for too long and resets them to 'failed'.
+        This is a safety measure for worker crashes.
+        """
+        stuck_time = datetime.now(timezone.utc) - timedelta(hours=timeout_hours)
+        
+        result = self.jobs.update_many(
+            {
+                "status": "processing", 
+                "processing_started_at": {"$lt": stuck_time}
+            },
+            {
+                "$set": {
+                    "status": "failed",
+                    "error_message": "Job stuck in processing (timeout).",
+                }
+            },
+        )
+        if result.modified_count > 0:
+            logger.warning(
+                f"Janitor found and failed {result.modified_count} stuck jobs."
+            )

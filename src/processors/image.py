@@ -13,13 +13,12 @@ class ImageProcessor:
 
     def __init__(self):
         # Configure the Gemini API client
-        genai.configure(api_key=Config.GOOGLE_API_KEY)
+        genai.configure(api_key=Config.GEMINI_API_KEY)
         self.model = genai.GenerativeModel("gemini-2.0-flash-lite")
         if self.model:
             logger.info("Image processor initialized with Gemini 2.0 flash-lite.")
         else:
             logger.error("Image processor received no Gemini model!")
-
 
     def process(self, image_paths: List[str]) -> Optional[str]:
         """

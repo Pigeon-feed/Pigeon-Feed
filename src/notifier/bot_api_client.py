@@ -29,6 +29,24 @@ class BotApiClient:
         except requests.RequestException as e:
             logger.error(f"Error connecting to Bot Service API: {e}")
             return False
+        
+    def send_processed_job_alert(self, job_data: dict) -> bool:
+        """Sends a structured, processed job alert to the Bot Service."""
+        url = f"{self.base_url}/api/v1/job-alert"
+        
+        logger.info(f"Sending processed job alert to Bot Service for job: {job_data.get('id')}")
+        
+        try:
+            response = requests.post(url, json=job_data, headers=self.headers, timeout=15)
+            if response.status_code == 200:
+                logger.info("Successfully sent job alert request to Bot Service.")
+                return True
+            else:
+                logger.error(f"Failed to trigger job alert: {response.status_code} - {response.text}")
+                return False
+        except requests.RequestException as e:
+            logger.error(f"Error connecting to Bot Service API for job alert: {e}")
+            return False
 
     # --- NEW METHODS FOR SPECIFIC ALERTS ---
 

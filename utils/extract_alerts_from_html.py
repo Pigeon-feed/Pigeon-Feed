@@ -4,6 +4,47 @@ from src.database.db import Database
 from src.database.schemas import RssFeedSchema
 
 
+def detect_category(query: str) -> str:
+    q = query.lower()
+
+    categories = {
+        "emerging technologies and innovation": [
+            "blockchain", "iot", "rpa", "mlops", "prompt engineer", "ux researcher"
+        ],
+        "cybersecurity and risk management": [
+            "cyber", "security", "penetration", "iam", "compliance", "infosec"
+        ],
+        "data science and analyst": [
+            "data", "machine learning", "ml", "ai", "big data", "bi", "analytics"
+        ],
+        "cloud, devops and infrastructure": [
+            "devops", "sre", "cloud", "infrastructure", "systems administrator",
+            "network engineer", "production support", "build and release"
+        ],
+        "product and project management": [
+            "product manager", "project manager", "program manager", "scrum master",
+            "business analyst", "solution architect", "it consultant", "engineering manager"
+        ],
+        "quality assurance and testing": [
+            "qa", "test", "tester", "automation", "performance testing"
+        ],
+        "software development and engineering": [
+            "software engineer", "developer", "front end", "back end", "full stack",
+            "web developer", "mobile app", "ios", "android", "ui", "ux", "game"
+        ],
+        "technology leadership and executive roles": [
+            "cto", "cio", "vp engineering", "chief ai", "technical lead", "engineering manager"
+        ],
+    }
+
+    for category, keywords in categories.items():
+        for kw in keywords:
+            if kw in q:
+                return category
+
+    return "other"
+
+
 def detect_platform(query: str) -> str:
     q = query.lower()
     if "linkedin.com" in q:
@@ -12,8 +53,6 @@ def detect_platform(query: str) -> str:
         return "Naukri"
     if "indeed.com" in q:
         return "Indeed"
-    if "glassdoor" in q:
-        return "Glassdoor"
     if "unstop.com" in q:
         return "Unstop"
     if "lever.co" in q:
@@ -51,11 +90,13 @@ def extract_and_store_alerts_from_html(html_path="temp_files/alerts.html"):
             continue
 
         platform = detect_platform(query)
+        category = detect_category(query)
 
         feed = RssFeedSchema(
             _id=rss_url,
             search_query=query,
             platform=platform,
+            category=category,
             is_active=True,
             last_checked_at=datetime.now(timezone.utc),
         )

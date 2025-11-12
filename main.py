@@ -10,6 +10,7 @@ from src.services.worker import cleanup_stuck_jobs_and_temp_files
 from src.summarizers.digester import DigesterService
 from src.services.twitter_discoverer import TwitterDiscovererService
 from src.services.job_discoverer import JobDiscovererService
+from src.services.job_worker import JobWorkerService
 # --- Service Instances & Wrappers ---
 
 try:
@@ -37,7 +38,7 @@ except Exception as e:
     logger.critical(f"Failed to initialize JobDiscovererService: {e}")
     job_discoverer = None
 
-async def run_job_discoverer_job():
+async def run_job_discoverer():
     """Wrapper to run the async job discoverer."""
     if job_discoverer:
         try:
@@ -48,12 +49,16 @@ async def run_job_discoverer_job():
             logger.error(f"Job discoverer job failed: {e}", exc_info=True)
     else:
         logger.error("Job discoverer is not initialized. Skipping job.")
-
-
-# --- DUMMY Placeholder functions for Job Alerter ---
-def dummy_job_discoverer_run_once():
-    logger.info("--- 💼 Running DUMMY Job Discoverer ---")
-    pass
+        
+async def run_job_worker():
+    """Wrapper to run the async job worker."""
+    try:
+        logger.info("--- 👷 Starting Job Worker job... ---")
+        async with JobWorkerService() as worker:
+            await worker.run_batch_once()
+        logger.info("--- 👷 Job Worker job complete. ---")
+    except Exception as e:
+        logger.error(f"Job Worker job failed: {e}", exc_info=True)
 
 
 # Create an async main function to hold all logic
@@ -72,7 +77,9 @@ async def main():
 
     # 3. Initialize scheduler with Standard Thread Pool
     executors = {
-        'default': ThreadPoolExecutor(max_workers=3)
+        'default': ThreadPoolExecutor(max_workers=2),
+        # 1 dedicated thread for the time-sensitive job pipeline
+        'job_pool': ThreadPoolExecutor(max_workers=1)
     }
     
     scheduler = AsyncIOScheduler(executors=executors)
@@ -80,10 +87,19 @@ async def main():
     
     # Job Alerts - Sync
     scheduler.add_job(
-        run_job_discoverer_job,
+        run_job_discoverer,
         trigger="interval",
         minutes=10,
-        id="job_discoverer_job",
+        id="job_discoverer",
+        executor='job_pool'
+    )
+    
+    scheduler.add_job(
+        run_job_worker,
+        trigger="interval",
+        minutes=5,
+        id="job_worker",
+        executor='job_pool'
     )
 
     # Twitter Discoverer - Async
@@ -154,7 +170,10 @@ async def main():
         await run_twitter_job()
         
         logger.info("--- Running initial Job discoverer job on startup... ---")
-        await run_job_discoverer_job()
+        await run_job_discoverer()
+
+        logger.info("--- Running initial Job worker job on startup... ---")
+        await run_job_worker()
 
         logger.info("--- Initial jobs complete. Starting scheduler... ---")
         

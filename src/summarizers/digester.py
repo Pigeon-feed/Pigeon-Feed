@@ -10,42 +10,43 @@ from src.database.db import Database
 from src.notifier.bot_api_client import BotApiClient
 from src.config import logger, Config
 
+
 def serialize_gemini_history(history):
-        """
-        Converts Gemini chat history (Content objects) into a MongoDB-safe list of dicts.
-        """
-        serialized = []
-        for item in history:
-            try:
-                # For Gemini Content objects
-                role = getattr(item, "role", None)
-                parts = []
+    """
+    Converts Gemini chat history (Content objects) into a MongoDB-safe list of dicts.
+    """
+    serialized = []
+    for item in history:
+        try:
+            # For Gemini Content objects
+            role = getattr(item, "role", None)
+            parts = []
 
-                if hasattr(item, "parts"):
-                    for part in item.parts:
-                        # Extract text or convert other types safely
-                        text = getattr(part, "text", None)
-                        if text is not None:
-                            parts.append(text)
-                        else:
-                            parts.append(str(part))
-                else:
-                    parts = [str(item)]
+            if hasattr(item, "parts"):
+                for part in item.parts:
+                    # Extract text or convert other types safely
+                    text = getattr(part, "text", None)
+                    if text is not None:
+                        parts.append(text)
+                    else:
+                        parts.append(str(part))
+            else:
+                parts = [str(item)]
 
-                serialized.append({"role": role, "parts": parts})
-            except Exception as e:
-                # fallback if any weird structure
-                serialized.append({"role": "unknown", "parts": [str(item)]})
-        return serialized
-    
+            serialized.append({"role": role, "parts": parts})
+        except Exception as e:
+            # fallback if any weird structure
+            serialized.append({"role": "unknown", "parts": [str(item)]})
+    return serialized
+
 
 def deserialize_gemini_history(serialized_history):
-        deserialized = []
-        for entry in serialized_history:
-            role = entry.get("role", "user")
-            parts = [Part(text=p) for p in entry.get("parts", [])]
-            deserialized.append(Content(role=role, parts=parts))
-        return deserialized
+    deserialized = []
+    for entry in serialized_history:
+        role = entry.get("role", "user")
+        parts = [Part(text=p) for p in entry.get("parts", [])]
+        deserialized.append(Content(role=role, parts=parts))
+    return deserialized
 
 
 class DigesterService:
@@ -60,7 +61,7 @@ class DigesterService:
         self.chat_session = None
 
         try:
-            api_key = Config.GOOGLE_API_KEY_DIGEST
+            api_key = Config.GEMINI_API_KEY_DIGEST
             if not isinstance(api_key, str) or not api_key:
                 raise ValueError("Google API Key must be a non-empty string.")
 
@@ -81,7 +82,6 @@ class DigesterService:
 
         except Exception as e:
             logger.error(f"❌ Failed to initialize DigesterService: {e}", exc_info=True)
-
 
     def run_daily_digest(self):
         """

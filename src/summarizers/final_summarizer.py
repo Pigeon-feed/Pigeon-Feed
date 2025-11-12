@@ -51,7 +51,7 @@ class FinalSummarizer:
 
     def __init__(self):
         try:
-            api_key = Config.GOOGLE_API_KEY_FINAL_SUMMARIZER
+            api_key = Config.GEMINI_API_KEY_FINAL_SUMMARIZER
 
             if not isinstance(api_key, str) or not api_key:
                 raise ValueError("Google API Key must be a non-empty string.")
