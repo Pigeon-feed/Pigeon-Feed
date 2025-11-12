@@ -4,7 +4,7 @@ import json
 import time
 from typing import Any, Dict, Optional
 import google.generativeai as genai
-from google.api_core import exceptions
+from google.api_core import exceptions as gemini_exceptions
 from openai import AsyncOpenAI, RateLimitError, APIError
 from google.generativeai.types import GenerationConfig
 from src.database.db import Database
@@ -79,7 +79,7 @@ AI_JSON_SCHEMA = {
     "required": ["company_name", "location", "job_type", "experience_required", "salary_range", "tech_stack", "job_summary"]
 }
 
-def configure_ai_model():
+def configure_gemini_model():
     """Configures and returns the Gemini GenerativeModel."""
     try:
         api_key = Config.get_current_api_key()
@@ -125,7 +125,7 @@ def configure_groq_client():
         return None
 
 
-ai_model = configure_ai_model()
+gemini_model = configure_gemini_model()
 groq_client = configure_groq_client()
 
 AI_PROMPT_TEMPLATE = """
@@ -147,7 +147,7 @@ Be meticulous. If a value is not found, you MUST use "null" for string fields or
     * Find specific numbers like "2+ years", "5 years", or levels like "Senior", "Junior", "Fresher", "Entry-level".
 4.  **salary_range**:
     * Find any mention of compensation (e.g., "$100k", "₹15-20 LPA", "€80,000").
-5.  **tech_stack**:
+5.  **tech_stack**: 
     * Populate `must_have` with skills listed under "Requirements", "Must-Haves", "Core Skills".
     * Populate `good_to_have` with skills listed under "Preferred", "Bonus", "Nice to Have".
     * If no distinction is made, put all skills in `must_have`.
@@ -282,7 +282,7 @@ class JobWorkerService:
             return None
 
         max_retries = len(Config.GEMINI_API_KEYS)
-        backoff_delay = 5  # Start with a more patient 5-second backoff
+        backoff_delay = 20  # Start with a more patient 20-second backoff
 
         for attempt in range(max_retries):
             try:
