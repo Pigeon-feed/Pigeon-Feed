@@ -232,6 +232,27 @@ class JobWorkerService:
             logger.error(f"Error fetching from Jina: {e}", exc_info=True)
             return None
 
+    def truncate_jina_markdown(self, markdown: str, keep_ratio: float = 0.4) -> str:
+        """
+        Keep only the top N% of Jina markdown text.
+        By default, keeps top 40% (keep_ratio=0.4).
+        Also trims excessive length (> ~6000 tokens for Groq safety).
+        """
+        if not markdown:
+            return markdown
+
+        # --- Step 1: Keep only top percentage of text ---
+        total_chars = len(markdown)
+        cutoff = int(total_chars * keep_ratio)
+        truncated = markdown[:cutoff]
+
+        # --- Step 2: Enforce absolute character limit for Groq (≈ 6000 tokens = ~24000 chars) ---
+        MAX_CHARS = 24000
+        if len(truncated) > MAX_CHARS:
+            truncated = truncated[:MAX_CHARS]
+
+        logger.info(f"Truncated Jina markdown: kept {len(truncated)} / {total_chars} chars (~{keep_ratio*100:.0f}%).")
+        return truncated.strip()
 
     async def extract_details_with_ai(self, markdown_content: str) -> Optional[dict]:
         """
@@ -333,6 +354,8 @@ class JobWorkerService:
                 logger.warning(f"Failed to get Jina content. Marking job as 'failed'.")
                 self.db.update_job_status(job.id, "failed")
                 return
+            
+            markdown_content = self.truncate_jina_markdown(markdown_content, keep_ratio=0.4)
 
             # 2. Extract data with AI
             extracted_data = await self.extract_details_with_ai(markdown_content)
