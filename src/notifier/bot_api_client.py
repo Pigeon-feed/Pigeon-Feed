@@ -83,3 +83,13 @@ class BotApiClient:
             "<b>ACTION REQUIRED:</b> The discoverer cannot run. You must manually create a new `session.json` file to restore service."
         )
         return self.send_broadcast(message=message, parse_mode="HTML")
+    
+    def send_all_api_keys_exhausted_alert(self) -> bool:
+        """Sends a pre-defined 'all API keys exhausted' alert via the Bot Service."""
+        logger.info("Sending 'all API keys exhausted' alert via Bot Service API...")
+        message = (
+            "<b>🚨 CRITICAL: ALL GEMINI API KEYS EXHAUSTED 🚨</b>\n\n"
+            "All configured GEMINI API keys have hit their rate limits (429 errors).\n\n"
+            "<b>ACTION REQUIRED:</b> You must add new GEMINI API keys to the configuration to restore AI functionality."
+        )
+        return self.send_broadcast(message=message, parse_mode="HTML")

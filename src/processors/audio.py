@@ -3,9 +3,16 @@ import google.generativeai as genai
 from src.config import logger, Config
 from typing import Optional, Dict
 from pathlib import Path
-
+from google.api_core import exceptions
 from moviepy.editor import VideoFileClip
 
+try:
+    from src.services.bot_api_client import BotApiClient
+except ImportError:
+    logger.warning("Could not import BotApiClient. Critical alerts will be disabled.")
+    class BotApiClient:
+        def send_all_api_keys_exhausted_alert(self):
+            return False
 
 class AudioProcessor:
     """
@@ -22,17 +29,24 @@ class AudioProcessor:
         """
         Initializes the processor with a pre-configured Gemini model.
         """
-        api_key = Config.get_current_api_key() 
-
+        self.model = None
+        self._configure_model()
+        
+    def _configure_model(self):
+        """
+        Configures or re-configures the Gemini model with the current API key.
+        """
+        api_key = Config.get_current_api_key()
         if not isinstance(api_key, str) or not api_key:
             raise ValueError("Google API Key must be a non-empty string.")
-
+        
         genai.configure(api_key=api_key)
-        self.model = genai.GenerativeModel("gemini-2.0-flash-lite") # Using gemini-2.0-flash-lite as in your other file
+        self.model = genai.GenerativeModel("gemini-2.0-flash-lite")
         if self.model:
-            logger.info("AudioProcessor initialized with Gemini model.")
+            logger.info("AudioProcessor configured with Gemini model.")
         else:
-            logger.error("AudioProcessor received no Gemini model!")
+            logger.error("Failed to configure Gemini model in AudioProcessor!")
+
 
     def _extract_audio(self, video_path: str) -> Optional[str]:
         """
@@ -118,47 +132,56 @@ class AudioProcessor:
                 gemini_audio_file,
             ]
 
-            # --- Step 5: Generate Content ---
-            logger.info("Making API call to Gemini for translation...")
-            response = self.model.generate_content(prompt_parts)
+            max_retries = len(Config.GEMINI_API_KEYS)
+            keys_are_available = max_retries > 0
+
+            for attempt in range(max_retries):
+                try:
+                    logger.info(f"Making API call for audio translation (Attempt {attempt + 1}/{max_retries})...")
+                    response = self.model.generate_content(prompt_parts)
+                    
+                    if not response.candidates:
+                        logger.warning("Gemini returned no candidates. Likely no speech.")
+                        return {"transcript": None, "speech_ratio": 0.0}
+
+                    english_transcript = response.text.strip()
+                    return {
+                        "transcript": english_transcript or None,
+                        "speech_ratio": 1.0 if english_transcript else 0.0,
+                    }
+                
+                except exceptions.ResourceExhausted as e:
+                    logger.warning(f"API key rate limit hit (429). Switching keys. Error: {e}")
+                    if not Config.switch_to_next_api_key():
+                        logger.critical("ALL API KEYS ARE EXHAUSTED for AudioProcessor.")
+                        keys_are_available = False
+                        break 
+                    
+                    self._configure_model()
+                    if not self.model:
+                        logger.error("Failed to reconfigure model. Aborting.")
+                        break
+                
+                except Exception as e:
+                    logger.error(f"Error during Gemini transcription: {e}", exc_info=True)
+                    break
             
-            # candidates will be empty.
-            if not response.candidates:
-                logger.warning("Gemini returned no candidates. Likely no speech (or only music) in audio.")
-                return {"transcript": None, "speech_ratio": 0.0}
-
-            english_transcript = response.text.strip()
-
-            if not english_transcript:
-                logger.warning("Translation resulted in an empty string (no speech detected).")
-                return {"transcript": None, "speech_ratio": 0.0}
-
-            logger.info("Successfully generated English transcript.")
-
-            # We now send a 1.0 ratio to signal to the Evaluator
-            return {
-                "transcript": english_transcript,
-                "speech_ratio": 1.0, 
-                "detected_language": None,
-            }
-
-        except Exception as e:
-            logger.error(
-                f"Error during Gemini transcription/translation: {e}", exc_info=True
-            )
-            return None # This will propagate to the Evaluator as None
+            if not keys_are_available:
+                logger.info("Triggering 'all API keys exhausted' alert for AudioProcessor...")
+                api_client = BotApiClient()
+                if api_client.send_all_api_keys_exhausted_alert():
+                    logger.info("✅ 'All keys exhausted' alert sent successfully.")
+                else:
+                    logger.error("❌ Failed to send 'all keys exhausted' alert.")
+            
+            logger.error("Failed to transcribe audio after all retries.")
+            return None
 
         finally:
-            # --- Step 6: Cleanup ---
             if gemini_audio_file:
                 try:
                     genai.delete_file(gemini_audio_file.name)
-                    logger.info(
-                        f"Cleaned up uploaded Gemini file: {gemini_audio_file.name}"
-                    )
+                    logger.info(f"Cleaned up uploaded Gemini file: {gemini_audio_file.name}")
                 except Exception as e:
-                    logger.warning(
-                        f"Could not delete uploaded Gemini file {gemini_audio_file.name}: {e}"
-                    )
-
+                    logger.warning(f"Could not delete uploaded Gemini file {gemini_audio_file.name}: {e}")
             self._cleanup_local_audio(local_audio_path)

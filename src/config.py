@@ -2,10 +2,12 @@ import os
 from dotenv import load_dotenv
 import logging
 import random
-import time
+import threading
 
 load_dotenv()
 
+# A lock to ensure that the key index is updated atomically in a multi-threaded environment.
+key_lock = threading.Lock()
 
 class Config:
     _usernames_str = os.getenv("INSTA_USERNAMES")
@@ -23,9 +25,12 @@ class Config:
     GEMINI_API_KEY_DIGEST = os.getenv("GEMINI_API_KEY_DIGEST") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GEMINI_API_KEY_DEV")
     GEMINI_API_KEY_FINAL_SUMMARIZER = os.getenv("GEMINI_API_KEY_FINAL_SUMMARIZER") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GEMINI_API_KEY_DEV")
     _api_keys_str = os.getenv("GEMINI_API_KEYS") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GEMINI_API_KEY_DEV")
-    GEMINI_API_KEY = (
+    GEMINI_API_KEYS = (
         [k.strip() for k in _api_keys_str.split(",")] if _api_keys_str else []
     )
+
+    # Initialize the index for the current API key.
+    _current_api_key_index = 0
 
     FORCE_CHECK_ALL = 0
     MONGO_URI = (
@@ -56,24 +61,34 @@ class Config:
     @staticmethod
     def get_current_api_key():
         """
-        Returns a GEMINI API key from the list, rotating every 6 hours.
-        This provides a stable key for a 6-hour window.
+        Returns the current GEMINI API key from the list.
         """
-        if not Config.GEMINI_API_KEY:
+        if not Config.GEMINI_API_KEYS:
             logger.error("No GEMINI_API_KEYS found in .env file!")
             return None
+        
+        with key_lock:
+            # This ensures we don't go out of bounds if the list of keys changes.
+            key_index = Config._current_api_key_index % len(Config.GEMINI_API_KEYS)
+            selected_key = Config.GEMINI_API_KEYS[key_index]
+            logger.info(f"Using GEMINI API Key at index {key_index}.")
+            return selected_key
 
-        current_interval = int((time.time() / 3600) / 6)
+    @staticmethod
+    def switch_to_next_api_key():
+        """
+        Rotates to the next API key in the list.
+        Returns True if a new key was switched to, False if no other keys are available.
+        """
+        with key_lock:
+            if not Config.GEMINI_API_KEYS or len(Config.GEMINI_API_KEYS) <= 1:
+                logger.warning("No other API keys to switch to.")
+                return False
 
-        num_keys = len(Config.GEMINI_API_KEY)
-
-        key_index = current_interval % num_keys
-
-        selected_key = Config.GEMINI_API_KEY[key_index]
-        logger.info(
-            f"Using GEMINI API Key at index {key_index} for this 6-hour interval."
-        )
-        return selected_key
+            # Increment the index and wrap around if it reaches the end of the list.
+            Config._current_api_key_index = (Config._current_api_key_index + 1) % len(Config.GEMINI_API_KEYS)
+            logger.info(f"Switched to new GEMINI API Key at index {Config._current_api_key_index}.")
+            return True
 
     @staticmethod
     def validate():
@@ -81,7 +96,7 @@ class Config:
             [
                 Config.INSTA_USERNAMES,
                 Config.INSTA_PASSWORDS,
-                Config.GEMINI_API_KEY,
+                Config.GEMINI_API_KEYS,
                 Config.MONGO_URI,
                 Config.TELEGRAM_CHAT_ID,
                 Config.TELEGRAM_BOT_TOKEN,

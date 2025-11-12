@@ -3,7 +3,7 @@ import asyncio
 import feedparser
 import hashlib
 from bs4 import BeautifulSoup
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, urlunparse ,parse_qs
 from typing import List, Dict, Any, Optional
 from src.config import logger
 from src.database.schemas import JobSchema, RssFeedSchema
@@ -20,7 +20,7 @@ def _detect_platform(url: str) -> str:
     
     q = hostname.lower()
     if "linkedin.com" in q:
-        return "LinkedIn"  # okaish title
+        return "LinkedIn"
     if "naukri.com" in q:
         return "Naukri"
     if "indeed.com" in q:
@@ -30,22 +30,52 @@ def _detect_platform(url: str) -> str:
     if "lever.co" in q:
         return "Lever"
     if "greenhouse.io" in q:
-        return "Greenhouse" # title is bad for this
+        return "Greenhouse"
     if "wellfound.com" in q:
         return "Wellfound"
     return "Other"
 
+# >>> NEW, ROBUST FUNCTION TO CLEAN LEVER URLS <<<
+def _clean_lever_url(url: str) -> str:
+    """
+    Parses a Lever URL and strips it to its canonical form.
+    Removes path suffixes (like /apply) and all query parameters.
+    e.g., https://jobs.lever.co/company/job-id/apply?source=xyz -> https://jobs.lever.co/company/job-id
+    """
+    try:
+        parsed_url = urlparse(url)
+        
+        # The path looks like: /<company-name>/<job-id>/<optional-suffix>
+        # We split by '/' to isolate the parts
+        path_parts = parsed_url.path.strip('/').split('/')
+        
+        # A canonical Lever URL has two path components: company and job-id
+        # We take only the first two parts to build the clean path.
+        if len(path_parts) >= 2:
+            clean_path = f"/{path_parts[0]}/{path_parts[1]}"
+        else:
+            # If the path is unexpected, just use it as is but without query params
+            clean_path = parsed_url.path
+
+        # Reconstruct the URL from its components, but with an empty query string
+        # This effectively removes all query parameters (e.g., ?lever-origin=...)
+        # scheme, netloc, path, params, query, fragment
+        final_url_parts = (parsed_url.scheme, parsed_url.netloc, clean_path, '', '', '')
+        return urlunparse(final_url_parts)
+        
+    except Exception:
+        # If any parsing error occurs, fall back to the original URL to avoid data loss
+        return url
+
+
 def _parse_published_time(entry_published: str) -> datetime:
     """Safely parses RSS published time with fallbacks."""
     try:
-        # Most reliable method for standard RSS/Atom feeds
         return isoparse(entry_published)
     except (ValueError, TypeError):
         try:
-            # A common fallback format
             return datetime.strptime(entry_published, '%a, %d %b %Y %H:%M:%S %Z')
         except (ValueError, TypeError):
-            # If all else fails, return the current time
             return datetime.now(timezone.utc)
 
 async def _process_single_entry(
@@ -60,7 +90,7 @@ async def _process_single_entry(
         return None
 
     try:
-        # 1. Resolve the "real" URL from Google's redirect
+        # 1. Resolve the "real" URL
         real_url = google_url
         if 'google.com/url' in google_url:
             try:
@@ -68,21 +98,18 @@ async def _process_single_entry(
                 real_url = parse_qs(parsed_google_url.query)['url'][0]
             except (KeyError, IndexError):
                 logger.warning(f"Could not parse real URL from query: {google_url}. Falling back to HEAD request.")
-                # If parsing fails, resolve the redirect by making a HEAD request
                 async with session.head(google_url, allow_redirects=True, timeout=15) as head_resp:
                     real_url = str(head_resp.url)
         
         # 2. Extract and clean data
         platform = _detect_platform(real_url)
         
-        # If the platform is Lever and the URL ends with /apply, remove it
-        if platform == "Lever" and real_url.endswith("/apply"):
-            real_url = real_url[:-len("/apply")]
-
+        if platform == "Lever":
+            real_url = _clean_lever_url(real_url)
+        
         clean_title = BeautifulSoup(entry.get('title', ''), 'html.parser').get_text(strip=True)
         published_time = _parse_published_time(entry.get('published', ''))
         
-        # Generate a consistent ID based on the final job URL
         job_id = hashlib.md5(real_url.encode()).hexdigest()
 
         # 3. Construct the JobSchema object
@@ -95,8 +122,6 @@ async def _process_single_entry(
             published_time=published_time,
             category=feed.category,
             status="pending",
-            
-            # fields to be filled by ai worker later
             company=None,
             location=None,
             job_type=None,

@@ -1,8 +1,16 @@
 import google.generativeai as genai
 from PIL import Image
 from typing import List, Optional
+from google.api_core import exceptions
 from src.config import logger, Config
 
+try:
+    from src.services.bot_api_client import BotApiClient
+except ImportError:
+    logger.warning("Could not import BotApiClient. Critical alerts will be disabled.")
+    class BotApiClient:
+        def send_all_api_keys_exhausted_alert(self):
+            return False
 
 class ImageProcessor:
     """
@@ -66,13 +74,41 @@ class ImageProcessor:
 
         prompt_parts.extend(image_objects)
 
-        # 2. Make the single, efficient API call
-        try:
-            logger.info(
-                f"Making a single API call to Gemini with {len(image_objects)} images..."
-            )
-            response = self.model.generate_content(prompt_parts)
-            return response.text.strip()
-        except Exception as e:
-            logger.error(f"Image post summary generation failed with Gemini: {e}")
-            return None
+        max_retries = len(Config.GEMINI_API_KEYS)
+        keys_are_available = max_retries > 0
+
+        for attempt in range(max_retries):
+            try:
+                logger.info(
+                    f"Making API call to Gemini with {len(image_objects)} images (Attempt {attempt + 1}/{max_retries})..."
+                )
+                response = self.model.generate_content(prompt_parts)
+                return response.text.strip()
+
+            except exceptions.ResourceExhausted as e:
+                logger.warning(f"API key rate limit hit (429). Switching keys. Error: {e}")
+                if not Config.switch_to_next_api_key():
+                    logger.critical("ALL API KEYS ARE EXHAUSTED for ImageProcessor.")
+                    keys_are_available = False
+                    break
+                
+                # Re-configure the model with the new key
+                self._configure_model()
+                if not self.model:
+                    logger.error("Failed to reconfigure model with new key. Aborting.")
+                    break
+
+            except Exception as e:
+                logger.error(f"Image post summary generation failed with an unexpected error: {e}", exc_info=True)
+                break
+        
+        if not keys_are_available:
+            logger.info("Triggering 'all API keys exhausted' alert for ImageProcessor...")
+            api_client = BotApiClient()
+            if api_client.send_all_api_keys_exhausted_alert():
+                logger.info("✅ 'All keys exhausted' alert sent successfully.")
+            else:
+                logger.error("❌ Failed to send 'all keys exhausted' alert.")
+        
+        logger.error("Image post summary failed after all retries.")
+        return None
