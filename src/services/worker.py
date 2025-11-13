@@ -12,6 +12,7 @@ from src.fetchers.twitter import TwitterDownloader
 from src.processors.audio import AudioProcessor
 from src.processors.evaluator import Evaluator
 from src.summarizers.final_summarizer import FinalSummarizer
+from src.database.vector_store import VectorStore
 import shutil
 
 
@@ -35,6 +36,7 @@ class WorkerService:
         )
         
         self.pipeline = PipelineOrchestrator(services)
+        self.vector_store = VectorStore()
         
         logger.info(f"Worker {self.worker_id} initialized.")
 
@@ -99,16 +101,34 @@ class WorkerService:
 
             # Step 3: Record metadata and complete
             end_time = time.time()
-            metadata = {
+            processing_metadata = {
                 "worker_id": self.worker_id,
                 "processing_time_sec": round(end_time - start_time, 2),
             }
+            
+            vector_payload = {
+                "platform": platform,
+                "url": url,
+                "hashtags": hashtags,
+                "upload_date": job.get("upload_date").isoformat() if job.get("upload_date") else None,
+                "post_type": job.get("post_type"),
+                "likes": job.get("likes"),
+                "view_count": job.get("view_count"),
+                **processing_metadata
+            }
 
-            self.db.complete_item(
-                post_id, final_report, structured_data, metadata, hashtags
+            self.vector_store.store_processed_data(
+                post_id=post_id,
+                text=final_report,
+                metadata=vector_payload
             )
+            
+            self.db.complete_item(
+                post_id, final_report, structured_data, processing_metadata, hashtags
+            )
+            
             logger.info(
-                f"✅ [{self.worker_id}] Job {post_id} completed in {metadata['processing_time_sec']}s."
+                f"✅ [{self.worker_id}] Job {post_id} completed and stored in {processing_metadata['processing_time_sec']}s."
             )
 
         except Exception as e:

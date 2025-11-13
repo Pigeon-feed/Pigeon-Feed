@@ -29,7 +29,7 @@ class ImageProcessor:
         else:
             logger.error("Image processor received no Gemini model!")
 
-    async def process(self, image_paths: List[str]) -> Optional[str]:
+    def process(self, image_paths: List[str]) -> Optional[str]:
         """
         Analyzes all images in a provided list and returns a single summary.
 

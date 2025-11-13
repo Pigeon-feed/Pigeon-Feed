@@ -8,12 +8,13 @@ from google.api_core import exceptions as gemini_exceptions
 from openai import AsyncOpenAI, RateLimitError, APIError
 from google.generativeai.types import GenerationConfig
 from src.database.db import Database
+from src.database.vector_store import VectorStore
 from src.database.schemas import JobSchema
 from src.config import logger, Config
 
 # --- CONSTANTS ---
 # Jina free tier limit: 20 RPM. 60s / 20 = 3s per request.
-JINA_REQUEST_DELAY_SECONDS = 5
+JINA_REQUEST_DELAY_SECONDS = 10
 # Process up to 20 jobs per run (one minute's worth of Jina quota)
 WORKER_BATCH_SIZE = 20
 
@@ -163,6 +164,7 @@ Job Posting Text:
 class JobWorkerService:
     def __init__(self):
         self.db = Database()
+        self.vector_store = VectorStore()
         self.bot_service_url = Config.BOT_SERVICE_URL
         self.bot_api_key = Config.WORKER_API_KEY
         self.bot_api_headers = {
@@ -181,29 +183,6 @@ class JobWorkerService:
         await self.session.close()
         logger.info("Http session closed.")
         
-    async def _ping_bot_service_health(self):
-        """
-        Sends a simple GET request to the bot's health endpoint
-        to keep the Render.com service warm.
-        """
-        if not self.bot_service_url:
-            logger.info("BOT_SERVICE_URL not set. Skipping health ping.")
-            return
-
-        # Construct the health URL from your existing config
-        health_endpoint = f"{self.bot_service_url}/health"
-        
-        try:
-            logger.info(f"Pinging bot service health to keep it warm: {health_endpoint}")
-            # Use a short timeout (e.g., 10s). This is not a critical request.
-            async with self.session.get(health_endpoint, timeout=(5, 30)) as response:
-                if response.status == 200:
-                    logger.info("Bot service health ping successful (200 OK).")
-                else:
-                    logger.warning(f"Bot service health ping returned non-200 status: {response.status}")
-        except Exception as e:
-            # We do not want this to stop the worker.
-            logger.warning(f"Failed to ping bot service health (non-critical): {e}")
         
     async def send_job_alert_to_bot(self, alert_payload: Dict[str, Any]):
         """
@@ -390,7 +369,27 @@ class JobWorkerService:
         """
         try:
             logger.info(f"Processing job: {job.id} ({job.title})")
-
+            
+            if job.source == "Wellfound" or job.source == "Indeed":
+                logger.info("Job source is lever.co, jina will likely fail. Sending without metadata extraction.")
+                self.db.update_job_status(job.id, "processed")
+                alert_payload = {
+                    "id": job.id,
+                    "title": job.title,
+                    "job_url": job.job_url,
+                    "company": "",
+                    "location": "",
+                    "job_type": "",
+                    "experience_required": "",
+                    "salary_range": "",
+                    "job_summary": "",
+                    "tech_stack_must_have": [], 
+                    "tech_stack_good_to_have": []
+                }
+                await self.send_job_alert_to_bot(alert_payload)
+                return
+                    
+                
             # 1. Fetch content with Jina
             markdown_content = await self.get_jina_content(job.job_url)
             if not markdown_content:
@@ -430,6 +429,39 @@ class JobWorkerService:
             
             # This DB method needs to be able to update all these new fields
             self.db.update_job_details(job.id, update_data) 
+            
+            try:
+                # This is the rich metadata for filtering searches
+                vector_payload = {
+                    "job_url": job.job_url,
+                    "source": job.source,
+                    "category": job.category,
+                    "published_time": job.published_time.isoformat(),
+                    "company": update_data["company"],
+                    "location": update_data["location"],
+                    "job_type": update_data["job_type"],
+                    "experience_required": update_data["experience_required"],
+                    "salary_range": update_data["salary_range"],
+                    "tech_stack_must_have": update_data["tech_stack_must_have"],
+                    "tech_stack_good_to_have": update_data["tech_stack_good_to_have"],
+                }
+                
+                # The text we embed is the full, clean markdown from Jina
+                text_to_embed = markdown_content
+
+                logger.info(f"Queueing vector storage for job: {job.id}...")
+                await asyncio.to_thread(
+                    self.vector_store.store_processed_data,
+                    post_id=job.id,
+                    text=text_to_embed,
+                    metadata=vector_payload
+                )
+                
+                logger.info(f"Vector storage successful for job: {job.id}")
+
+            except Exception as e:
+                logger.error(f"Failed to store vector embedding for job {job.id}: {e}", exc_info=True)
+            
             logger.info(f"Successfully processed and updated job: {job.id}")
             
             alert_payload = {
@@ -463,7 +495,6 @@ class JobWorkerService:
         4. If no job is found, the queue is empty, so we stop.
         """
         logger.info("--- 👷 Starting Job Processor Batch ---")
-        await self._ping_bot_service_health()
         jobs_processed_this_run = 0
         try:
             # We will process *up to* WORKER_BATCH_SIZE jobs in this run
