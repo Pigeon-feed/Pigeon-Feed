@@ -95,7 +95,7 @@ class VideoProcessor:
         if not frames:
             return "No significant visual information was extracted from the video."
 
-        backoff_delay_seconds = 2
+        backoff_delay_seconds = 20
         # 1. Define the text part of the prompt
         prompt_text = """
                     You are a technical analyst. The following is a sequence of keyframes from an informational video.

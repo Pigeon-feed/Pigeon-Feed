@@ -122,6 +122,7 @@ def cleanup_stuck_jobs_and_temp_files():
     db = Database()
     db.cleanup_stuck_items(timeout_hours=1)
     db.cleanup_stuck_jobs(timeout_hours=1)
+    db.clear_expired_jobs(days_old=15)
 
     temp_dir = Config.TEMP_DIR
     for entry in os.listdir(temp_dir):

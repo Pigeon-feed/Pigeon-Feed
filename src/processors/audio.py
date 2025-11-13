@@ -109,7 +109,7 @@ class AudioProcessor:
 
         local_audio_path = None
         gemini_audio_file = None
-        backoff_delay_seconds = 2
+        backoff_delay_seconds = 20
 
 
         try:

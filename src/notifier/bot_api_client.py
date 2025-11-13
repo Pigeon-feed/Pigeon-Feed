@@ -18,7 +18,7 @@ class BotApiClient:
         payload = {"message_text": message, "parse_mode": parse_mode}
         
         try:
-            response = requests.post(url, json=payload, headers=self.headers, timeout=10)
+            response = requests.post(url, json=payload, headers=self.headers, timeout=(5, 30))
             if response.status_code == 200:
                 # Keep this log general as it's used by alerts too
                 logger.info("Successfully sent broadcast request to Bot Service.")

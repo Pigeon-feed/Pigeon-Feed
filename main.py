@@ -42,9 +42,9 @@ async def run_job_discoverer():
     """Wrapper to run the async job discoverer."""
     if job_discoverer:
         try:
-            logger.info("--- 直 Starting Job discoverer job... ---")
+            logger.info("--- 🔍 Starting Job discoverer job... ---")
             await job_discoverer.run_once()
-            logger.info("--- 直 Job discoverer job complete. ---")
+            logger.info("--- 🔍 Job discoverer job complete. ---")
         except Exception as e:
             logger.error(f"Job discoverer job failed: {e}", exc_info=True)
     else:
@@ -68,104 +68,105 @@ async def main():
     Config.validate()
     logger.info("Configuration valid.")
 
-    # 2. Instantiate (synchronous) services
-    # No loop is needed anymore, they use the BotApiClient
+    # 1. Instantiate (synchronous) services
+    # These are your blocking services
     logger.info("Initializing services...")
     insta_discoverer = InstaDiscovererService()
     content_worker = ContentWorkerService()
     digester = DigesterService()
 
-    # 3. Initialize scheduler with Standard Thread Pool
+    # 2. Initialize scheduler
+    # Create a thread pool for all SYNC (blocking) jobs
     executors = {
-        'default': ThreadPoolExecutor(max_workers=2),
-        # 1 dedicated thread for the time-sensitive job pipeline
-        'job_pool': ThreadPoolExecutor(max_workers=1)
+        'blocking_pool': ThreadPoolExecutor(max_workers=3) 
     }
     
+    # Initialize the scheduler.
+    # We DON'T set a default executor, so the default is AsyncIOExecutor.
+    # This is what will run your async jobs correctly.
     scheduler = AsyncIOScheduler(executors=executors)
-    logger.info("🚀 Starting the Content Processing Scheduler (3 threads).")
+    logger.info("🚀 Starting the Content Processing Scheduler.")
     
-    # Job Alerts - Sync
+    # --- 3. Add Jobs (Corrected) ---
+
+    # --- HIGH-PRIORITY ASYNC JOBS ---
+    # These run on the 'default' (AsyncIO) executor.
+    # No 'executor' key is specified. This fixes the warning.
     scheduler.add_job(
         run_job_discoverer,
         trigger="interval",
-        minutes=10,
+        minutes=20,
         id="job_discoverer",
-        executor='job_pool'
     )
     
     scheduler.add_job(
         run_job_worker,
         trigger="interval",
-        minutes=5,
+        minutes=10,
         id="job_worker",
-        executor='job_pool'
     )
 
-    # Twitter Discoverer - Async
     scheduler.add_job(
         run_twitter_job,
         trigger="interval",
-        minutes=20,
+        minutes=30,
         id="twitter_discoverer_job",
     )
 
-    # Insta Discoverer - Sync
+    # --- LOW-PRIORITY SYNC (BLOCKING) JOBS ---
+    # These are all offloaded to the 'blocking_pool' so they
+    # don't stop your high-priority async jobs from running.
     scheduler.add_job(
         insta_discoverer.run_once,
         trigger="interval",
         minutes=50,
         id="insta_discoverer_job",
+        executor='blocking_pool'  # <-- Run in thread pool
     )
     
-    # Daily Digester - Sync
     scheduler.add_job(
         digester.run_daily_digest,
         trigger="interval",
         hours=8,
         id="digester_job",
+        executor='blocking_pool'  # <-- Run in thread pool
     )
     
-    # Content Worker - Sync
     scheduler.add_job(
         content_worker.run_once,
         trigger="interval",
         minutes=20,
         id="worker_job",
+        executor='blocking_pool'  # <-- Run in thread pool
     )
 
-    # Janitor - Sync
     scheduler.add_job(
         cleanup_stuck_jobs_and_temp_files,
         trigger="interval",
         hours=24,
         id="janitor_job",
+        executor='blocking_pool'  # <-- Run in thread pool
     )
 
     # --- End of Add Jobs ---
 
     print("=" * 50)
-    print("Worker Service Scheduler is now running (3 Threads).")
-    print("  - Job Discoverer runs every 10 minutes.")
-    print("  - Twitter Discoverer runs every 20 minutes.")
-    print("  - Insta Discoverer runs every 50 minutes.")
-    print("  - Content Worker runs every 20 minutes.")
-    print("  - Digester runs every day at 11:25.")
-    print("  - Janitor runs every 24 hours.")
+    print("Worker Service Scheduler is now running.")
+    print("  - ASYNC jobs (JobWorker, etc.) run on the main loop for high priority.")
+    print("  - SYNC jobs (Insta, Digester, etc.) run in the 'blocking_pool'.")
     print("Press Ctrl+C to exit.")
     print("=" * 50)
 
     # 4. Run initial jobs and start the main loop
     try:
-        # Run initial sync jobs
-        logger.info("--- Running initial Insta discoverer job on startup... ---")
-        insta_discoverer.run_once()
-        logger.info("--- Running initial worker job on startup... ---")
-        content_worker.run_once()
-        logger.info("--- Running initial digest job on startup... ---")
-        digester.run_daily_digest()
+        # This prevents them from blocking the async startup
+        logger.info("--- Running initial SYNC jobs on startup (non-blocking)... ---")
+        await asyncio.to_thread(insta_discoverer.run_once)
+        await asyncio.to_thread(content_worker.run_once)
+        await asyncio.to_thread(digester.run_daily_digest)
+        logger.info("--- Initial SYNC jobs complete. ---")
         
-        # Run initial async job
+        # Run initial async jobs (this was already correct)
         logger.info("--- Running initial Twitter discoverer job on startup... ---")
         await run_twitter_job()
         

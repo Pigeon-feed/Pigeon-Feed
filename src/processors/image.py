@@ -43,7 +43,7 @@ class ImageProcessor:
             logger.error("Gemini model is not initialized. Cannot process images.")
             return None
         
-        backoff_delay_seconds = 2
+        backoff_delay_seconds = 20
 
         # The list of paths is now the argument
         if not image_paths:

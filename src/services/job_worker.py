@@ -1,7 +1,7 @@
 import asyncio
 import aiohttp
 import json
-import time
+import tiktoken
 from typing import Any, Dict, Optional
 import google.generativeai as genai
 from google.api_core import exceptions as gemini_exceptions
@@ -13,8 +13,7 @@ from src.config import logger, Config
 
 # --- CONSTANTS ---
 # Jina free tier limit: 20 RPM. 60s / 20 = 3s per request.
-# We'll use 3.1s to be safe.
-JINA_REQUEST_DELAY_SECONDS = 3.1
+JINA_REQUEST_DELAY_SECONDS = 5
 # Process up to 20 jobs per run (one minute's worth of Jina quota)
 WORKER_BATCH_SIZE = 20
 
@@ -182,6 +181,30 @@ class JobWorkerService:
         await self.session.close()
         logger.info("Http session closed.")
         
+    async def _ping_bot_service_health(self):
+        """
+        Sends a simple GET request to the bot's health endpoint
+        to keep the Render.com service warm.
+        """
+        if not self.bot_service_url:
+            logger.info("BOT_SERVICE_URL not set. Skipping health ping.")
+            return
+
+        # Construct the health URL from your existing config
+        health_endpoint = f"{self.bot_service_url}/health"
+        
+        try:
+            logger.info(f"Pinging bot service health to keep it warm: {health_endpoint}")
+            # Use a short timeout (e.g., 10s). This is not a critical request.
+            async with self.session.get(health_endpoint, timeout=(5, 30)) as response:
+                if response.status == 200:
+                    logger.info("Bot service health ping successful (200 OK).")
+                else:
+                    logger.warning(f"Bot service health ping returned non-200 status: {response.status}")
+        except Exception as e:
+            # We do not want this to stop the worker.
+            logger.warning(f"Failed to ping bot service health (non-critical): {e}")
+        
     async def send_job_alert_to_bot(self, alert_payload: Dict[str, Any]):
         """
         Sends the structured job alert to the Telegram Bot Service API.
@@ -232,27 +255,47 @@ class JobWorkerService:
             logger.error(f"Error fetching from Jina: {e}", exc_info=True)
             return None
 
-    def truncate_jina_markdown(self, markdown: str, keep_ratio: float = 0.4) -> str:
+    def truncate_jina_markdown(self, markdown: str) -> str:
         """
-        Keep only the top N% of Jina markdown text.
-        By default, keeps top 40% (keep_ratio=0.4).
-        Also trims excessive length (> ~6000 tokens for Groq safety).
+        Truncates Jina markdown to be safely under a token limit.
+        Keeps the top N tokens (default 5900) to ensure Groq safety.
         """
         if not markdown:
             return markdown
 
-        # --- Step 1: Keep only top percentage of text ---
-        total_chars = len(markdown)
-        cutoff = int(total_chars * keep_ratio)
-        truncated = markdown[:cutoff]
+        # --- Step 1: Define a safe token limit ---
+        # 5900 is a good, safe number for a 6000-token context
+        MAX_TOKENS = 5300
 
-        # --- Step 2: Enforce absolute character limit for Groq (≈ 6000 tokens = ~24000 chars) ---
-        MAX_CHARS = 24000
-        if len(truncated) > MAX_CHARS:
-            truncated = truncated[:MAX_CHARS]
+        try:
+            # "cl100k_base" is the standard tokenizer for GPT-3.5/4 and many modern models.
+            # It's fast and a very good approximation.
+            tokenizer = tiktoken.get_encoding("cl100k_base")
+        except Exception as e:
+            logger.error(f"Failed to load tiktoken encoder: {e}. Defaulting to no truncation.")
+            # Fallback: if tiktoken fails, return the original text
+            # (or you could revert to your old char-based logic here as a fallback)
+            return markdown
 
-        logger.info(f"Truncated Jina markdown: kept {len(truncated)} / {total_chars} chars (~{keep_ratio*100:.0f}%).")
-        return truncated.strip()
+        # --- Step 2: Tokenize the entire text ---
+        # This is very fast, even for large texts
+        all_tokens = tokenizer.encode(markdown)
+        total_tokens = len(all_tokens)
+
+        # --- Step 3: Check if truncation is needed ---
+        if total_tokens <= MAX_TOKENS:
+            logger.info(f"Jina markdown is within token limit ({total_tokens} tokens). No truncation needed.")
+            return markdown.strip()
+
+        # --- Step 4: Truncate the token list and decode back to text ---
+        truncated_tokens = all_tokens[:MAX_TOKENS]
+        
+        # Decode the tokens back into a UTF-8 string
+        # This is much safer than slicing the string by characters.
+        truncated_text = tokenizer.decode(truncated_tokens)
+
+        logger.info(f"Truncated Jina markdown: kept {len(truncated_tokens)} / {total_tokens} tokens.")
+        return truncated_text.strip()
 
     async def extract_details_with_ai(self, markdown_content: str) -> Optional[dict]:
         """
@@ -355,7 +398,7 @@ class JobWorkerService:
                 self.db.update_job_status(job.id, "failed")
                 return
             
-            markdown_content = self.truncate_jina_markdown(markdown_content, keep_ratio=0.4)
+            markdown_content = self.truncate_jina_markdown(markdown_content)
 
             # 2. Extract data with AI
             extracted_data = await self.extract_details_with_ai(markdown_content)
@@ -381,8 +424,6 @@ class JobWorkerService:
                 "job_summary": extracted_data.get("job_summary"),
                 "experience_required": extracted_data.get("experience_required"),
                 "salary_range": extracted_data.get("salary_range"),
-                
-                # --- FIX 1: Save the JSON STRING to the DB ---
                 "tech_stack_must_have": must_have_list,
                 "tech_stack_good_to_have": good_to_have_list
             }
@@ -401,11 +442,8 @@ class JobWorkerService:
                 "experience_required": update_data["experience_required"],
                 "salary_range": update_data["salary_range"],
                 "job_summary": update_data["job_summary"],
-                
-                # --- FIX 1: Send the raw PYTHON LIST to the API ---
                 "tech_stack_must_have": must_have_list, 
                 "tech_stack_good_to_have": good_to_have_list
-                # --- END FIX 1 ---
             }
             
             await self.send_job_alert_to_bot(alert_payload)
@@ -425,6 +463,7 @@ class JobWorkerService:
         4. If no job is found, the queue is empty, so we stop.
         """
         logger.info("--- 👷 Starting Job Processor Batch ---")
+        await self._ping_bot_service_health()
         jobs_processed_this_run = 0
         try:
             # We will process *up to* WORKER_BATCH_SIZE jobs in this run

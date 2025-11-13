@@ -11,7 +11,8 @@ from src.database.schemas import (
     JobSchema,
 )
 
-AGE_THRESHOLD_MINUTES = 20
+AGE_THRESHOLD_MINUTES = 60
+MAX_AGE_THRESHOLD_HOURS = 24
 
 class Database:
     """
@@ -595,18 +596,24 @@ class Database:
     def get_and_lock_pending_job(self) -> Optional[JobSchema]:
         """
         Atomically finds and locks the "best" pending job using a
-        BALANCED QUEUE strategy with a conditional sort_key.
+        BALANCED QUEUE strategy with a "smooth urgency" composite sort key.
         """
         
         max_retries = 5 
         for _ in range(max_retries):
             now = datetime.now(timezone.utc)
-            old_cutoff_time = now - timedelta(minutes=AGE_THRESHOLD_MINUTES)
+            
+            # Cutoff for "too old" jobs (e.g., > 24h)
+            max_age_cutoff_time = now - timedelta(hours=MAX_AGE_THRESHOLD_HOURS)
             
             # 1. Aggregation pipeline to find the *single* best job
             pipeline = [
                 {
-                    "$match": {"status": "pending"}
+                    # Filter out "expired" jobs
+                    "$match": {
+                        "status": "pending",
+                        "published_time": { "$gte": max_age_cutoff_time }
+                    }
                 },
                 {
                     # Correlated subquery to count pending jobs in the same category
@@ -619,7 +626,8 @@ class Database:
                                     "$expr": {
                                         "$and": [
                                             {"$eq": ["$category", "$$job_category"]},
-                                            {"$eq": ["$status", "pending"]}
+                                            {"$eq": ["$status", "pending"]},
+                                            {"$gte": ["$published_time", max_age_cutoff_time]}
                                         ]
                                     }
                                 }
@@ -630,30 +638,55 @@ class Database:
                     }
                 },
                 {
+                    # --- NEW $addFields ---
+                    # Calculate category count, smooth urgency, and composite sort key
                     "$addFields": {
                         "category_pending_count": {
                             "$ifNull": [{"$arrayElemAt": ["$category_info.count", 0]}, 0]
                         },
-                        "is_urgent_priority": {
+                        
+                        # Estimate age in minutes
+                        "age_minutes": {
+                            "$divide": [
+                                {"$subtract": [now, "$published_time"]}, # Milliseconds
+                                1000 * 60  # Milliseconds in one minute
+                            ]
+                        },
+                        
+                        # Smooth urgency: grows gradually from 0.0 -> 1.0
+                        "urgency_score": {
                             "$cond": {
-                                "if": { "$lt": ["$published_time", old_cutoff_time] },
-                                "then": 1,
-                                "else": 0
+                                "if": {"$gte": ["$age_minutes", AGE_THRESHOLD_MINUTES]},
+                                "then": 1.0, # Use 1.0 to ensure it's a float
+                                "else": {
+                                    "$divide": ["$age_minutes", AGE_THRESHOLD_MINUTES]
+                                }
                             }
                         },
+                        
+                        # Composite sort key that blends all priorities
                         "sort_key": {
-                            "$cond": {
-                                "if": { "$eq": ["$is_urgent_priority", 1] },
-                                "then": { "$toLong": "$published_time" }, # Urgent: smaller = older = higher priority
-                                "else": { "$multiply": [-1, {"$toLong": "$published_time"}] } # New: smaller = newer = higher priority
-                            }
+                            "$add": [
+                                # 1. Primary sort: category count (lower is better)
+                                {"$multiply": [10000000000000, "$category_pending_count"]},
+                                
+                                # 2. Secondary sort: urgency (higher is better)
+                                #    We multiply by a negative so a higher score (1.0)
+                                #    results in a smaller number.
+                                {"$multiply": [-100000000000, "$urgency_score"]},
+                                
+                                # 3. Tertiary sort: published time (older is better)
+                                #    This is a tie-breaker for jobs with identical
+                                #    category counts and urgency scores.
+                                {"$toLong": "$published_time"}
+                            ]
                         }
                     }
                 },
                 {
+                    # --- NEW $sort ---
+                    # Simply sort by the composite key. Ascending (1) is correct.
                     "$sort": {
-                        "is_urgent_priority": -1,
-                        "category_pending_count": 1,
                         "sort_key": 1
                     }
                 },
@@ -668,12 +701,12 @@ class Database:
             best_job_list = list(self.jobs.aggregate(pipeline))
 
             if not best_job_list:
-                logger.info("No pending jobs found for locking.")
+                logger.info(f"No pending jobs found for locking (max age: {MAX_AGE_THRESHOLD_HOURS}h).")
                 return None
 
             best_job_id = best_job_list[0]["_id"]
 
-            # 2. Attempt to atomically lock *this specific job*
+            # 2. Attempt to atomically lock *this specific job* (unchanged)
             locked_job_doc = self.jobs.find_one_and_update(
                 {
                     "_id": best_job_id,
@@ -689,7 +722,7 @@ class Database:
             )
 
             if locked_job_doc:
-                logger.info(f"Locked job {locked_job_doc['_id']} for processing (Strategy: Balanced Queue).")
+                logger.info(f"Locked job {locked_job_doc['_id']} for processing (Strategy: Smooth Urgency).")
                 return JobSchema(**locked_job_doc)
             
             logger.warning(f"Race condition: Job {best_job_id} was locked by another worker. Retrying...")
@@ -720,3 +753,33 @@ class Database:
             logger.warning(
                 f"Janitor found and failed {result.modified_count} stuck jobs."
             )
+            
+    def clear_expired_jobs(self, days_old: int = 15):
+        """
+        Finds and permanently deletes jobs older than a specified number of days.
+        """
+        try:
+            # 1. Calculate the cutoff date
+            cutoff_date = datetime.now(timezone.utc) - timedelta(days=days_old)
+            
+            # 2. Define the filter for jobs older than the cutoff
+            filter_query = {
+                "published_time": {"$lt": cutoff_date}
+            }
+            
+            # 3. Delete the matching documents
+            logger.info(f"Janitor: Clearing jobs older than {days_old} days...")
+            result = self.jobs.delete_many(filter_query)
+            
+            if result.deleted_count > 0:
+                logger.info(
+                    f"Janitor: Successfully cleared {result.deleted_count} expired jobs."
+                )
+            else:
+                logger.info("Janitor: No expired jobs found to clear.")
+            
+            return result.deleted_count
+            
+        except Exception as e:
+            logger.error(f"Janitor: Error during expired job cleanup: {e}", exc_info=True)
+            return 0

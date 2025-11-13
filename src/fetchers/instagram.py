@@ -2,6 +2,7 @@ import os
 import shutil
 import requests
 import subprocess
+import mimetypes
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 from urllib.parse import urlparse
@@ -152,16 +153,28 @@ class InstagramDownloader(BaseDownloader):
 
             for i, url in enumerate(media_urls):
                 try:
-                    parsed_path = urlparse(url).path
-                    file_ext = os.path.splitext(parsed_path)[1].lower()
-                    if not file_ext:
-                        file_ext = ".jpg" if "jpg" in url else ".mp4"
+                    with requests.head(url, headers=self.headers, allow_redirects=True, timeout=10) as h:
+                        h.raise_for_status()
+                        
+                        # 1. Get Content-Type
+                        media_type = h.headers.get('Content-Type', 'application/octet-stream')
+                        is_image = 'image' in media_type
+                        is_video = 'video' in media_type
 
-                    is_video = file_ext in {".mp4", ".mov"}
-                    is_image = file_ext in {".jpg", ".jpeg", ".png", ".webp"}
-                    
+                        # 2. Get file extension from Content-Type
+                        file_ext = mimetypes.guess_extension(media_type.split(';')[0].strip())
+                        if not file_ext:
+                            if is_image: file_ext = '.jpg'
+                            elif is_video: file_ext = '.mp4'
+                            else: file_ext = '.dat' # fallback for unknown
+                        
+                        # 3. Get Content-Length
+                        content_length = h.headers.get('Content-Length')
+                        file_size = int(content_length) if content_length else 0
+
                     base_filename = f"{shortcode}_{i+1}"
                     filepath = download_dir / f"{base_filename}{file_ext}"
+
 
                     if is_image:
                         # --- Images: Always download directly ---
@@ -171,21 +184,16 @@ class InstagramDownloader(BaseDownloader):
                     elif is_video:
                         # --- Videos: Use Hybrid Logic ---
                         use_recode = False
-                        try:
-                            # Check the size first
-                            with requests.head(url, headers=self.headers, allow_redirects=True, timeout=5) as h:
-                                h.raise_for_status()
-                                content_length = h.headers.get('Content-Length')
-                                
-                                if content_length and int(content_length) > self.SAFE_SIZE_LIMIT_BYTES:
-                                    use_recode = True
-                                    logger.info(f"Video {url} is {int(content_length)//(1024*1024)}MB. Using re-encode/segment.")
-                                else:
-                                    logger.info(f"Video {url} is small. Downloading directly.")
                         
-                        except requests.exceptions.RequestException as head_err:
-                            logger.warning(f"Failed to get HEAD for {url}: {head_err}. Defaulting to safe re-encode.")
+                        if file_size > self.SAFE_SIZE_LIMIT_BYTES:
                             use_recode = True
+                            logger.info(f"Video {url} is {file_size//(1024*1024)}MB. Using re-encode/segment.")
+                        elif file_size == 0:
+                            # Cannot determine size, default to safe re-encode
+                            logger.warning(f"Failed to get size for {url}. Defaulting to safe re-encode.")
+                            use_recode = True
+                        else:
+                            logger.info(f"Video {url} is {file_size//(1024*1024)}MB. Downloading directly.")
 
                         if use_recode:
                             # Large file: Re-encode and Segment
@@ -198,8 +206,13 @@ class InstagramDownloader(BaseDownloader):
                             if self._download_direct(url, filepath):
                                 video_paths.append(str(filepath))
                     
+                    else:
+                        logger.warning(f"Skipping unknown media type '{media_type}' for URL: {url}")
+
                     logger.info(f"Processed media item {i + 1}/{len(media_urls)}.")
 
+                except requests.exceptions.RequestException as head_err:
+                    logger.error(f"Failed to get HEAD for media URL {url}: {head_err}. Skipping item.")
                 except Exception as e:
                     logger.error(f"Failed to process media URL {url}: {e}")
                     # Continue to try and download other media
@@ -222,7 +235,7 @@ class InstagramDownloader(BaseDownloader):
                 content_id=shortcode,
                 content_type=content_type,
                 image_paths=image_paths,
-                video_paths=video_paths, # This list now contains either 1 file or N chunks
+                video_paths=video_paths, 
                 caption_path=caption_path
             )
 
