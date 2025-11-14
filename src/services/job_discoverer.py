@@ -4,7 +4,6 @@ from typing import List
 from src.database.db import Database
 from src.database.schemas import JobSchema, RssFeedSchema
 from src.config import logger
-from src.notifier.bot_api_client import BotApiClient
 from src.fetchers import jobs as job_fetcher
 
 # --- CONFIGURABLE CONSTANTS ---
