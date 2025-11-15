@@ -116,13 +116,13 @@ async def main():
     # --- LOW-PRIORITY SYNC (BLOCKING) JOBS ---
     # These are all offloaded to the 'blocking_pool' so they
     # don't stop your high-priority async jobs from running.
-    scheduler.add_job(
-        insta_discoverer.run_once,
-        trigger="interval",
-        minutes=50,
-        id="insta_discoverer_job",
-        executor='blocking_pool'  # <-- Run in thread pool
-    )
+    # scheduler.add_job(
+    #     insta_discoverer.run_once,
+    #     trigger="interval",
+    #     minutes=50,
+    #     id="insta_discoverer_job",
+    #     executor='blocking_pool'  # <-- Run in thread pool
+    # )
     
     scheduler.add_job(
         digester.run_daily_digest,
@@ -161,7 +161,7 @@ async def main():
     try:
         # This prevents them from blocking the async startup
         logger.info("--- Running initial SYNC jobs on startup (non-blocking)... ---")
-        await asyncio.to_thread(insta_discoverer.run_once)
+        # await asyncio.to_thread(insta_discoverer.run_once)
         await asyncio.to_thread(content_worker.run_once)
         await asyncio.to_thread(digester.run_daily_digest)
         logger.info("--- Initial SYNC jobs complete. ---")

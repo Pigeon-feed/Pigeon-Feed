@@ -32,7 +32,9 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 COPY . .
 
-RUN mkdir -p temp_files && chown -R appuser:appuser /app
+RUN mkdir -p /app/temp_files /app/cache && chown -R appuser:appuser /app
+
+ENV HF_HOME /app/cache
 
 USER appuser
 

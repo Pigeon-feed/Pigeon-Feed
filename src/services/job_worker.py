@@ -242,34 +242,85 @@ gemini_model = configure_gemini_model()
 groq_client = configure_groq_client()
 
 AI_PROMPT_TEMPLATE = """
-Analyze the following job posting text.
-You must extract the information as a JSON object matching the provided schema.
-Be meticulous. If a value is not found, you MUST use "null" for string fields or an empty array `[]` for array fields (like in tech_stack).
+You are a precise job-posting parser. Extract EXACTLY the JSON below. 
+NEVER add explanations, never change field names, never use markdown.
 
-**Instructions for specific fields:**
-1.  **location**:
-    * If it mentions "work from home", "WFH", or "remote", use "Remote".
-    * If it mentions "hybrid" or a mix of in-office and remote, use "Hybrid".
-    * If it mentions multiple cities/states (e.g., "SF, NY, or Austin"), use "Multiple Locations".
-    * If it just says "Onsite" without a city, use "Onsite".
-    * Otherwise, extract the primary city/state (e.g., "Bangalore, India").
-2.  **job_type**:
-    * Infer this. "12-month assignment" means "Contract". "Summer role" means "Internship".
-    * If not mentioned, it's often "Full-time", but use "null" if truly uncertain.
-3.  **experience_required**:
-    * Find specific numbers like "2+ years", "5 years", or levels like "Senior", "Junior", "Fresher", "Entry-level".
-4.  **salary_range**:
-    * Find any mention of compensation (e.g., "$100k", "₹15-20 LPA", "€80,000").
-5.  **tech_stack**: 
-    * Populate `must_have` with skills listed under "Requirements", "Must-Haves", "Core Skills".
-    * Populate `good_to_have` with skills listed under "Preferred", "Bonus", "Nice to Have".
-    * If no distinction is made, put all skills in `must_have`.
-6.  **job_summary**:
-    * Write a 1-2 *sentence* summary of the role's main goal, not a list of duties.
+**CRITICAL RULES**:
+1. Return **only valid JSON** (no trailing commas, no comments).
+2. Use **null** for missing strings, **[]** for empty arrays.
+3. Follow the **exact schema** – no extra fields.
+4. Be **conservative**: if unsure, use null.
+
+---
+
+**STRICT FIELD RULES**:
+
+**company_name**: Exact company name. If not found → null
+
+**location**:
+- "Remote" → if ANY of: remote, wfh, work from home, fully remote, anywhere
+- "Hybrid" → if: hybrid, mix, partial remote
+- "Multiple Locations" → if 2+ cities mentioned
+- "Onsite" → if: onsite, in-office, no city
+- Otherwise: **primary city only**, format: "City, State" or "City, Country"
+  - Examples: "Bangalore, India", "San Francisco, CA", "London, UK"
+  - **Use common English spellings**: Bengaluru → Bangalore
+
+**job_type**:
+- Must be one of: "Full-time", "Part-time", "Contract", "Internship"
+- Infer from: "12-month", "contract", "intern", "summer", "temporary"
+- Default: "Full-time" only if strongly implied (e.g., "permanent role")
+- Otherwise: null
+
+**experience_required**:
+- Extract **exact phrase** if present (e.g., "3+ years", "5-7 years")
+- If level only: 
+  - "Fresher", "Entry-level", "Graduate" → "0-1 years"
+  - "Junior" → "1-3 years"
+  - "Mid-level", "Intermediate" → "3-6 years"
+  - "Senior", "Lead", "Staff" → "5+ years"
+  - "Principal", "Architect" → "8+ years"
+- If no number or level → null
+
+**salary_range**:
+- Extract exact: "$120k - $140k", "₹15-20 LPA", "€80,000 - €100,000"
+- Include currency and unit (LPA, CTC, etc.)
+- If "competitive", "market rate" → null
+- If not found → null
+
+**tech_stack**:
+- `must_have`: skills under "Requirements", "Must have", "Required"
+- `good_to_have`: under "Preferred", "Nice to have", "Bonus"
+- If no section → all in `must_have`
+- Clean: lowercase, no duplicates, no bullets
+
+**job_summary**:
+- 1-2 short sentences
+- Focus: **core goal of the role**
+- Example: "Build and scale backend services using Python and AWS."
+- If unclear → null
+
+---
+
+**OUTPUT JSON SCHEMA** (EXACT):
+{{
+  "company_name": "string or null",
+  "location": "string or null",
+  "job_type": "Full-time|Part-time|Contract|Internship|null",
+  "experience_required": "string or null",
+  "salary_range": "string or null",
+  "tech_stack": {{
+    "must_have": ["string"],
+    "good_to_have": ["string"]
+  }},
+  "job_summary": "string or null"
+}}
+
+---
 
 Job Posting Text:
 ---
-{job_markdown}
+{{job_markdown}}
 ---
 """
 
