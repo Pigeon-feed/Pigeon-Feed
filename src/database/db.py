@@ -468,7 +468,7 @@ class Database:
             return_document=ReturnDocument.AFTER,
         )
 
-        logger.info(f"📡 Upserted RSS feed: {feed.id} | Platform: {feed.platform}")
+        logger.info(f"📡 Upserted RSS feed: {feed.id} | Platform: {feed.platform} | Category: {feed.category}")
         return result
 
     
