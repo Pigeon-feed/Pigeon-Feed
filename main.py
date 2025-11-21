@@ -102,7 +102,7 @@ async def main():
     scheduler.add_job(
         run_job_worker,
         trigger="interval",
-        minutes=10,
+        minutes=5,
         id="job_worker",
     )
 

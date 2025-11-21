@@ -1,13 +1,36 @@
 import asyncio
 import aiohttp
 from src.services.job_discoverer import JobDiscovererService
+from src.services.job_worker import JobWorkerService
 from src.extractors.jina_filter import Filter
+from src.config import logger
 
 # jobs = JobDiscovererService()
 
 # asyncio.run(
 #     jobs.run_once()
 # )
+
+async def main():
+    """Main function to run the service in a continuous loop."""
+    sleep_duration = 60 * 5  # 5 minutes
+    while True:
+        try:
+            async with JobWorkerService() as service:
+                await service.run_batch_once()
+        except Exception as e:
+            logger.error(f"Unexpected error in main loop: {e}", exc_info=True)
+
+        logger.info(f"Sleeping for {sleep_duration} seconds.")
+        await asyncio.sleep(sleep_duration)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.info("AI job_worker service stopped by user.")
+
 
 # Filter_instance = Filter()
 

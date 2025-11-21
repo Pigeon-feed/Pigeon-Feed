@@ -1,6 +1,7 @@
 import asyncio
 from typing import Any, Dict
 import aiohttp
+import time
 import re
 
 from src.database.db import Database
@@ -46,7 +47,7 @@ except ImportError:
 # Process up to 20 jobs per run (one batch)
 WORKER_BATCH_SIZE = 20
 # Jina free tier: 20 RPM → wait 3s per request minimum
-JINA_REQUEST_DELAY_SECONDS = 10
+JINA_MIN_INTERVAL = 4.0 # seconds
 
 
 class JobWorkerService:
@@ -273,6 +274,7 @@ class JobWorkerService:
         jobs_processed = 0
         try:
             for i in range(WORKER_BATCH_SIZE):
+                start_time = time.time()
                 logger.info(f"Batch capacity: {i + 1}/{WORKER_BATCH_SIZE}")
                 job = self.db.get_and_lock_pending_job()
                 if not job:
@@ -282,10 +284,17 @@ class JobWorkerService:
                 await self.process_one_job(job)
                 jobs_processed += 1
 
-                logger.info(
-                    f"Waiting {JINA_REQUEST_DELAY_SECONDS}s for Jina rate limit..."
-                )
-                await asyncio.sleep(JINA_REQUEST_DELAY_SECONDS)
+                # 3. Dynamic Pacing logic
+                end_time = time.time()
+                elapsed_time = end_time - start_time
+                
+                # We only sleep if the job processed FASTER than our safety limit
+                if elapsed_time < JINA_MIN_INTERVAL:
+                    sleep_needed = JINA_MIN_INTERVAL - elapsed_time
+                    logger.info(f"Processed fast ({elapsed_time:.2f}s). Sleeping {sleep_needed:.2f}s for safety.")
+                    await asyncio.sleep(sleep_needed)
+                else:
+                    logger.info(f"Processed in {elapsed_time:.2f}s. No sleep needed.")
 
             logger.info(
                 f"--- 👷 Job Processor Batch Complete. Processed {jobs_processed} jobs. ---"
