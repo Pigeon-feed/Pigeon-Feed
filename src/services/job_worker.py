@@ -260,7 +260,81 @@ class JobWorkerService:
             )
             extracted_data = await self.extractor.extract_details_with_ai(filtered_text)
 
-            # ... (Continue with saving extracted data and vector logic) ...
+            if not extracted_data:
+                logger.warning(f"Failed to extract AI data for {job.id}. Marking as 'failed'.")
+                self.db.update_job_status(job.id, "failed")
+                return
+
+            company = extracted_data.get("company_name") or job.company
+            location = extracted_data.get("location")
+            job_type = extracted_data.get("job_type")
+            exp = extracted_data.get("experience_required")
+            salary = self._ensure_string_salary_range(extracted_data.get("salary_range"))
+            job_summary = extracted_data.get("job_summary")
+            must_have_list = extracted_data.get("tech_stack_must_have") or []
+            good_to_have_list = extracted_data.get("tech_stack_good_to_have") or []
+
+            update_data = {
+                "company": company,
+                "location": location,
+                "job_type": job_type,
+                "status": "processed",
+                "job_summary": job_summary,
+                "experience_required": exp,
+                "salary_range": salary,
+                "tech_stack_must_have": must_have_list,
+                "tech_stack_good_to_have": good_to_have_list,
+            }
+
+            self.db.update_job_details(job.id, update_data)
+
+            vector_payload = {
+                "job_url": job.job_url,
+                "source": job.source,
+                "category": job.category,
+                "published_time": job.published_time.isoformat(),
+                "company": update_data["company"],
+                "location": update_data["location"],
+                "job_type": update_data["job_type"],
+                "experience_required": update_data["experience_required"],
+                "salary_range": update_data["salary_range"],
+                "tech_stack_must_have": update_data["tech_stack_must_have"],
+                "tech_stack_good_to_have": update_data["tech_stack_good_to_have"],
+            }
+
+            vector_success = await self._store_job_embedding(
+                job_id=job.id, text=markdown_content, metadata=vector_payload
+            )
+
+            if not vector_success:
+                logger.warning(
+                    f"Vector storage failed for {job.id}, but continuing with alert send."
+                )
+
+            status_icon = "✅" if vector_success else "⚠️"
+            vector_status = "✓" if vector_success else "✗"
+            logger.info(
+                f"{status_icon} Successfully processed job: {job.id} "
+                f"(MongoDB: ✓, Vector: {vector_status})"
+            )
+
+            alert_payload = {
+                "id": job.id,
+                "title": job.title,
+                "job_url": job.job_url,
+                "company": update_data["company"],
+                "category": job.category,
+                "location": update_data["location"],
+                "job_type": update_data["job_type"],
+                "experience_required": update_data["experience_required"],
+                "salary_range": update_data["salary_range"],
+                "job_summary": update_data["job_summary"],
+                "tech_stack_must_have": must_have_list,
+                "tech_stack_good_to_have": good_to_have_list,
+            }
+
+            logger.info(f"Alert payload prepared: {alert_payload}")
+            await self.send_job_alert_to_bot(alert_payload)
 
         except Exception as e:
             logger.error(f"Unhandled error processing job {job.id}: {e}", exc_info=True)
