@@ -23,7 +23,7 @@ class Config:
     INSTA_ACCOUNTS = list(zip(INSTA_USERNAMES, INSTA_PASSWORDS))
 
     # --- UPDATED: GROQ KEYS SETUP ---
-    _groq_keys_str = os.getenv("GROQ_API_KEYS")
+    _groq_keys_str = os.getenv("GROQ_API_KEYS" if os.getenv("DEVELOPMENT_MODE") != "1" else "GROQ_API_KEY_DEV")
     GROQ_API_KEYS = (
         [k.strip() for k in _groq_keys_str.split(",")] if _groq_keys_str else []
     )

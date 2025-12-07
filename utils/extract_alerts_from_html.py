@@ -5,99 +5,6 @@ from datetime import datetime, timezone
 from src.database.db import Database
 from src.database.schemas import RssFeedSchema
 
-# def detect_category(query: str) -> str:
-#     q = query.lower()
-
-#     categories = {
-#         # -------------------------------------------------------
-#         # PRIORITY 1: LEADERSHIP & EXECUTIVE ROLES
-#         # -------------------------------------------------------
-#         "technology leadership and executive roles": [
-#             "cto", "cio", "chief ai officer", "vp engineering", 
-#             "chief technology officer", "director of engineering",
-#             "technical lead", "engineering manager" # Moved here from Product
-#         ],
-
-#         # -------------------------------------------------------
-#         # PRIORITY 2: PRODUCT & PROJECT MANAGEMENT
-#         # -------------------------------------------------------
-#         "product and project management": [
-#             "product manager", "project manager", "program manager", 
-#             "business analyst", "it consultant", 
-#             "scrum master"
-#             # Removed "Solution Architect" (Moved to Software)
-#             # Removed "Tech Lead/Eng Manager" (Moved to Leadership)
-#         ],
-
-#         # -------------------------------------------------------
-#         # PRIORITY 3: CYBER SECURITY
-#         # -------------------------------------------------------
-#         "cybersecurity and risk management": [
-#             "cyber security analyst", "security engineer", "penetration tester", 
-#             "network security engineer", "iam specialist", "security architect", 
-#             "compliance officer"
-#         ],
-
-#         # -------------------------------------------------------
-#         # PRIORITY 4: DATA SCIENCE
-#         # -------------------------------------------------------
-#         "data science and analyst": [
-#             "data analyst", "business intelligence analyst", "data engineer", 
-#             "data scientist", "machine learning engineer", "ai engineer", 
-#             "data architect", "big data engineer"
-#         ],
-
-#         # -------------------------------------------------------
-#         # PRIORITY 5: EMERGING TECH
-#         # -------------------------------------------------------
-#         "emerging technologies and innovation": [
-#             "blockchain developer", "blockchain architect", "iot engineer", 
-#             "rpa developer", "mlops engineer", "prompt engineer", 
-#             "ux researcher", "devsecops engineer"
-#         ],
-
-#         # -------------------------------------------------------
-#         # PRIORITY 6: QA & TESTING
-#         # -------------------------------------------------------
-#         "quality assurance and testing": [
-#             "qa engineer", "test engineer", "automation tester", 
-#             "manual tester", "performance tester", "test analyst"
-#         ],
-
-#         # -------------------------------------------------------
-#         # PRIORITY 7: DEVOPS & INFRASTRUCTURE
-#         # -------------------------------------------------------
-#         "cloud, devops and infrastructure": [
-#             "devops engineer", "site reliability engineer", "sre", 
-#             "cloud engineer", "cloud architect", "infrastructure engineer", 
-#             "systems administrator", "network engineer", 
-#             "build and release engineer", "technical support engineer", 
-#             "production support engineer"
-#         ],
-
-#         # -------------------------------------------------------
-#         # PRIORITY 8: SOFTWARE ENGINEERING (The Catch-All)
-#         # -------------------------------------------------------
-#         "software development and engineering": [
-#             "software engineer", "software developer", "front end developer", 
-#             "back end developer", "full stack developer", "web developer", 
-#             "mobile app developer", "ui developer", "ux designer", 
-#             "game developer", "ios", "android", 
-#             "developer", "game",
-#             "solution architect" # Moved here because it is a technical/dev role
-#         ]
-#     }
-
-#     for category, keywords in categories.items():
-#         for kw in keywords:
-#             # Regex \b ensures exact word matching
-#             pattern = r"\b" + re.escape(kw) + r"\b"
-#             if re.search(pattern, q):
-#                 return category
-
-#     return "other"
-
-
 
 QUERY_LEADERSHIP = '("CTO" OR "CIO" OR "Chief AI Officer" OR "VP Engineering" OR "Chief Technology Officer" OR "Director of Engineering")'
 QUERY_PRODUCT_MGMT = '("Product Manager" OR "Project Manager" OR "Program Manager" OR "Business Analyst" OR "Solution Architect" OR "IT Consultant" OR "Scrum Master")'
@@ -169,8 +76,8 @@ def detect_platform(query: str) -> str:
         "naukri.com": "Naukri",
         "indeed.com": "Indeed",
         "unstop.com": "Unstop",
-        "lever.co": "Lever",
-        "greenhouse.io": "Greenhouse",
+        "hirist.tech": "Hirist",
+        "foundit.in": "Foundit",
         "wellfound.com": "Wellfound",
         "ycombinator.com": "YCombinator"
     }
