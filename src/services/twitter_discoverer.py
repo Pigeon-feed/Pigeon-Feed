@@ -8,7 +8,10 @@ from twscrape import API, gather, Tweet
 
 from src.database.db import Database
 from src.database.schemas import ContentItemSchema, ChannelSchema, KeywordSchema
-from src.config import logger
+from src.logging_config import get_category_logger
+
+# Use a category logger for twitter_discoverer logs
+logger = get_category_logger("twitter_discoverer")
 
 SESSION_FILE = os.path.join("temp_files", "accounts.db")
 

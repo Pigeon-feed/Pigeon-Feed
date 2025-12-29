@@ -6,3 +6,4 @@ services:
       - .env
     volumes:
       - ./temp_files:/app/temp_files
+      - ./logs:/app/logs

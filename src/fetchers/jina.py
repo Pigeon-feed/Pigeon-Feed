@@ -2,7 +2,10 @@ import asyncio
 from typing import Optional
 
 import aiohttp
-from src.config import logger
+from src.logging_config import get_category_logger
+
+# Use a category logger for jina logs
+logger = get_category_logger("jina")
 
 
 class Fetcher:

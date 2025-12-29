@@ -1,6 +1,10 @@
 import google.generativeai as genai
 from typing import Dict, Any, Optional
-from src.config import logger, Config
+from src.config import Config
+from src.logging_config import get_category_logger
+
+# Use a category logger for summarizer logs
+logger = get_category_logger("summarizer")
 
 # --- Merged and Refined System Prompt ---
 # This combines the best elements of both your prompts into a single, effective instruction.

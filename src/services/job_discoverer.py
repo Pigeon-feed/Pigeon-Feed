@@ -3,7 +3,10 @@ import aiohttp
 from typing import List
 from src.database.db import Database
 from src.database.schemas import JobSchema, RssFeedSchema
-from src.config import logger
+from src.logging_config import get_category_logger
+
+# Use a category logger for job_discoverer logs
+logger = get_category_logger("job_discoverer")
 from src.fetchers import jobs as job_fetcher
 
 # --- CONFIGURABLE CONSTANTS ---

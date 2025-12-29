@@ -1,6 +1,9 @@
 import tiktoken
 import re
-from src.config import logger
+from src.logging_config import get_category_logger
+
+# Use a category logger for jina logs
+logger = get_category_logger("jina")
 
 # --- CONSTANTS ---
 MAX_TOKEN_LIMIT = 3000

@@ -1,7 +1,10 @@
 # report_parser.py
 import re
 from typing import Dict, Any, Tuple, List
-from src.config import logger
+from src.logging_config import get_category_logger
+
+# Use a category logger for report logs
+logger = get_category_logger("report")
 
 def parse_report(report_text: str) -> Tuple[Dict[str, Any], List[str]]:
     """

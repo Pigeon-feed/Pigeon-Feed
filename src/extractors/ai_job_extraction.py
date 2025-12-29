@@ -8,7 +8,11 @@ import google.generativeai as genai
 from google.api_core import exceptions as gemini_exceptions
 from openai import AsyncOpenAI, RateLimitError, APIError
 from google.generativeai.types import GenerationConfig
-from src.config import logger, Config
+from src.config import Config
+from src.logging_config import get_category_logger
+
+# Use a category logger for ai logs
+logger = get_category_logger("ai")
 
 # --- IMPORT BOT API CLIENT FOR ALERTS ---
 try:

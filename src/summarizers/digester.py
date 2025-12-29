@@ -8,7 +8,11 @@ import html
 from telegram.constants import ParseMode
 from src.database.db import Database
 from src.notifier.bot_api_client import BotApiClient
-from src.config import logger, Config
+from src.config import Config
+from src.logging_config import get_category_logger
+
+# Use a category logger for digester logs
+logger = get_category_logger("digester")
 
 
 def serialize_gemini_history(history):

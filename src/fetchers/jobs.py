@@ -5,7 +5,10 @@ import hashlib
 from bs4 import BeautifulSoup
 from urllib.parse import urlparse, urlunparse ,parse_qs
 from typing import List, Dict, Any, Optional
-from src.config import logger
+from src.logging_config import get_category_logger
+
+# Use a category logger for jobs logs
+logger = get_category_logger("jobs")
 from src.database.schemas import JobSchema, RssFeedSchema
 from datetime import datetime, timezone
 from dateutil.parser import isoparse

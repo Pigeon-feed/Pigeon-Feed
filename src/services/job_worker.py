@@ -7,7 +7,11 @@ import re
 from src.database.db import Database
 from src.database.vector_store import VectorStore, VectorStoreError
 from src.database.schemas import JobSchema
-from src.config import logger, Config
+from src.config import Config
+from src.logging_config import get_category_logger
+
+# Use a category logger for job_worker logs
+logger = get_category_logger("job_worker")
 
 from src.fetchers.jina import Fetcher
 from src.extractors.jina_filter import Filter

@@ -5,7 +5,8 @@ from typing import Optional
 from src.database.db import Database
 from src.services.pipeline import ProcessingServices, PipelineOrchestrator
 from src.extractors.report_parser import parse_report
-from src.config import logger, Config
+from src.config import Config
+from src.logging_config import get_category_logger
 from src.processors.image import ImageProcessor
 from src.processors.video import VideoProcessor
 from src.fetchers.instagram import InstagramDownloader
@@ -14,6 +15,9 @@ from src.processors.audio import AudioProcessor
 from src.processors.evaluator import Evaluator
 from src.summarizers.final_summarizer import FinalSummarizer
 from src.database.vector_store import VectorStore, VectorStoreError
+
+# Use a category logger for worker logs
+logger = get_category_logger("worker")
 
 
 class WorkerService:

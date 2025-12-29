@@ -4,7 +4,10 @@ from pathlib import Path
 from typing import Dict, Any, List, Optional
 from dataclasses import dataclass
 
-from src.config import logger
+from src.logging_config import get_category_logger
+
+# Use a category logger for pipeline logs
+logger = get_category_logger("pipeline")
 from src.fetchers.base import BaseDownloader, DownloadManifest
 from src.processors.image import ImageProcessor
 from src.processors.video import VideoProcessor

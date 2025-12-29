@@ -7,7 +7,11 @@ from pathlib import Path
 from typing import Dict, Any, List, Optional
 from urllib.parse import urlparse
 
-from src.config import Config, logger
+from src.config import Config
+from src.logging_config import get_category_logger
+
+# Use a category logger for Instagram fetcher logs
+logger = get_category_logger("instagram")
 from src.fetchers.base import BaseDownloader, DownloadManifest
 
 class InstagramDownloader(BaseDownloader):

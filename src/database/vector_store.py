@@ -5,7 +5,11 @@ from qdrant_client import QdrantClient
 from qdrant_client.http import models
 from qdrant_client.http.exceptions import UnexpectedResponse, ResponseHandlingException
 from sentence_transformers import SentenceTransformer
-from src.config import Config, logger
+from src.config import Config
+from src.logging_config import get_category_logger
+
+# Use a category logger for database logs
+logger = get_category_logger("database")
 
 
 class VectorStoreError(Exception):

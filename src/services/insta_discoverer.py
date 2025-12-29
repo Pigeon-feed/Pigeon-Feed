@@ -17,7 +17,11 @@ from pydantic import ValidationError
 
 from src.database.db import Database
 from src.database.schemas import ContentItemSchema, ChannelSchema
-from src.config import Config, logger
+from src.config import Config
+from src.logging_config import get_category_logger
+
+# Use a category logger for insta_discoverer logs
+logger = get_category_logger("insta_discoverer")
 
 # Import the Telegram Service to send alerts
 from src.notifier.bot_api_client import BotApiClient

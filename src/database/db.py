@@ -1,7 +1,11 @@
 from pymongo import MongoClient, ASCENDING, DESCENDING, ReturnDocument, UpdateOne
 from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Set
-from src.config import logger, Config
+from src.config import Config
+from src.logging_config import get_category_logger
+
+# Use a category logger for database logs
+logger = get_category_logger("database")
 from src.database.schemas import (
     ContentItemSchema,
     ChannelSchema,

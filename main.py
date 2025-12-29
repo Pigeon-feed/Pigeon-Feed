@@ -1,9 +1,12 @@
 import asyncio
-from src.config import Config, logger
+import logging
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.executors.pool import ThreadPoolExecutor
 
-# --- Import your existing services ---
+from src.config import Config
+from src.logging_config import setup_logging
+
+# Import your existing services
 from src.services.insta_discoverer import InstaDiscovererService
 from src.services.worker import WorkerService as ContentWorkerService
 from src.services.worker import cleanup_stuck_jobs_and_temp_files
@@ -11,47 +14,35 @@ from src.summarizers.digester import DigesterService
 from src.services.twitter_discoverer import TwitterDiscovererService
 from src.services.job_discoverer import JobDiscovererService
 from src.services.job_worker import JobWorkerService
-# --- Service Instances & Wrappers ---
 
-try:
-    twitter_discoverer = TwitterDiscovererService()
-except Exception as e:
-    logger.critical(f"Failed to initialize TwitterDiscovererService: {e}")
-    twitter_discoverer = None
+# 1. Setup Logging
+setup_logging()
+logger = logging.getLogger(__name__)
 
-# Make the wrapper async
-async def run_twitter_job():
+# --- Async Wrapper Functions ---
+
+async def run_twitter_job(twitter_service):
     """Wrapper to run the async Twitter discoverer job."""
-    if twitter_discoverer:
+    if twitter_service:
         try:
             logger.info("--- 🐦 Starting Twitter discoverer job... ---")
-            await twitter_discoverer.run_once()
+            await twitter_service.run_once()
             logger.info("--- 🐦 Twitter discoverer job complete. ---")
         except Exception as e:
             logger.error(f"Twitter discoverer job failed: {e}", exc_info=True)
-    else:
-        logger.error("Twitter discoverer is not initialized. Skipping job.")
 
-try:
-    job_discoverer = JobDiscovererService()
-except Exception as e:
-    logger.critical(f"Failed to initialize JobDiscovererService: {e}")
-    job_discoverer = None
-
-async def run_job_discoverer():
+async def run_job_discoverer(job_service):
     """Wrapper to run the async job discoverer."""
-    if job_discoverer:
+    if job_service:
         try:
             logger.info("--- 🔍 Starting Job discoverer job... ---")
-            await job_discoverer.run_once()
+            await job_service.run_once()
             logger.info("--- 🔍 Job discoverer job complete. ---")
         except Exception as e:
             logger.error(f"Job discoverer job failed: {e}", exc_info=True)
-    else:
-        logger.error("Job discoverer is not initialized. Skipping job.")
-        
+
 async def run_job_worker():
-    """Wrapper to run the async job worker."""
+    """Wrapper to run the async job worker using context manager."""
     try:
         logger.info("--- 👷 Starting Job Worker job... ---")
         async with JobWorkerService() as worker:
@@ -61,42 +52,43 @@ async def run_job_worker():
         logger.error(f"Job Worker job failed: {e}", exc_info=True)
 
 
-# Create an async main function to hold all logic
 async def main():
-    
     logger.info("Validating configuration...")
     Config.validate()
-    logger.info("Configuration valid.")
-
-    # 1. Instantiate (synchronous) services
-    # These are your blocking services
+    
+    # 2. Instantiate all services inside main
     logger.info("Initializing services...")
+    try:
+        twitter_discoverer = TwitterDiscovererService()
+    except Exception as e:
+        logger.error(f"Failed to initialize TwitterDiscoverer: {e}")
+        twitter_discoverer = None
+
+    try:
+        job_discoverer = JobDiscovererService()
+    except Exception as e:
+        logger.error(f"Failed to initialize JobDiscoverer: {e}")
+        job_discoverer = None
+
     insta_discoverer = InstaDiscovererService()
     content_worker = ContentWorkerService()
     digester = DigesterService()
 
-    # 2. Initialize scheduler
-    # Create a thread pool for all SYNC (blocking) jobs
+    # 3. Initialize scheduler with ThreadPool for sync jobs
     executors = {
         'blocking_pool': ThreadPoolExecutor(max_workers=3) 
     }
-    
-    # Initialize the scheduler.
-    # We DON'T set a default executor, so the default is AsyncIOExecutor.
-    # This is what will run your async jobs correctly.
     scheduler = AsyncIOScheduler(executors=executors)
-    logger.info("🚀 Starting the Content Processing Scheduler.")
     
-    # --- 3. Add Jobs (Corrected) ---
+    # --- 4. Add Jobs ---
 
-    # --- HIGH-PRIORITY ASYNC JOBS ---
-    # These run on the 'default' (AsyncIO) executor.
-    # No 'executor' key is specified. This fixes the warning.
+    # ASYNC JOBS (Default Executor)
     scheduler.add_job(
         run_job_discoverer,
         trigger="interval",
         minutes=20,
         id="job_discoverer",
+        args=[job_discoverer]
     )
     
     scheduler.add_job(
@@ -111,25 +103,16 @@ async def main():
         trigger="interval",
         minutes=30,
         id="twitter_discoverer_job",
+        args=[twitter_discoverer]
     )
 
-    # --- LOW-PRIORITY SYNC (BLOCKING) JOBS ---
-    # These are all offloaded to the 'blocking_pool' so they
-    # don't stop your high-priority async jobs from running.
-    # scheduler.add_job(
-    #     insta_discoverer.run_once,
-    #     trigger="interval",
-    #     minutes=50,
-    #     id="insta_discoverer_job",
-    #     executor='blocking_pool'  # <-- Run in thread pool
-    # )
-    
+    # SYNC (BLOCKING) JOBS - Offloaded to thread pool
     scheduler.add_job(
         digester.run_daily_digest,
         trigger="interval",
         hours=8,
         id="digester_job",
-        executor='blocking_pool'  # <-- Run in thread pool
+        executor='blocking_pool'
     )
     
     scheduler.add_job(
@@ -137,7 +120,7 @@ async def main():
         trigger="interval",
         minutes=20,
         id="worker_job",
-        executor='blocking_pool'  # <-- Run in thread pool
+        executor='blocking_pool'
     )
 
     scheduler.add_job(
@@ -145,55 +128,42 @@ async def main():
         trigger="interval",
         hours=24,
         id="janitor_job",
-        executor='blocking_pool'  # <-- Run in thread pool
+        executor='blocking_pool'
     )
-
-    # --- End of Add Jobs ---
 
     print("=" * 50)
     print("Worker Service Scheduler is now running.")
-    print("  - ASYNC jobs (JobWorker, etc.) run on the main loop for high priority.")
-    print("  - SYNC jobs (Insta, Digester, etc.) run in the 'blocking_pool'.")
     print("Press Ctrl+C to exit.")
     print("=" * 50)
 
-    # 4. Run initial jobs and start the main loop
     try:
-        # This prevents them from blocking the async startup
-        logger.info("--- Running initial SYNC jobs on startup (non-blocking)... ---")
-        # await asyncio.to_thread(insta_discoverer.run_once)
-        await asyncio.to_thread(content_worker.run_once)
-        await asyncio.to_thread(digester.run_daily_digest)
-        logger.info("--- Initial SYNC jobs complete. ---")
+        # 5. Run initial startup tasks
+        logger.info("--- Running initial startup tasks... ---")
         
-        # Run initial async jobs (this was already correct)
-        logger.info("--- Running initial Twitter discoverer job on startup... ---")
-        await run_twitter_job()
-        
-        logger.info("--- Running initial Job discoverer job on startup... ---")
-        await run_job_discoverer()
+        # Run sync tasks in threads to prevent blocking event loop
+        startup_tasks = [
+            asyncio.to_thread(content_worker.run_once),
+            asyncio.to_thread(digester.run_daily_digest),
+            run_twitter_job(twitter_discoverer),
+            run_job_discoverer(job_discoverer),
+            run_job_worker()
+        ]
+        await asyncio.gather(*startup_tasks)
 
-        logger.info("--- Running initial Job worker job on startup... ---")
-        await run_job_worker()
-
-        logger.info("--- Initial jobs complete. Starting scheduler... ---")
-        
-        # Start the scheduler
+        # 6. Start the scheduler
         scheduler.start()
         
-        # Keep the script alive forever
+        # Keep alive
         await asyncio.Event().wait()
 
     except (KeyboardInterrupt, SystemExit):
         logger.info("Shutdown requested...")
-        # Shut down the scheduler gracefully
+    finally:
         scheduler.shutdown()
         logger.info("Scheduler shut down.")
-    except Exception as e:
-        logger.critical(f"Unhandled exception in main: {e}", exc_info=True)
-        scheduler.shutdown()
 
-
-# --- Main execution ---
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass

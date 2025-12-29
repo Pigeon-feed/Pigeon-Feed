@@ -1,6 +1,10 @@
 # In your ORIGINAL project: src/notifier/bot_api_client.py
 import requests
-from src.config import Config, logger
+from src.config import Config
+from src.logging_config import get_category_logger
+
+# Use a category logger for API logs
+logger = get_category_logger("api")
 
 class BotApiClient:
     def __init__(self):
