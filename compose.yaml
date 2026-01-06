@@ -16,18 +16,59 @@ services:
         max-size: "10m"
         max-file: "3"
   
+  promtail_init:
+    container_name: promtail_secret_fetcher
+    image: ghcr.io/oracle/oci-cli:latest
+    volumes:
+      - ./promtail-config.template.yaml:/tmp/template.yaml:ro
+      - promtail_config_vol:/shared_config
+    environment:
+      - OCI_SECRET_ID=ocid1.vaultsecret.oc1.ap-hyderabad-1.amaaaaaas6smllaa5cu7zfpbsx6jwzs2hnxoukq2xmnwdttklubual4ql3dq
+      - LOKI_URL=${LOKI_URL:-}
+      - LOKI_USER=${LOKI_USER:-}
+      - LOKI_PASSWORD=${LOKI_PASSWORD:-}
+    entrypoint: /bin/bash
+    command: 
+      - "-c"
+      - |
+        echo 'Installing gettext for envsubst...';
+        dnf install -y gettext > /dev/null;
+
+        if [ ! -z "$$OCI_SECRET_ID" ]; then
+            echo 'OCI Secret ID detected. Attempting to fetch from Vault...';
+            
+            if oci secrets secret-bundle get --secret-id "$$OCI_SECRET_ID" --auth instance_principal --query 'data."secret-bundle-content".content' --raw > /tmp/base64_secret; then
+                cat /tmp/base64_secret | base64 -d > /tmp/secrets.env;
+                echo 'Secrets fetched from OCI. Sourcing them...';
+                set -a; source /tmp/secrets.env; set +a;
+            else
+                echo 'WARNING: OCI fetch failed. Falling back to environment variables.';
+            fi
+        else
+            echo 'No OCI_SECRET_ID. Using passed environment variables.';
+        fi
+
+        echo 'Hydrating config template...';
+        envsubst < /tmp/template.yaml > /shared_config/config.yml;
+        
+        echo 'Config generated successfully.';
+
+  # --- 2. Promtail ---
   promtail:
     image: grafana/promtail:2.9.3
     container_name: log_shipper
     restart: always
+    depends_on:
+      promtail_init:
+        condition: service_completed_successfully
     volumes:
-      # Mount the Docker log directory (Read Only)
       - /var/lib/docker/containers:/var/lib/docker/containers:ro
-      # Mount the config file we just created
-      - ./promtail-config.yaml:/etc/promtail/config.yml
-    # Pass the Grafana Cloud credentials from your .env
-    environment:
-      - LOKI_URL=${LOKI_URL}
-      - LOKI_USER=${LOKI_USER}
-      - LOKI_PASSWORD=${LOKI_PASSWORD}
+      # Read the generated config from RAM
+      - promtail_config_vol:/etc/promtail/
     command: -config.file=/etc/promtail/config.yml -config.expand-env=true
+
+volumes:
+  promtail_config_vol:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
