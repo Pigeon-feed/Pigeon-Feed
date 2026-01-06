@@ -1,8 +1,33 @@
 services:
   server:
+    container_name: pigeon_feed
     build:
       context: .
+    environment:
+      - DEVELOPMENT_MODE=${DEVELOPMENT_MODE:-0}
+      - OCI_SECRET_ID=ocid1.vaultsecret.oc1.ap-hyderabad-1.amaaaaaas6smllaa5cu7zfpbsx6jwzs2hnxoukq2xmnwdttklubual4ql3dq
     env_file:
       - .env
     volumes:
       - ./temp_files:/app/temp_files
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+  
+  promtail:
+    image: grafana/promtail:2.9.3
+    container_name: log_shipper
+    restart: always
+    volumes:
+      # Mount the Docker log directory (Read Only)
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      # Mount the config file we just created
+      - ./promtail-config.yaml:/etc/promtail/config.yml
+    # Pass the Grafana Cloud credentials from your .env
+    environment:
+      - LOKI_URL=${LOKI_URL}
+      - LOKI_USER=${LOKI_USER}
+      - LOKI_PASSWORD=${LOKI_PASSWORD}
+    command: -config.file=/etc/promtail/config.yml -config.expand-env=true

@@ -1,4 +1,5 @@
 import os
+import time
 import shutil
 from pathlib import Path
 from typing import Dict, Any, List, Optional
@@ -48,31 +49,66 @@ class PipelineOrchestrator:
         to ensure cleanup is always performed.
         """
         self.manifest = None # Reset manifest for this run
+        start_time = time.time()
 
         try:
             # --- STEP 1: Handle Text-Only Fast Path ---
             if job.get("platform") == "twitter" and not job.get("media_urls"):
-                logger.info(f"⏩ Text-only tweet {job['_id']}. Skipping download.")
+                logger.info("Text-only tweet fast path", extra={
+                    "job_id": job.get("_id"),
+                    "platform": "twitter",
+                    "pipeline_stage": "text_only",
+                    "event_category": "job_lifecycle"
+                })
                 return self._handle_text_only(job)
 
             # --- STEP 2: Handle Media-Based Content ---
-            logger.info(f"🚀 Starting media pipeline for URL: {job['source_url']}")
+            logger.info("Media processing pipeline started", extra={
+                "job_id": job.get("_id"),
+                "source_url": job.get("source_url"),
+                "pipeline_stage": "media_processing",
+                "event_category": "job_lifecycle"
+            })
             return self._handle_media_post(job, downloader)
 
         except Exception as e:
-            logger.error(f"❌ Pipeline failed for URL {job['source_url']}: {e}", exc_info=True)
+            duration_ms = (time.time() - start_time) * 1000
+            logger.exception("Pipeline processing failed", extra={
+                "job_id": job.get("_id"),
+                "source_url": job.get("source_url"),
+                "pipeline_stage": job.get("platform"),
+                "duration_ms": duration_ms,
+                "event_category": "job_lifecycle",
+                "status": "failed"
+            })
             raise # Re-raise for the worker to catch and fail the job
 
         finally:
             # --- FINAL STEP: Cleanup ---
-            logger.info("--- 🧹 Starting Cleanup ---")
+            duration_ms = (time.time() - start_time) * 1000
+            logger.info("Cleanup started", extra={
+                "job_id": job.get("_id"),
+                "duration_ms": duration_ms,
+                "event_category": "job_lifecycle",
+                "pipeline_stage": "cleanup"
+            })
+                
             self._cleanup(self.manifest)
-            logger.info("--- Cleanup Finished ---")
+            logger.info("Cleanup completed", extra={
+                "job_id": job.get("_id"),
+                "event_category": "job_lifecycle",
+                "pipeline_stage": "cleanup",
+                "status": "success"
+            })
 
     def _handle_text_only(self, job: Dict[str, Any]) -> str:
         """Processes a text-only tweet."""
         summary_data = {"caption": job.get("text_content", "")}
-        logger.info("Sending text-only content to summarizer.")
+        logger.info("Sending text-only content to summarizer", extra={
+            "job_id": job.get("_id"),
+            "pipeline_stage": "summarization",
+            "event_category": "job_lifecycle"
+        })
         final_report = self.services.summarizer.process(summary_data)
         
         if not final_report:
@@ -83,6 +119,7 @@ class PipelineOrchestrator:
         self, job: Dict[str, Any], downloader: Optional[BaseDownloader]
     ) -> str:
         """Downloads and processes a media post."""
+        start_time = time.time()
         
         if not downloader:
             raise ValueError(f"Job {job['_id']} has media but no downloader was provided.")
@@ -92,14 +129,26 @@ class PipelineOrchestrator:
         if not self.manifest:
             raise RuntimeError("Download failed, manifest was None.")
         
-        logger.info(f"✅ Content downloaded to '{self.manifest.folder_path}'")
+        logger.info("Content downloaded", extra={
+            "job_id": job.get("_id"),
+            "folder_path": self.manifest.folder_path,
+            "pipeline_stage": "download",
+            "event_category": "job_lifecycle",
+            "status": "success"
+        })
 
         # --- Build Summary Data (using the manifest) ---
         summary_data = self._build_summary_data(job, self.manifest)
 
         # --- Final Summarization ---
-        logger.info(f"Summary data keys collected: {list(summary_data.keys())}")
-        logger.info("✅ Pipeline processing complete. Sending to final summarizer.")
+        duration_ms = (time.time() - start_time) * 1000
+        logger.info("Pipeline processing complete", extra={
+            "job_id": job.get("_id"),
+            "pipeline_stage": "summarization",
+            "duration_ms": duration_ms,
+            "summary_keys": list(summary_data.keys()),
+            "event_category": "job_lifecycle"
+        })
         
         final_report = self.services.summarizer.process(summary_data)
         if not final_report:
@@ -127,6 +176,14 @@ class PipelineOrchestrator:
         video_results = self._process_videos(manifest.video_paths)
         if video_results:
             summary_data.update(video_results)
+            
+        logger.info("Summary data built", extra={
+            "job_id": job.get("_id"),
+            "summary_keys": list(summary_data.keys()),
+            "pipeline_stage": "content_processing",
+            "event_category": "job_lifecycle",
+            "status": "success"
+        })
 
         return summary_data
 
@@ -141,11 +198,24 @@ class PipelineOrchestrator:
             try:
                 file_caption = Path(manifest.caption_path).read_text(encoding="utf-8")
                 caption = file_caption or job_text
-                logger.info("📝 Caption extracted successfully from file.")
+                logger.info("Caption extracted from file", extra={
+                    "caption_path": manifest.caption_path,
+                    "pipeline_stage": "text_extraction",
+                    "event_category": "content_processing",
+                    "status": "success"
+                })
             except Exception as e:
-                logger.warning(f"Could not read caption file {manifest.caption_path}: {e}")
+                logger.warning("Failed to read caption file", extra={
+                    "caption_path": manifest.caption_path,
+                    "pipeline_stage": "text_extraction",
+                    "event_category": "content_processing",
+                    "status": "failed"
+                })
         else:
-            logger.info("📝 No caption file in manifest, using 'text_content' from job.")
+            logger.info("Using job text as caption", extra={
+                "pipeline_stage": "text_extraction",
+                "event_category": "content_processing"
+            })
             
         return caption.strip()
 
@@ -156,10 +226,17 @@ class PipelineOrchestrator:
               If it still expects a folder path, use `self.manifest.folder_path`.
         """
         if not image_paths:
-            logger.info("No static images found in manifest.")
+            logger.info("No images to process", extra={
+                "pipeline_stage": "image_processing",
+                "event_category": "content_processing"
+            })
             return None
 
-        logger.info(f"🖼️ Found {len(image_paths)} images. Analyzing...")
+        logger.info("Image processing started", extra={
+            "image_count": len(image_paths),
+            "pipeline_stage": "image_processing",
+            "event_category": "content_processing"
+        })
         try:
             # Assuming image_processor is updated to take a list of paths
             # If not, change this to:
@@ -167,13 +244,28 @@ class PipelineOrchestrator:
             image_summary_text = self.services.image.process(image_paths) 
             
             if image_summary_text:
-                logger.info("✅ Image analysis complete.")
+                logger.info("Image processing completed", extra={
+                    "image_count": len(image_paths),
+                    "pipeline_stage": "image_processing",
+                    "event_category": "content_processing",
+                    "status": "success"
+                })
                 return image_summary_text
             else:
-                logger.warning("Image processing ran but returned no summary.")
+                logger.warning("Image processing returned no summary", extra={
+                    "image_count": len(image_paths),
+                    "pipeline_stage": "image_processing",
+                    "event_category": "content_processing",
+                    "status": "no_output"
+                })
                 return None
         except Exception as e:
-            logger.error(f"Image processing failed: {e}", exc_info=True)
+            logger.exception("Image processing failed", extra={
+                "image_count": len(image_paths),
+                "pipeline_stage": "image_processing",
+                "event_category": "content_processing",
+                "status": "failed"
+            })
             return None
 
     def _process_videos(self, video_paths: List[str]) -> Optional[Dict[str, Any]]:
@@ -181,15 +273,15 @@ class PipelineOrchestrator:
         Processes a list of video paths, including audio and evaluation.
         """
         if not video_paths:
-            logger.info("No videos found in manifest.")
+            logger.info("No videos found in manifest", extra={"service": "PipelineOrchestrator", "event_category": "content_processing", "pipeline_stage": "video_processing"})
             return None
 
-        logger.info(f"🎥 Found {len(video_paths)} video(s). Starting processing loop.")
+        logger.info("Videos found; starting processing loop", extra={"service": "PipelineOrchestrator", "event_category": "content_processing", "pipeline_stage": "video_processing", "video_count": len(video_paths)})
         audio_transcripts = []
         video_summaries = []
 
         for i, video_path in enumerate(video_paths):
-            logger.info(f"--- Processing Video {i + 1}/{len(video_paths)}: {Path(video_path).name} ---")
+            logger.info("Processing video", extra={"service": "PipelineOrchestrator", "event_category": "content_processing", "pipeline_stage": "video_processing", "index": i + 1, "total": len(video_paths), "video_name": Path(video_path).name})
             speech_ratio = 0.0
 
             # 5a. Process Audio (Now fully encapsulated!)
@@ -200,24 +292,24 @@ class PipelineOrchestrator:
                 if audio_result and audio_result.get("transcript"):
                     audio_transcripts.append(audio_result["transcript"])
                     speech_ratio = audio_result.get("speech_ratio", 0.0)
-                    logger.info(f"🗣️ Transcription complete. Speech Ratio: {speech_ratio:.2f}")
+                    logger.info("Transcription complete", extra={"service": "PipelineOrchestrator", "event_category": "content_processing", "pipeline_stage": "audio_processing", "speech_ratio": round(speech_ratio, 2)})
                 else:
-                    logger.warning("Audio processing failed or yielded no transcript.")
+                    logger.warning("Audio processing failed or yielded no transcript", extra={"service": "PipelineOrchestrator", "event_category": "content_processing", "pipeline_stage": "audio_processing", "video_name": Path(video_path).name})
             except Exception as e:
                  logger.error(f"Audio processing failed for {video_path}: {e}", exc_info=True)
 
             # 5b. Evaluate & Process Video Frames
             try:
                 evaluation = self.services.evaluator.decide(str(video_path), audio_result)
-                logger.info(f"⚖️ Evaluator decision: {evaluation['decision']}. Reason: {evaluation['reason']}")
+                logger.info("Evaluator decision", extra={"service": "PipelineOrchestrator", "event_category": "content_processing", "pipeline_stage": "evaluation", "decision": evaluation.get("decision"), "reason": evaluation.get("reason")})
 
                 if evaluation["decision"]:
                     video_summary = self.services.video.process(str(video_path))
                     if video_summary:
                         video_summaries.append(video_summary)
-                        logger.info("✨ Visual summary generated for the video.")
+                        logger.info("Visual summary generated for video", extra={"service": "PipelineOrchestrator", "event_category": "content_processing", "pipeline_stage": "video_processing"})
                     else:
-                        logger.warning("Video processor ran but returned no summary.")
+                        logger.warning("Video processor ran but returned no summary", extra={"service": "PipelineOrchestrator", "event_category": "content_processing", "pipeline_stage": "video_processing"})
                 else:
                     logger.info("Skipping visual summarization based on evaluation.")
             except Exception as e:
@@ -242,8 +334,8 @@ class PipelineOrchestrator:
             if os.path.exists(folder_to_delete):
                 try:
                     shutil.rmtree(folder_to_delete)
-                    logger.info(f"✅ Successfully cleaned up download directory: {folder_to_delete}")
+                    logger.info(f"✅ Successfully cleaned up download directory: {folder_to_delete}", extra={"service": "PipelineOrchestrator", "event_category": "cleanup", "folder_path": folder_to_delete, "status": "success"})
                 except Exception as e:
-                    logger.warning(f"Cleanup failed for directory {folder_to_delete}: {e}")
+                        logger.warning("Cleanup failed for download directory", extra={"service": "PipelineOrchestrator", "event_category": "cleanup", "folder_path": folder_to_delete, "error_details": str(e)})
         else:
-            logger.info("No manifest or folder path found, nothing to clean up.")
+                    logger.info("No manifest or folder path found; nothing to clean up", extra={"service": "PipelineOrchestrator", "event_category": "cleanup"})

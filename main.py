@@ -1,4 +1,6 @@
 import asyncio
+import time
+import uuid
 from src.config import Config, logger
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.executors.pool import ThreadPoolExecutor
@@ -16,61 +18,147 @@ from src.services.job_worker import JobWorkerService
 try:
     twitter_discoverer = TwitterDiscovererService()
 except Exception as e:
-    logger.critical(f"Failed to initialize TwitterDiscovererService: {e}")
+    logger.exception("Failed to initialize TwitterDiscovererService", extra={
+        "service": "TwitterDiscovererService",
+        "event_category": "initialization"
+    })
     twitter_discoverer = None
 
 # Make the wrapper async
 async def run_twitter_job():
     """Wrapper to run the async Twitter discoverer job."""
     if twitter_discoverer:
+        start_time = time.time()
         try:
-            logger.info("--- 🐦 Starting Twitter discoverer job... ---")
+            logger.info("Twitter discoverer job started", extra={
+                "service": "TwitterDiscovererService",
+                "pipeline_stage": "discovery",
+                "event_category": "job_lifecycle"
+            })
             await twitter_discoverer.run_once()
-            logger.info("--- 🐦 Twitter discoverer job complete. ---")
+            duration_ms = (time.time() - start_time) * 1000
+            logger.info("Twitter discoverer job completed", extra={
+                "service": "TwitterDiscovererService",
+                "pipeline_stage": "discovery",
+                "duration_ms": duration_ms,
+                "status": "success",
+                "event_category": "job_lifecycle"
+            })
         except Exception as e:
-            logger.error(f"Twitter discoverer job failed: {e}", exc_info=True)
+            duration_ms = (time.time() - start_time) * 1000
+            logger.exception("Twitter discoverer job failed", extra={
+                "service": "TwitterDiscovererService",
+                "pipeline_stage": "discovery",
+                "duration_ms": duration_ms,
+                "status": "failed",
+                "event_category": "job_lifecycle"
+            })
     else:
-        logger.error("Twitter discoverer is not initialized. Skipping job.")
+        logger.error("Twitter discoverer not initialized", extra={
+            "service": "TwitterDiscovererService",
+            "event_category": "initialization",
+            "status": "failed"
+        })
 
 try:
     job_discoverer = JobDiscovererService()
 except Exception as e:
-    logger.critical(f"Failed to initialize JobDiscovererService: {e}")
+    logger.exception("Failed to initialize JobDiscovererService", extra={
+        "service": "JobDiscovererService",
+        "event_category": "initialization"
+    })
     job_discoverer = None
 
 async def run_job_discoverer():
     """Wrapper to run the async job discoverer."""
     if job_discoverer:
+        start_time = time.time()
         try:
-            logger.info("--- 🔍 Starting Job discoverer job... ---")
-            await job_discoverer.run_once()
-            logger.info("--- 🔍 Job discoverer job complete. ---")
+            batch_run_id = str(uuid.uuid4())[:8]
+            logger.info("Job discoverer job started", extra={
+                "service": "JobDiscovererService",
+                "pipeline_stage": "discovery",
+                "event_category": "job_lifecycle",
+                "batch_run_id": batch_run_id,
+            })
+            await job_discoverer.run_once(batch_run_id=batch_run_id)
+            duration_ms = (time.time() - start_time) * 1000
+            logger.info("Job discoverer job completed", extra={
+                "service": "JobDiscovererService",
+                "pipeline_stage": "discovery",
+                "duration_ms": duration_ms,
+                "status": "success",
+                "batch_run_id": batch_run_id,
+                "event_category": "job_lifecycle"
+            })
         except Exception as e:
-            logger.error(f"Job discoverer job failed: {e}", exc_info=True)
+            duration_ms = (time.time() - start_time) * 1000
+            logger.exception("Job discoverer job failed", extra={
+                "service": "JobDiscovererService",
+                "pipeline_stage": "discovery",
+                "duration_ms": duration_ms,
+                "status": "failed",
+                "batch_run_id": batch_run_id,
+                "event_category": "job_lifecycle"
+            })
     else:
-        logger.error("Job discoverer is not initialized. Skipping job.")
+        logger.error("Job discoverer not initialized", extra={
+            "service": "JobDiscovererService",
+            "event_category": "initialization",
+            "status": "failed"
+        })
         
 async def run_job_worker():
     """Wrapper to run the async job worker."""
+    start_time = time.time()
     try:
-        logger.info("--- 👷 Starting Job Worker job... ---")
+        batch_run_id = str(uuid.uuid4())[:8]
+        logger.info("Job worker job started", extra={
+            "service": "JobWorkerService",
+            "pipeline_stage": "processing",
+            "event_category": "job_lifecycle",
+            "batch_run_id": batch_run_id,
+        })
         async with JobWorkerService() as worker:
-            await worker.run_batch_once()
-        logger.info("--- 👷 Job Worker job complete. ---")
+            await worker.run_batch_once(batch_run_id=batch_run_id)
+        duration_ms = (time.time() - start_time) * 1000
+        logger.info("Job worker job completed", extra={
+            "service": "JobWorkerService",
+            "pipeline_stage": "processing",
+            "duration_ms": duration_ms,
+            "status": "success",
+            "batch_run_id": batch_run_id,
+            "event_category": "job_lifecycle"
+        })
     except Exception as e:
-        logger.error(f"Job Worker job failed: {e}", exc_info=True)
+        duration_ms = (time.time() - start_time) * 1000
+        logger.exception("Job worker job failed", extra={
+            "service": "JobWorkerService",
+            "pipeline_stage": "processing",
+            "duration_ms": duration_ms,
+            "status": "failed",
+            "batch_run_id": batch_run_id,
+            "event_category": "job_lifecycle"
+        })
 
 
 # Create an async main function to hold all logic
 async def main():
     
-    logger.info("Validating configuration...")
+    logger.info("Configuration validation started", extra={
+        "event_category": "initialization"
+    })
     Config.validate()
-    logger.info("Configuration valid.")
+    logger.info("Configuration validation successful", extra={
+        "event_category": "initialization",
+        "status": "success"
+    })
 
     # 1. Instantiate (synchronous) services
     # These are your blocking services
-    logger.info("Initializing services...")
+    logger.info("Services initialization started", extra={
+        "event_category": "initialization"
+    })
     insta_discoverer = InstaDiscovererService()
     content_worker = ContentWorkerService()
     digester = DigesterService()
@@ -85,7 +173,10 @@ async def main():
     # We DON'T set a default executor, so the default is AsyncIOExecutor.
     # This is what will run your async jobs correctly.
     scheduler = AsyncIOScheduler(executors=executors)
-    logger.info("🚀 Starting the Content Processing Scheduler.")
+    logger.info("Scheduler initialized", extra={
+        "event_category": "initialization",
+        "status": "success"
+    })
     
     # --- 3. Add Jobs (Corrected) ---
 
@@ -102,7 +193,7 @@ async def main():
     scheduler.add_job(
         run_job_worker,
         trigger="interval",
-        minutes=5,
+        minutes=8,
         id="job_worker",
     )
 
@@ -160,23 +251,40 @@ async def main():
     # 4. Run initial jobs and start the main loop
     try:
         # This prevents them from blocking the async startup
-        logger.info("--- Running initial SYNC jobs on startup (non-blocking)... ---")
+        logger.info("Initial sync jobs started", extra={
+            "event_category": "initialization"
+        })
         # await asyncio.to_thread(insta_discoverer.run_once)
         await asyncio.to_thread(content_worker.run_once)
         await asyncio.to_thread(digester.run_daily_digest)
-        logger.info("--- Initial SYNC jobs complete. ---")
+        logger.info("Initial sync jobs completed", extra={
+            "event_category": "initialization",
+            "status": "success"
+        })
         
         # Run initial async jobs (this was already correct)
-        logger.info("--- Running initial Twitter discoverer job on startup... ---")
+        logger.info("Initial Twitter discoverer job started", extra={
+            "service": "TwitterDiscovererService",
+            "event_category": "initialization"
+        })
         await run_twitter_job()
         
-        logger.info("--- Running initial Job discoverer job on startup... ---")
+        logger.info("Initial Job discoverer job started", extra={
+            "service": "JobDiscovererService",
+            "event_category": "initialization"
+        })
         await run_job_discoverer()
 
-        logger.info("--- Running initial Job worker job on startup... ---")
+        logger.info("Initial Job worker job started", extra={
+            "service": "JobWorkerService",
+            "event_category": "initialization"
+        })
         await run_job_worker()
 
-        logger.info("--- Initial jobs complete. Starting scheduler... ---")
+        logger.info("All initial jobs completed, scheduler starting", extra={
+            "event_category": "initialization",
+            "status": "success"
+        })
         
         # Start the scheduler
         scheduler.start()
@@ -185,12 +293,19 @@ async def main():
         await asyncio.Event().wait()
 
     except (KeyboardInterrupt, SystemExit):
-        logger.info("Shutdown requested...")
+        logger.info("Shutdown signal received", extra={
+            "event_category": "shutdown"
+        })
         # Shut down the scheduler gracefully
         scheduler.shutdown()
-        logger.info("Scheduler shut down.")
+        logger.info("Scheduler shut down completed", extra={
+            "event_category": "shutdown",
+            "status": "success"
+        })
     except Exception as e:
-        logger.critical(f"Unhandled exception in main: {e}", exc_info=True)
+        logger.exception("Unhandled exception in main", extra={
+            "event_category": "error"
+        })
         scheduler.shutdown()
 
 

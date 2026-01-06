@@ -44,15 +44,24 @@ class AudioProcessor:
         genai.configure(api_key=api_key)
         self.model = genai.GenerativeModel("gemini-2.0-flash-lite")
         if self.model:
-            logger.info("AudioProcessor configured with Gemini model.")
+            logger.info("AudioProcessor configured successfully", extra={
+                "service": "AudioProcessor",
+                "model": "gemini-2.0-flash-lite",
+                "event_category": "initialization"
+            })
         else:
-            logger.error("Failed to configure Gemini model in AudioProcessor!")
+            logger.error("Failed to configure Gemini model", extra={
+                "service": "AudioProcessor",
+                "event_category": "initialization",
+                "status": "failed"
+            })
 
 
     def _extract_audio(self, video_path: str) -> Optional[str]:
         """
         Extracts an audio track from a video file if one exists.
         """
+        start_time = time.time()
         audio_path_obj = Path(video_path).with_suffix(".wav")
         audio_path = str(audio_path_obj)
         clip = None
@@ -66,14 +75,37 @@ class AudioProcessor:
                     fps=44100,
                     logger=None,  # Suppress moviepy stdout spam
                 )
-                logger.info(f"Successfully extracted audio to {audio_path}")
+                duration_ms = (time.time() - start_time) * 1000
+                logger.info("Audio extracted successfully", extra={
+                    "service": "AudioProcessor",
+                    "audio_path": audio_path,
+                    "event_category": "media_processing",
+                    "pipeline_stage": "processing",
+                    "duration_ms": duration_ms,
+                    "status": "success"
+                })
                 return audio_path
             else:
-                logger.warning(f"Video file has no audio track: {video_path}")
+                duration_ms = (time.time() - start_time) * 1000
+                logger.warning("Video has no audio track", extra={
+                    "service": "AudioProcessor",
+                    "video_path": video_path,
+                    "event_category": "media_processing",
+                    "pipeline_stage": "processing",
+                    "duration_ms": duration_ms
+                })
                 return None
 
         except Exception as e:
-            logger.error(f"Audio extraction failed for {video_path}: {e}")
+            duration_ms = (time.time() - start_time) * 1000
+            logger.exception("Audio extraction failed", extra={
+                "service": "AudioProcessor",
+                "video_path": video_path,
+                "event_category": "media_processing",
+                "pipeline_stage": "processing",
+                "duration_ms": duration_ms,
+                "status": "failed"
+            })
             return None
 
         finally:
@@ -87,9 +119,18 @@ class AudioProcessor:
         if audio_path and os.path.exists(audio_path):
             try:
                 os.remove(audio_path)
-                logger.info(f"Cleaned up local audio file: {audio_path}")
+                logger.info("Local audio file cleaned up", extra={
+                    "service": "AudioProcessor",
+                    "audio_path": audio_path,
+                    "event_category": "cleanup"
+                })
             except Exception as e:
-                logger.warning(f"Failed to delete local audio file {audio_path}: {e}")
+                logger.warning("Failed to delete local audio file", extra={
+                    "service": "AudioProcessor",
+                    "audio_path": audio_path,
+                    "error": str(e),
+                    "event_category": "cleanup"
+                })
 
 
     def process(self, video_path: str) -> Optional[Dict]:
@@ -97,14 +138,31 @@ class AudioProcessor:
         Runs the full pipeline: extract, upload, and transcribe.
         This is the only public method the pipeline should call.
         """
-        logger.info(f"Starting full audio processing for video: {video_path}")
+        start_time = time.time()
+        logger.info("Starting audio processing", extra={
+            "service": "AudioProcessor",
+            "video_path": video_path,
+            "event_category": "media_processing",
+            "pipeline_stage": "processing"
+        })
 
         if not self.model:
-            logger.error("Gemini model is not initialized. Cannot process audio.")
+            logger.error("Gemini model is not initialized, cannot process audio", extra={
+                "service": "AudioProcessor",
+                "event_category": "media_processing",
+                "pipeline_stage": "processing",
+                "status": "failed"
+            })
             return None
 
         if not os.path.exists(video_path):
-            logger.error(f"Video file not found: {video_path}")
+            logger.error("Video file not found", extra={
+                "service": "AudioProcessor",
+                "video_path": video_path,
+                "event_category": "media_processing",
+                "pipeline_stage": "processing",
+                "status": "failed"
+            })
             return None
 
         local_audio_path = None
@@ -116,13 +174,28 @@ class AudioProcessor:
             # --- Step 1: Extract Audio ---
             local_audio_path = self._extract_audio(video_path)
             if not local_audio_path:
-                logger.warning("Audio extraction failed or no audio track.")
+                logger.warning("Audio extraction failed or no audio track", extra={
+                    "service": "AudioProcessor",
+                    "video_path": video_path,
+                    "event_category": "media_processing",
+                    "pipeline_stage": "processing"
+                })
                 return {"transcript": None, "speech_ratio": 0.0}
 
             # --- Step 3: Upload Audio to Gemini ---
-            logger.info(f"Uploading audio file: {local_audio_path}")
+            logger.info("Uploading audio to Gemini", extra={
+                "service": "AudioProcessor",
+                "audio_path": local_audio_path,
+                "event_category": "media_processing",
+                "pipeline_stage": "processing"
+            })
             gemini_audio_file = genai.upload_file(path=local_audio_path)
-            logger.info("Audio file uploaded successfully to Gemini.")
+            logger.info("Audio uploaded to Gemini successfully", extra={
+                "service": "AudioProcessor",
+                "file_name": gemini_audio_file.name,
+                "event_category": "media_processing",
+                "pipeline_stage": "processing"
+            })
 
             # --- Step 4: Prepare Prompt ---
             prompt_parts = [
@@ -140,55 +213,125 @@ class AudioProcessor:
 
             for attempt in range(max_retries):
                 try:
-                    logger.info(f"Making API call for audio translation (Attempt {attempt + 1}/{max_retries})...")
+                    logger.info("Calling Gemini API for audio translation", extra={
+                        "service": "AudioProcessor",
+                        "attempt": attempt + 1,
+                        "max_retries": max_retries,
+                        "event_category": "media_processing",
+                        "pipeline_stage": "processing"
+                    })
                     response = self.model.generate_content(prompt_parts)
                     
                     if not response.candidates:
-                        logger.warning("Gemini returned no candidates. Likely no speech.")
+                        logger.warning("Gemini returned no candidates, likely no speech", extra={
+                            "service": "AudioProcessor",
+                            "event_category": "media_processing",
+                            "pipeline_stage": "processing"
+                        })
                         return {"transcript": None, "speech_ratio": 0.0}
 
                     english_transcript = response.text.strip()
+                    duration_ms = (time.time() - start_time) * 1000
+                    logger.info("Audio processing completed successfully", extra={
+                        "service": "AudioProcessor",
+                        "attempt": attempt + 1,
+                        "transcript_length": len(english_transcript) if english_transcript else 0,
+                        "event_category": "media_processing",
+                        "pipeline_stage": "processing",
+                        "duration_ms": duration_ms,
+                        "status": "success"
+                    })
                     return {
                         "transcript": english_transcript or None,
                         "speech_ratio": 1.0 if english_transcript else 0.0,
                     }
                 
                 except exceptions.ResourceExhausted as e:
-                    logger.warning(f"API key rate limit hit (429). Switching keys. Error: {e}")
-                    logger.info(f"Backing off for {backoff_delay_seconds} seconds before retrying...")
+                    logger.warning("Gemini API rate limit hit, switching keys", extra={
+                        "service": "AudioProcessor",
+                        "attempt": attempt + 1,
+                        "event_category": "media_processing",
+                        "pipeline_stage": "processing",
+                        "error": str(e)
+                    })
+                    logger.info("Backing off before retrying", extra={
+                        "service": "AudioProcessor",
+                        "backoff_seconds": backoff_delay_seconds,
+                        "event_category": "media_processing"
+                    })
                     time.sleep(backoff_delay_seconds)
                     backoff_delay_seconds *= 2
 
                     if not Config.switch_to_next_api_key():
-                        logger.critical("ALL API KEYS ARE EXHAUSTED for AudioProcessor.")
+                        logger.critical("All Gemini API keys exhausted for AudioProcessor", extra={
+                            "service": "AudioProcessor",
+                            "event_category": "api_exhaustion"
+                        })
                         keys_are_available = False
                         break 
                     
                     self._configure_model()
                     if not self.model:
-                        logger.error("Failed to reconfigure model. Aborting.")
+                        logger.error("Failed to reconfigure model", extra={
+                            "service": "AudioProcessor",
+                            "event_category": "media_processing",
+                            "status": "failed"
+                        })
                         break
                 
                 except Exception as e:
-                    logger.error(f"Error during Gemini transcription: {e}", exc_info=True)
+                    logger.exception("Unexpected error during audio transcription", extra={
+                        "service": "AudioProcessor",
+                        "attempt": attempt + 1,
+                        "event_category": "media_processing",
+                        "pipeline_stage": "processing",
+                        "status": "failed"
+                    })
                     break
             
             if not keys_are_available:
-                logger.info("Triggering 'all API keys exhausted' alert for AudioProcessor...")
+                logger.info("Triggering all API keys exhausted alert", extra={
+                    "service": "AudioProcessor",
+                    "event_category": "api_exhaustion"
+                })
                 api_client = BotApiClient()
                 if api_client.send_all_api_keys_exhausted_alert():
-                    logger.info("✅ 'All keys exhausted' alert sent successfully.")
+                    logger.info("API keys exhausted alert sent successfully", extra={
+                        "service": "AudioProcessor",
+                        "event_category": "api_exhaustion",
+                        "status": "success"
+                    })
                 else:
-                    logger.error("❌ Failed to send 'all keys exhausted' alert.")
+                    logger.error("Failed to send API keys exhausted alert", extra={
+                        "service": "AudioProcessor",
+                        "event_category": "api_exhaustion",
+                        "status": "failed"
+                    })
             
-            logger.error("Failed to transcribe audio after all retries.")
+            duration_ms = (time.time() - start_time) * 1000
+            logger.error("Audio processing failed after all retries", extra={
+                "service": "AudioProcessor",
+                "event_category": "media_processing",
+                "pipeline_stage": "processing",
+                "duration_ms": duration_ms,
+                "status": "failed"
+            })
             return None
 
         finally:
             if gemini_audio_file:
                 try:
                     genai.delete_file(gemini_audio_file.name)
-                    logger.info(f"Cleaned up uploaded Gemini file: {gemini_audio_file.name}")
+                    logger.info("Gemini file cleaned up", extra={
+                        "service": "AudioProcessor",
+                        "file_name": gemini_audio_file.name,
+                        "event_category": "cleanup"
+                    })
                 except Exception as e:
-                    logger.warning(f"Could not delete uploaded Gemini file {gemini_audio_file.name}: {e}")
+                    logger.warning("Could not delete Gemini file", extra={
+                        "service": "AudioProcessor",
+                        "file_name": gemini_audio_file.name,
+                        "error": str(e),
+                        "event_category": "cleanup"
+                    })
             self._cleanup_local_audio(local_audio_path)

@@ -1,4 +1,5 @@
 import os
+import time
 import requests
 import shutil
 import subprocess
@@ -164,6 +165,7 @@ class TwitterDownloader(BaseDownloader):
         Downloads all media and text for a given Twitter job using
         a hybrid (direct/re-encode) strategy.
         """
+        start_time = time.time()
         tweet_id = job["_id"]
         folder_path = self.temp_dir / f"twitter_{tweet_id}"
         
@@ -172,6 +174,12 @@ class TwitterDownloader(BaseDownloader):
         
         try:
             os.makedirs(folder_path, exist_ok=True)
+            logger.info("Twitter download started", extra={
+                "post_id": tweet_id,
+                "event_category": "content_download",
+                "pipeline_stage": "download",
+                "service": "TwitterDownloader"
+            })
 
             media_urls = job.get("media_urls", [])
             image_paths: List[str] = []
@@ -185,7 +193,12 @@ class TwitterDownloader(BaseDownloader):
                 try:
                     ext = self._get_file_extension(url)
                     if ext == ".unknown":
-                        logger.warning(f"Skipping media with unknown extension: {url}")
+                        logger.warning("Skipping media with unknown extension", extra={
+                            "post_id": tweet_id,
+                            "url": url,
+                            "event_category": "content_download",
+                            "pipeline_stage": "download"
+                        })
                         continue
                         
                     base_filename = f"media_{i:02d}"
@@ -207,12 +220,30 @@ class TwitterDownloader(BaseDownloader):
                                 
                                 if content_length and int(content_length) > self.SAFE_SIZE_LIMIT_BYTES:
                                     use_recode = True
-                                    logger.info(f"Video {url} is {int(content_length)//(1024*1024)}MB. Using re-encode/segment.")
+                                    size_mb = int(content_length) // (1024 * 1024)
+                                    logger.info("Video size exceeds safe limit, using re-encode", extra={
+                                        "post_id": tweet_id,
+                                        "url": url,
+                                        "size_mb": size_mb,
+                                        "event_category": "content_download",
+                                        "pipeline_stage": "download"
+                                    })
                                 else:
-                                    logger.info(f"Video {url} is small. Downloading directly.")
+                                    logger.info("Video is small, downloading directly", extra={
+                                        "post_id": tweet_id,
+                                        "url": url,
+                                        "event_category": "content_download",
+                                        "pipeline_stage": "download"
+                                    })
                         
                         except requests.exceptions.RequestException as head_err:
-                            logger.warning(f"Failed to get HEAD for {url}: {head_err}. Defaulting to safe re-encode.")
+                            logger.warning("Failed to get HEAD for video URL, defaulting to re-encode", extra={
+                                "post_id": tweet_id,
+                                "url": url,
+                                "error": str(head_err),
+                                "event_category": "content_download",
+                                "pipeline_stage": "download"
+                            })
                             use_recode = True
 
                         if use_recode:
@@ -226,10 +257,22 @@ class TwitterDownloader(BaseDownloader):
                             if self._download_direct(url, filepath):
                                 video_paths.append(str(filepath))
                     
-                    logger.info(f"Processed media item {i + 1}/{len(media_urls)}.")
+                    logger.info("Media item processed", extra={
+                        "post_id": tweet_id,
+                        "item_index": i + 1,
+                        "total_items": len(media_urls),
+                        "event_category": "content_download",
+                        "pipeline_stage": "download"
+                    })
 
                 except Exception as e:
-                    logger.error(f"Failed to process media URL {url}: {e}")
+                    logger.error("Failed to process media URL", extra={
+                        "post_id": tweet_id,
+                        "url": url,
+                        "error": str(e),
+                        "event_category": "content_download",
+                        "pipeline_stage": "download"
+                    })
                     # Continue to try and download other media
 
             # --- 2. Save Text Content ---
@@ -238,12 +281,29 @@ class TwitterDownloader(BaseDownloader):
             text_path = folder_path / text_filename
             text_path.write_text(text_content, encoding="utf-8")
             caption_path = str(text_path)
-            logger.info(f"Saved text content to {text_path}")
+            logger.info("Caption saved", extra={
+                "post_id": tweet_id,
+                "path": caption_path,
+                "event_category": "content_download",
+                "pipeline_stage": "download"
+            })
 
             # --- 3. Determine Content Type ---
             content_type = self._get_content_type(media_urls)
 
             # --- 4. Return the Manifest Contract ---
+            image_count = len(image_paths)
+            video_count = len(video_paths)
+            duration_ms = (time.time() - start_time) * 1000
+            logger.info("Twitter download completed", extra={
+                "post_id": tweet_id,
+                "image_count": image_count,
+                "video_count": video_count,
+                "event_category": "content_download",
+                "pipeline_stage": "download",
+                "duration_ms": duration_ms,
+                "status": "success"
+            })
             return DownloadManifest(
                 folder_path=str(folder_path),
                 content_id=tweet_id,
@@ -254,15 +314,23 @@ class TwitterDownloader(BaseDownloader):
             )
 
         except Exception as e:
-            logger.error(
-                f"TwitterDownloader failed for job {tweet_id}: {e}", exc_info=True
-            )
+            duration_ms = (time.time() - start_time) * 1000
+            logger.exception("Twitter download failed", extra={
+                "post_id": tweet_id,
+                "event_category": "content_download",
+                "pipeline_stage": "download",
+                "duration_ms": duration_ms,
+                "status": "failed"
+            })
             self._cleanup_on_failure(str(folder_path))
             raise
 
     # Make sure this cleanup method is defined, e.g., in BaseDownloader
     def _cleanup_on_failure(self, folder_path: str):
-        logger.warning(f"Cleaning up failed download: {folder_path}")
+        logger.warning("Cleaning up failed download", extra={
+            "path": folder_path,
+            "event_category": "cleanup"
+        })
         if os.path.exists(folder_path):
             shutil.rmtree(folder_path)
             

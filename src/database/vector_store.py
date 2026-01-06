@@ -35,7 +35,17 @@ class VectorStore:
         """
         Initialize Qdrant client and embedding model.
         """
+        start_time = time.time()
         try:
+            logger.info(
+                "VectorStore initialization started",
+                extra={
+                    "service": "VectorStore",
+                    "event_category": "initialization",
+                    "pipeline_stage": "startup",
+                },
+            )
+
             self.client = QdrantClient(
                 url=Config.QDRANT_URL,
                 api_key=Config.QDRANT_API_KEY,
@@ -44,15 +54,55 @@ class VectorStore:
             self.collection_name = "processed_jobs"
 
             # Load embedding model - this is memory-heavy but manageable on 1GB VM
-            logger.info(f"Loading embedding model: {self.EMBEDDING_MODEL_NAME}...")
+            logger.info(
+                "Embedding model loading started",
+                extra={
+                    "service": "VectorStore",
+                    "event_category": "model_loading",
+                    "pipeline_stage": "startup",
+                    "model_name": self.EMBEDDING_MODEL_NAME,
+                },
+            )
             self.embedding_model = SentenceTransformer(self.EMBEDDING_MODEL_NAME)
-            logger.info(f"✅ Embedding model loaded (~80MB in memory).")
+            logger.info(
+                "Embedding model loaded",
+                extra={
+                    "service": "VectorStore",
+                    "event_category": "model_loading",
+                    "pipeline_stage": "startup",
+                    "model_name": self.EMBEDDING_MODEL_NAME,
+                    "estimated_memory_mb": 80,
+                },
+            )
 
             self._ensure_collection()
-            logger.info("✅ Qdrant vector store initialized.")
+
+            duration_ms = (time.time() - start_time) * 1000
+            logger.info(
+                "VectorStore initialization completed",
+                extra={
+                    "service": "VectorStore",
+                    "event_category": "initialization",
+                    "pipeline_stage": "startup",
+                    "duration_ms": duration_ms,
+                    "status": "success",
+                },
+            )
 
         except Exception as e:
-            logger.error(f"Failed to initialize VectorStore: {e}", exc_info=True)
+            duration_ms = (time.time() - start_time) * 1000
+            logger.exception(
+                "VectorStore initialization failed",
+                extra={
+                    "service": "VectorStore",
+                    "event_category": "initialization",
+                    "pipeline_stage": "startup",
+                    "duration_ms": duration_ms,
+                    "status": "failed",
+                    "error_type": type(e).__name__,
+                    "error_details": str(e),
+                },
+            )
             raise VectorStoreError(f"VectorStore initialization failed: {e}") from e
 
     def _ensure_collection(self) -> None:
@@ -62,11 +112,26 @@ class VectorStore:
         """
         try:
             if self.client.collection_exists(self.collection_name):
-                logger.info(f"Qdrant collection '{self.collection_name}' exists.")
+                logger.info(
+                    "Qdrant collection exists",
+                    extra={
+                        "service": "VectorStore",
+                        "event_category": "initialization",
+                        "collection_name": self.collection_name,
+                        "status": "exists",
+                    },
+                )
                 return
 
             # Collection doesn't exist, create it
-            logger.info(f"Creating Qdrant collection '{self.collection_name}'...")
+            logger.info(
+                "Creating Qdrant collection",
+                extra={
+                    "service": "VectorStore",
+                    "event_category": "initialization",
+                    "collection_name": self.collection_name,
+                },
+            )
             self.client.create_collection(
                 collection_name=self.collection_name,
                 vectors_config=models.VectorParams(
@@ -74,21 +139,52 @@ class VectorStore:
                 ),
             )
             logger.info(
-                f"🧱 Created collection '{self.collection_name}' "
-                f"({self.EMBEDDING_DIM}-dim vectors, COSINE distance)."
+                "Qdrant collection created",
+                extra={
+                    "service": "VectorStore",
+                    "event_category": "initialization",
+                    "collection_name": self.collection_name,
+                    "vector_dim": self.EMBEDDING_DIM,
+                    "distance": "COSINE",
+                },
             )
 
         except UnexpectedResponse as e:
             # Race condition: another worker created it between our check and create
             if "already exists" in str(e).lower():
                 logger.info(
-                    f"Collection '{self.collection_name}' created by another worker."
+                    "Qdrant collection created by another worker",
+                    extra={
+                        "service": "VectorStore",
+                        "event_category": "initialization",
+                        "collection_name": self.collection_name,
+                        "status": "created_by_other",
+                    },
                 )
                 return
             # Other Qdrant API errors
+            logger.exception(
+                "Qdrant UnexpectedResponse during collection ensure",
+                extra={
+                    "service": "VectorStore",
+                    "event_category": "initialization",
+                    "collection_name": self.collection_name,
+                    "error_type": type(e).__name__,
+                    "error_details": str(e),
+                },
+            )
             raise VectorStoreError(f"Qdrant API error: {e}") from e
         except Exception as e:
-            logger.error(f"Failed to ensure collection exists: {e}", exc_info=True)
+            logger.exception(
+                "Failed to ensure Qdrant collection exists",
+                extra={
+                    "service": "VectorStore",
+                    "event_category": "initialization",
+                    "collection_name": self.collection_name,
+                    "error_type": type(e).__name__,
+                    "error_details": str(e),
+                },
+            )
             raise VectorStoreError(f"Collection setup failed: {e}") from e
 
     def _truncate_text(self, text: str) -> str:
@@ -101,8 +197,14 @@ class VectorStore:
 
         truncated = text[: self.MAX_TEXT_LENGTH]
         logger.warning(
-            f"Text truncated: {len(text)} → {self.MAX_TEXT_LENGTH} chars "
-            f"({len(text) - self.MAX_TEXT_LENGTH} chars discarded)"
+            "Text truncated",
+            extra={
+                "service": "VectorStore",
+                "event_category": "processing",
+                "original_length": len(text),
+                "max_length": self.MAX_TEXT_LENGTH,
+                "discarded_chars": len(text) - self.MAX_TEXT_LENGTH,
+            },
         )
         return truncated
 
@@ -111,6 +213,7 @@ class VectorStore:
         Generate embedding vector from text using SentenceTransformer.
         This is a CPU-intensive, blocking operation.
         """
+        start_time = time.time()
         try:
             # Truncate if necessary to prevent OOM
             processed_text = self._truncate_text(text)
@@ -124,16 +227,34 @@ class VectorStore:
                     f"Dimension mismatch: expected {self.EMBEDDING_DIM}, got {len(vector)}"
                 )
 
+            duration_ms = (time.time() - start_time) * 1000
             logger.debug(
-                f"Generated {len(vector)}-dim embedding "
-                f"(input: {len(text)} chars, processed: {len(processed_text)} chars)"
+                "Embedding generated",
+                extra={
+                    "service": "VectorStore",
+                    "event_category": "processing",
+                    "vector_dim": len(vector),
+                    "input_length": len(text),
+                    "processed_length": len(processed_text),
+                    "duration_ms": duration_ms,
+                },
             )
             return vector, len(vector)
 
         except VectorStoreError:
             raise  # Re-raise our own errors
         except Exception as e:
-            logger.error(f"Embedding generation failed: {e}", exc_info=True)
+            duration_ms = (time.time() - start_time) * 1000
+            logger.exception(
+                "Embedding generation failed",
+                extra={
+                    "service": "VectorStore",
+                    "event_category": "processing",
+                    "duration_ms": duration_ms,
+                    "error_type": type(e).__name__,
+                    "error_details": str(e),
+                },
+            )
             raise VectorStoreError(f"Failed to generate embedding: {e}") from e
 
     def _is_retryable_error(self, error: Exception) -> bool:
@@ -195,7 +316,17 @@ class VectorStore:
                 )
                 # Success!
                 if attempt > 1:
-                    logger.info(f"✅ Upsert succeeded on attempt {attempt}")
+                    logger.info(
+                        "Upsert succeeded on retry",
+                        extra={
+                            "service": "VectorStore",
+                            "event_category": "vector_storage",
+                            "point_id": point_id,
+                            "attempt": attempt,
+                            "max_retries": self.MAX_RETRIES,
+                            "status": "success",
+                        },
+                    )
                 return
 
             except Exception as e:
@@ -203,8 +334,15 @@ class VectorStore:
 
                 # Check if this error is retryable
                 if not self._is_retryable_error(e):
-                    logger.error(
-                        f"Non-retryable error during upsert: {e}", exc_info=True
+                    logger.exception(
+                        "Non-retryable error during upsert",
+                        extra={
+                            "service": "VectorStore",
+                            "event_category": "vector_storage",
+                            "point_id": point_id,
+                            "error_type": type(e).__name__,
+                            "error_details": str(e),
+                        },
                     )
                     raise VectorStoreError(
                         f"Upsert failed with non-retryable error: {e}"
@@ -214,15 +352,31 @@ class VectorStore:
                 if attempt < self.MAX_RETRIES:
                     wait_time = self.RETRY_DELAY * attempt  # Exponential backoff
                     logger.warning(
-                        f"⚠️ Upsert attempt {attempt}/{self.MAX_RETRIES} failed "
-                        f"(retryable: {type(e).__name__}). "
-                        f"Retrying in {wait_time}s..."
+                        "Upsert attempt failed (retryable)",
+                        extra={
+                            "service": "VectorStore",
+                            "event_category": "vector_storage",
+                            "point_id": point_id,
+                            "attempt": attempt,
+                            "max_retries": self.MAX_RETRIES,
+                            "error_type": type(e).__name__,
+                            "wait_time_s": wait_time,
+                        },
                     )
                     time.sleep(wait_time)
                 else:
-                    logger.error(
-                        f"❌ Upsert failed after {self.MAX_RETRIES} attempts: {e}",
-                        exc_info=True,
+                    logger.exception(
+                        "Upsert failed after max retries",
+                        extra={
+                            "service": "VectorStore",
+                            "event_category": "vector_storage",
+                            "point_id": point_id,
+                            "attempt": attempt,
+                            "max_retries": self.MAX_RETRIES,
+                            "error_type": type(e).__name__,
+                            "error_details": str(e),
+                            "status": "failed",
+                        },
                     )
 
         # All retries exhausted
@@ -253,6 +407,7 @@ class VectorStore:
             - Only a small snippet is kept for debugging purposes
             - Use the main database as the source of truth for full content
         """
+        start_time = time.time()
         try:
             # Generate stable UUID from post_id
             point_id = str(uuid.uuid5(uuid.NAMESPACE_URL, post_id))
@@ -285,9 +440,21 @@ class VectorStore:
             # Step 3: Store with retry logic (network/rate-limit errors only)
             self._upsert_with_retry(point_id, vector, payload)
 
+            duration_ms = (time.time() - start_time) * 1000
             logger.info(
-                f"📥 Stored {vector_dim}-dim embedding for '{post_id}' "
-                f"(text: {len(text)} chars, snippet: {len(text_snippet)} chars)"
+                "Embedding stored",
+                extra={
+                    "service": "VectorStore",
+                    "event_category": "vector_storage",
+                    "pipeline_stage": "storage",
+                    "post_id": post_id,
+                    "point_id": point_id,
+                    "vector_dim": vector_dim,
+                    "text_length": len(text),
+                    "snippet_length": len(text_snippet),
+                    "duration_ms": duration_ms,
+                    "status": "success",
+                },
             )
             return True
 
@@ -295,10 +462,19 @@ class VectorStore:
             # Re-raise our custom errors (already logged)
             raise
         except Exception as e:
-            # Catch any unexpected errors
-            logger.error(
-                f"Unexpected error storing embedding for '{post_id}': {e}",
-                exc_info=True,
+            duration_ms = (time.time() - start_time) * 1000
+            logger.exception(
+                "Unexpected error storing embedding",
+                extra={
+                    "service": "VectorStore",
+                    "event_category": "vector_storage",
+                    "pipeline_stage": "storage",
+                    "post_id": post_id,
+                    "duration_ms": duration_ms,
+                    "error_type": type(e).__name__,
+                    "error_details": str(e),
+                    "status": "failed",
+                },
             )
             raise VectorStoreError(f"Unexpected storage error: {e}") from e
 
@@ -306,8 +482,23 @@ class VectorStore:
         """
         Clean up resources.
         """
-        logger.info("Closing VectorStore resources...")
-        logger.info("VectorStore closed.")
+        logger.info(
+            "VectorStore closing",
+            extra={
+                "service": "VectorStore",
+                "event_category": "lifecycle",
+                "pipeline_stage": "shutdown",
+            },
+        )
+        logger.info(
+            "VectorStore closed",
+            extra={
+                "service": "VectorStore",
+                "event_category": "lifecycle",
+                "pipeline_stage": "shutdown",
+                "status": "closed",
+            },
+        )
 
     def health_check(self) -> bool:
         """
@@ -317,6 +508,7 @@ class VectorStore:
         Returns:
             True if healthy, False otherwise
         """
+        start_time = time.time()
         try:
             # Check connection by listing collections
             collections = self.client.get_collections()
@@ -324,19 +516,47 @@ class VectorStore:
             # Verify our collection exists
             collection_names = [c.name for c in collections.collections]
             if self.collection_name not in collection_names:
+                duration_ms = (time.time() - start_time) * 1000
                 logger.error(
-                    f"Health check failed: Collection '{self.collection_name}' not found"
+                    "Health check failed: collection missing",
+                    extra={
+                        "service": "VectorStore",
+                        "event_category": "health_check",
+                        "collection_name": self.collection_name,
+                        "duration_ms": duration_ms,
+                        "status": "failed",
+                    },
                 )
                 return False
 
             # Get collection info
             info = self.client.get_collection(self.collection_name)
+            duration_ms = (time.time() - start_time) * 1000
             logger.info(
-                f"✅ Health check passed. Collection '{self.collection_name}' "
-                f"has {info.points_count} points."
+                "Health check passed",
+                extra={
+                    "service": "VectorStore",
+                    "event_category": "health_check",
+                    "collection_name": self.collection_name,
+                    "points_count": getattr(info, "points_count", None),
+                    "duration_ms": duration_ms,
+                    "status": "healthy",
+                },
             )
             return True
 
         except Exception as e:
-            logger.error(f"❌ Health check failed: {e}", exc_info=True)
+            duration_ms = (time.time() - start_time) * 1000
+            logger.exception(
+                "Health check failed",
+                extra={
+                    "service": "VectorStore",
+                    "event_category": "health_check",
+                    "collection_name": self.collection_name,
+                    "duration_ms": duration_ms,
+                    "error_type": type(e).__name__,
+                    "error_details": str(e),
+                    "status": "failed",
+                },
+            )
             return False

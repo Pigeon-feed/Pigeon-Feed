@@ -1,4 +1,5 @@
 import os
+import time
 import shutil
 import requests
 import subprocess
@@ -128,6 +129,7 @@ class InstagramDownloader(BaseDownloader):
 
     # --- Main Download Method (Updated) ---
     def download(self, job: Dict[str, Any]) -> DownloadManifest:
+        start_time = time.time()
         try:
             shortcode = job["_id"]
             content_type = job.get("post_type", "post")
@@ -149,7 +151,12 @@ class InstagramDownloader(BaseDownloader):
         video_paths: List[str] = []
         
         try:
-            logger.info(f"Processing {len(media_urls)} media items for {shortcode} to {download_dir}")
+            logger.info("Instagram download started", extra={
+                "post_id": shortcode,
+                "media_count": len(media_urls),
+                "event_category": "content_download",
+                "pipeline_stage": "download"
+            })
 
             for i, url in enumerate(media_urls):
                 try:
@@ -223,12 +230,23 @@ class InstagramDownloader(BaseDownloader):
                 caption_filepath = download_dir / f"{shortcode}_caption.txt"
                 caption_filepath.write_text(caption_text, encoding='utf-8')
                 caption_path = str(caption_filepath)
-                logger.info(f"Saved caption to {caption_filepath.name}")
+                logger.info("Caption saved", extra={
+                    "post_id": shortcode,
+                    "event_category": "content_download"
+                })
 
             if not image_paths and not video_paths:
                 raise FileNotFoundError(f"No media files were successfully downloaded/segmented for {shortcode}")
 
-            logger.info(f"📁 Download/Process complete for {shortcode}! Manifest built.")
+            duration_ms = (time.time() - start_time) * 1000
+            logger.info("Instagram download completed", extra={
+                "post_id": shortcode,
+                "image_count": len(image_paths),
+                "video_count": len(video_paths),
+                "duration_ms": duration_ms,
+                "event_category": "content_download",
+                "status": "success"
+            })
 
             return DownloadManifest(
                 folder_path=str(download_dir),
@@ -240,7 +258,13 @@ class InstagramDownloader(BaseDownloader):
             )
 
         except Exception as e:
-            logger.error(f"Download error for {shortcode}: {e}", exc_info=True)
+            duration_ms = (time.time() - start_time) * 1000
+            logger.exception("Instagram download failed", extra={
+                "post_id": shortcode,
+                "duration_ms": duration_ms,
+                "event_category": "content_download",
+                "status": "failed"
+            })
             self._cleanup_on_failure(str(download_dir))
             raise RuntimeError(f"Instagram download failed: {str(e)}")
 

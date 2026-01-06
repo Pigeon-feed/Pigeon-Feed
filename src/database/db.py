@@ -1,5 +1,6 @@
 from pymongo import MongoClient, ASCENDING, DESCENDING, ReturnDocument, UpdateOne
 from datetime import datetime, timezone, timedelta
+import time
 from typing import Optional, List, Dict, Set
 from src.config import logger, Config
 from src.database.schemas import (
@@ -10,9 +11,6 @@ from src.database.schemas import (
     RssFeedSchema,
     JobSchema,
 )
-
-AGE_THRESHOLD_MINUTES = 60
-MAX_AGE_THRESHOLD_HOURS = 24
 
 class Database:
     """
@@ -27,11 +25,19 @@ class Database:
             cls._instance.client = MongoClient(Config.MONGO_URI)
             try:
                 cls._instance.client.admin.command("ping")
-                logger.info("✅ Database ping successful.")
+                logger.info("Database ping successful", extra={
+                    "service": "Database",
+                    "operation": "ping",
+                    "event_category": "initialization",
+                    "status": "success"
+                })
             except Exception as e:
-                logger.warning(
-                    f"⚠️ Database ping failed: {e} — connection will be retried lazily by MongoClient."
-                )
+                logger.warning("Database ping failed, will retry on lazy connection", extra={
+                    "service": "Database",
+                    "operation": "ping",
+                    "event_category": "initialization",
+                    "status": "warning"
+                })
             cls._instance.db = cls._instance.client["content_pipeline"]
             cls._instance.channels = cls._instance.db["channels"]
             cls._instance.content_items = cls._instance.db["content_items"]
@@ -42,7 +48,12 @@ class Database:
             cls._instance.rss_feeds = cls._instance.db["rss_feeds"]
             cls._instance.jobs = cls._instance.db["jobs"]
             cls._instance._create_indexes()
-            logger.info("✅ Database initialized and indexes ensured.")
+            logger.info("Database initialized with indexes", extra={
+                "service": "Database",
+                "database_name": "content_pipeline",
+                "event_category": "initialization",
+                "status": "success"
+            })
         return cls._instance
 
     def _create_indexes(self):
@@ -73,9 +84,11 @@ class Database:
             sparse=True
         )
         self.jobs.create_index([("status", ASCENDING), ("category", ASCENDING)])
-        logger.debug(
-            "Indexes ensured on channels, content_items, and keywords collections."
-        )
+        logger.debug("Database indexes created", extra={
+            "service": "Database",
+            "operation": "index_creation",
+            "event_category": "initialization"
+        })
 
     def get_undigested_items_for_digest(self, 
                                     max_items: int = 25, 
@@ -103,6 +116,7 @@ class Database:
         platforms = ["twitter", "instagram"]
         selected_items = []
 
+        start_time = time.time()
         for platform in platforms:
             platform_query = {**query_base, "platform": platform}
             platform_items = list(
@@ -111,7 +125,18 @@ class Database:
                 .limit(min_per_platform)
             )
             selected_items.extend(platform_items)
-            logger.info(f"Selected {len(platform_items)} '{platform}' items for digest sample.")
+            duration_ms = int((time.time() - start_time) * 1000)
+            logger.info(
+                "Selected platform sample for digest",
+                extra={
+                    "service": "Database",
+                    "event_category": "digest_selection",
+                    "platform": platform,
+                    "selected_count": len(platform_items),
+                    "duration_ms": duration_ms,
+                    "status": "sample_collected",
+                },
+            )
 
         # Fill remaining slots with highest priority overall
         if len(selected_items) < max_items:
@@ -123,7 +148,17 @@ class Database:
                 .limit(remaining_slots)
             )
             selected_items.extend(filler_items)
-            logger.info(f"Added {len(filler_items)} filler items from other platforms.")
+            duration_ms = int((time.time() - start_time) * 1000)
+            logger.info(
+                "Added filler items for digest",
+                extra={
+                    "service": "Database",
+                    "event_category": "digest_selection",
+                    "added_count": len(filler_items),
+                    "duration_ms": duration_ms,
+                    "status": "fill_added",
+                },
+            )
 
         # Deduplicate and clip to max_items
         seen = set()
@@ -135,7 +170,17 @@ class Database:
             if len(final_items) >= max_items:
                 break
 
-        logger.info(f"✅ Finalized {len(final_items)} items for daily digest.")
+        duration_ms = int((time.time() - start_time) * 1000)
+        logger.info(
+            "Finalized items for digest",
+            extra={
+                "service": "Database",
+                "event_category": "digest_selection",
+                "final_count": len(final_items),
+                "duration_ms": duration_ms,
+                "status": "finalized",
+            },
+        )
         return final_items
 
 
@@ -166,7 +211,15 @@ class Database:
             },
             upsert=True,
         )
-        logger.info(f"💾 Telegram user '{user.chat_id}' saved/updated.")
+        logger.info(
+            "Telegram user saved/updated",
+            extra={
+                "service": "Database",
+                "event_category": "telegram_user",
+                "chat_id": user.chat_id,
+                "status": "saved",
+            },
+        )
 
     def set_telegram_user_active_status(self, chat_id: int, is_active: bool):
         """Sets a user's active status (e.g., to False if they block the bot)."""
@@ -174,7 +227,15 @@ class Database:
             {"_id": chat_id}, {"$set": {"is_active": is_active}}
         )
         status = "activated" if is_active else "deactivated"
-        logger.info(f"User {chat_id} has been {status}.")
+        logger.info(
+            "Telegram user active status changed",
+            extra={
+                "service": "Database",
+                "event_category": "telegram_user",
+                "chat_id": chat_id,
+                "status": status,
+            },
+        )
 
     def get_all_active_chat_ids(self) -> Set[int]:
         """Returns a set of all chat_ids for active users."""
@@ -191,7 +252,15 @@ class Database:
         self.channels.update_one(
             {"_id": channel_id}, {"$set": channel_dict}, upsert=True
         )
-        logger.info(f"💾 Channel '{channel_id}' saved/updated.")
+        logger.info(
+            "Channel saved/updated",
+            extra={
+                "service": "Database",
+                "event_category": "channel",
+                "channel_id": channel_id,
+                "status": "saved",
+            },
+        )
 
     def add_keyword(self, keyword: KeywordSchema):
         """Adds a new keyword or updates an existing one."""
@@ -203,10 +272,19 @@ class Database:
         self.keywords.update_one(
             {"_id": keyword_id}, {"$set": keyword_dict}, upsert=True
         )
-        logger.info(f"💾 Keyword '{keyword_id}' saved/updated.")
+        logger.info(
+            "Keyword saved/updated",
+            extra={
+                "service": "Database",
+                "event_category": "keyword",
+                "keyword_id": keyword_id,
+                "status": "saved",
+            },
+        )
 
     def get_due_channels(self, platform: str = "instagram") -> List[ChannelSchema]:
         """Gets all active channels due for a check."""
+        start_time = time.time()
         now = datetime.now(timezone.utc)
         query = {
             "platform": platform,
@@ -232,8 +310,17 @@ class Database:
             ],
         }
         channels = list(self.channels.find(query).sort("priority", DESCENDING))
+        duration_ms = int((time.time() - start_time) * 1000)
         logger.info(
-            f"get_due_channels: found {len(channels)} due '{platform}' channels."
+            "Found due channels",
+            extra={
+                "service": "Database",
+                "event_category": "discovery",
+                "platform": platform,
+                "count": len(channels),
+                "duration_ms": duration_ms,
+                "status": "found",
+            },
         )
         return [ChannelSchema(**c) for c in channels]
 
@@ -250,15 +337,39 @@ class Database:
         if not item_ids:
             return set()
 
+        start_time = time.time()
         try:
             # The query finds all documents where the _id is in our list of item IDs.
             # The projection {'_id': 1} makes this very fast as it only returns the ID field.
             cursor = self.db.content_items.find({"_id": {"$in": item_ids}}, {"_id": 1})
             existing_codes = {item["_id"] for item in cursor}
+            duration_ms = int((time.time() - start_time) * 1000)
+            logger.info(
+                "Filtered existing IDs",
+                extra={
+                    "service": "Database",
+                    "event_category": "dedupe",
+                    "checked_count": len(item_ids),
+                    "existing_count": len(existing_codes),
+                    "duration_ms": duration_ms,
+                    "status": "completed",
+                },
+            )
             return existing_codes
         except Exception as e:
-            logger.error(
-                f"Failed to filter existing item IDs from database. Error: {e}"
+            duration_ms = int((time.time() - start_time) * 1000)
+            logger.exception(
+                "Failed to filter existing item IDs",
+                extra={
+                    "service": "Database",
+                    "event_category": "dedupe",
+                    "checked_count": len(item_ids),
+                    "duration_ms": duration_ms,
+                    "error_type": type(e).__name__,
+                    "error_details": str(e),
+                    "status": "failed",
+                },
+                exc_info=True,
             )
             return set()
 
@@ -303,15 +414,34 @@ class Database:
         if not operations:
             return 0
 
+        start_time = time.time()
         result = self.content_items.bulk_write(operations, ordered=False)
         inserted = getattr(result, "upserted_count", 0)
-        logger.info(f"🆕 Added {inserted} new content items.")
+        duration_ms = int((time.time() - start_time) * 1000)
+        logger.info(
+            "Bulk content items upsert completed",
+            extra={
+                "service": "Database",
+                "event_category": "content_items",
+                "inserted_count": inserted,
+                "duration_ms": duration_ms,
+                "status": "completed",
+            },
+        )
         return inserted
 
     def update_channel_info(self, channel_id: str, info_dict: dict):
         """Updates a channel with rich data (followers, etc.)."""
         self.channels.update_one({"_id": channel_id}, {"$set": info_dict})
-        logger.info(f"Updated @{channel_id} with new channel info.")
+        logger.info(
+            "Channel info updated",
+            extra={
+                "service": "Database",
+                "event_category": "channel",
+                "channel_id": channel_id,
+                "status": "updated",
+            },
+        )
 
     def mark_channel_bootstrapped(
         self, channel_id: str, latest_shortcode: Optional[str]
@@ -347,7 +477,15 @@ class Database:
         This is typically called by a worker process.
         """
         self.content_items.update_one({"_id": post_id}, {"$set": metadata})
-        logger.info(f"📝 Updated item '{post_id}' with metadata.")
+        logger.info(
+            "Content item metadata updated",
+            extra={
+                "service": "Database",
+                "event_category": "content_items",
+                "post_id": post_id,
+                "status": "metadata_updated",
+            },
+        )
 
     def complete_item(
         self,
@@ -397,7 +535,13 @@ class Database:
         )
         if result.modified_count > 0:
             logger.warning(
-                f"Janitor found and failed {result.modified_count} stuck jobs."
+                "Janitor failed stuck items",
+                extra={
+                    "service": "Database",
+                    "event_category": "janitor",
+                    "failed_count": result.modified_count,
+                    "status": "stuck_items_failed",
+                },
             )
 
     def get_due_keywords(self) -> List[KeywordSchema]:
@@ -423,8 +567,19 @@ class Database:
                 },
             ],
         }
+        start_time = time.time()
         keywords = list(self.keywords.find(query).sort("priority", DESCENDING))
-        logger.info(f"get_due_keywords: found {len(keywords)} due keywords.")
+        duration_ms = int((time.time() - start_time) * 1000)
+        logger.info(
+            "Found due keywords",
+            extra={
+                "service": "Database",
+                "event_category": "discovery",
+                "count": len(keywords),
+                "duration_ms": duration_ms,
+                "status": "found",
+            },
+        )
         return [KeywordSchema(**k) for k in keywords]
 
     def mark_keyword_checked(self, keyword_id: str):
@@ -442,14 +597,27 @@ class Database:
         old_doc = self.channels.find_one({"_id": old_id})
         if not old_doc:
             logger.warning(
-                f"replace_channel_id: Channel with _id '{old_id}' not found."
+                "Channel to replace not found",
+                extra={
+                    "service": "Database",
+                    "event_category": "channel",
+                    "old_id": old_id,
+                    "status": "not_found",
+                },
             )
             return False
         old_doc["_id"] = new_id
         self.channels.insert_one(old_doc)
         self.channels.delete_one({"_id": old_id})
         logger.info(
-            f"replace_channel_id: Changed channel _id from '{old_id}' to '{new_id}'."
+            "Channel _id replaced",
+            extra={
+                "service": "Database",
+                "event_category": "channel",
+                "old_id": old_id,
+                "new_id": new_id,
+                "status": "replaced",
+            },
         )
         return True
     
@@ -468,15 +636,37 @@ class Database:
             return_document=ReturnDocument.AFTER,
         )
 
-        logger.info(f"📡 Upserted RSS feed: {feed.id} | Platform: {feed.platform} | Category: {feed.category}")
+        logger.info(
+            "RSS feed upserted",
+            extra={
+                "service": "Database",
+                "event_category": "rss",
+                "feed_id": feed.id,
+                "platform": feed.platform,
+                "category": feed.category,
+                "status": "upserted",
+            },
+        )
         return result
 
     
-    def get_all_active_rss_feeds(self) -> List[RssFeedSchema]:
+    def get_all_active_rss_feeds(self, batch_run_id: Optional[str]) -> List[RssFeedSchema]:
         """Gets all active RSS feeds from the database."""
         query = {"is_active": True}
+        start_time = time.time()
         feeds = list(self.rss_feeds.find(query))
-        logger.info(f"get_all_active_rss_feeds: found {len(feeds)} active feeds.")
+        duration_ms = int((time.time() - start_time) * 1000)
+        logger.info(
+            "Found active RSS feeds",
+            extra={
+                "service": "Database",
+                "event_category": "rss",
+                "count": len(feeds),
+                "duration_ms": duration_ms,
+                "status": "found",
+                "batch_run_id": batch_run_id,
+            },
+        )
         return [RssFeedSchema(**f) for f in feeds]
 
     def mark_rss_feed_checked(self, feed_id: str):
@@ -484,6 +674,15 @@ class Database:
         self.rss_feeds.update_one(
             {"_id": feed_id},
             {"$set": {"last_checked_at": datetime.now(timezone.utc)}},
+        )
+        logger.info(
+            "RSS feed marked checked",
+            extra={
+                "service": "Database",
+                "event_category": "rss",
+                "feed_id": feed_id,
+                "status": "checked",
+            },
         )
 
     def add_jobs(self, jobs: List[JobSchema]) -> int:
@@ -513,9 +712,20 @@ class Database:
         if not operations:
             return 0
 
+        start_time = time.time()
         result = self.jobs.bulk_write(operations, ordered=False)
         inserted = getattr(result, "upserted_count", 0)
-        logger.info(f"🆕 Added {inserted} new jobs.")
+        duration_ms = int((time.time() - start_time) * 1000)
+        logger.info(
+            "Bulk jobs upsert completed",
+            extra={
+                "service": "Database",
+                "event_category": "jobs",
+                "inserted_count": inserted,
+                "duration_ms": duration_ms,
+                "status": "completed",
+            },
+        )
         return inserted
     
     def get_digestbot_chat_history(self):
@@ -552,9 +762,27 @@ class Database:
         )
         
         if result.matched_count:
-            logger.info(f"Updated status for job {job_id} to '{new_status}'.")
+            logger.info(
+                "Job status updated",
+                extra={
+                    "service": "Database",
+                    "event_category": "jobs",
+                    "job_id": job_id,
+                    "new_status": new_status,
+                    "status": "updated",
+                },
+            )
         else:
-            logger.warning(f"Could not find job {job_id} to update status.")
+            logger.warning(
+                "Job status update failed - not found",
+                extra={
+                    "service": "Database",
+                    "event_category": "jobs",
+                    "job_id": job_id,
+                    "new_status": new_status,
+                    "status": "not_found",
+                },
+            )
 
     def update_job_details(self, job_id: str, data_dict: Dict):
         """
@@ -572,10 +800,27 @@ class Database:
         )
         
         if result.matched_count:
-            status = data_dict.get('status', 'unknown')
-            logger.info(f"Updated details for job {job_id}. Status set to: {status}")
+            status_val = data_dict.get('status', 'unknown')
+            logger.info(
+                "Updated job details",
+                extra={
+                    "service": "Database",
+                    "event_category": "jobs",
+                    "job_id": job_id,
+                    "status": status_val,
+                    "status_code": "details_updated",
+                },
+            )
         else:
-            logger.warning(f"Could not find job {job_id} to update details.")
+            logger.warning(
+                "Job details update failed - not found",
+                extra={
+                    "service": "Database",
+                    "event_category": "jobs",
+                    "job_id": job_id,
+                    "status": "not_found",
+                },
+            )
     
     def unlock_job(self, job_id: str):
         """
@@ -591,143 +836,186 @@ class Database:
             }
         )
         if result.matched_count:
-            logger.info(f"Unlocked job {job_id}, reset to 'pending'.")
+            logger.info(
+                "Unlocked job",
+                extra={
+                    "service": "Database",
+                    "event_category": "jobs",
+                    "job_id": job_id,
+                    "status": "unlocked",
+                },
+            )
 
     def get_and_lock_pending_job(self) -> Optional[JobSchema]:
         """
-        Atomically finds and locks the "best" pending job using a
-        BALANCED QUEUE strategy with a "smooth urgency" composite sort key.
+        Atomically finds and locks the "best" pending job using a 
+        WEIGHTED URGENCY MATRIX.
+        
+        Formula: Final Score = Time_Tier_Score + Platform_Penalty + Random_Entropy
+        (Lower Score = Higher Priority)
         """
         
         max_retries = 5 
+        
+        # --- CONFIGURATION ---
+        FRESH_THRESHOLD_HOURS = 2.0
+        DYING_THRESHOLD_HOURS = 18.0
+        MAX_AGE_THRESHOLD_HOURS = 24.0
+        
+        # Platform Groups
+        HIGH_TRAFFIC_PLATFORMS = [
+            "linkedin", "naukri", "indeed", "wellfound", "unstop", 
+        ]
+        LOW_TRAFFIC_ATS = [
+            "greenhouse", "lever", "workable", "ashby", "workday", "breezy", "freshteam", "oracle", "smartrecruiters", "zohorecruit", "keka", "avature", "icims", 
+        ]
+        
         for _ in range(max_retries):
             now = datetime.now(timezone.utc)
-            
-            # Cutoff for "too old" jobs (e.g., > 24h)
             max_age_cutoff_time = now - timedelta(hours=MAX_AGE_THRESHOLD_HOURS)
             
-            # 1. Aggregation pipeline to find the *single* best job
             pipeline = [
+                # 1. Filter viable jobs
                 {
-                    # Filter out "expired" jobs
                     "$match": {
                         "status": "pending",
                         "published_time": { "$gte": max_age_cutoff_time }
                     }
                 },
+                
+                # 2. Calculate Metrics
                 {
-                    # Correlated subquery to count pending jobs in the same category
-                    "$lookup": {
-                        "from": "jobs", 
-                        "let": {"job_category": "$category"},
-                        "pipeline": [
-                            {
-                                "$match": {
-                                    "$expr": {
-                                        "$and": [
-                                            {"$eq": ["$category", "$$job_category"]},
-                                            {"$eq": ["$status", "pending"]},
-                                            {"$gte": ["$published_time", max_age_cutoff_time]}
-                                        ]
-                                    }
-                                }
-                            },
-                            {"$count": "count"}
-                        ],
-                        "as": "category_info"
-                    }
-                },
-                {
-                    # --- NEW $addFields ---
-                    # Calculate category count, smooth urgency, and composite sort key
                     "$addFields": {
-                        "category_pending_count": {
-                            "$ifNull": [{"$arrayElemAt": ["$category_info.count", 0]}, 0]
-                        },
-                        
-                        # Estimate age in minutes
-                        "age_minutes": {
+                        "age_hours": {
                             "$divide": [
-                                {"$subtract": [now, "$published_time"]}, # Milliseconds
-                                1000 * 60  # Milliseconds in one minute
+                                {"$subtract": [now, "$published_time"]}, 
+                                1000 * 60 * 60
                             ]
                         },
-                        
-                        # Smooth urgency: grows gradually from 0.0 -> 1.0
-                        "urgency_score": {
-                            "$cond": {
-                                "if": {"$gte": ["$age_minutes", AGE_THRESHOLD_MINUTES]},
-                                "then": 1.0, # Use 1.0 to ensure it's a float
-                                "else": {
-                                    "$divide": ["$age_minutes", AGE_THRESHOLD_MINUTES]
-                                }
+                        "source_lower": { "$toLower": "$source" }
+                    }
+                },
+                
+                # 3. Assign Scores
+                {
+                    "$addFields": {
+                        # A. Time Score (Base Priority)
+                        "time_score": {
+                            "$switch": {
+                                "branches": [
+                                    # Fresh = 10 points
+                                    { "case": {"$lte": ["$age_hours", FRESH_THRESHOLD_HOURS]}, "then": 10 },
+                                    # Dying = 20 points (Rescue Mission)
+                                    { "case": {"$gte": ["$age_hours", DYING_THRESHOLD_HOURS]}, "then": 20 }
+                                ],
+                                # Backlog = 50 points
+                                "default": 50
                             }
                         },
                         
-                        # Composite sort key that blends all priorities
-                        "sort_key": {
-                            "$add": [
-                                # 1. Primary sort: category count (lower is better)
-                                {"$multiply": [10000000000000, "$category_pending_count"]},
-                                
-                                # 2. Secondary sort: urgency (higher is better)
-                                #    We multiply by a negative so a higher score (1.0)
-                                #    results in a smaller number.
-                                {"$multiply": [-100000000000, "$urgency_score"]},
-                                
-                                # 3. Tertiary sort: published time (older is better)
-                                #    This is a tie-breaker for jobs with identical
-                                #    category counts and urgency scores.
-                                {"$toLong": "$published_time"}
-                            ]
+                        # B. Platform Modifier (Adjust priority based on traffic)
+                        "platform_modifier": {
+                            "$switch": {
+                                "branches": [
+                                    # High Traffic? Boost it (-5 points) -> Faster
+                                    { 
+                                        "case": { "$in": ["$source_lower", HIGH_TRAFFIC_PLATFORMS] }, 
+                                        "then": -5 
+                                    },
+                                    # Low Traffic ATS? Relax it (+10 points) -> Slower
+                                    { 
+                                        "case": { "$in": ["$source_lower", LOW_TRAFFIC_ATS] }, 
+                                        "then": 10 
+                                    }
+                                ],
+                                # Standard = 0 change
+                                "default": 0
+                            }
+                        },
+                        
+                        # C. Entropy (0.0 to 1.0) - Breaks clumps of same-score jobs
+                        "entropy": { "$rand": {} }
+                    }
+                },
+                
+                # 4. Calculate Final Weighted Score
+                {
+                    "$addFields": {
+                        "final_priority_score": {
+                            "$add": ["$time_score", "$platform_modifier", "$entropy"]
                         }
                     }
                 },
+                
+                # 5. Sort by Final Score (Ascending: Lowest score = Highest Priority)
                 {
-                    # --- NEW $sort ---
-                    # Simply sort by the composite key. Ascending (1) is correct.
-                    "$sort": {
-                        "sort_key": 1
-                    }
+                    "$sort": { "final_priority_score": 1 }
                 },
-                {
-                    "$limit": 1
-                },
-                {
-                    "$project": {"_id": 1}
-                }
+                
+                { "$limit": 1 },
+                { "$project": {"_id": 1} }
             ]
 
             best_job_list = list(self.jobs.aggregate(pipeline))
 
             if not best_job_list:
-                logger.info(f"No pending jobs found for locking (max age: {MAX_AGE_THRESHOLD_HOURS}h).")
+                logger.info(
+                    "No pending jobs found",
+                    extra={
+                        "service": "Database",
+                        "event_category": "jobs",
+                        "max_age_hours": MAX_AGE_THRESHOLD_HOURS,
+                        "status": "none_found",
+                    },
+                )
                 return None
 
             best_job_id = best_job_list[0]["_id"]
 
-            # 2. Attempt to atomically lock *this specific job* (unchanged)
+            # Atomic Lock
             locked_job_doc = self.jobs.find_one_and_update(
-                {
-                    "_id": best_job_id,
-                    "status": "pending"
-                },
-                {
-                    "$set": {
-                        "status": "processing",
-                        "processing_started_at": datetime.now(timezone.utc)
-                    }
+                { "_id": best_job_id, "status": "pending" },
+                { 
+                    "$set": { 
+                        "status": "processing", 
+                        "processing_started_at": datetime.now(timezone.utc) 
+                    } 
                 },
                 return_document=ReturnDocument.AFTER,
             )
 
             if locked_job_doc:
-                logger.info(f"Locked job {locked_job_doc['_id']} for processing (Strategy: Smooth Urgency).")
+                logger.info(
+                    "Locked job for processing",
+                    extra={
+                        "service": "Database",
+                        "event_category": "jobs",
+                        "job_id": locked_job_doc["_id"],
+                        "strategy": "smooth_urgency",
+                        "status": "locked",
+                    },
+                )
                 return JobSchema(**locked_job_doc)
-            
-            logger.warning(f"Race condition: Job {best_job_id} was locked by another worker. Retrying...")
 
-        logger.error(f"Failed to lock a pending job after {max_retries} retries due to high contention.")
+            logger.warning(
+                "Job lock race condition",
+                extra={
+                    "service": "Database",
+                    "event_category": "jobs",
+                    "job_id": best_job_id,
+                    "status": "race_condition",
+                },
+            )
+
+        logger.error(
+            "Failed to lock a job after retries",
+            extra={
+                "service": "Database",
+                "event_category": "jobs",
+                "max_retries": max_retries,
+                "status": "failed_to_lock",
+            },
+        )
         return None
 
     def cleanup_stuck_jobs(self, timeout_hours: int = 1):
@@ -751,7 +1039,13 @@ class Database:
         )
         if result.modified_count > 0:
             logger.warning(
-                f"Janitor found and failed {result.modified_count} stuck jobs."
+                "Janitor failed stuck jobs",
+                extra={
+                    "service": "Database",
+                    "event_category": "janitor",
+                    "failed_count": result.modified_count,
+                    "status": "stuck_jobs_failed",
+                },
             )
             
     def clear_expired_jobs(self, days_old: int = 15):
@@ -768,18 +1062,57 @@ class Database:
             }
             
             # 3. Delete the matching documents
-            logger.info(f"Janitor: Clearing jobs older than {days_old} days...")
+            start_time = time.time()
+            logger.info(
+                "Janitor clearing expired jobs",
+                extra={
+                    "service": "Database",
+                    "event_category": "janitor",
+                    "days_old": days_old,
+                    "status": "starting",
+                },
+            )
             result = self.jobs.delete_many(filter_query)
-            
+
+            duration_ms = int((time.time() - start_time) * 1000)
             if result.deleted_count > 0:
                 logger.info(
-                    f"Janitor: Successfully cleared {result.deleted_count} expired jobs."
+                    "Janitor cleared expired jobs",
+                    extra={
+                        "service": "Database",
+                        "event_category": "janitor",
+                        "deleted_count": result.deleted_count,
+                        "duration_ms": duration_ms,
+                        "status": "cleared",
+                    },
                 )
             else:
-                logger.info("Janitor: No expired jobs found to clear.")
-            
+                logger.info(
+                    "Janitor found no expired jobs",
+                    extra={
+                        "service": "Database",
+                        "event_category": "janitor",
+                        "deleted_count": 0,
+                        "duration_ms": duration_ms,
+                        "status": "none_found",
+                    },
+                )
+
             return result.deleted_count
             
         except Exception as e:
-            logger.error(f"Janitor: Error during expired job cleanup: {e}", exc_info=True)
+            duration_ms = int((time.time() - start_time) * 1000) if 'start_time' in locals() else None
+            logger.exception(
+                "Janitor expired job cleanup error",
+                extra={
+                    "service": "Database",
+                    "event_category": "janitor",
+                    "days_old": days_old,
+                    "duration_ms": duration_ms,
+                    "error_type": type(e).__name__,
+                    "error_details": str(e),
+                    "status": "error",
+                },
+                exc_info=True,
+            )
             return 0

@@ -68,30 +68,56 @@ class DigesterService:
             genai.configure(api_key=api_key)
             self.model = genai.GenerativeModel("gemini-2.5-flash")
 
-            logger.info("✅ Gemini model initialized successfully.")
+            logger.info("Digester model initialized", extra={
+                "service": "DigesterService",
+                "model": "gemini-2.5-flash",
+                "event_category": "initialization",
+                "status": "success"
+            })
 
             # Try to restore previous chat session context if available
             saved_history = self.db.get_digestbot_chat_history()
             if saved_history:
                 history = deserialize_gemini_history(saved_history)
                 self.chat_session = self.model.start_chat(history=history)
-                logger.info("💾 Restored previous DigestBot chat history.")
+                logger.info("Digester chat history restored", extra={
+                    "service": "DigesterService",
+                    "event_category": "initialization",
+                    "status": "success"
+                })
             else:
                 self.chat_session = self.model.start_chat(history=[])
-                logger.info("🆕 Started a fresh DigestBot chat session.")
+                logger.info("Digester chat session started", extra={
+                    "service": "DigesterService",
+                    "event_category": "initialization",
+                    "status": "fresh"
+                })
 
         except Exception as e:
-            logger.error(f"❌ Failed to initialize DigesterService: {e}", exc_info=True)
+            logger.exception("DigesterService initialization failed", extra={
+                "service": "DigesterService",
+                "event_category": "initialization",
+                "status": "failed"
+            })
 
     def run_daily_digest(self):
         """
         Generates and sends the daily tech digest using a persistent Gemini chat session.
         """
         if not self.model or not self.chat_session:
-            logger.error("Gemini model or chat session not initialized.")
+            logger.error("Digester model or chat session not initialized", extra={
+                "service": "DigesterService",
+                "event_category": "processing",
+                "status": "failed"
+            })
             return
 
-        logger.info("🚀 Starting daily digest run...")
+        start_time = time.time()
+        logger.info("Daily digest run started", extra={
+            "service": "DigesterService",
+            "event_category": "processing",
+            "pipeline_stage": "digest"
+        })
         digest_doc_id = f"daily-digest-{int(time.time())}"
 
         try:
@@ -99,10 +125,20 @@ class DigesterService:
             items_to_digest = self.db.get_undigested_items_for_digest()
 
             if not items_to_digest:
-                logger.info("No new items found for digest.")
+                duration_ms = (time.time() - start_time) * 1000
+                logger.info("No undigested items available", extra={
+                    "service": "DigesterService",
+                    "event_category": "processing",
+                    "duration_ms": duration_ms,
+                    "status": "no_content"
+                })
                 return
 
-            logger.info(f"Found {len(items_to_digest)} new summaries for digest.")
+            logger.info("Items collected for digestion", extra={
+                "service": "DigesterService",
+                "item_count": len(items_to_digest),
+                "event_category": "processing"
+            })
 
             # Step 2: Prepare input for Gemini
             summaries_for_ai = [
@@ -114,15 +150,29 @@ class DigesterService:
             digest_prompt = self.create_synthesis_prompt(summaries_for_ai)
 
             # Step 3: Send to Gemini (persistent chat session)
-            logger.info("Synthesizing digest content with Gemini...")
+            synthesis_start = time.time()
+            logger.info("Digestion synthesis started", extra={
+                "service": "DigesterService",
+                "event_category": "processing",
+                "pipeline_stage": "synthesis"
+            })
             response = self.chat_session.send_message(digest_prompt)
             final_digest_text = response.text.strip()
-            logger.info("Digest synthesis complete.")
+            synthesis_ms = (time.time() - synthesis_start) * 1000
+            logger.info("Digestion synthesis completed", extra={
+                "service": "DigesterService",
+                "event_category": "processing",
+                "duration_ms": synthesis_ms,
+                "status": "success"
+            })
 
             # Step 4: Store chat history for persistence
             safe_history = serialize_gemini_history(self.chat_session.history)
             self.db.save_digestbot_chat_history(safe_history)
-            logger.info("💾 Updated DigestBot chat history in database.")
+            logger.info("Digester chat history persisted", extra={
+                "service": "DigesterService",
+                "event_category": "storage"
+            })
 
             # Step 5: Store digest record
             item_ids = [item["_id"] for item in items_to_digest]
@@ -136,10 +186,15 @@ class DigesterService:
                 }
             )
 
-            logger.info(f"✅ Digest record {digest_doc_id} stored in database.")
-            logger.info(f"Digest Content:\n{final_digest_text}")
+            logger.info("Digest record stored", extra={
+                "service": "DigesterService",
+                "digest_id": digest_doc_id,
+                "item_count": len(item_ids),
+                "event_category": "storage",
+                "status": "success"
+            })
+            
             # Step 6: Send to Telegram
-
             success = self.api_client.send_broadcast(
                 message=final_digest_text, parse_mode=ParseMode.HTML
             )
@@ -147,7 +202,12 @@ class DigesterService:
             if not success:
                 raise Exception("Failed to send digest broadcast to Telegram API.")
 
-            logger.info("✅ Digest successfully sent to Telegram.")
+            logger.info("Digest sent to Telegram", extra={
+                "service": "DigesterService",
+                "digest_id": digest_doc_id,
+                "event_category": "notification",
+                "status": "success"
+            })
 
             # Step 7: Mark items as digested and update digest status
             self.db.content_items.update_many(
@@ -159,10 +219,23 @@ class DigesterService:
                 {"$set": {"status": "sent", "sent_at": datetime.now(timezone.utc)}},
             )
 
-            logger.info(f"✅ Digest {digest_doc_id} finalized and marked as sent.")
+            logger.info("Digest finalized", extra={
+                "service": "DigesterService",
+                "digest_id": digest_doc_id,
+                "item_count": len(item_ids),
+                "event_category": "processing",
+                "status": "success"
+            })
 
         except Exception as e:
-            logger.error(f"❌ Failed to generate daily digest: {e}", exc_info=True)
+            duration_ms = (time.time() - start_time) * 1000
+            logger.exception("Daily digest generation failed", extra={
+                "service": "DigesterService",
+                "digest_id": digest_doc_id,
+                "duration_ms": duration_ms,
+                "event_category": "processing",
+                "status": "failed"
+            })
             self.db.digests.update_one(
                 {"_id": digest_doc_id},
                 {

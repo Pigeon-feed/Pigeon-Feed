@@ -1,5 +1,6 @@
 import cv2
 import pytesseract
+import time
 import numpy as np
 from src.config import logger
 from typing import Optional, Dict
@@ -38,7 +39,12 @@ class Evaluator:
         self.min_transcript_length = min_transcript_length
         self.min_text_length = min_text_length
         self.samples = samples
-        logger.info("Evaluator initialized with new 'audio-first' logic.")
+        logger.info("Evaluator initialized with audio-first logic", extra={
+            "service": "Evaluator",
+            "event_category": "initialization",
+            "min_text_threshold": min_text_threshold,
+            "visual_dependency_threshold": visual_dependency_threshold
+        })
 
     def _evaluate_visuals(self, video_path: str) -> dict:
         """
@@ -46,13 +52,26 @@ class Evaluator:
         
         Note: scene_diversity is now only for logging, not for decision-making.
         """
+        start_time = time.time()
         cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
+            logger.error("Cannot open video for visual evaluation", extra={
+                "service": "Evaluator",
+                "video_path": video_path,
+                "event_category": "media_processing",
+                "pipeline_stage": "evaluation"
+            })
             return {"text_ratio": 0, "scene_diversity": 0}
 
         frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         if frame_count == 0:
-             return {"text_ratio": 0, "scene_diversity": 0}
+            logger.warning("Video has no frames", extra={
+                "service": "Evaluator",
+                "video_path": video_path,
+                "event_category": "media_processing",
+                "pipeline_stage": "evaluation"
+            })
+            return {"text_ratio": 0, "scene_diversity": 0}
              
         step = max(1, frame_count // self.samples)
         num_samples_to_take = self.samples if frame_count >= self.samples else frame_count
@@ -86,6 +105,18 @@ class Evaluator:
         avg_scene_diversity = np.mean(scene_diversity_scores) if scene_diversity_scores else 0
         text_presence_ratio = text_frame_count / num_samples_to_take if num_samples_to_take > 0 else 0
         
+        duration_ms = (time.time() - start_time) * 1000
+        logger.info("Visual evaluation completed", extra={
+            "service": "Evaluator",
+            "video_path": video_path,
+            "text_ratio": round(text_presence_ratio, 3),
+            "scene_diversity": round(avg_scene_diversity, 3),
+            "samples_analyzed": num_samples_to_take,
+            "event_category": "media_processing",
+            "pipeline_stage": "evaluation",
+            "duration_ms": duration_ms
+        })
+        
         return {
             "text_ratio": text_presence_ratio,
             "scene_diversity": avg_scene_diversity,
@@ -97,6 +128,8 @@ class Evaluator:
         
         Returns a dictionary with all metrics and the final decision.
         """
+        start_time = time.time()
+        
         # --- 1. Evaluate Visuals ---
         visual_metrics = self._evaluate_visuals(video_path)
         text_ratio = visual_metrics["text_ratio"]
@@ -121,11 +154,17 @@ class Evaluator:
         # "High Visuals" means text is a *critical* part of the video
         has_high_visual_text = text_ratio >= self.visual_dependency_threshold
         
-        logger.info(
-            f"Evaluation Metrics - Speech Ratio: {speech_ratio:.2f}, "
-            f"Has Transcript: {has_transcript}, Text Presence: {text_ratio:.2f}, "
-            f"(Scene Diversity: {scene_diversity:.2f})"
-        )
+        logger.info("Content evaluation metrics", extra={
+            "service": "Evaluator",
+            "video_path": video_path,
+            "speech_ratio": round(speech_ratio, 2),
+            "text_ratio": round(text_ratio, 2),
+            "scene_diversity": round(scene_diversity, 2),
+            "has_transcript": has_transcript,
+            "has_high_speech": has_high_speech,
+            "event_category": "media_processing",
+            "pipeline_stage": "evaluation"
+        })
 
         # --- 3. Stricter Decision Logic ---
         run_visual_summarizer = False
@@ -135,26 +174,38 @@ class Evaluator:
             # Rule 1: High visual text (e.g., tutorial, coding video)
             # We run this REGARDLESS of audio. The visuals are critical.
             run_visual_summarizer = True
-            reason = "High-density visual text detected. Visual summary is critical (e.g., tutorial)."
+            reason = "High-density visual text detected"
         
         elif has_min_visual_text and not has_good_audio:
             # Rule 2: Silent Explainer
             # There is some text, but no audio to explain it. Visuals are necessary.
             run_visual_summarizer = True
-            reason = "Visual text detected, but no sufficient audio transcript. Visual summary is necessary."
+            reason = "Visual text detected, insufficient audio"
         
         elif has_good_audio and not has_min_visual_text:
             # Rule 3: Talking Head / Podcast
             # We have a good transcript, and the visuals are just incidental.
             run_visual_summarizer = False
-            reason = "Sufficient audio transcript found with low visual text. Audio is sufficient."
+            reason = "Sufficient audio transcript, low visual text"
         
         else:
             # Rule 4: Low Info / Fluff
             # No good audio AND no significant visual text.
             run_visual_summarizer = False
-            reason = "Low audio content and low visual text. Likely not informational."
+            reason = "Low audio and visual content"
             
+        duration_ms = (time.time() - start_time) * 1000
+        logger.info("Evaluation decision made", extra={
+            "service": "Evaluator",
+            "video_path": video_path,
+            "decision": "run_visual_summarizer" if run_visual_summarizer else "skip_visual",
+            "reason": reason,
+            "event_category": "media_processing",
+            "pipeline_stage": "evaluation",
+            "duration_ms": duration_ms,
+            "status": "success"
+        })
+        
         return {
             "decision": run_visual_summarizer,
             "reason": reason,

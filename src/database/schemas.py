@@ -32,7 +32,7 @@ class ChannelSchema(BaseModel):
 class ProcessingMetadata(BaseModel):
     worker_id: Optional[str] = None
     processing_time_sec: Optional[float] = None
-    model_used: Optional[str] = "gemini-1.5-flash"
+    model_used: Optional[str] = "gemini-2.0-flash"
 
 
 class ContentItemSchema(BaseModel):

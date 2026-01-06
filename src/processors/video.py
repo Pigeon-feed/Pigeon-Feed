@@ -32,18 +32,34 @@ class VideoProcessor:
         try:
             api_key = Config.get_current_api_key()
             if not api_key:
-                logger.error("No Gemini API Key available for VideoProcessor.")
+                logger.error("No Gemini API key available for VideoProcessor", extra={
+                    "service": "VideoProcessor",
+                    "event_category": "initialization",
+                    "status": "failed"
+                })
                 self.model = None
                 return
             
             genai.configure(api_key=api_key)
             self.model = genai.GenerativeModel("gemini-2.0-flash-lite")
             if self.model:
-                logger.info("VideoProcessor configured with Gemini model.")
+                logger.info("VideoProcessor configured successfully", extra={
+                    "service": "VideoProcessor",
+                    "model": "gemini-2.0-flash-lite",
+                    "event_category": "initialization"
+                })
             else:
-                logger.error("Failed to configure Gemini model in VideoProcessor!")
+                logger.error("Failed to configure Gemini model", extra={
+                    "service": "VideoProcessor",
+                    "event_category": "initialization",
+                    "status": "failed"
+                })
         except Exception as e:
-            logger.error(f"Error configuring VideoProcessor model: {e}", exc_info=True)
+            logger.exception("Error configuring VideoProcessor model", extra={
+                "service": "VideoProcessor",
+                "event_category": "initialization",
+                "status": "failed"
+            })
             self.model = None
 
     def _extract_smart_keyframes(
@@ -52,7 +68,12 @@ class VideoProcessor:
         frames = []
         cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
-            logger.error(f"Cannot open video file: {video_path}")
+            logger.error("Cannot open video file", extra={
+                "service": "VideoProcessor",
+                "video_path": video_path,
+                "event_category": "media_processing",
+                "pipeline_stage": "processing"
+            })
             return []
 
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -84,7 +105,14 @@ class VideoProcessor:
             frame_id += 1
 
         cap.release()
-        logger.info(f"Extracted {len(frames)} distributed keyframes across video.")
+        logger.info("Keyframes extracted from video", extra={
+            "service": "VideoProcessor",
+            "video_path": video_path,
+            "keyframe_count": len(frames),
+            "total_frames": total_frames,
+            "event_category": "media_processing",
+            "pipeline_stage": "processing"
+        })
         return frames
 
     def _generate_visual_summary(self, frames: List[np.ndarray]) -> str:
@@ -92,6 +120,8 @@ class VideoProcessor:
         Sends a sequence of keyframes to the Gemini model in a single API call
         to generate a coherent visual summary.
         """
+        start_time = time.time()
+        
         if not frames:
             return "No significant visual information was extracted from the video."
 
@@ -112,7 +142,11 @@ class VideoProcessor:
             # Encode frame to JPEG bytes and prepare it for the API
             ret, buffer = cv2.imencode(".jpg", frame)
             if not ret:
-                logger.warning("Failed to encode a frame.")
+                logger.warning("Failed to encode frame", extra={
+                    "service": "VideoProcessor",
+                    "event_category": "media_processing",
+                    "pipeline_stage": "processing"
+                })
                 continue
 
             # The Gemini Python SDK works well with these blob objects
@@ -124,39 +158,99 @@ class VideoProcessor:
 
         for attempt in range(max_retries):
             try:
-                logger.info(f"Making API call for visual summary (Attempt {attempt + 1}/{max_retries})...")
+                logger.info("Calling Gemini API for video visual summary", extra={
+                    "service": "VideoProcessor",
+                    "keyframe_count": len(frames),
+                    "attempt": attempt + 1,
+                    "max_retries": max_retries,
+                    "event_category": "media_processing",
+                    "pipeline_stage": "processing"
+                })
                 response = self.model.generate_content(prompt_parts)
+                duration_ms = (time.time() - start_time) * 1000
+                logger.info("Video processing completed successfully", extra={
+                    "service": "VideoProcessor",
+                    "keyframe_count": len(frames),
+                    "attempt": attempt + 1,
+                    "event_category": "media_processing",
+                    "pipeline_stage": "processing",
+                    "duration_ms": duration_ms,
+                    "status": "success"
+                })
                 return response.text.strip()
             
             except exceptions.ResourceExhausted as e:
-                logger.warning(f"API key rate limit hit (429). Switching keys. Error: {e}")
-                logger.info(f"Backing off for {backoff_delay_seconds} seconds before retrying...")
+                logger.warning("Gemini API rate limit hit, switching keys", extra={
+                    "service": "VideoProcessor",
+                    "attempt": attempt + 1,
+                    "event_category": "media_processing",
+                    "pipeline_stage": "processing",
+                    "error": str(e)
+                })
+                logger.info("Backing off before retrying", extra={
+                    "service": "VideoProcessor",
+                    "backoff_seconds": backoff_delay_seconds,
+                    "event_category": "media_processing"
+                })
                 time.sleep(backoff_delay_seconds)
                 backoff_delay_seconds *= 2
 
                 if not Config.switch_to_next_api_key():
-                    logger.critical("ALL API KEYS ARE EXHAUSTED for VideoProcessor.")
+                    logger.critical("All Gemini API keys exhausted for VideoProcessor", extra={
+                        "service": "VideoProcessor",
+                        "event_category": "api_exhaustion"
+                    })
                     keys_are_available = False
                     break
                 
                 self._configure_model()
                 if not self.model:
-                    logger.error("Failed to reconfigure model. Aborting.")
+                    logger.error("Failed to reconfigure model", extra={
+                        "service": "VideoProcessor",
+                        "event_category": "media_processing",
+                        "status": "failed"
+                    })
                     break
 
             except Exception as e:
-                logger.error(f"Visual summary generation failed with an unexpected error: {e}", exc_info=True)
+                duration_ms = (time.time() - start_time) * 1000
+                logger.exception("Unexpected error during video processing", extra={
+                    "service": "VideoProcessor",
+                    "attempt": attempt + 1,
+                    "event_category": "media_processing",
+                    "pipeline_stage": "processing",
+                    "duration_ms": duration_ms,
+                    "status": "failed"
+                })
                 break
 
         if not keys_are_available:
-            logger.info("Triggering 'all API keys exhausted' alert for VideoProcessor...")
+            logger.info("Triggering all API keys exhausted alert", extra={
+                "service": "VideoProcessor",
+                "event_category": "api_exhaustion"
+            })
             api_client = BotApiClient()
             if api_client.send_all_api_keys_exhausted_alert():
-                logger.info("✅ 'All keys exhausted' alert sent successfully.")
+                logger.info("API keys exhausted alert sent successfully", extra={
+                    "service": "VideoProcessor",
+                    "event_category": "api_exhaustion",
+                    "status": "success"
+                })
             else:
-                logger.error("❌ Failed to send 'all keys exhausted' alert.")
+                logger.error("Failed to send API keys exhausted alert", extra={
+                    "service": "VideoProcessor",
+                    "event_category": "api_exhaustion",
+                    "status": "failed"
+                })
         
-        logger.error("Visual summary generation failed after all retries.")
+        duration_ms = (time.time() - start_time) * 1000
+        logger.error("Video processing failed after all retries", extra={
+            "service": "VideoProcessor",
+            "event_category": "media_processing",
+            "pipeline_stage": "processing",
+            "duration_ms": duration_ms,
+            "status": "failed"
+        })
         return "Failed to generate visual summary due to an API error."
 
     def process(self, video_path: str, max_frames: int = 10) -> str:
@@ -171,12 +265,32 @@ class VideoProcessor:
         Returns:
             str: The generated visual summary.
         """
+        start_time = time.time()
+        
         if not os.path.exists(video_path):
-            logger.error(f"Video file not found at: {video_path}")
+            logger.error("Video file not found", extra={
+                "service": "VideoProcessor",
+                "video_path": video_path,
+                "event_category": "media_processing",
+                "pipeline_stage": "processing",
+                "status": "failed"
+            })
             return "Error: Video file not found."
 
         frames = self._extract_smart_keyframes(
             video_path, threshold=5.0, max_frames=max_frames
         )
         summary = self._generate_visual_summary(frames)
+        
+        duration_ms = (time.time() - start_time) * 1000
+        logger.info("Video processing completed", extra={
+            "service": "VideoProcessor",
+            "video_path": video_path,
+            "keyframe_count": len(frames),
+            "event_category": "media_processing",
+            "pipeline_stage": "processing",
+            "duration_ms": duration_ms,
+            "status": "success" if summary and "Error" not in summary and "Failed" not in summary else "partial"
+        })
+        
         return summary

@@ -1,10 +1,11 @@
 import asyncio
 import aiohttp
-from typing import List
+import time
+from typing import List, Optional
 from src.database.db import Database
 from src.database.schemas import JobSchema, RssFeedSchema
 from src.config import logger
-from src.fetchers import jobs as job_fetcher
+from src.fetchers import jobs_urls as job_fetcher
 
 # --- CONFIGURABLE CONSTANTS ---
 MAX_CONCURRENT_FEEDS = 10
@@ -14,33 +15,44 @@ SERVICE_SLEEP_MINUTES = 30
 class JobDiscovererService:
     def __init__(self):
         self.db = Database()
-        # The fetcher map is simplified as the logic is now self-contained
-        self.fetcher_map = {
-            "google_alert": job_fetcher.fetch_and_process_google_alert_rss,
-            "default": job_fetcher.fetch_and_process_google_alert_rss,
-        }
         # Semaphore to limit concurrent feed processing
         self.feed_semaphore = asyncio.Semaphore(MAX_CONCURRENT_FEEDS)
-        logger.info("✅ JobDiscovererService initialized.")
+        logger.info("JobDiscovererService initialized", extra={
+            "service": "JobDiscoverer",
+            "event_category": "initialization",
+            "max_concurrent_feeds": MAX_CONCURRENT_FEEDS
+        })
 
     async def _process_feed_safely(
-        self, session: aiohttp.ClientSession, feed: RssFeedSchema
+        self, processor: job_fetcher.JobFeedProcessor, feed: RssFeedSchema, batch_run_id: Optional[str] = None
     ) -> List[JobSchema]:
         """
         A wrapper to process a single feed using a semaphore and robust error handling.
         """
         async with self.feed_semaphore:
-            logger.info(f"Processing feed: {feed.id}")
+            start_time = time.time()
+            logger.info("Processing feed started", extra={
+                "service": "JobDiscoverer",
+                "feed_id": feed.id,
+                "event_category": "job_discovery",
+                "pipeline_stage": "discovery",
+                "batch_run_id": batch_run_id,
+            })
             try:
-                # Get the correct fetcher function for the feed's platform
-                fetcher_func = self.fetcher_map.get(feed.platform, self.fetcher_map["default"])
-                
-                # The fetcher now handles both fetching and processing
-                return await fetcher_func(session, feed)
+                # Instantiate the fetcher/processor with the active session and pass the feed
+                return await processor.fetch_and_process_feed(feed)
             
             except Exception as e:
-                # This is a final catch-all for unexpected errors within the fetcher
-                logger.error(f"An unexpected exception occurred while processing feed {feed.id}: {e}", exc_info=True)
+                duration_ms = (time.time() - start_time) * 1000
+                logger.exception("Unexpected error processing feed", extra={
+                    "service": "JobDiscoverer",
+                    "feed_id": feed.id,
+                    "event_category": "job_discovery",
+                    "pipeline_stage": "discovery",
+                    "duration_ms": duration_ms,
+                    "status": "failed",
+                    "batch_run_id": batch_run_id,
+                })
                 return []
             finally:
                 # IMPORTANT: Mark feed as checked to prevent it from blocking the queue
@@ -48,56 +60,109 @@ class JobDiscovererService:
                 self.db.mark_rss_feed_checked(feed.id)
 
 
-    async def run_once(self):
+    async def run_once(self, batch_run_id: Optional[str] = None):
         """
         Fetches all active feeds from the database and processes them concurrently.
         """
-        logger.info("🚀 Starting Job Discoverer service run...")
+        start_time = time.time()
+        logger.info("Job discoverer service run started", extra={
+            "service": "JobDiscoverer",
+            "event_category": "job_lifecycle",
+            "pipeline_stage": "discovery",
+            "batch_run_id": batch_run_id,
+        })
         
-        active_feeds = self.db.get_all_active_rss_feeds()
+        active_feeds = self.db.get_all_active_rss_feeds(batch_run_id=batch_run_id)
         if not active_feeds:
-            logger.info("✅ No active job feeds found. Run complete.")
+            duration_ms = (time.time() - start_time) * 1000
+            logger.info("Job discoverer run completed, no feeds", extra={
+                "service": "JobDiscoverer",
+                "event_category": "job_lifecycle",
+                "pipeline_stage": "discovery",
+                "duration_ms": duration_ms,
+                "status": "no_content",
+                "batch_run_id": batch_run_id,
+            })
             return
 
-        logger.info(f"Found {len(active_feeds)} active feeds to process.")
+        logger.info("Active feeds retrieved", extra={
+            "service": "JobDiscoverer",
+            "feed_count": len(active_feeds),
+            "event_category": "job_discovery",
+            "batch_run_id": batch_run_id,
+        })
+        
         all_new_jobs: List[JobSchema] = []
         
         # Configure a shared client session with a timeout and a standard user-agent
-        timeout = aiohttp.ClientTimeout(total=CLIENT_TIMEOUT_SECONDS)
+        timeout = aiohttp.ClientTimeout(total=CLIENT_TIMEOUT_SECONDS, connect=10)
         headers = {"User-Agent": "JobDiscoverer/1.0 (Python/Aiohttp)"}
 
-        async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-            # Create a task for each feed to be processed
-            feed_tasks = [self._process_feed_safely(session, feed) for feed in active_feeds]
-            
-            # asyncio.gather runs all tasks concurrently and collects their results
-            # return_exceptions=True ensures that one failed task doesn't stop the others
-            list_of_job_lists = await asyncio.gather(*feed_tasks, return_exceptions=True)
-            
-            for result in list_of_job_lists:
-                if isinstance(result, list):
-                    all_new_jobs.extend(result)
-                elif isinstance(result, Exception):
-                    # This logs exceptions that might have slipped past the inner handler
-                    logger.error(f"A gathered task failed with an exception: {result}", exc_info=False)
+        connector = aiohttp.TCPConnector(limit=MAX_CONCURRENT_FEEDS, limit_per_host=MAX_CONCURRENT_FEEDS)
+        async with aiohttp.ClientSession(headers=headers, timeout=timeout, connector=connector) as session:
+            processor = job_fetcher.JobFeedProcessor(session)
+
+            # Create tasks and stream results as they complete to reduce memory pressure
+            tasks = [asyncio.create_task(self._process_feed_safely(processor, feed, batch_run_id=batch_run_id)) for feed in active_feeds]
+            for coro in asyncio.as_completed(tasks):
+                try:
+                    result = await coro
+                    if isinstance(result, list):
+                        all_new_jobs.extend(result)
+                except Exception as e:
+                    logger.error("A feed task failed", extra={
+                        "service": "JobDiscoverer",
+                        "error": str(e),
+                        "event_category": "job_discovery"
+                    })
 
         if not all_new_jobs:
-            logger.info("✅ Job discoverer run complete. No new jobs were found.")
+            duration_ms = (time.time() - start_time) * 1000
+            logger.info("Job discoverer run completed, no new jobs", extra={
+                "service": "JobDiscoverer",
+                "event_category": "job_lifecycle",
+                "pipeline_stage": "discovery",
+                "duration_ms": duration_ms,
+                "status": "no_content",
+                "batch_run_id": batch_run_id,
+            })
             return
 
-        logger.info(f"Discovered a total of {len(all_new_jobs)} new jobs across all feeds.")
+        logger.info("Jobs discovered", extra={
+            "service": "JobDiscoverer",
+            "job_count": len(all_new_jobs),
+            "event_category": "job_discovery",
+            "batch_run_id": batch_run_id,
+        })
 
         try:
             # Add discovered jobs to the database in a single transaction
             added_count = self.db.add_jobs(all_new_jobs)
-            logger.info(f"Successfully saved {added_count} new jobs to the database.")
+            duration_ms = (time.time() - start_time) * 1000
+            logger.info("Job discoverer run completed successfully", extra={
+                "service": "JobDiscoverer",
+                "discovered_count": len(all_new_jobs),
+                "added_count": added_count,
+                "event_category": "job_lifecycle",
+                "pipeline_stage": "discovery",
+                "duration_ms": duration_ms,
+                "status": "success",
+                "batch_run_id": batch_run_id,
+            })
             
         except Exception as e:
-            logger.critical(f"Failed to save jobs to the database: {e}", exc_info=True)
+            duration_ms = (time.time() - start_time) * 1000
+            logger.exception("Failed to save jobs to database", extra={
+                "service": "JobDiscoverer",
+                "job_count": len(all_new_jobs),
+                "event_category": "job_lifecycle",
+                "pipeline_stage": "discovery",
+                "duration_ms": duration_ms,
+                "status": "failed",
+                "batch_run_id": batch_run_id,
+            })
 
-        logger.info("🎉 Job discoverer run complete.")
-
-
+# for testing purposes
 async def main():
     """Main function to run the service in a continuous loop."""
     service = JobDiscovererService()
@@ -106,14 +171,25 @@ async def main():
             await service.run_once()
         except Exception as e:
             # Catches critical errors in the main run_once logic (e.g., DB connection failure)
-            logger.critical(f"A critical error occurred in the main service loop: {e}", exc_info=True)
+            logger.exception("Critical error in service loop", extra={
+                "service": "JobDiscoverer",
+                "event_category": "job_lifecycle",
+                "status": "failed"
+            })
         
         sleep_seconds = SERVICE_SLEEP_MINUTES * 60
-        logger.info(f"--- Run finished. Sleeping for {SERVICE_SLEEP_MINUTES} minutes. ---")
+        logger.info("Service cycle completed, sleeping", extra={
+            "service": "JobDiscoverer",
+            "sleep_minutes": SERVICE_SLEEP_MINUTES,
+            "event_category": "service_management"
+        })
         await asyncio.sleep(sleep_seconds)
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        logger.info("Service stopped by user.")
+        logger.info("Service stopped by user", extra={
+            "service": "JobDiscoverer",
+            "event_category": "service_management"
+        })
