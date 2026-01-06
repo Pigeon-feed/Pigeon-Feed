@@ -1,3 +1,4 @@
+import time
 import google.generativeai as genai
 from typing import Dict, Any, Optional
 from src.config import logger, Config
@@ -58,11 +59,18 @@ class FinalSummarizer:
 
             genai.configure(api_key=api_key)
             self.model = genai.GenerativeModel("gemini-2.0-flash")
-            logger.info("Final Summarizer initialized with Gemini 2.0 Flash.")
+            logger.info("FinalSummarizer initialized", extra={
+                "service": "FinalSummarizer",
+                "model": "gemini-2.0-flash",
+                "event_category": "initialization",
+                "status": "success"
+            })
         except Exception as e:
-            logger.error(
-                f"Failed to configure Google Gemini client for FinalSummarizer: {e}"
-            )
+            logger.exception("FinalSummarizer initialization failed", extra={
+                "service": "FinalSummarizer",
+                "event_category": "initialization",
+                "status": "failed"
+            })
             self.model = None
 
     def _prepare_input_text(self, summary_data: Dict[str, Any]) -> str:
@@ -100,15 +108,30 @@ class FinalSummarizer:
             A string containing the formatted analytical report, or None if an error occurs.
         """
         if not self.model:
-            logger.error("FinalSummarizer model not initialized. Cannot process.")
+            logger.error("FinalSummarizer model not initialized", extra={
+                "service": "FinalSummarizer",
+                "event_category": "processing",
+                "status": "failed"
+            })
             return None
 
-        logger.info("Starting final synthesis of all collected data...")
+        start_time = time.time()
+        logger.info("Final synthesis started", extra={
+            "service": "FinalSummarizer",
+            "event_category": "processing",
+            "pipeline_stage": "summarization"
+        })
 
         # 1. Format the input dictionary into a single text block
         user_content = self._prepare_input_text(summary_data)
         if not user_content.strip():
-            logger.warning("No content to summarize. The input data was empty.")
+            duration_ms = (time.time() - start_time) * 1000
+            logger.warning("No content provided for summarization", extra={
+                "service": "FinalSummarizer",
+                "event_category": "processing",
+                "status": "no_input",
+                "duration_ms": duration_ms
+            })
             return "No content was provided to summarize."
 
         # 2. Construct the prompt for the API call
@@ -117,36 +140,21 @@ class FinalSummarizer:
         # 3. Make the API call
         try:
             response = self.model.generate_content(prompt)
-            logger.info("✅ Final analytical report generated successfully.")
+            duration_ms = (time.time() - start_time) * 1000
+            logger.info("Final synthesis completed", extra={
+                "service": "FinalSummarizer",
+                "event_category": "processing",
+                "pipeline_stage": "summarization",
+                "duration_ms": duration_ms,
+                "status": "success"
+            })
             return response.text.strip()
         except Exception as e:
-            logger.error(f"Final summary generation failed: {e}")
+            duration_ms = (time.time() - start_time) * 1000
+            logger.exception("Final synthesis failed", extra={
+                "service": "FinalSummarizer",
+                "event_category": "processing",
+                "duration_ms": duration_ms,
+                "status": "failed"
+            })
             return None
-
-
-"""
-Turn on agent mode and ChatGPT can take action for you—research, plan, and get things done while you browse.
-
-
-### Core Summary
-OpenAI is previewing "agent mode," branded as "ChatGPT Atlas," which enables ChatGPT to take proactive actions within a web browser to fulfill user requests. This functionality allows the AI to understand natural language prompts, plan multi-step tasks, and execute them by interacting with web applications like e-commerce sites, effectively performing research, planning, and task completion while the user browses. This feature is currently available for Plus, Pro, and Business users.
-
-### Technical Insights
-*   **Agentic AI Framework:** The core technology is an "agent mode" for ChatGPT, indicating a sophisticated framework for task decomposition, planning, and execution based on user intent.
-*   **Browser Integration & Automation:** A key capability is the seamless integration with web browsers, allowing ChatGPT to interact with web pages and applications (e.g., Instacart for shopping) to perform actions like searching, navigating, and presumably adding items to a cart.
-*   **Natural Language to Action:** The system translates natural language requests (e.g., "grab the usual beach-day stuff") into specific, actionable steps and then executes those steps across web interfaces.
-*   **Permission-Based Execution:** The AI explicitly asks for user permission ("Would you like me to use your browser to work on this?") before taking actions, suggesting a focus on user control and safety.
-*   **Target Audience:** The feature is rolled out for Plus, Pro, and Business users, indicating a premium offering likely leveraging advanced underlying models and infrastructure.
-
-### Developer Perspective
-*   **Experimentation Path:** Developers interested in building similar agentic capabilities could explore OpenAI's Assistant API for multi-turn conversations and function calling, coupled with browser automation libraries like Playwright or Selenium. Alternatively, they might look into building custom browser extensions that interface with an LLM backend.
-*   **Problem Solved:** This technology addresses the problem of fragmented workflows and context switching by allowing users to initiate complex, multi-application tasks with a single natural language prompt. It automates repetitive web-based actions, freeing up developer time for more complex problem-solving.
-*   **Potential APIs/Libraries:** While not explicitly stated, this likely involves advanced prompt engineering or fine-tuning of large language models (like GPT-4), combined with sophisticated web scraping/interaction libraries and a robust "tool-use" orchestration layer. The "browser to work on this" implies a direct programmatic control over the user's browser session.
-*   **Unique Advantages:** The primary advantage is a highly intuitive, natural language interface for complex automation, requiring minimal technical expertise from the end-user. The "in-browser" execution makes it powerful for real-world tasks. Potential limitations include security concerns of giving an AI direct browser access, the complexity of robust error handling across diverse web interfaces, and the "hallucination" challenge inherent in LLMs which could lead to incorrect actions.
-
-### Broader Impact
-This development represents a significant leap from conversational AI to truly actionable AI. By enabling autonomous, browser-based actions, ChatGPT Atlas moves closer to becoming a personal digital assistant capable of high-level task completion rather than just information retrieval. This trend towards "agentic computing" will profoundly impact productivity tools, user interfaces, and the way we interact with the digital world, hinting at a future where AI handles more complex, multi-step workflows across applications.
-
-### Hashtags
-#AgenticAI #BrowserAutomation #ChatGPT
-"""

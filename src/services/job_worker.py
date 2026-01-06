@@ -1,5 +1,5 @@
 import asyncio
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 import aiohttp
 import time
 import re
@@ -9,7 +9,7 @@ from src.database.vector_store import VectorStore, VectorStoreError
 from src.database.schemas import JobSchema
 from src.config import logger, Config
 
-from src.fetchers.jina import Fetcher
+from src.fetchers.inner_text import Fetcher
 from src.extractors.jina_filter import Filter
 from src.extractors.ai_job_extraction import Extractor
 
@@ -66,9 +66,9 @@ class JobWorkerService:
         try:
             self.vector_store = VectorStore()
             if not self.vector_store.health_check():
-                logger.warning("VectorStore health check failed on startup")
+                logger.warning("VectorStore health check failed on startup", extra={"service": "JobWorkerService", "event_category": "initialization", "status": "degraded"})
         except Exception as e:
-            logger.error(f"Failed to initialize VectorStore: {e}", exc_info=True)
+            logger.exception("Failed to initialize VectorStore", extra={"service": "JobWorkerService", "event_category": "initialization", "error_type": type(e).__name__, "error_details": str(e)})
             self.vector_store = None
 
         self.bot_service_url = Config.BOT_SERVICE_URL
@@ -93,16 +93,16 @@ class JobWorkerService:
 
     async def __aexit__(self, exc_type, exc, tb):
         await self.session.close()
-        logger.info("HTTP session closed.")
+        logger.info("HTTP session closed", extra={"service": "JobWorkerService", "event_category": "lifecycle", "pipeline_stage": "shutdown"})
         if self.vector_store:
             self.vector_store.close()
 
-    async def send_job_alert_to_bot(self, alert_payload: Dict[str, Any]) -> None:
+    async def send_job_alert_to_bot(self, alert_payload: Dict[str, Any], job_id: Optional[str] = None) -> None:
         """
         Sends structured job alert to Telegram Bot Service API.
         """
         if not self.bot_service_url:
-            logger.warning("BOT_SERVICE_URL not set. Skipping Telegram alert.")
+            logger.warning("BOT_SERVICE_URL not configured; cannot send job alert", extra={"service": "JobWorkerService", "event_category": "notification", "job_id": job_id, "status": "skipped"})
             return
 
         alert_endpoint = f"{self.bot_service_url}/api/v1/job-alert"
@@ -115,19 +115,15 @@ class JobWorkerService:
                 timeout=15,
             ) as response:
                 if response.status == 200:
-                    logger.info(
-                        f"✅ Job alert sent to Bot Service: {alert_payload.get('id')}"
-                    )
+                    logger.info("Job alert sent to Bot Service", extra={"service": "JobWorkerService", "event_category": "notification", "alert_id": alert_payload.get("id"), "status": "sent", "job_id": job_id})
                 else:
                     text = await response.text()
-                    logger.error(
-                        f"❌ Bot Service API failed ({response.status}): {text}"
-                    )
+                    logger.error("Bot Service API failed", extra={"service": "JobWorkerService", "event_category": "notification", "status_code": response.status, "response_text": text, "job_id": job_id})
         except Exception as e:
             # This should NOT stop the worker loop
-            logger.error(f"Error sending job alert to Bot Service: {e}", exc_info=True)
+            logger.exception("Error sending job alert to Bot Service", extra={"service": "JobWorkerService", "event_category": "notification", "error_type": type(e).__name__, "error_details": str(e), "job_id": job_id})
 
-    def _ensure_string_salary_range(self, salary):
+    def _ensure_string_salary_range(self, salary, job_id: Optional[str] = None):
         # If salary is a dict/object, convert to string
         if isinstance(salary, dict):
             min_val = salary.get("min")
@@ -142,18 +138,16 @@ class JobWorkerService:
                 return "null"
         return str(salary) if salary is not None else "null"
 
-    async def _store_job_embedding(
-        self, job_id: str, text: str, metadata: dict
-    ) -> bool:
+    async def _store_job_embedding(self, job_id: str, text: str, metadata: dict) -> bool:
         """
         Store job embedding to vector database asynchronously.
         """
         if not self.vector_store:
-            logger.error("VectorStore not initialized. Cannot store embedding.")
+            logger.error("VectorStore not initialized. Cannot store embedding.", extra={"service": "JobWorkerService", "event_category": "vector_storage"})
             return False
 
         try:
-            logger.debug(f"Storing embedding for job {job_id}...")
+            logger.debug("Storing embedding for job", extra={"service": "JobWorkerService", "event_category": "vector_storage", "job_id": job_id})
             success = await asyncio.to_thread(
                 self.vector_store.store_processed_data,
                 post_id=job_id,
@@ -162,114 +156,77 @@ class JobWorkerService:
             )
 
             if success:
-                logger.info(f"✅ Vector embedding stored for job {job_id}")
+                logger.info("Vector embedding stored", extra={"service": "JobWorkerService", "event_category": "vector_storage", "job_id": job_id, "status": "success"})
             else:
-                logger.warning(f"⚠️ Vector storage returned False for job {job_id}")
+                logger.warning("Vector storage returned False", extra={"service": "JobWorkerService", "event_category": "vector_storage", "job_id": job_id, "status": "no_output"})
 
             return success
 
         except VectorStoreError as e:
-            logger.error(
-                f"Vector storage failed for job {job_id}: {e}",
-                exc_info=False,
-            )
+            logger.error("Vector storage failed for job", extra={"service": "JobWorkerService", "event_category": "vector_storage", "job_id": job_id, "error_type": type(e).__name__, "error_details": str(e)},)
             return False
         except Exception as e:
-            logger.error(
-                f"Unexpected error storing vector for job {job_id}: {e}", exc_info=True
-            )
+            logger.exception("Unexpected error storing vector for job", extra={"service": "JobWorkerService", "event_category": "vector_storage", "job_id": job_id, "error_type": type(e).__name__, "error_details": str(e)})
             return False
 
-    async def process_one_job(self, job: JobSchema) -> None:
+    async def process_one_job(self, job: JobSchema, job_id: str, batch_run_id: Optional[str] = None) -> None:
         """
         Runs the full Jina → AI → DB → Vector → Bot pipeline for one job.
         """
         try:
-            logger.info(f"📋 Processing job: {job.id} ({job.title})")
+            logger.info("Processing job started", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_id": job_id, "title": job.title, "batch_run_id": batch_run_id})
 
-            # --- 1. SPECIAL HANDLING FOR INDEED/WELLFOUND ---
-            if job.source in ["Wellfound", "Indeed"]:
-                logger.info(f"Processing {job.source} job: {job.id}. Skipping Jina/AI extraction.")
-                self.db.update_job_status(job.id, "processed")
-
-                # A. Setup variables
-                raw_title = job.title
-                clean_title = raw_title
-                extracted_location = ""
-
-                # B. Clean the source suffix first
-                if job.source:
-                    clean_title = re.sub(f" - {job.source}.*", "", clean_title, flags=re.IGNORECASE)
-                    clean_title = re.sub(r" - .*\.com$", "", clean_title, flags=re.IGNORECASE)
-
-                # C. LOCATION MATCHING LOGIC (List Approach)
-                # Sort locations by length (descending)
-                sorted_locations = sorted(INDIAN_LOCATIONS, key=len, reverse=True)
-                found_location = False
-
-                for loc in sorted_locations:
-                    # Regex: hyphen/comma, optional space, city, end of string
-                    pattern = fr"[-,]\s*{re.escape(loc)}.*$" 
-                    match = re.search(pattern, clean_title, re.IGNORECASE)
-                    
-                    if match:
-                        extracted_location = match.group(0).strip(" -,")
-                        clean_title = clean_title[:match.start()].strip(" -,")
-                        found_location = True
-                        break 
-                
-                # D. Fallback: If no list match, but " - " exists (Handling unknown small towns)
-                if not found_location and " - " in clean_title:
-                    parts = clean_title.rsplit(" - ", 1)
-                    # Safety check: locations are usually short (< 30 chars)
-                    if len(parts) == 2 and len(parts[1]) < 30: 
-                        extracted_location = parts[1]
-                        clean_title = parts[0]
-
-                # E. Build Payload with CLEANED data
+            # --- Handle Wellfound jobs (no scraping/fetching needed) ---
+            if job.source and job.source.lower() == "wellfound":
+                logger.info("Processing Wellfound job (fast-path)", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_id": job_id, "source": job.source, "batch_run_id": batch_run_id})
+                self.db.update_job_status(job_id, "processed")
+                parsed_data = self.fetcher.parse_wellfound_job(job)
                 alert_payload = {
-                    "id": job.id,
-                    "title": job.title,            
+                    "id": job_id,
+                    "title": parsed_data["clean_title"],
                     "job_url": job.job_url,
-                    "company": job.company or "",
+                    "company": parsed_data["extracted_company"],
                     "category": job.category,
-                    "location": extracted_location,  
-                    "job_type": "",
-                    "experience_required": "",
+                    "location": parsed_data["extracted_location"],
+                    "job_type": "", 
+                    "experience_required": parsed_data["experience_level"],
                     "salary_range": "",
                     "job_summary": "",
                     "tech_stack_must_have": [],
                     "tech_stack_good_to_have": [],
                 }
-                
-                await self.send_job_alert_to_bot(alert_payload)
-                return 
-
-            # --- 2. STANDARD JINA FLOW (For other sources) ---
-            markdown_content = await self.fetcher.get_jina_content(job.job_url)
-            if not markdown_content:
-                logger.warning(
-                    f"Failed to get Jina content for {job.id}. Marking as 'failed'."
-                )
-                self.db.update_job_status(job.id, "failed")
+                await self.send_job_alert_to_bot(alert_payload, job_id=job_id)
                 return
 
-            platform = (job.source or "default").lower()
-            filtered_text = self.filter.filter_markdown(
-                markdown_content, platform=platform
-            )
-            extracted_data = await self.extractor.extract_details_with_ai(filtered_text)
+            # --- Select fetch method based on job.source ---
+            fetch_method = None
+            source_key = (job.source or "default").lower()
+            if source_key in ["icims", "indeed"]:
+                fetch_method = self.fetcher.get_icims_indeed_content
+            else:
+                fetch_method = self.fetcher.get_jina_content
+
+            # --- Fetch job content ---
+            text_content = await fetch_method(job.job_url, job_id=job_id)
+            if not text_content:
+                logger.warning("Failed to get job content", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_id": job_id, "status": "failed_to_fetch", "batch_run_id": batch_run_id})
+                self.db.update_job_status(job_id, "failed")
+                return
+
+            # --- Filter and extract ---
+            filtered_text = self.filter.filter_text(text_content, platform=source_key, job_id=job_id)
+            extracted_data = await self.extractor.extract_details_with_ai(filtered_text, job_id=job_id)
 
             if not extracted_data:
-                logger.warning(f"Failed to extract AI data for {job.id}. Marking as 'failed'.")
-                self.db.update_job_status(job.id, "failed")
+                logger.warning("Failed to extract AI data", extra={"service": "JobWorkerService", "event_category": "ai_extraction", "job_id": job_id, "status": "failed", "batch_run_id": batch_run_id})
+                self.db.update_job_status(job_id, "failed")
                 return
 
             company = extracted_data.get("company_name") or job.company
             location = extracted_data.get("location")
             job_type = extracted_data.get("job_type")
             exp = extracted_data.get("experience_required")
-            salary = self._ensure_string_salary_range(extracted_data.get("salary_range"))
+            salary = self._ensure_string_salary_range(extracted_data.get("salary_range"), job_id=job_id)
             job_summary = extracted_data.get("job_summary")
             must_have_list = extracted_data.get("tech_stack_must_have") or []
             good_to_have_list = extracted_data.get("tech_stack_good_to_have") or []
@@ -286,7 +243,7 @@ class JobWorkerService:
                 "tech_stack_good_to_have": good_to_have_list,
             }
 
-            self.db.update_job_details(job.id, update_data)
+            self.db.update_job_details(job_id, update_data)
 
             vector_payload = {
                 "job_url": job.job_url,
@@ -303,23 +260,16 @@ class JobWorkerService:
             }
 
             vector_success = await self._store_job_embedding(
-                job_id=job.id, text=markdown_content, metadata=vector_payload
+                job_id=job_id, text=text_content, metadata=vector_payload
             )
 
             if not vector_success:
-                logger.warning(
-                    f"Vector storage failed for {job.id}, but continuing with alert send."
-                )
+                logger.warning("Vector storage failed but continuing with alert send", extra={"service": "JobWorkerService", "event_category": "vector_storage", "job_id": job_id})
 
-            status_icon = "✅" if vector_success else "⚠️"
-            vector_status = "✓" if vector_success else "✗"
-            logger.info(
-                f"{status_icon} Successfully processed job: {job.id} "
-                f"(MongoDB: ✓, Vector: {vector_status})"
-            )
+            logger.info("Job processed", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_id": job_id, "vector_success": bool(vector_success), "status": "processed", "batch_run_id": batch_run_id})
 
             alert_payload = {
-                "id": job.id,
+                "id": job_id,
                 "title": job.title,
                 "job_url": job.job_url,
                 "company": update_data["company"],
@@ -333,29 +283,29 @@ class JobWorkerService:
                 "tech_stack_good_to_have": good_to_have_list,
             }
 
-            logger.info(f"Alert payload prepared: {alert_payload}")
-            await self.send_job_alert_to_bot(alert_payload)
+            logger.info("Alert payload prepared", extra={"service": "JobWorkerService", "event_category": "notification", "job_id": job_id, "alert_id": alert_payload.get("id"), "batch_run_id": batch_run_id})
+            await self.send_job_alert_to_bot(alert_payload, job_id=job_id)
 
         except Exception as e:
-            logger.error(f"Unhandled error processing job {job.id}: {e}", exc_info=True)
-            self.db.update_job_status(job.id, "failed")
+            logger.exception("Unhandled error processing job", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_id": getattr(job, "id", None) or job_id, "error_type": type(e).__name__, "error_details": str(e), "batch_run_id": batch_run_id})
+            self.db.update_job_status(job_id, "failed")
 
-    async def run_batch_once(self) -> None:
+    async def run_batch_once(self, batch_run_id: Optional[str] = None) -> None:
         """
         Main worker logic using "Locker-Processor Loop".
         """
-        logger.info("--- 👷 Starting Job Processor Batch ---")
+        logger.info("Job processor batch started", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "pipeline_stage": "batch_start", "batch_run_id": batch_run_id})
         jobs_processed = 0
         try:
             for i in range(WORKER_BATCH_SIZE):
                 start_time = time.time()
-                logger.info(f"Batch capacity: {i + 1}/{WORKER_BATCH_SIZE}")
+                logger.info("Batch capacity", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "current_slot": i + 1, "batch_size": WORKER_BATCH_SIZE, "batch_run_id": batch_run_id})
                 job = self.db.get_and_lock_pending_job()
                 if not job:
-                    logger.info("No more pending jobs. Batch complete.")
+                    logger.info("No more pending jobs. Batch complete", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "jobs_processed": jobs_processed, "batch_run_id": batch_run_id})
                     break
 
-                await self.process_one_job(job)
+                await self.process_one_job(job, job_id=str(job.id), batch_run_id=batch_run_id)
                 jobs_processed += 1
 
                 # 3. Dynamic Pacing logic
@@ -365,21 +315,17 @@ class JobWorkerService:
                 # We only sleep if the job processed FASTER than our safety limit
                 if elapsed_time < JINA_MIN_INTERVAL:
                     sleep_needed = JINA_MIN_INTERVAL - elapsed_time
-                    logger.info(f"Processed fast ({elapsed_time:.2f}s). Sleeping {sleep_needed:.2f}s for safety.")
+                    logger.info("Processed faster than minimum interval; sleeping for safety", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_elapsed_s": elapsed_time, "sleep_s": sleep_needed, "batch_run_id": batch_run_id})
                     await asyncio.sleep(sleep_needed)
                 else:
-                    logger.info(f"Processed in {elapsed_time:.2f}s. No sleep needed.")
+                    logger.info("Processed without additional sleep", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_elapsed_s": elapsed_time, "batch_run_id": batch_run_id})
 
-            logger.info(
-                f"--- 👷 Job Processor Batch Complete. Processed {jobs_processed} jobs. ---"
-            )
+            logger.info("Job processor batch complete", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "jobs_processed": jobs_processed, "status": "completed", "batch_run_id": batch_run_id})
 
         except Exception as e:
-            logger.error(
-                f"Unhandled critical error in worker batch: {e}", exc_info=True
-            )
+            logger.exception("Unhandled critical error in worker batch", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "error_type": type(e).__name__, "error_details": str(e), "batch_run_id": batch_run_id})
         finally:
-            logger.info("--- Job Processor run finished. ---")
+            logger.info("Job processor run finished", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "pipeline_stage": "batch_end", "jobs_processed": jobs_processed, "batch_run_id": batch_run_id})
 
 
 async def main():
@@ -392,7 +338,7 @@ async def main():
         except Exception as e:
             logger.error(f"Unexpected error in main loop: {e}", exc_info=True)
 
-        logger.info(f"Sleeping for {sleep_duration} seconds.")
+        logger.info("Worker main loop sleeping", extra={"service": "JobWorkerService", "event_category": "lifecycle", "sleep_seconds": sleep_duration})
         await asyncio.sleep(sleep_duration)
 
 
@@ -400,4 +346,4 @@ if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        logger.info("AI job_worker service stopped by user.")
+        logger.info("AI job_worker service stopped by user", extra={"service": "JobWorkerService", "event_category": "lifecycle", "status": "stopped_by_user"})

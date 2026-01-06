@@ -248,9 +248,12 @@ def create_content_item(
             media_urls=extract_media_urls(tweet),
         )
     except Exception as e:
-        logger.warning(
-            f"Skipping tweet {getattr(tweet, 'id', 'unknown')} due to error: {e}"
-        )
+        logger.warning("Failed to convert tweet to content item", extra={
+            "tweet_id": getattr(tweet, "id", "unknown"),
+            "platform": "twitter",
+            "event_category": "discovery",
+            "status": "failed"
+        })
         return None
 
 
@@ -357,7 +360,7 @@ class TwitterDiscovererService:
     async def _initialize_api(self):
         """Initialize twscrape API."""
         if not os.path.exists(SESSION_FILE):
-            logger.critical(f"Session file not found: {SESSION_FILE}")
+            logger.critical("Session file not found", extra={"service": "TwitterDiscovererService", "event_category": "initialization", "file_path": SESSION_FILE})
             return
 
         try:
@@ -365,14 +368,19 @@ class TwitterDiscovererService:
             accounts = await self.api.pool.get_all()
             active_accounts = [a for a in accounts if a.active]
             if not active_accounts:
-                logger.critical("No active Twitter accounts. Please re-authenticate.")
+                logger.critical(
+                    "No active Twitter accounts. Please re-authenticate",
+                    extra={
+                        "service": "TwitterDiscovererService",
+                        "event_category": "initialization",
+                        "status": "no_active_accounts",
+                    },
+                )
                 self.api = None
                 return
-            logger.info(
-                f"✅ API initialized with {len(active_accounts)} active accounts."
-            )
+            logger.info("API initialized", extra={"service": "TwitterDiscovererService", "event_category": "initialization", "active_accounts": len(active_accounts)})
         except Exception as e:
-            logger.critical(f"Failed to initialize Twitter API: {e}")
+            logger.exception("Failed to initialize Twitter API", extra={"service": "TwitterDiscovererService", "event_category": "initialization", "error_type": type(e).__name__, "error_details": str(e)})
             self.api = None
 
     # ------------------- FETCH METHODS ------------------- #
@@ -391,31 +399,33 @@ class TwitterDiscovererService:
                     user_obj = await self.api.user_by_login(username)
                     if not user_obj or not getattr(user_obj, "id", None):
                         logger.error(
-                            f"Could not resolve username '{username}' to user ID."
+                            "Could not resolve username to user ID",
+                            extra={"service": "TwitterDiscovererService", "event_category": "discovery", "username": username},
                         )
                         return []
                     user_id = str(user_obj.id)
                 except Exception as e:
-                    logger.error(
-                        f"Error resolving username '{username}' to user ID: {e}"
+                    logger.exception(
+                        "Error resolving username to user ID",
+                        extra={"service": "TwitterDiscovererService", "event_category": "discovery", "username": username, "error_type": type(e).__name__, "error_details": str(e)},
                     )
                     return []
             else:
                 user_id = username
 
-            logger.info(f"Fetching {limit} tweets for user @{username} (ID: {user_id})")
+            logger.info("Fetching tweets for user", extra={"service": "TwitterDiscovererService", "event_category": "discovery", "username": username, "user_id": user_id, "limit": limit})
             return await gather(self.api.user_tweets(user_id, limit=limit))
         except Exception as e:
-            logger.error(f"Error fetching tweets for @{username}: {e}")
+            logger.exception("Error fetching tweets for user", extra={"service": "TwitterDiscovererService", "event_category": "discovery", "username": username, "error_type": type(e).__name__, "error_details": str(e)})
             return []
 
     async def _search_tweets_by_keyword(self, keyword: str, limit: int) -> List[Tweet]:
         try:
             query = self._build_keyword_query(keyword)
-            logger.info(f"Searching for {limit} tweets with keyword query: {query}")
+            logger.info("Searching tweets by keyword", extra={"service": "TwitterDiscovererService", "event_category": "discovery", "keyword": keyword, "limit": limit})
             return await gather(self.api.search(query, limit=limit))
         except Exception as e:
-            logger.error(f"Error searching for keyword '{keyword}': {e}")
+            logger.exception("Error searching for keyword", extra={"service": "TwitterDiscovererService", "event_category": "discovery", "keyword": keyword, "error_type": type(e).__name__, "error_details": str(e)})
             return []
 
     # ------------------- PROCESSING ------------------- #
@@ -430,7 +440,7 @@ class TwitterDiscovererService:
         existing_ids = self.db.filter_existing_ids(tweet_ids)
         new_tweets = [t for t in tweets if str(t.id) not in existing_ids]
 
-        logger.info(f"Filtered out {len(existing_ids)} existing tweets.")
+        logger.info("Filtered existing tweets", extra={"service": "TwitterDiscovererService", "event_category": "discovery", "filtered_count": len(existing_ids)})
 
         items_to_add = []
         skipped_irrelevant = 0
@@ -458,14 +468,14 @@ class TwitterDiscovererService:
             item.priority = score_tweet(item, tweet)
             items_to_add.append(item)
 
-        logger.info(f"Skipped {skipped_irrelevant} irrelevant tweets.")
-        logger.info(f"✅ Found {len(items_to_add)} new relevant tweets.")
+        logger.info("Skipped irrelevant tweets", extra={"service": "TwitterDiscovererService", "event_category": "discovery", "skipped_irrelevant": skipped_irrelevant})
+        logger.info("New relevant tweets found", extra={"service": "TwitterDiscovererService", "event_category": "discovery", "new_items_count": len(items_to_add)})
         return items_to_add
 
     # ------------------- RUNNERS ------------------- #
 
     async def run_channel_check(self, channel: ChannelSchema):
-        logger.info(f"🐦 Checking Channel @{channel.id}")
+        logger.info("Checking Twitter channel", extra={"service": "TwitterDiscovererService", "event_category": "discovery", "channel_id": channel.id})
 
         orig_id = channel.id
         if not str(channel.id).isdigit():
@@ -475,18 +485,14 @@ class TwitterDiscovererService:
                     numeric_id = str(user_obj.id)
                     # Use the database helper for _id replacement
                     if self.db.replace_channel_id(orig_id, numeric_id):
-                        logger.info(
-                            f"Channel _id changed from '{orig_id}' to '{numeric_id}'"
-                        )
+                        logger.info("Channel _id replaced", extra={"service": "TwitterDiscovererService", "event_category": "discovery", "old_id": orig_id, "new_id": numeric_id})
                     channel.id = numeric_id
                 else:
-                    logger.error(
-                        f"Could not resolve username '{channel.id}' to user ID."
-                    )
+                    logger.error("Could not resolve username to user ID", extra={"service": "TwitterDiscovererService", "event_category": "discovery", "channel_id": channel.id})
                     self.db.mark_channel_checked(channel.id)
                     return
             except Exception as e:
-                logger.error(f"Error resolving username '{channel.id}' to user ID: {e}")
+                logger.exception("Error resolving username to user ID", extra={"service": "TwitterDiscovererService", "event_category": "discovery", "channel_id": channel.id, "error_type": type(e).__name__, "error_details": str(e)})
                 self.db.mark_channel_checked(channel.id)
                 return
 
@@ -504,7 +510,7 @@ class TwitterDiscovererService:
             self.db.mark_channel_checked(channel.id)
 
     async def run_keyword_check(self, keyword: KeywordSchema):
-        logger.info(f"🔍 Checking Keyword '{keyword.id}'")
+        logger.info("Checking keyword", extra={"service": "TwitterDiscovererService", "event_category": "discovery", "keyword": keyword.id})
         tweets = await self._search_tweets_by_keyword(
             keyword.id, keyword.posts_to_fetch
         )
@@ -515,7 +521,7 @@ class TwitterDiscovererService:
         self.db.mark_keyword_checked(keyword.id)
 
     async def run_bootstrap_for_channel(self, channel: ChannelSchema):
-        logger.info(f"🚀 BOOTSTRAPPING new Twitter channel: @{channel.id}")
+        logger.info("Bootstrap starting for Twitter channel", extra={"service": "TwitterDiscovererService", "event_category": "bootstrap", "channel_id": channel.id})
 
         orig_id = channel.id
         user_obj = None
@@ -526,55 +532,45 @@ class TwitterDiscovererService:
                     numeric_id = str(user_obj.id)
                     # Use the database helper for _id replacement
                     if self.db.replace_channel_id(orig_id, numeric_id):
-                        logger.info(
-                            f"Channel _id changed from '{orig_id}' to '{numeric_id}'"
-                        )
+                        logger.info("Channel _id changed", extra={"service": "TwitterDiscovererService", "event_category": "discovery", "old_id": orig_id, "new_id": numeric_id, "status": "replaced"})
                     channel.id = numeric_id
                 else:
-                    logger.error(
-                        f"Could not resolve username '{channel.id}' to user ID."
-                    )
+                    logger.error("Could not resolve username to user ID", extra={"service": "TwitterDiscovererService", "event_category": "discovery", "channel_id": channel.id})
                     self.db.mark_channel_checked(channel.id)
                     return
             except Exception as e:
-                logger.error(f"Error resolving username '{channel.id}' to user ID: {e}")
+                logger.exception("Error resolving username to user ID", extra={"service": "TwitterDiscovererService", "event_category": "discovery", "channel_id": channel.id, "error_type": type(e).__name__, "error_details": str(e)})
                 self.db.mark_channel_checked(channel.id)
                 return
         else:
             try:
                 user_obj = await self.api.user_by_id(channel.id)
             except Exception as e:
-                logger.error(f"Could not fetch user info for @{channel.id}: {e}")
+                logger.exception("Could not fetch user info by id", extra={"service": "TwitterDiscovererService", "event_category": "bootstrap", "channel_id": channel.id, "error_type": type(e).__name__, "error_details": str(e)})
                 self.db.mark_channel_checked(channel.id)
                 return
 
         if not user_obj:
-            logger.error(f"User info not found for @{channel.id}. Skipping bootstrap.")
+            logger.error("User info not found; skipping bootstrap", extra={"service": "TwitterDiscovererService", "event_category": "bootstrap", "channel_id": channel.id, "status": "missing_user"})
             self.db.mark_channel_checked(channel.id)
             return
 
         smart_data = analyze_twitter_channel_info(user_obj)
-        logger.debug(
-            f"run_bootstrap_for_channel: smart_data to update: {smart_data}"
-        )  # Log what will be written
+        logger.debug("Bootstrap smart_data prepared", extra={"service": "TwitterDiscovererService", "event_category": "bootstrap", "channel_id": channel.id, "smart_data_keys": list(smart_data.keys())})
         self.db.update_channel_info(channel.id, smart_data)
-        logger.info(
-            f"Updated @{channel.id} with smart data: Priority={smart_data['priority']}, Category={smart_data['category']}, Biography={smart_data.get('biography')}"
-        )
+        logger.info("Channel smart data updated", extra={"service": "TwitterDiscovererService", "event_category": "bootstrap", "channel_id": channel.id, "priority": smart_data.get("priority"), "category": smart_data.get("category")})
 
         if isinstance(channel, dict):
             channel = ChannelSchema(**channel)
         channel = channel.model_copy(update=smart_data)
 
         if not smart_data.get("is_active", True):
-            logger.warning(
-                f"Channel @{channel.id} is marked as inactive. Deactivating."
-            )
+            logger.warning("Channel marked inactive; deactivating", extra={"service": "TwitterDiscovererService", "event_category": "bootstrap", "channel_id": channel.id, "status": "deactivated"})
             self.db.mark_channel_bootstrapped(channel.id, None)
             return
 
         posts_to_fetch = smart_data.get("posts_to_fetch", 5)
-        logger.info(f"Fetching last {posts_to_fetch} tweets for @{channel.id}")
+        logger.info("Fetching recent tweets for bootstrap", extra={"service": "TwitterDiscovererService", "event_category": "bootstrap", "channel_id": channel.id, "posts_to_fetch": posts_to_fetch})
 
         tweets = [
             t
@@ -583,7 +579,7 @@ class TwitterDiscovererService:
         ]
 
         if not tweets:
-            logger.info(f"No tweets found for @{channel.id}. Marking as bootstrapped.")
+            logger.info("No tweets found during bootstrap", extra={"service": "TwitterDiscovererService", "event_category": "bootstrap", "channel_id": channel.id})
             self.db.mark_channel_bootstrapped(channel.id, None)
             return
 
@@ -593,19 +589,20 @@ class TwitterDiscovererService:
             added_count = self.db.add_content_items(items_to_add)
             latest_tweet = max(items_to_add, key=lambda item: item.upload_date)
             self.db.mark_channel_bootstrapped(channel.id, latest_tweet.id)
-            logger.info(
-                f"✅ Bootstrap complete for @{channel.id}. Added {added_count} new tweets."
-            )
+            logger.info("Bootstrap completed for Twitter channel", extra={"service": "TwitterDiscovererService", "event_category": "bootstrap", "channel_id": channel.id, "added_count": added_count, "status": "success"})
         else:
-            logger.warning(
-                f"No relevant tweets found for @{channel.id} during bootstrap."
-            )
+            logger.warning("No relevant tweets found during bootstrap", extra={"service": "TwitterDiscovererService", "event_category": "bootstrap", "channel_id": channel.id})
             self.db.mark_channel_bootstrapped(channel.id, None)
 
     # ------------------- ORCHESTRATOR ------------------- #
 
     async def run_once(self):
-        logger.info("🚀 Starting Twitter discoverer service...")
+        start_time = time.time()
+        logger.info("Twitter discoverer service started", extra={
+            "service": "TwitterDiscovererService",
+            "event_category": "discovery",
+            "pipeline_stage": "discovery"
+        })
         await self._initialize_api()
         if not self.api:
             return
@@ -613,7 +610,11 @@ class TwitterDiscovererService:
         # Channels
         channels = self.db.get_due_channels(platform="twitter")
         if channels:
-            logger.info(f"📂 Processing {len(channels)} due channels...")
+            logger.info("Processing due Twitter channels", extra={
+                "service": "TwitterDiscovererService",
+                "channel_count": len(channels),
+                "event_category": "discovery"
+            })
             for c in channels:
                 if isinstance(c, dict):
                     c = ChannelSchema(**c)
@@ -623,26 +624,48 @@ class TwitterDiscovererService:
                     await self.run_channel_check(c)
 
                 pause_duration = random.uniform(30, 90)
-                logger.info(f"Pausing for {pause_duration:.0f} seconds...")
+                logger.debug("Rate limiting pause", extra={
+                    "pause_seconds": round(pause_duration, 1),
+                    "event_category": "discovery"
+                })
                 await asyncio.sleep(pause_duration)  # Use asyncio.sleep
         else:
-            logger.info("✅ No Twitter channels are due for checking.")
+            logger.info("No Twitter channels due for checking", extra={
+                "service": "TwitterDiscovererService",
+                "event_category": "discovery"
+            })
 
         # Keywords
         keywords = self.db.get_due_keywords()
         if keywords:
-            logger.info(f"📂 Processing {len(keywords)} due keywords...")
+            logger.info("Processing due Twitter keywords", extra={
+                "service": "TwitterDiscovererService",
+                "keyword_count": len(keywords),
+                "event_category": "discovery"
+            })
             for k in keywords:
                 if isinstance(k, dict):
                     k = KeywordSchema(**k)
                 await self.run_keyword_check(k)
                 pause_duration = random.uniform(30, 90)
-                logger.info(f"Pausing for {pause_duration:.0f} seconds...")
+                logger.debug("Rate limiting pause", extra={
+                    "pause_seconds": round(pause_duration, 1),
+                    "event_category": "discovery"
+                })
                 await asyncio.sleep(pause_duration)  # Use asyncio.sleep
         else:
-            logger.info("✅ No keywords are due for checking.")
+            logger.info("No keywords due for checking", extra={
+                "service": "TwitterDiscovererService",
+                "event_category": "discovery"
+            })
 
-        logger.info("\n🎉 Twitter discoverer run complete.")
+        duration_ms = (time.time() - start_time) * 1000
+        logger.info("Twitter discoverer run completed", extra={
+            "service": "TwitterDiscovererService",
+            "event_category": "discovery",
+            "duration_ms": duration_ms,
+            "status": "success"
+        })
 
 
 # ------------------- TEST ENTRY ------------------- #

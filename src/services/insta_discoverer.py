@@ -43,43 +43,71 @@ def handle_login_required(func):
         except (LoginRequiredException, ConnectionException) as e:
             error_str = str(e).lower()
             if "login required" in error_str or "401 unauthorized" in error_str:
-                logger.warning(
-                    f"Session is stale or invalid during call to '{func.__name__}'. "
-                    f"Error: {e}. Attempting to re-login..."
-                )
+                logger.warning("Session stale or invalid, attempting re-login", extra={
+                    "service": "InstaDiscoverer",
+                    "method": func.__name__,
+                    "event_category": "authentication",
+                    "status": "stale_session"
+                })
                 try:
                     api_client = BotApiClient()
-                    if api_client.send_session_stale_alert(): # Method call looks the same!
-                        logger.info("✅ Telegram alert request sent successfully.")
+                    if api_client.send_session_stale_alert():
+                        logger.info("Session stale alert sent successfully", extra={
+                            "service": "InstaDiscoverer",
+                            "event_category": "notification"
+                        })
                     else:
-                        logger.error("❌ Failed to send Telegram alert request.")
+                        logger.error("Failed to send session stale alert", extra={
+                            "service": "InstaDiscoverer",
+                            "event_category": "notification",
+                            "status": "failed"
+                        })
                 except Exception as alert_e:
-                    logger.error(
-                        f"❌ Failed to send Telegram 'stale session' alert: {alert_e}"
-                    )
+                    logger.error("Failed to send stale session alert", extra={
+                        "service": "InstaDiscoverer",
+                        "error": str(alert_e),
+                        "event_category": "notification"
+                    })
                 if os.path.exists(SESSION_FILE):
-                    logger.info(f"Deleting stale session file: {SESSION_FILE}")
+                    logger.info("Deleting stale session file", extra={
+                        "service": "InstaDiscoverer",
+                        "file_path": SESSION_FILE,
+                        "event_category": "cleanup"
+                    })
                     os.remove(SESSION_FILE)
                 self._relogin()
                 if not self.client:
-                    logger.error(
-                        "Re-login failed. Could not continue with the operation."
-                    )
+                    logger.error("Re-login failed, cannot continue", extra={
+                        "service": "InstaDiscoverer",
+                        "event_category": "authentication",
+                        "status": "failed"
+                    })
                     return None
-                logger.info("Re-login successful. Retrying the original operation...")
+                logger.info("Re-login successful, retrying operation", extra={
+                    "service": "InstaDiscoverer",
+                    "method": func.__name__,
+                    "event_category": "authentication"
+                })
                 try:
                     return func(self, *args, **kwargs)
                 except Exception as e2:
-                    logger.error(
-                        f"Operation '{func.__name__}' failed even after a successful re-login. Error: {e2}"
-                    )
+                    logger.error("Operation failed after successful re-login", extra={
+                        "service": "InstaDiscoverer",
+                        "method": func.__name__,
+                        "error": str(e2),
+                        "event_category": "authentication",
+                        "status": "failed"
+                    })
                     return None
             else:
                 raise
         except Exception as e:
-            logger.error(
-                f"An unexpected error occurred in '{func.__name__}': {e}", exc_info=True
-            )
+            logger.error("Exception in decorated method", extra={
+                "service": "InstaDiscoverer",
+                "method": func.__name__,
+                "error": str(e),
+                "event_category": "operation"
+            })
             raise
 
     return wrapper
@@ -100,16 +128,37 @@ def login_to_instagram() -> Optional[instaloader.Instaloader]:
             raise FileNotFoundError
 
         username_for_load = Config.INSTA_ACCOUNTS[0][0]
-        logger.info(f"Attempting to load high-trust session from '{SESSION_FILE}'...")
+        logger.info(
+            "Attempting to load high-trust session",
+            extra={
+                "service": "InstaDiscoverer",
+                "event_category": "authentication",
+                "file_path": SESSION_FILE,
+                "username": username_for_load,
+            },
+        )
         L.load_session_from_file(username_for_load, SESSION_FILE)
 
-        logger.info("Validating loaded session...")
+        logger.info("Validating loaded session", extra={"service": "InstaDiscoverer", "event_category": "authentication"})
         test_url = "https://www.instagram.com/accounts/edit/"
         resp = L.context._session.get(test_url)
-        logger.info(f"Direct GET to {test_url}: status {resp.status_code}")
+        logger.info(
+            "Session validation HTTP response",
+            extra={
+                "service": "InstaDiscoverer",
+                "event_category": "authentication",
+                "test_url": test_url,
+                "status_code": resp.status_code,
+            },
+        )
         if resp.status_code == 200 and "profilePage" in resp.text:
             logger.info(
-                f"✅ Session is valid for user '{L.context.username}'. Ready to go!"
+                "Session is valid",
+                extra={
+                    "service": "InstaDiscoverer",
+                    "event_category": "authentication",
+                    "username": getattr(L.context, "username", None),
+                },
             )
             return L
         else:
@@ -119,63 +168,77 @@ def login_to_instagram() -> Optional[instaloader.Instaloader]:
 
     except (FileNotFoundError, ConnectionException) as e:
         if isinstance(e, FileNotFoundError):
-            logger.warning("No session file found. Proceeding to password login.")
+            logger.warning("No session file found. Proceeding to password login.", extra={"service": "InstaDiscoverer", "event_category": "authentication"})
         else:
             logger.warning(
-                f"Session from '{SESSION_FILE}' is invalid or expired ({e}). Deleting it and attempting password login."
+                "Loaded session invalid or expired",
+                extra={
+                    "service": "InstaDiscoverer",
+                    "event_category": "authentication",
+                    "file_path": SESSION_FILE,
+                    "error_details": str(e),
+                },
             )
             try:
                 api_client = BotApiClient()
                 if api_client.send_session_invalid_alert():
-                    logger.info("✅ Telegram alert request sent successfully.")
+                    logger.info("Telegram session invalid alert requested", extra={"service": "InstaDiscoverer", "event_category": "notification", "status": "sent"})
                 else:
-                    logger.error("❌ Failed to send Telegram alert request.")
+                    logger.error("Telegram session invalid alert failed", extra={"service": "InstaDiscoverer", "event_category": "notification", "status": "failed"})
             except Exception as alert_e:
-                logger.error(
-                    f"❌ Failed to send Telegram 'session invalid' alert: {alert_e}"
-                )
+                logger.exception("Failed to send Telegram 'session invalid' alert", extra={"service": "InstaDiscoverer", "event_category": "notification", "error_type": type(alert_e).__name__, "error_details": str(alert_e)})
             if os.path.exists(SESSION_FILE):
                 os.remove(SESSION_FILE)
+                logger.info("Removed stale session file", extra={"service": "InstaDiscoverer", "file_path": SESSION_FILE, "event_category": "cleanup"})
     except Exception as e:
-        logger.error(
-            f"An unexpected error occurred loading the session: {e}. Proceeding to password login."
-        )
+        logger.exception("Unexpected error loading session; falling back to credential login", extra={"service": "InstaDiscoverer", "event_category": "authentication", "error_type": type(e).__name__, "error_details": str(e)})
         if os.path.exists(SESSION_FILE):
             os.remove(SESSION_FILE)
 
-    logger.info("--- Attempting fallback login with credentials ---")
+    logger.info("Fallback login with credentials starting", extra={"service": "InstaDiscoverer", "event_category": "authentication"})
     accounts_to_try = random.sample(Config.INSTA_ACCOUNTS, len(Config.INSTA_ACCOUNTS))
 
     for attempt, (username, password) in enumerate(accounts_to_try):
         sleep_duration = random.uniform(15, 30)
-        logger.info(f"Waiting for {sleep_duration:.1f} seconds before login attempt...")
+        logger.info("Pausing before next login attempt", extra={"service": "InstaDiscoverer", "event_category": "authentication", "pause_seconds": round(sleep_duration, 1)})
         time.sleep(sleep_duration)
 
         logger.info(
-            f"Login attempt #{attempt + 1}/{len(accounts_to_try)} with username: '{username}'"
+            "Login attempt",
+            extra={
+                "service": "InstaDiscoverer",
+                "event_category": "authentication",
+                "attempt": attempt + 1,
+                "attempts_total": len(accounts_to_try),
+                "username": username,
+            },
         )
         try:
             L.login(username, password)
-            logger.info(f"✅ Login successful for '{username}'.")
+            logger.info("Login successful", extra={"service": "InstaDiscoverer", "event_category": "authentication", "username": username, "status": "success"})
             L.save_session_to_file(SESSION_FILE)
-            logger.info(
-                f"✅ Saved new, valid session to '{SESSION_FILE}' for future runs."
-            )
+            logger.info("Saved new session file", extra={"service": "InstaDiscoverer", "event_category": "authentication", "file_path": SESSION_FILE, "username": username, "status": "saved"})
             return L
         except (BadCredentialsException, TwoFactorAuthRequiredException) as e:
             logger.error(
-                f"❌ Login for '{username}' failed: {e}. This account needs manual intervention. Trying next account."
+                "Login failed for account",
+                extra={
+                    "service": "InstaDiscoverer",
+                    "event_category": "authentication",
+                    "username": username,
+                    "error_type": type(e).__name__,
+                    "error_details": str(e),
+                    "requires_manual_intervention": True,
+                },
             )
             continue
         except ConnectionException as e:
-            logger.error(f"❌ A connection error occurred with '{username}': {e}")
+            logger.error("Connection error during login attempt", extra={"service": "InstaDiscoverer", "event_category": "authentication", "username": username, "error_details": str(e)})
             continue
         except Exception as e:
-            logger.error(
-                f"❌ An unexpected error occurred while logging in with '{username}': {e}"
-            )
+            logger.exception("Unexpected error during login attempt", extra={"service": "InstaDiscoverer", "event_category": "authentication", "username": username, "error_type": type(e).__name__, "error_details": str(e)})
 
-    logger.error("❌ All session and password login attempts have failed.")
+    logger.error("All session and password login attempts have failed", extra={"service": "InstaDiscoverer", "event_category": "authentication", "status": "failed"})
     return None
 
 
@@ -408,7 +471,12 @@ class InstaDiscovererService:
     def _relogin(self):
         """A dedicated method to handle re-authentication."""
         logger.info(
-            "Session expired or invalid. Attempting to establish a new session."
+            "Attempting re-login",
+            extra={
+                "service": "InstaDiscoverer",
+                "event_category": "authentication",
+                "pipeline_stage": "relogin",
+            },
         )
         self.client = login_to_instagram()
 
@@ -418,28 +486,28 @@ class InstaDiscovererService:
             profile = instaloader.Profile.from_username(self.client.context, username)
             return profile
         except PrivateProfileNotFollowedException:
-            logger.warning(f"⚠ Profile @{username} is private and not followed.")
+            logger.warning("Profile is private and not followed", extra={"service": "InstaDiscoverer", "event_category": "discovery", "username": username, "status": "private"})
             return None
         except Exception as e:
-            logger.error(f"Failed to fetch user info for @{username}. Error: {e}")
+            logger.exception("Failed to fetch user info", extra={"service": "InstaDiscoverer", "event_category": "discovery", "username": username, "error_type": type(e).__name__, "error_details": str(e)})
             raise
 
     @handle_login_required
     def _fetch_posts(self, profile: Profile, amount: int) -> List[Post]:
-        logger.info(f"Fetching {amount} posts for user {profile.username}.")
+        logger.info("Fetching posts for user", extra={"service": "InstaDiscoverer", "event_category": "discovery", "username": getattr(profile, "username", None), "amount": amount})
         try:
             posts = list(itertools.islice(profile.get_posts(), amount))
-            logger.info(f"Successfully fetched {len(posts)} posts.")
+            logger.info("Fetched posts successfully", extra={"service": "InstaDiscoverer", "event_category": "discovery", "fetched_count": len(posts)})
             return posts
         except Exception as e:
-            logger.error(f"Failed to fetch posts for {profile.username}. Error: {e}")
+            logger.exception("Failed to fetch posts", extra={"service": "InstaDiscoverer", "event_category": "discovery", "username": getattr(profile, "username", None), "error_type": type(e).__name__, "error_details": str(e)})
             raise
 
     def run_bootstrap_for_channel(self, channel: ChannelSchema):
-        logger.info(f"🚀 BOOTSTRAPPING new channel: @{channel.id}")
+        logger.info("Bootstrap starting for channel", extra={"service": "InstaDiscoverer", "event_category": "bootstrap", "channel_id": channel.id})
         user_info = self._get_user_info(channel.id)
         if not user_info:
-            logger.error(f"Could not fetch info for @{channel.id}. Skipping bootstrap.")
+            logger.error("Could not fetch channel info; skipping bootstrap", extra={"service": "InstaDiscoverer", "event_category": "bootstrap", "channel_id": channel.id, "status": "missing_user_info"})
             self.db.mark_channel_checked(channel.id)
             return
         smart_data = analyze_channel_info(user_info)
@@ -447,20 +515,18 @@ class InstaDiscovererService:
             "posts_to_fetch", getattr(channel, "max_posts_to_fetch", 10)
         )
         self.db.update_channel_info(channel.id, smart_data)
-        logger.info(f"Updated @{channel.id} with new channel info.")
+        logger.info("Channel info updated", extra={"service": "InstaDiscoverer", "event_category": "bootstrap", "channel_id": channel.id})
         if isinstance(channel, dict):
             channel = ChannelSchema(**channel)
         channel = channel.model_copy(update=smart_data)
         if not channel.is_active:
-            logger.warning(f"Channel @{channel.id} is private. Deactivating.")
+            logger.warning("Channel is private; deactivating", extra={"service": "InstaDiscoverer", "event_category": "bootstrap", "channel_id": channel.id, "status": "deactivated"})
             self.db.mark_channel_bootstrapped(channel.id, None)
             return
-        logger.info(
-            f"Fetching posts for @{channel.id} with posts_to_fetch={posts_to_fetch}"
-        )
+        logger.info("Fetching posts for channel", extra={"service": "InstaDiscoverer", "event_category": "bootstrap", "channel_id": channel.id, "posts_to_fetch": posts_to_fetch})
         posts = self._fetch_posts(user_info, posts_to_fetch)
         if not posts:
-            logger.info(f"No posts found for @{channel.id}. Marking as bootstrapped.")
+            logger.info("No posts found during bootstrap", extra={"service": "InstaDiscoverer", "event_category": "bootstrap", "channel_id": channel.id})
             self.db.mark_channel_bootstrapped(channel.id, None)
             return
         items_to_add: List[ContentItemSchema] = []
@@ -473,35 +539,27 @@ class InstaDiscovererService:
             added_count = self.db.add_content_items(items_to_add)
             latest_shortcode = items_to_add[0].id
             self.db.mark_channel_bootstrapped(channel.id, latest_shortcode)
-            logger.info(
-                f"✅ Bootstrap complete for @{channel.id}. Added {added_count} posts."
-            )
+            logger.info("Bootstrap completed for channel", extra={"service": "InstaDiscoverer", "event_category": "bootstrap", "channel_id": channel.id, "added_count": added_count, "status": "success"})
         else:
-            logger.warning(
-                f"Could not process any posts for @{channel.id} after fetching. Will retry bootstrap later."
-            )
+            logger.warning("Could not process any posts after fetching; will retry later", extra={"service": "InstaDiscoverer", "event_category": "bootstrap", "channel_id": channel.id})
             self.db.mark_channel_checked(channel.id)
 
     def run_scheduled_check(self, channel: ChannelSchema):
-        logger.info(f"📸 REGULAR CHECK for @{channel.id}")
+        logger.info("Scheduled regular check for channel", extra={"service": "InstaDiscoverer", "event_category": "discovery", "channel_id": channel.id})
         user_info = self._get_user_info(channel.id)
         if not user_info:
             self.db.mark_channel_checked(channel.id)
             return
         posts_to_fetch = channel.posts_to_fetch + 3
-        logger.info(
-            f"Fetching latest {posts_to_fetch} posts for @{channel.id} to check for new content."
-        )
+        logger.info("Fetching latest posts for scheduled check", extra={"service": "InstaDiscoverer", "event_category": "discovery", "channel_id": channel.id, "posts_to_fetch": posts_to_fetch})
         posts = self._fetch_posts(user_info, posts_to_fetch)
         if not posts:
-            logger.info(f"No posts found for @{channel.id} in scheduled check.")
+            logger.info("No posts found in scheduled check", extra={"service": "InstaDiscoverer", "event_category": "discovery", "channel_id": channel.id, "status": "no_posts"})
             self.db.mark_channel_checked(channel.id)
             return
         all_fetched_ids = [post.shortcode for post in posts]
         existing_ids = self.db.filter_existing_ids(all_fetched_ids)
-        logger.info(
-            f"Found {len(existing_ids)} posts that are already in the DB."
-        )
+        logger.info("Existing posts filtered", extra={"service": "InstaDiscoverer", "event_category": "discovery", "channel_id": channel.id, "existing_count": len(existing_ids)})
         new_items_to_add: List[ContentItemSchema] = []
         for post in posts:
             if post.shortcode not in existing_ids:
@@ -515,34 +573,57 @@ class InstaDiscovererService:
             added_count = self.db.add_content_items(new_items_to_add)
             latest_shortcode = new_items_to_add[0].id
             self.db.update_channel_after_fetch(channel.id, latest_shortcode)
-            logger.info(
-                f"✅ Found and added {added_count} new posts for @{channel.id}."
-            )
+            logger.info("New posts added for channel", extra={"service": "InstaDiscoverer", "event_category": "discovery", "channel_id": channel.id, "added_count": added_count, "status": "success"})
         else:
-            logger.info(f"✅ No new posts found for @{channel.id}.")
+            logger.info("No new posts found for channel", extra={"service": "InstaDiscoverer", "event_category": "discovery", "channel_id": channel.id, "status": "no_new_posts"})
             self.db.mark_channel_checked(channel.id)
 
     def run_once(self):
         """
         Main entry point for the service. Now sends specific Telegram alerts on failure.
         """
-        logger.info("🚀 Starting discoverer service run...")
+        start_time = time.time()
+        logger.info("Discoverer service run started", extra={
+            "service": "InstaDiscoverer",
+            "event_category": "job_lifecycle",
+            "pipeline_stage": "discovery"
+        })
+        
         if not self.client:
-            logger.critical(
-                "Instagram client not initialized. All login methods failed."
-            )
-            logger.info("Sending Telegram alert about total login failure...")
+            logger.critical("Instagram client not initialized", extra={
+                "service": "InstaDiscoverer",
+                "event_category": "initialization",
+                "status": "failed"
+            })
+            logger.info("Sending total login failure alert", extra={
+                "service": "InstaDiscoverer",
+                "event_category": "notification"
+            })
             try:
                 api_client = BotApiClient()
-                if api_client.send_total_login_failure_alert(): # Method call looks the same!
-                    logger.info("✅ Telegram alert request sent successfully.")
+                if api_client.send_total_login_failure_alert():
+                    logger.info("Total login failure alert sent successfully", extra={
+                        "service": "InstaDiscoverer",
+                        "event_category": "notification",
+                        "status": "success"
+                    })
                 else:
-                    logger.error("❌ Failed to send Telegram alert request.")
+                    logger.error("Failed to send total login failure alert", extra={
+                        "service": "InstaDiscoverer",
+                        "event_category": "notification",
+                        "status": "failed"
+                    })
             except Exception as e:
-                logger.error(f"❌ Failed to send Telegram alert: {e}")
-            logger.critical(
-                "Aborting service run. Please manually create a new session file."
-            )
+                logger.error("Failed to send login failure alert", extra={
+                    "service": "InstaDiscoverer",
+                    "error": str(e),
+                    "event_category": "notification"
+                })
+            logger.critical("Aborting service run, manual session creation required", extra={
+                "service": "InstaDiscoverer",
+                "event_category": "job_lifecycle",
+                "status": "aborted"
+            })
             return
 
         try:
@@ -551,14 +632,31 @@ class InstaDiscovererService:
             else:
                 channels_to_check = self.db.get_due_channels()
         except Exception as e:
-            logger.error(f"❌ Failed to get channels from DB: {e}")
+            logger.error("Failed to get channels from database", extra={
+                "service": "InstaDiscoverer",
+                "error": str(e),
+                "event_category": "storage",
+                "status": "failed"
+            })
             return
 
         if not channels_to_check:
-            logger.info("✅ No channels are due for checking. Service run complete.")
+            duration_ms = (time.time() - start_time) * 1000
+            logger.info("Discoverer service completed, no channels due", extra={
+                "service": "InstaDiscoverer",
+                "event_category": "job_lifecycle",
+                "pipeline_stage": "discovery",
+                "duration_ms": duration_ms,
+                "status": "no_content"
+            })
             return
 
-        logger.info(f"📂 Found {len(channels_to_check)} channels to process...")
+        logger.info("Channels to process retrieved", extra={
+            "service": "InstaDiscoverer",
+            "channel_count": len(channels_to_check),
+            "event_category": "discovery",
+            "pipeline_stage": "discovery"
+        })
 
         for channel in channels_to_check:
             try:
@@ -568,19 +666,38 @@ class InstaDiscovererService:
                     self.run_bootstrap_for_channel(channel)
                 else:
                     self.run_scheduled_check(channel)
-                logger.info(f"--- Completed processing for @{channel.id} ---")
+                logger.info("Channel processing completed", extra={
+                    "service": "InstaDiscoverer",
+                    "channel_id": channel.id,
+                    "event_category": "discovery",
+                    "pipeline_stage": "discovery"
+                })
                 pause_duration = random.uniform(180, 480)
-                logger.info(
-                    f"Pausing for {pause_duration:.0f} seconds to look human..."
-                )
+                logger.info("Pausing between requests", extra={
+                    "service": "InstaDiscoverer",
+                    "pause_seconds": round(pause_duration, 1),
+                    "event_category": "discovery"
+                })
                 time.sleep(pause_duration)
             except Exception as e:
                 channel_id = getattr(channel, "id", "N/A")
-                logger.error(
-                    f"CRITICAL ERROR processing channel '{channel_id}'. Error: {e}",
-                    exc_info=True,
-                )
+                logger.exception("Critical error processing channel", extra={
+                    "service": "InstaDiscoverer",
+                    "channel_id": channel_id,
+                    "event_category": "discovery",
+                    "pipeline_stage": "discovery",
+                    "status": "failed"
+                })
                 if channel_id != "N/A":
                     self.db.mark_channel_checked(channel_id)
                 continue
-        logger.info("\n🎉 Discoverer service run complete.")
+        
+        duration_ms = (time.time() - start_time) * 1000
+        logger.info("Discoverer service run completed", extra={
+            "service": "InstaDiscoverer",
+            "channels_processed": len(channels_to_check),
+            "event_category": "job_lifecycle",
+            "pipeline_stage": "discovery",
+            "duration_ms": duration_ms,
+            "status": "success"
+        })

@@ -1,5 +1,6 @@
 import time
 import os
+import torch
 import shutil
 from typing import Optional
 from src.database.db import Database
@@ -42,17 +43,25 @@ class WorkerService:
         try:
             self.vector_store = VectorStore()
             if not self.vector_store.health_check():
-                logger.warning(
-                    f"[{self.worker_id}] VectorStore health check failed on startup"
-                )
+                logger.warning("VectorStore health check failed", extra={
+                    "worker_name": self.worker_id,
+                    "service": "VectorStore",
+                    "event_category": "initialization"
+                })
         except Exception as e:
-            logger.error(
-                f"[{self.worker_id}] Failed to initialize VectorStore: {e}",
-                exc_info=True
-            )
+            logger.exception("Failed to initialize VectorStore", extra={
+                "worker_name": self.worker_id,
+                "service": "VectorStore",
+                "event_category": "initialization",
+                "status": "failed"
+            })
             self.vector_store = None
         
-        logger.info(f"✅ Worker {self.worker_id} initialized.")
+        logger.info("Worker initialized", extra={
+            "worker_name": self.worker_id,
+            "event_category": "initialization",
+            "status": "success"
+        })
 
     def _store_to_vector_db(
         self, 
@@ -64,14 +73,21 @@ class WorkerService:
         Store processed content to vector database for semantic search.
         """
         if not self.vector_store:
-            logger.error(
-                f"[{self.worker_id}] VectorStore not initialized. "
-                "Cannot store embedding."
-            )
+            logger.error("VectorStore not available for embedding storage", extra={
+                "worker_name": self.worker_id,
+                "job_id": post_id,
+                "service": "VectorStore",
+                "event_category": "storage",
+                "status": "failed"
+            })
             return False
         
         try:
-            logger.debug(f"[{self.worker_id}] Storing embedding for {post_id}...")
+            logger.debug("Storing embedding", extra={
+                "worker_name": self.worker_id,
+                "job_id": post_id,
+                "event_category": "storage"
+            })
             
             # This is a blocking, CPU-bound operation - safe in thread pool
             success = self.vector_store.store_processed_data(
@@ -83,19 +99,25 @@ class WorkerService:
             
         except VectorStoreError as e:
             # Vector store operation failed (network, rate-limit, validation)
-            logger.error(
-                f"[{self.worker_id}] Vector storage failed for {post_id}: {e}",
-                exc_info=False  # Already logged in VectorStore
-            )
+            logger.error("Vector storage failed", extra={
+                "worker_name": self.worker_id,
+                "job_id": post_id,
+                "service": "VectorStore",
+                "event_category": "storage",
+                "status": "failed"
+            })
             # DON'T fail the entire job - MongoDB is source of truth
             return False
             
         except Exception as e:
             # Unexpected error
-            logger.error(
-                f"[{self.worker_id}] Unexpected error storing vector for {post_id}: {e}",
-                exc_info=True
-            )
+            logger.exception("Unexpected error during vector storage", extra={
+                "worker_name": self.worker_id,
+                "job_id": post_id,
+                "service": "VectorStore",
+                "event_category": "storage",
+                "status": "failed"
+            })
             return False
 
     def run_once(self) -> None:
@@ -106,10 +128,12 @@ class WorkerService:
         # Step 0: Try to claim a job
         job = self.db.claim_pending_item()
         if not job:
-            logger.info(f"[{self.worker_id}] No pending jobs found. Resting.")
+            logger.info("No pending jobs available", extra={
+                "worker_name": self.worker_id,
+                "event_category": "job_lifecycle",
+                "pipeline_stage": "discovery"
+            })
             return
-
-        logger.debug(f"[{self.worker_id}] Job type: {type(job)}")
         
         post_id: Optional[str] = None
         try:
@@ -120,10 +144,11 @@ class WorkerService:
             media_urls = job.get("media_urls", [])
             
         except KeyError as e:
-            logger.error(
-                f"[{self.worker_id}] Job missing required keys: {e}",
-                exc_info=True
-            )
+            logger.exception("Job missing required fields", extra={
+                "worker_name": self.worker_id,
+                "event_category": "job_lifecycle",
+                "status": "failed"
+            })
             if post_id:
                 self.db.fail_item(post_id, f"Missing required job keys: {e}")
             return
@@ -131,10 +156,15 @@ class WorkerService:
         start_time = time.time()
 
         try:
-            logger.info(
-                f"⚙️ [{self.worker_id}] Processing {platform} job {post_id} "
-                f"from URL: {url}"
-            )
+            logger.info("Job processing started", extra={
+                "job_id": post_id,
+                "worker_name": self.worker_id,
+                "platform": platform,
+                "source_url": url,
+                "has_media": bool(media_urls),
+                "event_category": "job_lifecycle",
+                "pipeline_stage": "processing"
+            })
             
             # Step 1: Determine appropriate downloader
             downloader = None
@@ -149,9 +179,12 @@ class WorkerService:
                     "No downloader available."
                 )
             elif not media_urls and platform == "twitter":
-                logger.info(
-                    f"[{self.worker_id}] Text-only tweet, no downloader needed."
-                )
+                logger.info("Text-only content detected", extra={
+                    "job_id": post_id,
+                    "worker_name": self.worker_id,
+                    "platform": platform,
+                    "event_category": "job_lifecycle"
+                })
             
             # Step 2: Run the processing pipeline (THE HEAVY WORK)
             final_report = self.pipeline.run(
@@ -164,9 +197,12 @@ class WorkerService:
                 isinstance(final_report, dict)
                 and final_report.get("status") == "skipped"
             ):
-                logger.info(
-                    f"⏩ [{self.worker_id}] Job {post_id} skipped (already processed)."
-                )
+                logger.info("Job skipped (already processed)", extra={
+                    "job_id": post_id,
+                    "worker_name": self.worker_id,
+                    "event_category": "job_lifecycle",
+                    "status": "skipped"
+                })
                 metadata = {
                     "worker_id": self.worker_id,
                     "note": "Skipped, already processed.",
@@ -230,35 +266,49 @@ class WorkerService:
             )
             
             # Log final status
-            status_icon = "✅" if vector_success else "⚠️"
-            vector_status = "✓" if vector_success else "✗"
-            logger.info(
-                f"{status_icon} [{self.worker_id}] Job {post_id} completed in "
-                f"{processing_time}s (MongoDB: ✓, Vector: {vector_status})"
-            )
+            logger.info("Job processing completed", extra={
+                "job_id": post_id,
+                "worker_name": self.worker_id,
+                "duration_ms": processing_time * 1000,
+                "vector_store_status": "success" if vector_success else "failed",
+                "mongodb_status": "success",
+                "event_category": "job_lifecycle",
+                "status": "success"
+            })
 
         except Exception as e:
-            error_msg = f"Job {post_id} failed: {e}"
-            logger.error(
-                f"❌ [{self.worker_id}] {error_msg}",
-                exc_info=True
-            )
+            logger.exception("Job processing failed", extra={
+                "job_id": post_id,
+                "worker_name": self.worker_id,
+                "duration_ms": (time.time() - start_time) * 1000,
+                "event_category": "job_lifecycle",
+                "status": "failed"
+            })
             if post_id:
                 self.db.fail_item(post_id, str(e))
 
     def close(self) -> None:
         """Clean up resources when worker shuts down."""
-        logger.info(f"Closing resources for worker {self.worker_id}...")
+        logger.info("Worker shutdown started", extra={
+            "worker_name": self.worker_id,
+            "event_category": "shutdown"
+        })
         if self.vector_store:
             self.vector_store.close()
-        logger.info(f"Worker {self.worker_id} resources closed.")
+        logger.info("Worker shutdown completed", extra={
+            "worker_name": self.worker_id,
+            "event_category": "shutdown",
+            "status": "success"
+        })
 
 
 def cleanup_stuck_jobs_and_temp_files() -> None:
     """
     Janitor process: cleans up stuck jobs and temporary files.
     """
-    logger.info("🧹 Running janitor process...")
+    logger.info("Janitor process started", extra={
+        "event_category": "maintenance"
+    })
     
     db = Database()
     db.cleanup_stuck_items(timeout_hours=1)
@@ -302,7 +352,10 @@ def cleanup_stuck_jobs_and_temp_files() -> None:
                 failed_count += 1
     
     except Exception as e:
-        logger.error(f"🧹 Janitor error listing temp directory: {e}", exc_info=True)
+        logger.exception("Janitor failed to list temp directory", extra={
+            "event_category": "maintenance",
+            "status": "failed"
+        })
         return
     
     logger.info(

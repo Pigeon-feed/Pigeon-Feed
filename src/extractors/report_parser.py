@@ -1,5 +1,6 @@
 # report_parser.py
 import re
+import time
 from typing import Dict, Any, Tuple, List
 from src.config import logger
 
@@ -14,7 +15,14 @@ def parse_report(report_text: str) -> Tuple[Dict[str, Any], List[str]]:
     Returns:
         A tuple: (structured_summary_dict, hashtags_list)
     """
+    start_time = time.time()
+    
     if not report_text or not report_text.strip():
+        logger.warning("Empty report text provided", extra={
+            "service": "ReportParser",
+            "event_category": "parsing",
+            "pipeline_stage": "extraction"
+        })
         return {}, []
 
     parsed_data: Dict[str, Any] = {}
@@ -42,5 +50,14 @@ def parse_report(report_text: str) -> Tuple[Dict[str, Any], List[str]]:
         else:
             parsed_data[key] = content
 
-    logger.info("Successfully parsed final report into a structured dictionary and hashtags.")
+    duration_ms = (time.time() - start_time) * 1000
+    logger.info("Report parsed successfully", extra={
+        "service": "ReportParser",
+        "section_count": len(sections),
+        "hashtag_count": len(hashtags),
+        "event_category": "parsing",
+        "pipeline_stage": "extraction",
+        "duration_ms": duration_ms,
+        "status": "success"
+    })
     return parsed_data, hashtags

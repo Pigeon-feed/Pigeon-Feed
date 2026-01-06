@@ -1,10 +1,48 @@
 import os
+import json
+import base64
 from dotenv import load_dotenv
 import logging
 import random
 import threading
+# --- NEW IMPORT ---
+from pythonjsonlogger import jsonlogger
+import sys
 
 load_dotenv()
+
+def load_oci_secrets():
+    """Fetches JSON secret from OCI Vault and injects into environment."""
+    if os.getenv("DEVELOPMENT_MODE") == "1":
+        print("Development mode detected; skipping OCI secrets load.")
+        return
+
+    import oci
+        
+    secret_id = os.getenv("OCI_SECRET_ID")
+    if not secret_id or secret_id.strip() == "" or secret_id == None:
+        print("No OCI_SECRET_ID found; skipping OCI secrets load.")
+        return
+    
+    try:
+        # Use Instance Principal for Auth (No keys needed on disk)
+        signer = oci.auth.signers.InstancePrincipalsSecurityTokenSigner()
+        client = oci.secrets.SecretsClient({}, signer=signer)
+        
+        response = client.get_secret_bundle(secret_id)
+        base64_payload = response.data.secret_bundle_content.content
+        secret_str = base64.b64decode(base64_payload).decode('utf-8')
+        
+        # Parse JSON and put into os.environ
+        secrets_dict = json.loads(secret_str)
+        for key, value in secrets_dict.items():
+            os.environ[key] = str(value)
+        
+        print("Successfully loaded secrets from OCI Vault.")
+    except Exception as e:
+        print(f"Failed to load OCI secrets: {e}. Falling back to local env.")
+        
+load_oci_secrets()
 
 # A lock to ensure that the key index is updated atomically in a multi-threaded environment.
 key_lock = threading.Lock()
@@ -23,7 +61,7 @@ class Config:
     INSTA_ACCOUNTS = list(zip(INSTA_USERNAMES, INSTA_PASSWORDS))
 
     # --- UPDATED: GROQ KEYS SETUP ---
-    _groq_keys_str = os.getenv("GROQ_API_KEYS")
+    _groq_keys_str = os.getenv("GROQ_API_KEYS" if os.getenv("DEVELOPMENT_MODE") != "1" else "GROQ_API_KEY_DEV")
     GROQ_API_KEYS = (
         [k.strip() for k in _groq_keys_str.split(",")] if _groq_keys_str else []
     )
@@ -60,6 +98,9 @@ class Config:
     QDRANT_URL = os.getenv("QDRANT_URL", "https://YOUR-CLUSTER.cloud.qdrant.io")
     QDRANT_API_KEY = os.getenv("QDRANT_API_KEY")
     
+    PIGEON_CLAW_API_URL = os.getenv("PIGEON_CLAW_API_URL_DEV") if os.getenv("DEVELOPMENT_MODE") == "1" else os.getenv("PIGEON_CLAW_API_URL")
+    PIGEON_CLAW_API_KEY = os.getenv("PIGEON_CLAW_API_KEY_DEV") if os.getenv("DEVELOPMENT_MODE") == "1" else os.getenv("PIGEON_CLAW_API_KEY")
+    
     TEMP_DIR = "temp_files"
     LOG_LEVEL = logging.DEBUG if os.getenv("LOG_LEVEL") == "DEBUG" else logging.INFO
 
@@ -75,7 +116,11 @@ class Config:
     def get_current_api_key():
         """Returns the current GEMINI API key from the list."""
         if not Config.GEMINI_API_KEYS:
-            logger.error("No GEMINI_API_KEYS found in .env file!")
+            logger.error("GEMINI API keys not configured", extra={
+                "config_key": "GEMINI_API_KEYS",
+                "event_category": "configuration",
+                "status": "failed"
+            })
             return None
         
         with key_lock:
@@ -89,11 +134,19 @@ class Config:
         """Rotates to the next GEMINI API key."""
         with key_lock:
             if not Config.GEMINI_API_KEYS or len(Config.GEMINI_API_KEYS) <= 1:
-                logger.warning("No other GEMINI API keys to switch to.")
+                logger.warning("Unable to switch GEMINI API key", extra={
+                    "reason": "insufficient_keys",
+                    "event_category": "configuration"
+                })
                 return False
 
             Config._current_api_key_index = (Config._current_api_key_index + 1) % len(Config.GEMINI_API_KEYS)
-            logger.info(f"Switched to new GEMINI API Key at index {Config._current_api_key_index}.")
+            logger.info("Switched GEMINI API key", extra={
+                "key_index": Config._current_api_key_index,
+                "total_keys": len(Config.GEMINI_API_KEYS),
+                "event_category": "configuration",
+                "status": "success"
+            })
             return True
 
     # --- NEW: GROQ KEY METHODS ---
@@ -101,7 +154,11 @@ class Config:
     def get_current_groq_key():
         """Returns the current GROQ API key from the list."""
         if not Config.GROQ_API_KEYS:
-            logger.error("No GROQ_API_KEYS found in .env file!")
+            logger.error("GROQ API keys not configured", extra={
+                "config_key": "GROQ_API_KEYS",
+                "event_category": "configuration",
+                "status": "failed"
+            })
             return None
         
         with key_lock:
@@ -114,11 +171,19 @@ class Config:
         """Rotates to the next GROQ API key."""
         with key_lock:
             if not Config.GROQ_API_KEYS or len(Config.GROQ_API_KEYS) <= 1:
-                logger.warning("No other GROQ API keys to switch to.")
+                logger.warning("Unable to switch GROQ API key", extra={
+                    "reason": "insufficient_keys",
+                    "event_category": "configuration"
+                })
                 return False
 
             Config._current_groq_key_index = (Config._current_groq_key_index + 1) % len(Config.GROQ_API_KEYS)
-            logger.info(f"Switched to new GROQ API Key at index {Config._current_groq_key_index}.")
+            logger.info("Switched GROQ API key", extra={
+                "key_index": Config._current_groq_key_index,
+                "total_keys": len(Config.GROQ_API_KEYS),
+                "event_category": "configuration",
+                "status": "success"
+            })
             return True
 
     @staticmethod
@@ -142,10 +207,31 @@ class Config:
                 "The number of INSTA_USERNAMES and INSTA_PASSWORDS in .env must be the same."
             )
 
+# --- LOGGING CONFIGURATION (JSON for Grafana) ---
 
-logging.basicConfig(
-    level=Config.LOG_LEVEL, format="%(asctime)s - %(levelname)s - %(message)s"
+# 1. Get the Root Logger (this affects ALL modules)
+root_logger = logging.getLogger()
+
+# 2. Clear any existing handlers to prevent double logging
+if root_logger.handlers:
+    root_logger.handlers = []
+
+# 3. Create a StreamHandler (prints to Docker stdout)
+log_handler = logging.StreamHandler(sys.stdout)
+
+# 4. Define the JSON format
+formatter = jsonlogger.JsonFormatter(
+    '%(asctime)s %(levelname)s %(message)s %(name)s %(filename)s %(lineno)d',
+    rename_fields={'asctime': 'timestamp', 'levelname': 'level'}
 )
+
+log_handler.setFormatter(formatter)
+
+# 5. Add handler and set level
+root_logger.addHandler(log_handler)
+root_logger.setLevel(Config.LOG_LEVEL)
+
+# 6. Expose a logger for this file specifically
 logger = logging.getLogger(__name__)
 
 os.makedirs(Config.TEMP_DIR, exist_ok=True)
