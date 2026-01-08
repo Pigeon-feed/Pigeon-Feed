@@ -77,7 +77,7 @@ class Database:
             [("status", ASCENDING), ("published_time", DESCENDING)]
         )
         self.jobs.create_index(
-            [("status", ASCENDING), ("processing_started_at", ASCENDING)]
+            [("status", ASCENDING), ("processing_started_at", DESCENDING)]
         )
         self.jobs.create_index(
             [("status", ASCENDING), ("location", ASCENDING), ("job_type", ASCENDING)],
@@ -849,31 +849,47 @@ class Database:
     def get_and_lock_pending_job(self) -> Optional[JobSchema]:
         """
         Atomically finds and locks the "best" pending job using a 
-        WEIGHTED URGENCY MATRIX.
+        WEIGHTED URGENCY MATRIX with ANTI-CLUSTERING.
         
-        Formula: Final Score = Time_Tier_Score + Platform_Penalty + Random_Entropy
-        (Lower Score = Higher Priority)
+        Formula: Final Score = Time_Tier + Platform_Mod + Penalty + Entropy
         """
-        
         max_retries = 5 
         
         # --- CONFIGURATION ---
         FRESH_THRESHOLD_HOURS = 2.0
-        DYING_THRESHOLD_HOURS = 18.0
+        DYING_THRESHOLD_HOURS = 12.0
         MAX_AGE_THRESHOLD_HOURS = 24.0
         
         # Platform Groups
         HIGH_TRAFFIC_PLATFORMS = [
-            "linkedin", "naukri", "indeed", "wellfound", "unstop", 
+            "linkedin", "naukri", "unstop", 
         ]
         LOW_TRAFFIC_ATS = [
-            "greenhouse", "lever", "workable", "ashby", "workday", "breezy", "freshteam", "oracle", "smartrecruiters", "zohorecruit", "keka", "avature", "icims", 
+            "greenhouse", "lever", "workable", "ashby", "workday", "breezy", 
+            "freshteam", "oracle", "smartrecruiters", "zohorecruit", "keka", "avature",
+        ]
+        # [NEW] Bot Strict Platforms (Needs Jumbling)
+        SENSITIVE_PLATFORMS = ["wellfound", "indeed", "icims"]
+        
+        HIGH_COMPETITION_CATEGORIES = [
+            "Software Engineering & Development",
+            "Data Science & AI",
+            "Product & Project Management"
         ]
         
         for _ in range(max_retries):
             now = datetime.now(timezone.utc)
             max_age_cutoff_time = now - timedelta(hours=MAX_AGE_THRESHOLD_HOURS)
-            
+
+            # Step 0: Find out what we processed last to avoid repetition
+            # We look for the most recently started job
+            last_job_doc = self.jobs.find_one(
+                {"processing_started_at": {"$exists": True}},
+                sort=[("processing_started_at", -1)],
+                projection={"source": 1}
+            )
+            last_source = last_job_doc["source"] if last_job_doc and "source" in last_job_doc else None
+
             pipeline = [
                 # 1. Filter viable jobs
                 {
@@ -892,48 +908,66 @@ class Database:
                                 1000 * 60 * 60
                             ]
                         },
-                        "source_lower": { "$toLower": "$source" }
                     }
                 },
                 
                 # 3. Assign Scores
                 {
                     "$addFields": {
+                        # Category Modifier
+                        # If it's a high competition role, we bump priority slightly to offset
+                        "category_score": {
+                            "$cond": {
+                                "if": { "$in": ["$category", HIGH_COMPETITION_CATEGORIES] },
+                                "then": 10, # Enough to neutralize the platform penalty
+                                "else": 0
+                            }
+                        },
                         # A. Time Score (Base Priority)
                         "time_score": {
                             "$switch": {
                                 "branches": [
-                                    # Fresh = 10 points
                                     { "case": {"$lte": ["$age_hours", FRESH_THRESHOLD_HOURS]}, "then": 10 },
-                                    # Dying = 20 points (Rescue Mission)
                                     { "case": {"$gte": ["$age_hours", DYING_THRESHOLD_HOURS]}, "then": 20 }
                                 ],
-                                # Backlog = 50 points
                                 "default": 50
                             }
                         },
                         
-                        # B. Platform Modifier (Adjust priority based on traffic)
+                        # B. Platform Modifier
                         "platform_modifier": {
                             "$switch": {
                                 "branches": [
-                                    # High Traffic? Boost it (-5 points) -> Faster
                                     { 
-                                        "case": { "$in": ["$source_lower", HIGH_TRAFFIC_PLATFORMS] }, 
+                                        "case": { "$in": ["$source", HIGH_TRAFFIC_PLATFORMS] }, 
                                         "then": -5 
                                     },
-                                    # Low Traffic ATS? Relax it (+10 points) -> Slower
                                     { 
-                                        "case": { "$in": ["$source_lower", LOW_TRAFFIC_ATS] }, 
+                                        "case": { "$in": ["$source", LOW_TRAFFIC_ATS] }, 
                                         "then": 10 
                                     }
                                 ],
-                                # Standard = 0 change
                                 "default": 0
                             }
                         },
+
+                        # C. Consecutive Penalty (The Jumbler)
+                        # If this job is from a Sensitive Platform AND matches the Last Processed Platform,
+                        # add a huge penalty to push it down the list.
+                        "consecutive_penalty": {
+                            "$cond": {
+                                "if": { 
+                                    "$and": [
+                                        { "$in": ["$source", SENSITIVE_PLATFORMS] },
+                                        { "$eq": ["$source", last_source] } # Checks if we just ran this
+                                    ]
+                                },
+                                "then": 40, # High enough to drop it below "Fresh" and "Dying" tiers
+                                "else": 0
+                            }
+                        },
                         
-                        # C. Entropy (0.0 to 1.0) - Breaks clumps of same-score jobs
+                        # D. Entropy
                         "entropy": { "$rand": {} }
                     }
                 },
@@ -942,12 +976,13 @@ class Database:
                 {
                     "$addFields": {
                         "final_priority_score": {
-                            "$add": ["$time_score", "$platform_modifier", "$entropy"]
+                            # Add the new penalty to the sum
+                            "$add": ["$time_score", "$platform_modifier", "$consecutive_penalty", "$entropy", "$category_score"]
                         }
                     }
                 },
                 
-                # 5. Sort by Final Score (Ascending: Lowest score = Highest Priority)
+                # 5. Sort by Final Score
                 {
                     "$sort": { "final_priority_score": 1 }
                 },

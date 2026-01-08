@@ -133,11 +133,13 @@ class RssFeedSchema(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     id: str = Field(..., alias="_id", description="The RSS feed URL")
+    email_owner: Optional[str] = Field(None, description="Email of the person who added this feed")
+    
     search_query: str
     platform: str
     category: Optional[str] = None
     is_active: bool = True
-    last_checked_at: Optional[datetime] = Field(
+    updated_at: Optional[datetime] = Field(
         default_factory=lambda: datetime.now(timezone.utc)
     )
 

@@ -15,50 +15,50 @@ from src.services.job_discoverer import JobDiscovererService
 from src.services.job_worker import JobWorkerService
 # --- Service Instances & Wrappers ---
 
-try:
-    twitter_discoverer = TwitterDiscovererService()
-except Exception as e:
-    logger.exception("Failed to initialize TwitterDiscovererService", extra={
-        "service": "TwitterDiscovererService",
-        "event_category": "initialization"
-    })
-    twitter_discoverer = None
+# try:
+#     twitter_discoverer = TwitterDiscovererService()
+# except Exception as e:
+#     logger.exception("Failed to initialize TwitterDiscovererService", extra={
+#         "service": "TwitterDiscovererService",
+#         "event_category": "initialization"
+#     })
+#     twitter_discoverer = None
 
 # Make the wrapper async
-async def run_twitter_job():
-    """Wrapper to run the async Twitter discoverer job."""
-    if twitter_discoverer:
-        start_time = time.time()
-        try:
-            logger.info("Twitter discoverer job started", extra={
-                "service": "TwitterDiscovererService",
-                "pipeline_stage": "discovery",
-                "event_category": "job_lifecycle"
-            })
-            await twitter_discoverer.run_once()
-            duration_ms = (time.time() - start_time) * 1000
-            logger.info("Twitter discoverer job completed", extra={
-                "service": "TwitterDiscovererService",
-                "pipeline_stage": "discovery",
-                "duration_ms": duration_ms,
-                "status": "success",
-                "event_category": "job_lifecycle"
-            })
-        except Exception as e:
-            duration_ms = (time.time() - start_time) * 1000
-            logger.exception("Twitter discoverer job failed", extra={
-                "service": "TwitterDiscovererService",
-                "pipeline_stage": "discovery",
-                "duration_ms": duration_ms,
-                "status": "failed",
-                "event_category": "job_lifecycle"
-            })
-    else:
-        logger.error("Twitter discoverer not initialized", extra={
-            "service": "TwitterDiscovererService",
-            "event_category": "initialization",
-            "status": "failed"
-        })
+# async def run_twitter_job():
+#     """Wrapper to run the async Twitter discoverer job."""
+#     if twitter_discoverer:
+#         start_time = time.time()
+#         try:
+#             logger.info("Twitter discoverer job started", extra={
+#                 "service": "TwitterDiscovererService",
+#                 "pipeline_stage": "discovery",
+#                 "event_category": "job_lifecycle"
+#             })
+#             await twitter_discoverer.run_once()
+#             duration_ms = (time.time() - start_time) * 1000
+#             logger.info("Twitter discoverer job completed", extra={
+#                 "service": "TwitterDiscovererService",
+#                 "pipeline_stage": "discovery",
+#                 "duration_ms": duration_ms,
+#                 "status": "success",
+#                 "event_category": "job_lifecycle"
+#             })
+#         except Exception as e:
+#             duration_ms = (time.time() - start_time) * 1000
+#             logger.exception("Twitter discoverer job failed", extra={
+#                 "service": "TwitterDiscovererService",
+#                 "pipeline_stage": "discovery",
+#                 "duration_ms": duration_ms,
+#                 "status": "failed",
+#                 "event_category": "job_lifecycle"
+#             })
+#     else:
+#         logger.error("Twitter discoverer not initialized", extra={
+#             "service": "TwitterDiscovererService",
+#             "event_category": "initialization",
+#             "status": "failed"
+#         })
 
 try:
     job_discoverer = JobDiscovererService()
@@ -159,9 +159,9 @@ async def main():
     logger.info("Services initialization started", extra={
         "event_category": "initialization"
     })
-    insta_discoverer = InstaDiscovererService()
-    content_worker = ContentWorkerService()
-    digester = DigesterService()
+    # insta_discoverer = InstaDiscovererService()
+    # content_worker = ContentWorkerService()
+    # digester = DigesterService()
 
     # 2. Initialize scheduler
     # Create a thread pool for all SYNC (blocking) jobs
@@ -197,12 +197,12 @@ async def main():
         id="job_worker",
     )
 
-    scheduler.add_job(
-        run_twitter_job,
-        trigger="interval",
-        minutes=30,
-        id="twitter_discoverer_job",
-    )
+    # scheduler.add_job(
+    #     run_twitter_job,
+    #     trigger="interval",
+    #     minutes=30,
+    #     id="twitter_discoverer_job",
+    # )
 
     # --- LOW-PRIORITY SYNC (BLOCKING) JOBS ---
     # These are all offloaded to the 'blocking_pool' so they
@@ -215,21 +215,21 @@ async def main():
     #     executor='blocking_pool'  # <-- Run in thread pool
     # )
     
-    scheduler.add_job(
-        digester.run_daily_digest,
-        trigger="interval",
-        hours=8,
-        id="digester_job",
-        executor='blocking_pool'  # <-- Run in thread pool
-    )
+    # scheduler.add_job(
+    #     digester.run_daily_digest,
+    #     trigger="interval",
+    #     hours=8,
+    #     id="digester_job",
+    #     executor='blocking_pool'  # <-- Run in thread pool
+    # )
     
-    scheduler.add_job(
-        content_worker.run_once,
-        trigger="interval",
-        minutes=20,
-        id="worker_job",
-        executor='blocking_pool'  # <-- Run in thread pool
-    )
+    # scheduler.add_job(
+    #     content_worker.run_once,
+    #     trigger="interval",
+    #     minutes=20,
+    #     id="worker_job",
+    #     executor='blocking_pool'  # <-- Run in thread pool
+    # )
 
     scheduler.add_job(
         cleanup_stuck_jobs_and_temp_files,
