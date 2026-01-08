@@ -17,7 +17,6 @@ def load_oci_secrets():
         print("Development mode detected; skipping OCI secrets load.")
         return
 
-    import oci
         
     secret_id = os.getenv("OCI_SECRET_ID")
     if not secret_id or secret_id.strip() == "" or secret_id == None:
@@ -25,6 +24,7 @@ def load_oci_secrets():
         return
     
     try:
+        import oci
         # Use Instance Principal for Auth (No keys needed on disk)
         signer = oci.auth.signers.InstancePrincipalsSecurityTokenSigner()
         client = oci.secrets.SecretsClient({}, signer=signer)

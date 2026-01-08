@@ -6,11 +6,11 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.executors.pool import ThreadPoolExecutor
 
 # --- Import your existing services ---
-from src.services.insta_discoverer import InstaDiscovererService
-from src.services.worker import WorkerService as ContentWorkerService
+# from src.services.insta_discoverer import InstaDiscovererService
+# from src.services.worker import WorkerService as ContentWorkerService
 from src.services.worker import cleanup_stuck_jobs_and_temp_files
-from src.summarizers.digester import DigesterService
-from src.services.twitter_discoverer import TwitterDiscovererService
+# from src.summarizers.digester import DigesterService
+# from src.services.twitter_discoverer import TwitterDiscovererService
 from src.services.job_discoverer import JobDiscovererService
 from src.services.job_worker import JobWorkerService
 # --- Service Instances & Wrappers ---
@@ -255,19 +255,22 @@ async def main():
             "event_category": "initialization"
         })
         # await asyncio.to_thread(insta_discoverer.run_once)
-        await asyncio.to_thread(content_worker.run_once)
-        await asyncio.to_thread(digester.run_daily_digest)
-        logger.info("Initial sync jobs completed", extra={
-            "event_category": "initialization",
-            "status": "success"
-        })
+        
+        # await asyncio.to_thread(content_worker.run_once)
+        
+        # await asyncio.to_thread(digester.run_daily_digest)
+        
+        # logger.info("Initial sync jobs completed", extra={
+        #     "event_category": "initialization",
+        #     "status": "success"
+        # })
         
         # Run initial async jobs (this was already correct)
-        logger.info("Initial Twitter discoverer job started", extra={
-            "service": "TwitterDiscovererService",
-            "event_category": "initialization"
-        })
-        await run_twitter_job()
+        # logger.info("Initial Twitter discoverer job started", extra={
+        #     "service": "TwitterDiscovererService",
+        #     "event_category": "initialization"
+        # })
+        # await run_twitter_job()
         
         logger.info("Initial Job discoverer job started", extra={
             "service": "JobDiscovererService",

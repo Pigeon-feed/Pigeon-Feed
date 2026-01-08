@@ -24,7 +24,9 @@ services:
       - ./promtail-config.template.yaml:/tmp/template.yaml:ro
       - promtail_config_vol:/shared_config
     environment:
+      # OCI ID
       - OCI_SECRET_ID=ocid1.vaultsecret.oc1.ap-hyderabad-1.amaaaaaas6smllaa5cu7zfpbsx6jwzs2hnxoukq2xmnwdttklubual4ql3dq
+      # Fallback Env Vars (passed from host .env)
       - LOKI_URL=${LOKI_URL:-}
       - LOKI_USER=${LOKI_USER:-}
       - LOKI_PASSWORD=${LOKI_PASSWORD:-}
@@ -32,44 +34,61 @@ services:
     command: 
       - "-c"
       - |
-        echo 'Installing gettext for envsubst...';
-        dnf install -y gettext > /dev/null;
+        set -e
+        echo '1. Installing dependencies...'
+        dnf install -y gettext > /dev/null
 
+        echo '2. Checking for OCI Secrets...'
         if [ ! -z "$$OCI_SECRET_ID" ]; then
-            echo 'OCI Secret ID detected. Attempting to fetch from Vault...';
-            
-            if oci secrets secret-bundle get --secret-id "$$OCI_SECRET_ID" --auth instance_principal --query 'data."secret-bundle-content".content' --raw > /tmp/base64_secret; then
-                cat /tmp/base64_secret | base64 -d > /tmp/secrets.env;
-                echo 'Secrets fetched from OCI. Sourcing them...';
-                set -a; source /tmp/secrets.env; set +a;
+            # Attempt to fetch the secret using Instance Principal
+            if oci secrets secret-bundle get --secret-id "$$OCI_SECRET_ID" --auth instance_principal --query 'data."secret-bundle-content".content' --raw > /tmp/base64_secret 2>/dev/null; then
+                echo '   Secrets found in OCI. Processing...'
+                cat /tmp/base64_secret | base64 -d > /tmp/secrets.env
+                
+                # CRITICAL: Remove Windows carriage returns (\r) or 'source' will fail
+                sed -i 's/\r$$//' /tmp/secrets.env
+                
+                # Export the secrets into the current shell so envsubst can see them
+                set -a; source /tmp/secrets.env; set +a
             else
-                echo 'WARNING: OCI fetch failed. Falling back to environment variables.';
+                echo '   WARNING: OCI fetch failed (or returned empty). Using host environment variables.'
             fi
         else
-            echo 'No OCI_SECRET_ID. Using passed environment variables.';
+            echo '   No OCI_SECRET_ID set. Using host environment variables.'
         fi
 
-        echo 'Hydrating config template...';
-        envsubst < /tmp/template.yaml > /shared_config/config.yml;
-        
-        echo 'Config generated successfully.';
+        echo '3. Rendering configuration...'
+        if [ -f /tmp/template.yaml ]; then
+            # SAFETY: Only replace these specific variables. 
+            # This prevents envsubst from accidentally deleting regex groups (like $1) in the config.
+            export VARS='$$LOKI_URL $$LOKI_USER $$LOKI_PASSWORD'
+            
+            envsubst "$$VARS" < /tmp/template.yaml > /shared_config/config.yml
+            
+            # CRITICAL: Make file readable for the 'promtail' user (who is not root)
+            chmod 644 /shared_config/config.yml
+            
+            echo '   Success: Config generated at /shared_config/config.yml'
+        else
+            echo '   ERROR: Template file missing!'
+            exit 1
+        fi
 
-  # --- 2. Promtail ---
   promtail:
     image: grafana/promtail:2.9.3
     container_name: log_shipper
     restart: always
+    user: root
     depends_on:
       promtail_init:
         condition: service_completed_successfully
     volumes:
-      - /var/lib/docker/containers:/var/lib/docker/containers:ro
-      # Read the generated config from RAM
+      # 1. Mount Docker Socket for Service Discovery
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # 2. Mount the shared config volume
       - promtail_config_vol:/etc/promtail/
     command: -config.file=/etc/promtail/config.yml -config.expand-env=true
 
 volumes:
   promtail_config_vol:
-    driver_opts:
-      type: tmpfs
-      device: tmpfs
+    # Standard volume (Persistent), NOT tmpfs.

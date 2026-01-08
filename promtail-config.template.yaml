@@ -6,7 +6,7 @@ positions:
   filename: /tmp/positions.yaml
 
 clients:
-  - url: ${LOKI_URL}  # Value comes from env vars
+  - url: ${LOKI_URL}
     tenant_id: ${LOKI_USER}
     basic_auth:
       username: ${LOKI_USER}
@@ -14,28 +14,32 @@ clients:
 
 scrape_configs:
   - job_name: docker
-    static_configs:
-      - targets:
-          - localhost
-        labels:
-          job: "docker_logs"
-          __path__: /var/lib/docker/containers/*/*-json.log
+    # Service Discovery: Asks Docker Daemon what is running
+    docker_sd_configs:
+      - host: unix:///var/run/docker.sock
+        refresh_interval: 5s
 
-    # Pipeline: Read the Docker metadata (container name, etc)
+    # Relabeling: Clean up the metadata into useful labels
+    relabel_configs:
+      - source_labels: ['__meta_docker_container_name']
+        regex: '/(.*)'
+        target_label: 'container_name'
+      - source_labels: ['__meta_docker_container_log_stream']
+        target_label: 'stream'
+
+    # Pipeline: Process the log content
     pipeline_stages:
+      # 1. Parse the JSON log line from your Python app
       - json:
           expressions:
             output: log
-            stream: stream
-            attrs:
-      - json:
-          expressions:
-            tag:
-          source: attrs
-      - regex:
-          expression: (?P<container_name>(?:[^|]*[^|]))
-          source: tag
-      - labels:
-          container_name:
+            timestamp: time
+            level: level
+            message: message
+      # 2. Set the timestamp from the log itself (optional, but good for accuracy)
+      - timestamp:
+          source: timestamp
+          format: RFC3339
+      # 3. Output the final log line
       - output:
           source: output
