@@ -19,6 +19,7 @@ services:
   promtail_init:
     container_name: promtail_secret_fetcher
     image: ghcr.io/oracle/oci-cli:latest
+    user: root
     volumes:
       - ./promtail-config.template.yaml:/tmp/template.yaml:ro
       - promtail_config_vol:/shared_config

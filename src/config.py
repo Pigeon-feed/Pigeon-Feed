@@ -33,12 +33,28 @@ def load_oci_secrets():
         base64_payload = response.data.secret_bundle_content.content
         secret_str = base64.b64decode(base64_payload).decode('utf-8')
         
-        # Parse JSON and put into os.environ
-        secrets_dict = json.loads(secret_str)
+        try:
+            # 1. Try parsing as JSON first
+            secrets_dict = json.loads(secret_str)
+            print("OCI Secret format detected: JSON")
+        except json.JSONDecodeError:
+            # 2. If JSON fails, assume it's KEY=VALUE (.env format)
+            print("OCI Secret format detected: KEY=VALUE (parsing as .env)")
+            secrets_dict = {}
+            # simple parsing of KEY=VALUE lines
+            for line in secret_str.splitlines():
+                if '=' in line and not line.startswith('#'):
+                    key, value = line.split('=', 1)
+                    # Remove surrounding quotes if present
+                    secrets_dict[key.strip()] = value.strip().strip("'").strip('"')
+
+        # Inject into environment
+        count = 0
         for key, value in secrets_dict.items():
             os.environ[key] = str(value)
+            count += 1
         
-        print("Successfully loaded secrets from OCI Vault.")
+        print(f"Successfully loaded {count} secrets from OCI Vault.")
     except Exception as e:
         print(f"Failed to load OCI secrets: {e}. Falling back to local env.")
         
