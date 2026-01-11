@@ -4,7 +4,7 @@ from src.fetchers.inner_text import Fetcher
 # from src.services.job_discoverer import JobDiscovererService
 # from src.services.job_worker import JobWorkerService
 from src.extractors.jina_filter import Filter
-# from src.config import logger
+from src.config import logger
 
 # # jobs = JobDiscovererService()
 
@@ -32,15 +32,15 @@ from src.extractors.jina_filter import Filter
 #     except KeyboardInterrupt:
 #         logger.info("AI job_worker service stopped by user.")
 
-# Filter_instance = Filter()
+Filter_instance = Filter()
 
-# with open(r"temp_files/sample.md", "r", encoding="utf-8") as f:
-#     markdown_content = f.read()
+with open(r"temp_files/sample.md", "r", encoding="utf-8") as f:
+    markdown_content = f.read()
 
-# filtered_markdown = Filter_instance.filter_text(
-#     markdown_content, platform="indeed"
-# )
-# print(F"FINAL MARKDOWN: \n{filtered_markdown}")
+filtered_markdown = Filter_instance.filter_text(
+    markdown_content, platform="indeed"
+)
+print(F"FINAL MARKDOWN: \n{filtered_markdown}")
 
 # from utils.extract_alerts_from_html import extract_and_store_alerts_from_html
 
@@ -544,19 +544,19 @@ technology leadership and executive roles
 # if __name__ == "__main__":
 #     run_tests()
 
-import oci
-import base64
+# import oci
+# import base64
 
-# Use Instance Principals for authentication
-signer = oci.auth.signers.InstancePrincipalsSecurityTokenSigner()
-client = oci.secrets.SecretsClient({}, signer=signer)
+# # Use Instance Principals for authentication
+# signer = oci.auth.signers.InstancePrincipalsSecurityTokenSigner()
+# client = oci.secrets.SecretsClient({}, signer=signer)
 
-# Replace with your Secret OCID
-secret_id = "ocid1.vaultsecret.oc1.ap-hyderabad-1.amaaaaaas6smllaa5cu7zfpbsx6jwzs2hnxoukq2xmnwdttklubual4ql3dq"
-response = client.get_secret_bundle(secret_id)
+# # Replace with your Secret OCID
+# secret_id = "ocid1.vaultsecret.oc1.ap-hyderabad-1.amaaaaaas6smllaa5cu7zfpbsx6jwzs2hnxoukq2xmnwdttklubual4ql3dq"
+# response = client.get_secret_bundle(secret_id)
 
-# Decode the base64 content
-base64_payload = response.data.secret_bundle_content.content
-secret_content = base64.b64decode(base64_payload).decode('utf-8')
+# # Decode the base64 content
+# base64_payload = response.data.secret_bundle_content.content
+# secret_content = base64.b64decode(base64_payload).decode('utf-8')
 
-print(f"Secret value: {secret_content}")
+# print(f"Secret value: {secret_content}")

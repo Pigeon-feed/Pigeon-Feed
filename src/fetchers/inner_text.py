@@ -26,7 +26,6 @@ class Fetcher:
         jina_reader_url = f"https://r.jina.ai/{url}"
         headers = {
             "X-Return-Format": "text",
-            "X-Timeout": "60",
         }
 
         logger.info("Fetching content from Jina", extra={

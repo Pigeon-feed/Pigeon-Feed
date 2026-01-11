@@ -1,110 +1,100 @@
 import asyncio
 import json
-import copy
 import time
 import re
-from typing import Optional, List
+from typing import Optional, List, Dict, Any
 from itertools import cycle
 
-import google.generativeai as genai
-from google.api_core import exceptions as gemini_exceptions
-from openai import AsyncOpenAI, RateLimitError, APIError
-from google.generativeai.types import GenerationConfig
+# --- NEW GEMINI SDK ---
+from google import genai
+from google.genai import types
+
+from openai import AsyncOpenAI, RateLimitError
+
 from src.notifier.bot_api_client import BotApiClient
 from src.config import logger, Config
 
 # --- CONFIGURATION & CONSTANTS ---
-# Regex to parse time strings like "14s", "5m30s", "12h"
 TIME_UNIT_REGEX = re.compile(r'(\d+(?:\.\d+)?)(s|m|h|d|ms)')
 DEFAULT_COOLDOWN_SECONDS = 60.0
 
+# --- 1. OPTIMIZED SCHEMAS ---
 
-# --- JSON SCHEMA  ---
-AI_JSON_SCHEMA = {
+TS_SCHEMA = """
+interface JobExtract {
+  // The literal name of the company. Use null if not mentioned.
+  company_name: string | null;
+
+  // Standardize to 'Remote', 'Hybrid', 'Onsite'. 
+  // If specific cities are listed, use the city name (e.g. "Bangalore, India"). 
+  // IMPORTANT: If 3+ distinct cities are listed, must return 'Multiple Locations'.
+  location: string;
+
+  // The employment type.
+  job_type: "Full-time" | "Part-time" | "Internship" | null;
+
+  // Required years of experience. Extract literal numeric values like '1-3 years', '3+ years'. 
+  // If no numbers, standardize: 'Entry-level', 'Mid-level', 'Senior-level', 'Principal'. 
+  // If not found, use null.
+  experience_required: string | null;
+
+  // The exact salary text found (e.g., '$120k - $160k', '₹12-18 LPA').
+  // If multiple numbers exist, prioritize the one near [COMPENSATION] tag.
+  salary_range: string | null;
+
+  // Mandatory technologies listed in requirements. Only strict requirements.
+  tech_stack_must_have: string[];
+
+  // Nice-to-have or bonus technologies.
+  tech_stack_good_to_have: string[];
+
+  // A concise 1-sentence summary of the role.
+  job_summary: string | null;
+}
+"""
+
+# B. JSON Schema (For Gemini Native Config)
+GEMINI_JSON_SCHEMA = {
     "type": "object",
     "properties": {
-        "company_name": {
-            "type": "string",
-            "description": "The literal name of the company. Use 'null' if not mentioned.",
-        },
-        "location": {
-            "type": "string",
-            "description": "Standardize to 'Remote', 'Hybrid', 'Onsite'. If specific cities are listed, use the city name. If 3+ cities, use 'Multiple Locations'.",
-        },
+        "company_name": {"type": "string", "nullable": True},
+        "location": {"type": "string"},
         "job_type": {
             "type": "string",
             "nullable": True,
-            "enum": ["Full-time", "Part-time", "Internship"],
-            "description": "The employment type.",
+            "enum": ["Full-time", "Part-time", "Internship"]
         },
-        "experience_required": {
-            "type": "string",
-            "nullable": True,
-            "description": "Required years of experience. Extract literal numeric values like '1-3 years', '3+ years', '5 years'. If no numbers, standardize levels: 'Entry-level', 'Mid-level', 'Senior-level', 'Principal'. If not found, use 'null'.",
-        },
-        "salary_range": {
-            "type": "string",
-            "nullable": True,
-            "description": "The exact salary text found (e.g., '$120k - $160k').",
-        },
-        "tech_stack_must_have": {
-            "type": "array",
-            "items": {"type": "string"},
-            "description": "Mandatory technologies listed in requirements.",
-        },
-        "tech_stack_good_to_have": {
-            "type": "array",
-            "items": {"type": "string"},
-            "description": "Nice-to-have or bonus technologies.",
-        },
-        "job_summary": {
-            "type": "string",
-            "nullable": True,
-            "description": "A concise 1-sentence summary of the role.",
-        },
+        "experience_required": {"type": "string", "nullable": True},
+        "salary_range": {"type": "string", "nullable": True},
+        "tech_stack_must_have": {"type": "array", "items": {"type": "string"}},
+        "tech_stack_good_to_have": {"type": "array", "items": {"type": "string"}},
+        "job_summary": {"type": "string", "nullable": True},
     },
     "required": [
-        "company_name",
-        "location",
-        "job_type",
-        "experience_required",
-        "salary_range",
-        "tech_stack_must_have",
-        "tech_stack_good_to_have",
-        "job_summary",
+        "company_name", "location", "job_type", "experience_required", 
+        "salary_range", "tech_stack_must_have", "tech_stack_good_to_have", "job_summary"
     ],
 }
 
-SYSTEM_PROMPT = f"""
+# --- SYSTEM PROMPT ---
+SYSTEM_PROMPT_LLAMA = f"""
 You are an expert HR Data Extraction AI.
 Your input is a "Smart Filtered" text stream from a Job Description. 
-It may contain tags like [COMPENSATION], [EXPERIENCE], or [JOB_META] to highlight key info.
 
-Your Task: Extract structured job details into a valid JSON object.
+Your Task: Extract structured job details into a valid JSON object that matches the TypeScript interface below.
 
-SCHEMA Rules:
-1. Return ONLY JSON. No markdown formatting (```json).
-2. Use the JSON value `null` for missing fields (not the string "null" or "N/A").
-3. **Salary**: Extract the exact text (e.g., "$120k-$150k", "₹12-18 LPA"). If multiple numbers exist, prioritize the one near [COMPENSATION].
-4. **Experience**: Convert to a standardized string if possible (e.g., "3-5 years"). If only "Senior" is mentioned, use "Senior-level".
-5. **Location**:
-   - If "Remote" or "Work from home" is found -> "Remote".
-   - If "Hybrid" is found -> "Hybrid".
-   - Otherwise, extract the city/country (e.g., "Bangalore, India").
-6. **Tech Stack**:
-   - `tech_stack_must_have`: Only hard requirements.
-   - `tech_stack_good_to_have`: Bonus/Preferred skills.
+RULES:
+1. Return ONLY valid JSON.
+2. Use `null` (not strings "N/A") for missing fields.
+3. Follow the specific extraction rules in the comments below.
 
-JSON SCHEMA:
-{json.dumps(AI_JSON_SCHEMA)}
+TYPESCRIPT DEFINITION:
+{TS_SCHEMA}
 """
-
-USER_PROMPT_TEMPLATE = "Job Posting Text:\n{job_markdown}"
 
 
 # --- 🛠️ HELPER: TIME PARSER ---
 def parse_duration_string(duration_str: str) -> float:
-    """Parses strings like '12.5s', '1m', '2h' into seconds."""
     if not duration_str: return 0.0
     total_seconds = 0.0
     matches = TIME_UNIT_REGEX.findall(duration_str)
@@ -122,7 +112,6 @@ def parse_duration_string(duration_str: str) -> float:
 
 # --- 🚀 SMART GROQ MANAGER ---
 class GroqKeyState:
-    """Tracks the state of a single API Key."""
     def __init__(self, client: AsyncOpenAI, key_mask: str):
         self.client = client
         self.key_mask = key_mask
@@ -133,14 +122,12 @@ class GroqKeyState:
         return time.time() > self.cooldown_until
 
     def set_cooldown(self, seconds: float):
-        # Add 2s jitter/buffer
         self.cooldown_until = time.time() + seconds + 2.0
     
     def get_wait_time(self) -> float:
         return max(0.0, self.cooldown_until - time.time())
 
 class GroqClientPool:
-    """Manages Groq clients with header-based rate limiting."""
     def __init__(self, api_keys: List[str]):
         self.key_states: List[GroqKeyState] = []
         self._iterator = None
@@ -160,9 +147,7 @@ class GroqClientPool:
         self._iterator = cycle(self.key_states)
 
     def get_next_client(self) -> Optional[GroqKeyState]:
-        """Returns the next AVAILABLE client or None if all are busy."""
         if not self.key_states: return None
-        
         checks = 0
         while checks < len(self.key_states):
             key_state = next(self._iterator)
@@ -172,11 +157,8 @@ class GroqClientPool:
         return None
 
     def handle_rate_limit(self, key_state: GroqKeyState, error: RateLimitError):
-        """Parses headers to set precise cooldown."""
         cooldown = DEFAULT_COOLDOWN_SECONDS
         headers = getattr(error.response, 'headers', {})
-        
-        # Extract headers
         retry_after = headers.get('retry-after')
         reset_req = headers.get('x-ratelimit-reset-requests')
         reset_tok = headers.get('x-ratelimit-reset-tokens')
@@ -192,21 +174,14 @@ class GroqClientPool:
             cooldown = max(times)
             logger.warning("Groq rate limited (headers)", extra={
                 "service": "JobExtractor",
-                "event_category": "content_extraction",
-                "provider": "Groq",
                 "key_mask": key_state.key_mask,
                 "cooldown_s": round(cooldown, 2),
-                "reset_req": reset_req,
-                "reset_tok": reset_tok,
             })
         else:
-            # Fallback regex on error message
             match = re.search(r"try again in (\d+(?:\.\d+)?)s", str(error))
             if match: cooldown = float(match.group(1))
             logger.warning("Groq rate limited (no headers)", extra={
                 "service": "JobExtractor",
-                "event_category": "content_extraction",
-                "provider": "Groq",
                 "key_mask": key_state.key_mask,
                 "cooldown_s": round(cooldown, 2),
             })
@@ -220,45 +195,19 @@ class GroqClientPool:
 groq_pool = GroqClientPool(Config.GROQ_API_KEYS)
 
 
-# --- GEMINI CONFIGURATION ---
-def configure_gemini_model():
-    """Configures Gemini with safe schema."""
-    try:
-        api_key = Config.get_current_api_key()
-        if not api_key: 
-            logger.info("No Gemini API key available for configuration", extra={"service": "JobExtractor", "event_category": "initialization", "status": "no_key"})
-            return None
-            
-        genai.configure(api_key=api_key)
-        
-        # Deep copy and fix schema
-        schema = copy.deepcopy(AI_JSON_SCHEMA)
-        if "job_type" in schema["properties"]:
-            p = schema["properties"]["job_type"]
-            if "enum" in p: p["enum"] = [x for x in p["enum"] if x]
-        
-        for v in schema["properties"].values():
-            if v.get("type") == "string": v["nullable"] = True
-
-        model = genai.GenerativeModel(
-            model_name="gemini-2.0-flash-lite",
-            generation_config=GenerationConfig(
-                temperature=0.0, response_mime_type="application/json", response_schema=schema
-            )
-        )
-        return model
-    except Exception as e:
-        logger.exception("Gemini configuration failed", extra={"service": "JobExtractor", "event_category": "initialization", "error_type": type(e).__name__, "error_details": str(e)})
+# --- GEMINI CLIENT FACTORY ---
+def get_gemini_client() -> Optional[genai.Client]:
+    api_key = Config.get_current_api_key()
+    if not api_key:
+        logger.info("No Gemini API key available", extra={"service": "JobExtractor", "status": "no_key"})
         return None
-
-gemini_model = configure_gemini_model()
+    return genai.Client(api_key=api_key)
 
 
 # --- MAIN EXTRACTOR CLASS ---
 class Extractor:
     async def extract_details_with_ai(self, filtered_text: str, job_id: str) -> Optional[dict]:
         start_time = time.time()
-        global gemini_model
         
         logger.info("Starting AI job extraction", extra={
             "service": "JobExtractor",
@@ -267,13 +216,18 @@ class Extractor:
             "job_id": job_id
         })
         
-        # UPDATED: Match the new template key
-        user_prompt = USER_PROMPT_TEMPLATE.format(job_text=filtered_text)
+        user_prompt = f"Job Posting Text:\n{filtered_text}"
         
+        # Messages structure for Groq
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT_LLAMA},
+            {"role": "user", "content": user_prompt},
+        ]
+                
         bot_client = BotApiClient()
         errors_collected = []
 
-        # --- 1. GROQ POOL STRATEGY ---
+        # --- 1. GROQ POOL STRATEGY (LLAMA 3.1) ---
         attempts = 0
         max_groq_attempts = len(groq_pool.key_states) if groq_pool.key_states else 0
         
@@ -283,48 +237,41 @@ class Extractor:
             if not key_state:
                 wait_time = min((k.get_wait_time() for k in groq_pool.key_states), default=0)
                 if wait_time < 10.0:
-                    logger.info("All Groq keys busy, waiting for availability", extra={
-                        "service": "JobExtractor",
-                        "wait_time_seconds": round(wait_time, 2),
-                        "event_category": "content_extraction",
-                        "job_id": job_id
-                    })
+                    logger.info("All Groq keys busy, waiting", extra={"wait_time": round(wait_time, 2)})
                     await asyncio.sleep(wait_time)
                     continue
                 else:
-                    logger.warning("All Groq keys on long cooldown, switching to Gemini", extra={
-                        "service": "JobExtractor",
-                        "wait_time_seconds": round(wait_time, 1),
-                        "event_category": "content_extraction",
-                        "job_id": job_id
-                    })
+                    logger.warning("Groq keys exhausted, switching to Gemini", extra={"job_id": job_id})
                     break
 
             try:
                 groq_attempt_start = time.time()
                 chat_completion = await key_state.client.chat.completions.create(
-                    messages=[
-                        {"role": "system", "content": SYSTEM_PROMPT},
-                        {"role": "user", "content": user_prompt},
-                    ],
+                    messages=messages,
                     model="llama-3.1-8b-instant",
                     temperature=0.0,
                     response_format={"type": "json_object"},
                     max_tokens=4096,
                 )
+
                 groq_duration_ms = (time.time() - groq_attempt_start) * 1000
+                if hasattr(chat_completion, 'usage') and chat_completion.usage:
+                     input_tokens = chat_completion.usage.prompt_tokens
+                     output_tokens = chat_completion.usage.completion_tokens
+
                 logger.info("Groq extraction successful", extra={
                     "service": "JobExtractor",
                     "provider": "Groq",
                     "key_mask": key_state.key_mask,
                     "event_category": "content_extraction",
-                    "pipeline_stage": "extraction",
                     "duration_ms": groq_duration_ms,
                     "status": "success",
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "tokens_total": input_tokens + output_tokens,
                     "job_id": job_id
                 })
                 
-                # SAFETY: Llama sometimes returns markdown code blocks despite instructions
                 raw_content = chat_completion.choices[0].message.content
                 if "```" in raw_content:
                     raw_content = re.sub(r"```json|```", "", raw_content).strip()
@@ -333,47 +280,21 @@ class Extractor:
 
             except RateLimitError as e:
                 groq_pool.handle_rate_limit(key_state, e)
-                logger.warning("Groq rate limit hit", extra={
-                    "service": "JobExtractor",
-                    "provider": "Groq",
-                    "key_mask": key_state.key_mask,
-                    "event_category": "content_extraction",
-                    "status": "rate_limited",
-                    "job_id": job_id
-                })
-                errors_collected.append(f"Groq {key_state.key_mask}: Rate Limit (429)")
-
+                errors_collected.append(f"Groq {key_state.key_mask}: Rate Limit")
+            
             except Exception as e:
-                logger.error("Groq extraction failed", extra={
-                    "service": "JobExtractor",
-                    "provider": "Groq",
-                    "key_mask": key_state.key_mask,
-                    "error": str(e)[:100],
-                    "event_category": "content_extraction",
-                    "status": "failed",
-                    "job_id": job_id
-                })
+                logger.error(f"Groq error: {str(e)[:100]}", extra={"job_id": job_id})
                 errors_collected.append(f"Groq {key_state.key_mask}: {str(e)[:50]}")
             
             attempts += 1
 
-        # --- 2. GEMINI FALLBACK STRATEGY ---
-        logger.warning("Switching to Gemini fallback", extra={
-            "service": "JobExtractor",
-            "event_category": "content_extraction",
-            "pipeline_stage": "extraction",
-            "job_id": job_id
-        })
+        # --- 2. GEMINI FALLBACK STRATEGY (NEW SDK) ---
+        logger.warning("Switching to Gemini fallback", extra={"job_id": job_id})
         
         if not Config.GEMINI_API_KEYS:
-            logger.error("No Gemini keys configured", extra={
-                "service": "JobExtractor",
-                "event_category": "content_extraction",
-                "status": "failed",
-                "job_id": job_id
-            })
-            if not groq_pool.key_states: 
-                bot_client.send_api_critical_alert("AI CONFIG MISSING", "No Groq or Gemini keys available.", "Check Config.")
+            logger.error("No Gemini keys configured", extra={"job_id": job_id})
+            if not groq_pool.key_states:
+                bot_client.send_api_critical_alert("AI CONFIG MISSING", "No AI keys available.", "Check Config.")
             return None
 
         gemini_attempts = len(Config.GEMINI_API_KEYS)
@@ -381,81 +302,80 @@ class Extractor:
 
         for i in range(gemini_attempts):
             try:
-                if not gemini_model: gemini_model = configure_gemini_model()
-                if not gemini_model:
+                client = get_gemini_client()
+                if not client:
                     Config.switch_to_next_api_key()
                     continue
 
                 gemini_attempt_start = time.time()
-                # Gemini 2.0 Flash is natively robust with JSON schema
-                response = await gemini_model.generate_content_async(user_prompt)
                 
-                # SAFETY: Handle cases where Gemini returns empty text
-                if not response.parts:
-                    raise ValueError("Gemini returned empty response")
-                    
+                # New SDK Usage
+                response = await client.aio.models.generate_content(
+                    model='gemini-2.0-flash-lite',
+                    contents=user_prompt,
+                    config=types.GenerateContentConfig(
+                        temperature=0.0,
+                        response_mime_type='application/json',
+                        response_schema=GEMINI_JSON_SCHEMA,
+                        system_instruction="You are an expert HR Data Extractor. Extract details based on the JSON schema provided."
+                    )
+                )
+                
                 result = json.loads(response.text)
                 gemini_duration_ms = (time.time() - gemini_attempt_start) * 1000
-                
-                # Sanity check
-                if not result.get("company_name") and not result.get("job_summary"): 
-                    logger.warning("Gemini returned empty/invalid JSON structure", extra={
-                        "service": "JobExtractor",
-                        "provider": "Gemini",
-                        "attempt": i + 1,
-                        "event_category": "content_extraction",
-                        "job_id": job_id
-                    })
-                    # Don't raise, just let it pass as "null" result, or retry if critical
+
+                # Token Usage
+                g_prompt_tok = 0
+                g_comp_tok = 0
+                if response.usage_metadata:
+                    g_prompt_tok = response.usage_metadata.prompt_token_count
+                    g_comp_tok = response.usage_metadata.candidates_token_count
                 
                 logger.info("Gemini extraction successful", extra={
                     "service": "JobExtractor",
                     "provider": "Gemini",
                     "attempt": i + 1,
                     "event_category": "content_extraction",
-                    "pipeline_stage": "extraction",
                     "duration_ms": gemini_duration_ms,
+                    "tokens_prompt": g_prompt_tok,
+                    "tokens_completion": g_comp_tok,
+                    "tokens_total": g_prompt_tok + g_comp_tok,
                     "status": "success",
                     "job_id": job_id
                 })
                 return result
 
             except Exception as e:
-                is_rate_limit = "429" in str(e) or isinstance(e, gemini_exceptions.ResourceExhausted)
+                is_rate_limit = "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e)
                 logger.warning("Gemini extraction failed", extra={
                     "service": "JobExtractor",
                     "provider": "Gemini",
                     "attempt": i + 1,
                     "is_rate_limit": is_rate_limit,
                     "error": str(e)[:100],
-                    "event_category": "content_extraction",
-                    "status": "rate_limited" if is_rate_limit else "failed",
                     "job_id": job_id
                 })
-                errors_collected.append(f"Gemini-{i+1}: {'Rate Limit' if is_rate_limit else str(e)[:100]}")
+                errors_collected.append(f"Gemini-{i+1}: {'Rate Limit' if is_rate_limit else str(e)[:50]}")
 
                 if is_rate_limit:
                     await asyncio.sleep(backoff)
                     backoff = min(backoff * 2, 60)
                 
                 Config.switch_to_next_api_key()
-                gemini_model = configure_gemini_model()
 
         # --- 3. FINAL CRITICAL ALERT ---
         duration_ms = (time.time() - start_time) * 1000
         logger.critical("All AI extraction strategies exhausted", extra={
             "service": "JobExtractor",
             "event_category": "content_extraction",
-            "pipeline_stage": "extraction",
             "duration_ms": duration_ms,
             "status": "failed",
-            "errors_count": len(errors_collected),
             "job_id": job_id
         })
         
         bot_client.send_api_critical_alert(
             title="ALL AI KEYS EXHAUSTED",
             error_details="\n".join(errors_collected[-10:]),
-            action_required="1. Check Groq usage (TPD limits).\n2. Add new Gemini keys."
+            action_required="Check Groq TPD / Add Gemini Keys."
         )
         return None

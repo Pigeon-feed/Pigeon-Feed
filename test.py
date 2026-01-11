@@ -1,4 +1,4 @@
-# import asyncio
+import asyncio
 # import sys
 # from src.services.job_worker import JobWorkerService
 # from src.config import logger
@@ -60,7 +60,18 @@
 #     except KeyboardInterrupt:
 #         logger.info("AI job_worker service stopped by user.")
 
-from utils.extract_alerts_from_html import extract_and_store_alerts_from_html
+# from utils.extract_alerts_from_html import extract_and_store_alerts_from_html
 
 
-extract_and_store_alerts_from_html("temp_files/alerts.html")
+# extract_and_store_alerts_from_html("temp_files/alerts.html")
+
+
+from src.extractors.ai_job_extraction import Extractor
+
+ai_extractor = Extractor()
+
+result = asyncio.run(ai_extractor.extract_details_with_ai(job_id="12345", filtered_text="""
+
+"""))
+
+print(f"Extraction Result: \n{result}")

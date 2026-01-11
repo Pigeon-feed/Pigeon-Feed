@@ -425,12 +425,13 @@ class JobFeedProcessor:
             clean_title = BeautifulSoup(entry.get('title', ''), 'html.parser').get_text(strip=True)
             published_time = self._parse_published_time(entry.get('published', ''))
             job_id = hashlib.md5(final_url.encode()).hexdigest()
+            job_source = feed.platform if feed.platform in ("wellfound", "linkedin") else config.name
 
             duration_ms = (time.time() - start_time) * 1000
             logger.info("Job entry processed", extra={
                 "job_id": job_id,
                 "feed_id": feed.id,
-                "source": config.name,
+                "source": job_source,
                 "category": feed.category,
                 "event_category": "content_fetch",
                 "pipeline_stage": "fetch",
@@ -443,7 +444,7 @@ class JobFeedProcessor:
                 title=clean_title,
                 job_url=final_url,
                 source_url=google_url,
-                source=config.name,
+                source=job_source,
                 published_time=published_time,
                 category=feed.category,
                 status="pending",
@@ -472,6 +473,12 @@ class JobFeedProcessor:
         """Main entry point for processing a feed."""
         start_time = time.time()
         url = feed.id
+
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8"
+        }
+
         logger.info("Fetching feed", extra={
             "feed_id": feed.id,
             "feed_url": url,
@@ -481,7 +488,7 @@ class JobFeedProcessor:
         })
 
         try:
-            async with self.session.get(url, timeout=20) as response:
+            async with self.session.get(url, timeout=30, headers=headers) as response:
                 if response.status != 200:
                     duration_ms = (time.time() - start_time) * 1000
                     logger.warning("Feed fetch failed with non-200 status", extra={
@@ -531,6 +538,16 @@ class JobFeedProcessor:
                     "status": "success"
                 })
                 return jobs_result
+            
+        except asyncio.TimeoutError:
+            # Catch Timeout specifically to log it clearly without a massive traceback
+            duration_ms = (time.time() - start_time) * 1000
+            logger.warning("Feed fetch timed out", extra={
+                "feed_id": feed.id,
+                "duration_ms": duration_ms,
+                "status": "timeout"
+            })
+            return []
 
         except Exception as e:
             duration_ms = (time.time() - start_time) * 1000

@@ -47,7 +47,7 @@ except ImportError:
 # Process up to 20 jobs per run (one batch)
 WORKER_BATCH_SIZE = 20
 # Jina free tier: 20 RPM → wait 3s per request minimum
-JINA_MIN_INTERVAL = 4.0 # seconds
+JINA_MIN_INTERVAL = 3.0 # seconds
 
 
 class JobWorkerService:

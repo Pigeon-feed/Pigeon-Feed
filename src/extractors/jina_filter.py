@@ -1,4 +1,3 @@
-import tiktoken
 import re
 import time
 from typing import List, Dict, Optional, Tuple
@@ -58,29 +57,8 @@ class Filter:
     from raw InnerText or Markdown.
     """
 
-    # --- SAFETY: Only initialize encoder ONCE per process ---
-    _encoder = None
-
     def __init__(self):
-        # 1. Load Tokenizer (Optional, for logging stats)
-        if Filter._encoder is None:
-            try:
-                Filter._encoder = tiktoken.get_encoding("cl100k_base")
-                logger.info("Tiktoken encoder loaded successfully", extra={
-                    "service": "JinaFilter",
-                    "event_category": "initialization"
-                })
-            except Exception as e:
-                logger.error("Failed to load tiktoken encoding", extra={
-                    "service": "JinaFilter",
-                    "error": str(e),
-                    "event_category": "initialization",
-                    "status": "failed"
-                })
-                Filter._encoder = None
-        self.encoder = Filter._encoder
-
-        # 2. Contextual Keywords (Body Text Signals)
+        # Contextual Keywords (Body Text Signals)
         # Used to rescue blocks that don't have hard entities but look relevant.
         self.context_keywords = {
             # Standard Signals
@@ -255,19 +233,17 @@ class Filter:
         return None
 
     def _log_token_stats(self, original_text: str, final_text: str):
-        if not self.encoder:
-            return
         try:
-            original_tokens = len(self.encoder.encode(original_text))
-            filtered_tokens = len(self.encoder.encode(final_text))
-            removed_tokens = original_tokens - filtered_tokens
-            removed_percent = (removed_tokens / original_tokens * 100) if original_tokens else 0
+            original_length = len(original_text)
+            filtered_length = len(final_text)
+            removed_length = original_length - filtered_length
+            removed_percent = (removed_length / original_length * 100) if original_length else 0
             truncated = len(final_text) > 2000
             logger.info(
-                f"Smart Filtering: Original={original_tokens} tokens, "
-                f"Filtered={filtered_tokens} tokens "
-                f"(Removed {removed_tokens} tokens, {removed_percent:.0f}%). "
-                f"{'Truncated.' if truncated else 'Not truncated.'}"
+                f"Smart Filtering: Original={original_length} tokens\n"
+                f"Filtered={filtered_length} tokens\n"
+                f"(Removed {removed_length} tokens, {removed_percent:.0f}%)\n"
+                f"{'Truncated.' if truncated else 'Not truncated.'}\n"
             )
         except Exception:
             pass
