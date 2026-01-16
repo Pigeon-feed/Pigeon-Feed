@@ -60,23 +60,18 @@ print(F"FINAL MARKDOWN: \n{filtered_markdown}")
 
 # asyncio.run(main())
 
-# import re
-# from src.fetchers.inner_text import Fetcher
+import re
+from src.fetchers.inner_text import Fetcher
 
-# fetcher = Fetcher(None) 
-# # Test regex parsing for Wellfound job titles
-# test_titles = [
-#     "Founding Member - Full Stack Mobile App Developer at Zylu • Bangalore Urban - Wellfound",
-#     "AI Solution Backend Developer at Certa • India • Remote (Work from Home) | Wellfound",
-#     "Frontend Developer at Thinkify Labs • India - Wellfound",
-#     "App developer - intern at ProjectStudio.ai • Bengaluru | Wellfound",
-#     "Application Developer at Indihood • Bangalore Urban - Wellfound",
-#     "Founding Software Engineer at Carbon Trail • India • Remote (Work from Home) | Wellfound",
-# ]
+fetcher = Fetcher(None) 
+# Test regex parsing for Wellfound job titles
+test_titles = [
+    "Mobile Engineerat wisp • United States • Remote (Work from Home) - Wellfound"
+]
 
-# for title in test_titles:
-#     clean_string = fetcher.parse_wellfound_job(title)
-#     print(f"Original: '{title}' => Cleaned: '{clean_string}'\n")
+for title in test_titles:
+    clean_string = fetcher.parse_wellfound_job(title)
+    print(f"Original: '{title}' => Cleaned: '{clean_string}'\n")
 
 """
 emerging technologies and innovation

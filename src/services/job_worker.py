@@ -181,6 +181,18 @@ class JobWorkerService:
                 logger.info("Processing Wellfound job (fast-path)", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_id": job_id, "source": job.source, "batch_run_id": batch_run_id})
                 self.db.update_job_status(job_id, "processed")
                 parsed_data = self.fetcher.parse_wellfound_job(job)
+                update_data = {
+                    "company": parsed_data["extracted_company"],
+                    "location": parsed_data["extracted_location"],
+                    "job_type": "",
+                    "status": "processed",
+                    "job_summary": "",
+                    "experience_required": parsed_data["experience_level"],
+                    "salary_range": "",
+                    "tech_stack_must_have": [],
+                    "tech_stack_good_to_have": [],
+                }
+                self.db.update_job_details(job_id, update_data)
                 alert_payload = {
                     "id": job_id,
                     "title": parsed_data["clean_title"],
@@ -293,13 +305,43 @@ class JobWorkerService:
     async def run_batch_once(self, batch_run_id: Optional[str] = None) -> None:
         """
         Main worker logic using "Locker-Processor Loop".
+        Now also retries failed jobs from the last hour first.
         """
         logger.info("Job processor batch started", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "pipeline_stage": "batch_start", "batch_run_id": batch_run_id})
         jobs_processed = 0
         try:
-            for i in range(WORKER_BATCH_SIZE):
+            # --- Retry failed jobs from last hour first ---
+            failed_jobs = self.db.get_recent_failed_jobs(max_count=WORKER_BATCH_SIZE, within_hours=[1, 2])
+            failed_count = len(failed_jobs)
+            failed_retry_failed = False
+
+            for i, job in enumerate(failed_jobs):
                 start_time = time.time()
-                logger.info("Batch capacity", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "current_slot": i + 1, "batch_size": WORKER_BATCH_SIZE, "batch_run_id": batch_run_id})
+                logger.info("Retrying failed job", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "current_slot": i + 1, "batch_size": WORKER_BATCH_SIZE, "job_id": job.id, "batch_run_id": batch_run_id})
+                await self.process_one_job(job, job_id=str(job.id), batch_run_id=batch_run_id)
+                jobs_processed += 1
+
+                # Check if job is still failed after processing
+                refreshed = self.db.jobs.find_one({"_id": job.id})
+                if refreshed and refreshed.get("status") == "failed":
+                    logger.warning("Job failed again on retry, skipping remaining failed jobs", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_id": job.id, "batch_run_id": batch_run_id})
+                    failed_retry_failed = True
+                    break
+
+                end_time = time.time()
+                elapsed_time = end_time - start_time
+                if elapsed_time < JINA_MIN_INTERVAL:
+                    sleep_needed = JINA_MIN_INTERVAL - elapsed_time
+                    logger.info("Processed faster than minimum interval; sleeping for safety", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_elapsed_s": elapsed_time, "sleep_s": sleep_needed, "batch_run_id": batch_run_id})
+                    await asyncio.sleep(sleep_needed)
+                else:
+                    logger.info("Processed without additional sleep", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_elapsed_s": elapsed_time, "batch_run_id": batch_run_id})
+
+            # If a failed job failed again, skip the rest of failed jobs and fill with pending jobs
+            slots_left = WORKER_BATCH_SIZE - jobs_processed
+            for i in range(slots_left):
+                start_time = time.time()
+                logger.info("Batch capacity", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "current_slot": jobs_processed + 1, "batch_size": WORKER_BATCH_SIZE, "batch_run_id": batch_run_id})
                 job = self.db.get_and_lock_pending_job()
                 if not job:
                     logger.info("No more pending jobs. Batch complete", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "jobs_processed": jobs_processed, "batch_run_id": batch_run_id})
@@ -308,11 +350,8 @@ class JobWorkerService:
                 await self.process_one_job(job, job_id=str(job.id), batch_run_id=batch_run_id)
                 jobs_processed += 1
 
-                # 3. Dynamic Pacing logic
                 end_time = time.time()
                 elapsed_time = end_time - start_time
-                
-                # We only sleep if the job processed FASTER than our safety limit
                 if elapsed_time < JINA_MIN_INTERVAL:
                     sleep_needed = JINA_MIN_INTERVAL - elapsed_time
                     logger.info("Processed faster than minimum interval; sleeping for safety", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_elapsed_s": elapsed_time, "sleep_s": sleep_needed, "batch_run_id": batch_run_id})

@@ -174,6 +174,37 @@ def clean_avature_url(url: str) -> str:
     except Exception:
         return url
 
+def clean_unstop_url(url: str) -> str:
+    """
+    Unstop: Removes trailing '/amp' from the path if present.
+    """
+    try:
+        parsed = urlparse(url)
+        path = parsed.path
+        # Remove trailing '/amp' if present
+        if path.endswith('/amp'):
+            path = path[:-4]
+        return urlunparse((parsed.scheme, parsed.netloc, path, "", parsed.query, ""))
+    except Exception:
+        return url
+
+def clean_job_title(raw_title: str) -> str:
+    """
+    Cleans job titles by:
+    - Parsing HTML tags and extracting text,
+    - Replacing HTML entities,
+    - Ensuring spaces between tags and text,
+    - Normalizing whitespace.
+    """
+    if not raw_title:
+        return ""
+    soup = BeautifulSoup(raw_title, "html.parser")
+    # Get text with spaces between tags
+    text = soup.get_text(separator=" ", strip=True)
+    # Replace multiple spaces with single space
+    text = re.sub(r"\s+", " ", text)
+    return text
+
 # --- CONFIGURATION ---
 
 @dataclass
@@ -285,7 +316,8 @@ PLATFORM_CONFIGS = {
         name="unstop",
         domain_keywords=["unstop.com"],
         # Matches: /jobs/<slug>-<id> OR /internships/<slug>-<id>
-        job_path_pattern=r"^/(jobs|internships)/[^/]+-\d+$"
+        job_path_pattern=r"^/(jobs|internships)/[^/]+-\d+$",
+        cleaner_func=clean_unstop_url
     ),
 
     "oracle": PlatformConfig(
@@ -422,7 +454,8 @@ class JobFeedProcessor:
             # 3. Detect Platform (Reuse config for naming)
             config = self._detect_platform_config(final_url)
             
-            clean_title = BeautifulSoup(entry.get('title', ''), 'html.parser').get_text(strip=True)
+            # Use improved title cleaner
+            clean_title = clean_job_title(entry.get('title', ''))
             published_time = self._parse_published_time(entry.get('published', ''))
             job_id = hashlib.md5(final_url.encode()).hexdigest()
             job_source = feed.platform if feed.platform in ("wellfound", "linkedin") else config.name

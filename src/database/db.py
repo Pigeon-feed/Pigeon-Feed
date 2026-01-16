@@ -865,11 +865,11 @@ class Database:
             "linkedin", "naukri", "unstop", 
         ]
         LOW_TRAFFIC_ATS = [
-            "greenhouse", "lever", "workable", "ashby", "workday", "breezy", 
+            "greenhouse", "lever", "workable", "ashby", "workday", "breezy", "wellfound",
             "freshteam", "oracle", "smartrecruiters", "zohorecruit", "keka", "avature",
         ]
         # [NEW] Bot Strict Platforms (Needs Jumbling)
-        SENSITIVE_PLATFORMS = ["wellfound", "indeed", "icims"]
+        SENSITIVE_PLATFORMS = ["indeed", "icims"]
         
         HIGH_COMPETITION_CATEGORIES = [
             "Software Engineering & Development",
@@ -1151,3 +1151,23 @@ class Database:
                 exc_info=True,
             )
             return 0
+    
+    def get_recent_failed_jobs(self, max_count: int = 10, within_hours: list = [1, 2]):
+        """
+        Returns up to `max_count` jobs that failed within the last `within_hours` hours.
+        """
+        now = datetime.now()
+        end_time = now - timedelta(hours=within_hours[0]) 
+        start_time = now - timedelta(hours=within_hours[1]) 
+
+        cursor = self.jobs.find(
+            {
+                "status": "failed",
+                "updated_at": {
+                    "$gte": start_time,
+                    "$lte": end_time
+                }
+            }
+        ).sort("updated_at", DESCENDING).limit(max_count)
+        
+        return [JobSchema(**doc) for doc in cursor]
