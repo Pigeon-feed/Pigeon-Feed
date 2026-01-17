@@ -354,8 +354,8 @@ PLATFORM_CONFIGS = {
         job_path_pattern=r"^/job-listings-.+\d+$"
     ),
     
-    "other": PlatformConfig(
-        name="other",
+    "others": PlatformConfig(
+        name="others",
         domain_keywords=[],
         job_path_pattern=r".*"
     )
@@ -371,16 +371,16 @@ class JobFeedProcessor:
         """Finds the correct config object based on the URL domain."""
         hostname = urlparse(url).hostname
         if not hostname:
-            return PLATFORM_CONFIGS["other"]
+            return PLATFORM_CONFIGS["others"]
 
         hostname = hostname.lower()
         for key, config in PLATFORM_CONFIGS.items():
-            if key == "other": continue
+            if key == "others": continue
             for keyword in config.domain_keywords:
                 if keyword in hostname:
                     return config
         
-        return PLATFORM_CONFIGS["other"]
+        return PLATFORM_CONFIGS["others"]
 
     def validate_and_clean_url(self, url: str) -> Optional[str]:
         """

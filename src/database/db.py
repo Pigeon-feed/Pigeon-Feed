@@ -22,7 +22,10 @@ class Database:
     def __new__(cls):
         if cls._instance is None:
             cls._instance = super(Database, cls).__new__(cls)
-            cls._instance.client = MongoClient(Config.MONGO_URI)
+            mongo_options = {
+                "serverSelectionTimeoutMS": 5000, 
+            }
+            cls._instance.client = MongoClient(Config.MONGO_URI, **mongo_options)
             try:
                 cls._instance.client.admin.command("ping")
                 logger.info("Database ping successful", extra={
@@ -822,53 +825,22 @@ class Database:
                 },
             )
     
-    def unlock_job(self, job_id: str):
+    def get_pending_job_ids_batch(self, limit: int = 20) -> list[str]:
         """
-        Resets a 'processing' job back to 'pending'.
-        Used by the worker in an exception handler to release the job
-        if the worker script itself crashes.
+        Runs the WEIGHTED URGENCY MATRIX to find the best candidate IDs.
+        Returns a list of Job IDs (strings).
+        Does NOT lock them; locking happens individually later.
         """
-        result = self.jobs.update_one(
-            {"_id": job_id, "status": "processing"},
-            {
-                "$set": {"status": "pending"},
-                "$unset": {"processing_started_at": "", "error_message": ""}
-            }
-        )
-        if result.matched_count:
-            logger.info(
-                "Unlocked job",
-                extra={
-                    "service": "Database",
-                    "event_category": "jobs",
-                    "job_id": job_id,
-                    "status": "unlocked",
-                },
-            )
-
-    def get_and_lock_pending_job(self) -> Optional[JobSchema]:
-        """
-        Atomically finds and locks the "best" pending job using a 
-        WEIGHTED URGENCY MATRIX with ANTI-CLUSTERING.
-        
-        Formula: Final Score = Time_Tier + Platform_Mod + Penalty + Entropy
-        """
-        max_retries = 5 
-        
         # --- CONFIGURATION ---
         FRESH_THRESHOLD_HOURS = 2.0
         DYING_THRESHOLD_HOURS = 12.0
         MAX_AGE_THRESHOLD_HOURS = 24.0
         
-        # Platform Groups
-        HIGH_TRAFFIC_PLATFORMS = [
-            "linkedin", "naukri", "unstop", 
-        ]
+        HIGH_TRAFFIC_PLATFORMS = ["linkedin", "naukri", "unstop"]
         LOW_TRAFFIC_ATS = [
             "greenhouse", "lever", "workable", "ashby", "workday", "breezy", "wellfound",
             "freshteam", "oracle", "smartrecruiters", "zohorecruit", "keka", "avature",
         ]
-        # [NEW] Bot Strict Platforms (Needs Jumbling)
         SENSITIVE_PLATFORMS = ["indeed", "icims"]
         
         HIGH_COMPETITION_CATEGORIES = [
@@ -876,140 +848,122 @@ class Database:
             "Data Science & AI",
             "Product & Project Management"
         ]
-        
-        for _ in range(max_retries):
-            now = datetime.now(timezone.utc)
-            max_age_cutoff_time = now - timedelta(hours=MAX_AGE_THRESHOLD_HOURS)
 
-            # Step 0: Find out what we processed last to avoid repetition
-            # We look for the most recently started job
-            last_job_doc = self.jobs.find_one(
-                {"processing_started_at": {"$exists": True}},
-                sort=[("processing_started_at", -1)],
-                projection={"source": 1}
-            )
-            last_source = last_job_doc["source"] if last_job_doc and "source" in last_job_doc else None
+        now = datetime.now(timezone.utc)
+        max_age_cutoff_time = now - timedelta(hours=MAX_AGE_THRESHOLD_HOURS)
 
-            pipeline = [
-                # 1. Filter viable jobs
-                {
-                    "$match": {
-                        "status": "pending",
-                        "published_time": { "$gte": max_age_cutoff_time }
-                    }
-                },
-                
-                # 2. Calculate Metrics
-                {
-                    "$addFields": {
-                        "age_hours": {
-                            "$divide": [
-                                {"$subtract": [now, "$published_time"]}, 
-                                1000 * 60 * 60
-                            ]
-                        },
-                    }
-                },
-                
-                # 3. Assign Scores
-                {
-                    "$addFields": {
-                        # Category Modifier
-                        # If it's a high competition role, we bump priority slightly to offset
-                        "category_score": {
-                            "$cond": {
-                                "if": { "$in": ["$category", HIGH_COMPETITION_CATEGORIES] },
-                                "then": 10, # Enough to neutralize the platform penalty
-                                "else": 0
-                            }
-                        },
-                        # A. Time Score (Base Priority)
-                        "time_score": {
-                            "$switch": {
-                                "branches": [
-                                    { "case": {"$lte": ["$age_hours", FRESH_THRESHOLD_HOURS]}, "then": 10 },
-                                    { "case": {"$gte": ["$age_hours", DYING_THRESHOLD_HOURS]}, "then": 20 }
-                                ],
-                                "default": 50
-                            }
-                        },
-                        
-                        # B. Platform Modifier
-                        "platform_modifier": {
-                            "$switch": {
-                                "branches": [
-                                    { 
-                                        "case": { "$in": ["$source", HIGH_TRAFFIC_PLATFORMS] }, 
-                                        "then": -5 
-                                    },
-                                    { 
-                                        "case": { "$in": ["$source", LOW_TRAFFIC_ATS] }, 
-                                        "then": 10 
-                                    }
-                                ],
-                                "default": 0
-                            }
-                        },
+        # Step 0: Find what we processed last to avoid clustering
+        last_job_doc = self.jobs.find_one(
+            {"processing_started_at": {"$exists": True}},
+            sort=[("processing_started_at", -1)],
+            projection={"source": 1}
+        )
+        last_source = last_job_doc["source"] if last_job_doc and "source" in last_job_doc else None
 
-                        # C. Consecutive Penalty (The Jumbler)
-                        # If this job is from a Sensitive Platform AND matches the Last Processed Platform,
-                        # add a huge penalty to push it down the list.
-                        "consecutive_penalty": {
-                            "$cond": {
-                                "if": { 
-                                    "$and": [
-                                        { "$in": ["$source", SENSITIVE_PLATFORMS] },
-                                        { "$eq": ["$source", last_source] } # Checks if we just ran this
-                                    ]
-                                },
-                                "then": 40, # High enough to drop it below "Fresh" and "Dying" tiers
-                                "else": 0
-                            }
-                        },
-                        
-                        # D. Entropy
-                        "entropy": { "$rand": {} }
-                    }
-                },
-                
-                # 4. Calculate Final Weighted Score
-                {
-                    "$addFields": {
-                        "final_priority_score": {
-                            # Add the new penalty to the sum
-                            "$add": ["$time_score", "$platform_modifier", "$consecutive_penalty", "$entropy", "$category_score"]
-                        }
-                    }
-                },
-                
-                # 5. Sort by Final Score
-                {
-                    "$sort": { "final_priority_score": 1 }
-                },
-                
-                { "$limit": 1 },
-                { "$project": {"_id": 1} }
-            ]
-
-            best_job_list = list(self.jobs.aggregate(pipeline))
-
-            if not best_job_list:
-                logger.info(
-                    "No pending jobs found",
-                    extra={
-                        "service": "Database",
-                        "event_category": "jobs",
-                        "max_age_hours": MAX_AGE_THRESHOLD_HOURS,
-                        "status": "none_found",
+        pipeline = [
+            # 1. Filter viable jobs
+            {
+                "$match": {
+                    "status": "pending",
+                    "published_time": { "$gte": max_age_cutoff_time }
+                }
+            },
+            
+            # 2. Calculate Metrics
+            {
+                "$addFields": {
+                    "age_hours": {
+                        "$divide": [
+                            {"$subtract": [now, "$published_time"]}, 
+                            1000 * 60 * 60
+                        ]
                     },
-                )
-                return None
+                }
+            },
+            
+            # 3. Assign Scores
+            {
+                "$addFields": {
+                    # Category Modifier
+                    "category_score": {
+                        "$cond": {
+                            "if": { "$in": ["$category", HIGH_COMPETITION_CATEGORIES] },
+                            "then": 10,
+                            "else": 0
+                        }
+                    },
+                    # A. Time Score (Base Priority)
+                    "time_score": {
+                        "$switch": {
+                            "branches": [
+                                { "case": {"$lte": ["$age_hours", FRESH_THRESHOLD_HOURS]}, "then": 10 },
+                                { "case": {"$gte": ["$age_hours", DYING_THRESHOLD_HOURS]}, "then": 20 }
+                            ],
+                            "default": 50
+                        }
+                    },
+                    
+                    # B. Platform Modifier
+                    "platform_modifier": {
+                        "$switch": {
+                            "branches": [
+                                { "case": { "$in": ["$source", HIGH_TRAFFIC_PLATFORMS] }, "then": -5 },
+                                { "case": { "$in": ["$source", LOW_TRAFFIC_ATS] }, "then": 10 }
+                            ],
+                            "default": 0
+                        }
+                    },
 
-            best_job_id = best_job_list[0]["_id"]
+                    # C. Consecutive Penalty
+                    "consecutive_penalty": {
+                        "$cond": {
+                            "if": { 
+                                "$and": [
+                                    { "$in": ["$source", SENSITIVE_PLATFORMS] },
+                                    { "$eq": ["$source", last_source] }
+                                ]
+                            },
+                            "then": 40,
+                            "else": 0
+                        }
+                    },
+                    
+                    # D. Entropy
+                    "entropy": { "$rand": {} }
+                }
+            },
+            
+            # 4. Calculate Final Weighted Score
+            {
+                "$addFields": {
+                    "final_priority_score": {
+                        "$add": ["$time_score", "$platform_modifier", "$consecutive_penalty", "$entropy", "$category_score"]
+                    }
+                }
+            },
+            
+            # 5. Sort by Final Score
+            { "$sort": { "final_priority_score": 1 } },
+            
+            # 6. Limit & Project
+            { "$limit": limit },
+            { "$project": {"_id": 1} }
+        ]
 
-            # Atomic Lock
+        results = list(self.jobs.aggregate(pipeline))
+        return [str(doc["_id"]) for doc in results]
+    
+    def lock_specific_job(self, job_id: str) -> Optional[JobSchema]:
+        """
+        Atomically attempts to lock a specific job ID.
+        Returns the Job object if successful, None if already taken/processed.
+        """
+        try:
             locked_job_doc = self.jobs.find_one_and_update(
-                { "_id": best_job_id, "status": "pending" },
+                {
+                    "_id": job_id, 
+                    "status": "pending" 
+                },
                 { 
                     "$set": { 
                         "status": "processing", 
@@ -1020,38 +974,13 @@ class Database:
             )
 
             if locked_job_doc:
-                logger.info(
-                    "Locked job for processing",
-                    extra={
-                        "service": "Database",
-                        "event_category": "jobs",
-                        "job_id": locked_job_doc["_id"],
-                        "strategy": "smooth_urgency",
-                        "status": "locked",
-                    },
-                )
                 return JobSchema(**locked_job_doc)
+                
+            return None
 
-            logger.warning(
-                "Job lock race condition",
-                extra={
-                    "service": "Database",
-                    "event_category": "jobs",
-                    "job_id": best_job_id,
-                    "status": "race_condition",
-                },
-            )
-
-        logger.error(
-            "Failed to lock a job after retries",
-            extra={
-                "service": "Database",
-                "event_category": "jobs",
-                "max_retries": max_retries,
-                "status": "failed_to_lock",
-            },
-        )
-        return None
+        except Exception as e:
+            logger.error(f"Error locking specific job {job_id}: {e}")
+            return None
 
     def cleanup_stuck_jobs(self, timeout_hours: int = 1):
         """
@@ -1152,22 +1081,27 @@ class Database:
             )
             return 0
     
-    def get_recent_failed_jobs(self, max_count: int = 10, within_hours: list = [1, 2]):
+    def get_recent_failed_jobs(self, max_count: int = 20, within_hours: list[int] = [1, 2]) -> list[JobSchema]:
         """
-        Returns up to `max_count` jobs that failed within the last `within_hours` hours.
+        Fetches jobs that failed recently within a specific time window.
+        Default: Failed between 1 and 2 hours ago.
         """
-        now = datetime.now()
-        end_time = now - timedelta(hours=within_hours[0]) 
-        start_time = now - timedelta(hours=within_hours[1]) 
+        now = datetime.now(timezone.utc)
+        
+        # "start" is the older time (e.g., 2 hours ago), "end" is the newer time (e.g., 1 hour ago)
+        end_time = now - timedelta(hours=within_hours[0])
+        start_time = now - timedelta(hours=within_hours[1])
 
-        cursor = self.jobs.find(
-            {
-                "status": "failed",
-                "updated_at": {
-                    "$gte": start_time,
-                    "$lte": end_time
-                }
+        query = {
+            "status": "failed",
+            # We look at processing_started_at to determine when it failed recently
+            "processing_started_at": {
+                "$gte": start_time,
+                "$lte": end_time
             }
-        ).sort("updated_at", DESCENDING).limit(max_count)
+        }
+
+        # Sort by published_time ASC (retry the ones that failed longest ago first within the window)
+        cursor = self.jobs.find(query).sort("published_time", 1).limit(max_count)
         
         return [JobSchema(**doc) for doc in cursor]

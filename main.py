@@ -108,41 +108,34 @@ async def run_job_discoverer():
             "status": "failed"
         })
         
-async def run_job_worker():
-    """Wrapper to run the async job worker."""
-    start_time = time.time()
+# --- Updated Job Worker: Continuous Loop ---
+async def run_continuous_worker_loop():
+    """
+    The Infinite Processor.
+    Runs continuously, pauses only when DB is empty.
+    Replaces the 'run_job_worker' scheduled task.
+    """
+    logger.info("Starting Continuous Worker Loop...", extra={"service": "JobWorkerService", "event_category": "initialization"})
+    worker_service = None
     try:
-        batch_run_id = str(uuid.uuid4())[:8]
-        logger.info("Job worker job started", extra={
-            "service": "JobWorkerService",
-            "pipeline_stage": "processing",
-            "event_category": "job_lifecycle",
-            "batch_run_id": batch_run_id,
-        })
-        async with JobWorkerService() as worker:
-            await worker.run_batch_once(batch_run_id=batch_run_id)
-        duration_ms = (time.time() - start_time) * 1000
-        logger.info("Job worker job completed", extra={
-            "service": "JobWorkerService",
-            "pipeline_stage": "processing",
-            "duration_ms": duration_ms,
-            "status": "success",
-            "batch_run_id": batch_run_id,
-            "event_category": "job_lifecycle"
-        })
+        worker_service = JobWorkerService()
+        while True:
+            processed_count = await worker_service.run_continuous_cycle()
+            if processed_count == 0:
+                logger.info("Queue empty. Sleeping for 120 seconds...", extra={"service": "JobWorkerService", "status": "idle"})
+                await asyncio.sleep(120)
+            else:
+                await asyncio.sleep(1)
+    except asyncio.CancelledError:
+        logger.info("Worker loop cancelled.")
     except Exception as e:
-        duration_ms = (time.time() - start_time) * 1000
-        logger.exception("Job worker job failed", extra={
-            "service": "JobWorkerService",
-            "pipeline_stage": "processing",
-            "duration_ms": duration_ms,
-            "status": "failed",
-            "batch_run_id": batch_run_id,
-            "event_category": "job_lifecycle"
-        })
+        logger.exception("Critical crash in Main Worker Loop", extra={"service": "JobWorkerService"})
+        await asyncio.sleep(10)
+    finally:
+        if worker_service:
+            pass
 
-
-# Create an async main function to hold all logic
+# --- Main execution ---
 async def main():
     
     logger.info("Configuration validation started", extra={
@@ -164,14 +157,9 @@ async def main():
     # digester = DigesterService()
 
     # 2. Initialize scheduler
-    # Create a thread pool for all SYNC (blocking) jobs
     executors = {
         'blocking_pool': ThreadPoolExecutor(max_workers=3) 
     }
-    
-    # Initialize the scheduler.
-    # We DON'T set a default executor, so the default is AsyncIOExecutor.
-    # This is what will run your async jobs correctly.
     scheduler = AsyncIOScheduler(executors=executors)
     logger.info("Scheduler initialized", extra={
         "event_category": "initialization",
@@ -181,20 +169,20 @@ async def main():
     # --- 3. Add Jobs (Corrected) ---
 
     # --- HIGH-PRIORITY ASYNC JOBS ---
-    # These run on the 'default' (AsyncIO) executor.
-    # No 'executor' key is specified. This fixes the warning.
     scheduler.add_job(
         run_job_discoverer,
         trigger="interval",
         minutes=20,
         id="job_discoverer",
     )
-    
+
+    # --- LOW-PRIORITY SYNC (BLOCKING) JOBS ---
     scheduler.add_job(
-        run_job_worker,
+        cleanup_stuck_jobs_and_temp_files,
         trigger="interval",
-        minutes=5,
-        id="job_worker",
+        hours=24,
+        id="janitor_job",
+        executor='blocking_pool'  # <-- Run in thread pool
     )
 
     # scheduler.add_job(
@@ -204,9 +192,6 @@ async def main():
     #     id="twitter_discoverer_job",
     # )
 
-    # --- LOW-PRIORITY SYNC (BLOCKING) JOBS ---
-    # These are all offloaded to the 'blocking_pool' so they
-    # don't stop your high-priority async jobs from running.
     # scheduler.add_job(
     #     insta_discoverer.run_once,
     #     trigger="interval",
@@ -231,58 +216,36 @@ async def main():
     #     executor='blocking_pool'  # <-- Run in thread pool
     # )
 
-    scheduler.add_job(
-        cleanup_stuck_jobs_and_temp_files,
-        trigger="interval",
-        hours=24,
-        id="janitor_job",
-        executor='blocking_pool'  # <-- Run in thread pool
-    )
-
-    # --- End of Add Jobs ---
 
     print("=" * 50)
-    print("Worker Service Scheduler is now running.")
-    print("  - ASYNC jobs (JobWorker, etc.) run on the main loop for high priority.")
-    print("  - SYNC jobs (Insta, Digester, etc.) run in the 'blocking_pool'.")
+    print("Worker Service is running.")
+    print("  - [Background] Job Discoverer: Every 20 mins")
+    print("  - [Foreground] Job Worker:     Continuous Loop (Prefetch & Pace)")
     print("Press Ctrl+C to exit.")
     print("=" * 50)
 
     # 4. Run initial jobs and start the main loop
     try:
-        # This prevents them from blocking the async startup
         logger.info("Initial sync jobs started", extra={
             "event_category": "initialization"
         })
         # await asyncio.to_thread(insta_discoverer.run_once)
-        
         # await asyncio.to_thread(content_worker.run_once)
-        
         # await asyncio.to_thread(digester.run_daily_digest)
-        
         # logger.info("Initial sync jobs completed", extra={
         #     "event_category": "initialization",
         #     "status": "success"
         # })
-        
-        # Run initial async jobs (this was already correct)
         # logger.info("Initial Twitter discoverer job started", extra={
         #     "service": "TwitterDiscovererService",
         #     "event_category": "initialization"
         # })
         # await run_twitter_job()
-        
         logger.info("Initial Job discoverer job started", extra={
             "service": "JobDiscovererService",
             "event_category": "initialization"
         })
         await run_job_discoverer()
-
-        logger.info("Initial Job worker job started", extra={
-            "service": "JobWorkerService",
-            "event_category": "initialization"
-        })
-        await run_job_worker()
 
         logger.info("All initial jobs completed, scheduler starting", extra={
             "event_category": "initialization",
@@ -292,8 +255,8 @@ async def main():
         # Start the scheduler
         scheduler.start()
         
-        # Keep the script alive forever
-        await asyncio.Event().wait()
+        # Start the continuous worker loop (blocks forever)
+        await run_continuous_worker_loop()
 
     except (KeyboardInterrupt, SystemExit):
         logger.info("Shutdown signal received", extra={
@@ -312,6 +275,5 @@ async def main():
         scheduler.shutdown()
 
 
-# --- Main execution ---
 if __name__ == "__main__":
     asyncio.run(main())

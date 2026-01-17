@@ -3,6 +3,8 @@ from typing import Any, Dict, Optional
 import aiohttp
 import time
 import re
+import uuid
+from datetime import datetime
 
 from src.database.db import Database
 from src.database.vector_store import VectorStore, VectorStoreError
@@ -12,7 +14,6 @@ from src.config import logger, Config
 from src.fetchers.inner_text import Fetcher
 from src.extractors.jina_filter import Filter
 from src.extractors.ai_job_extraction import Extractor
-
 
 INDIAN_LOCATIONS = [
     # Tier 1 Tech Hubs
@@ -30,6 +31,7 @@ INDIAN_LOCATIONS = [
     "Punjab", "Madhya Pradesh", "Bihar", "Odisha", "Assam", "Goa", 
     "India", "Remote"
 ]
+
 # --- IMPORT BOT API CLIENT FOR ALERTS ---
 try:
     from src.notifier.bot_api_client import BotApiClient
@@ -43,19 +45,39 @@ except ImportError:
         def send_groq_api_key_failed_alert(self):
             return False
 
-
-# Process up to 20 jobs per run (one batch)
+# Process up to 20 jobs per cycle
 WORKER_BATCH_SIZE = 20
-# Jina free tier: 20 RPM → wait 3s per request minimum
-JINA_MIN_INTERVAL = 3.0 # seconds
+
+# --- JINA RATE LIMITER LOGIC ---
+class JinaRateLimiter:
+    """
+    Manages Jina's 20 RPM limit (1 request every ~3 seconds).
+    Global instance ensures checking persists across service restarts.
+    """
+    def __init__(self, rpm=20):
+        # We add a small buffer (19 RPM target) to account for network latency variability
+        safe_rpm = rpm - 1 
+        self.interval = 60.0 / safe_rpm
+        self.last_request_time = 0
+
+    async def wait_for_slot(self):
+        now = time.time()
+        elapsed = now - self.last_request_time
+        wait_needed = self.interval - elapsed
+        
+        if wait_needed > 0:
+            await asyncio.sleep(wait_needed)
+        
+        self.last_request_time = time.time()
+
+# Global instance to maintain state across different JobWorkerService instantiations
+GLOBAL_JINA_LIMITER = JinaRateLimiter(rpm=20)
 
 
 class JobWorkerService:
     """
     Asynchronous job posting processor.
-
-    This is an ASYNC worker called from the scheduler's main event loop.
-    Runs every 10 minutes to process pending job postings.
+    Designed for Continuous Loop execution.
     """
 
     def __init__(self):
@@ -172,6 +194,7 @@ class JobWorkerService:
     async def process_one_job(self, job: JobSchema, job_id: str, batch_run_id: Optional[str] = None) -> None:
         """
         Runs the full Jina → AI → DB → Vector → Bot pipeline for one job.
+        Includes Smart Rate Limiting.
         """
         try:
             logger.info("Processing job started", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_id": job_id, "title": job.title, "batch_run_id": batch_run_id})
@@ -181,6 +204,8 @@ class JobWorkerService:
                 logger.info("Processing Wellfound job (fast-path)", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_id": job_id, "source": job.source, "batch_run_id": batch_run_id})
                 self.db.update_job_status(job_id, "processed")
                 parsed_data = self.fetcher.parse_wellfound_job(job)
+                
+                # [Optimization] Construct update data directly
                 update_data = {
                     "company": parsed_data["extracted_company"],
                     "location": parsed_data["extracted_location"],
@@ -193,6 +218,7 @@ class JobWorkerService:
                     "tech_stack_good_to_have": [],
                 }
                 self.db.update_job_details(job_id, update_data)
+                
                 alert_payload = {
                     "id": job_id,
                     "title": parsed_data["clean_title"],
@@ -212,7 +238,13 @@ class JobWorkerService:
 
             # --- Select fetch method based on job.source ---
             fetch_method = None
-            source_key = (job.source or "default").lower()
+            source_key = (job.source or "others").lower()
+
+            # --- RATE LIMITING LOGIC ---
+            if source_key != "wellfound":
+                # If it's NOT Wellfound, we must respect Jina/Scraper limits
+                await GLOBAL_JINA_LIMITER.wait_for_slot()
+
             if source_key in ["icims", "indeed"]:
                 fetch_method = self.fetcher.get_icims_indeed_content
             else:
@@ -302,70 +334,68 @@ class JobWorkerService:
             logger.exception("Unhandled error processing job", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_id": getattr(job, "id", None) or job_id, "error_type": type(e).__name__, "error_details": str(e), "batch_run_id": batch_run_id})
             self.db.update_job_status(job_id, "failed")
 
-    async def run_batch_once(self, batch_run_id: Optional[str] = None) -> None:
+    async def run_continuous_cycle(self) -> int:
         """
-        Main worker logic using "Locker-Processor Loop".
-        Now also retries failed jobs from the last hour first.
+        Processes a batch of jobs sequentially using 'Prefetch & Pace'.
+        Returns the number of jobs processed.
         """
-        logger.info("Job processor batch started", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "pipeline_stage": "batch_start", "batch_run_id": batch_run_id})
+        # Generate cycle ID for logging traceability
+        cycle_id = str(uuid.uuid4())[:8]
+        
+        logger.info("Job processor cycle started", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "pipeline_stage": "cycle_start", "batch_run_id": cycle_id})
+        
         jobs_processed = 0
         try:
-            # --- Retry failed jobs from last hour first ---
+            # --- 1. Retry failed jobs (Priority) ---
             failed_jobs = self.db.get_recent_failed_jobs(max_count=WORKER_BATCH_SIZE, within_hours=[1, 2])
-            failed_count = len(failed_jobs)
-            failed_retry_failed = False
-
+            
             for i, job in enumerate(failed_jobs):
-                start_time = time.time()
-                logger.info("Retrying failed job", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "current_slot": i + 1, "batch_size": WORKER_BATCH_SIZE, "job_id": job.id, "batch_run_id": batch_run_id})
-                await self.process_one_job(job, job_id=str(job.id), batch_run_id=batch_run_id)
+                logger.info("Retrying failed job", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "current_slot": i + 1, "batch_size": WORKER_BATCH_SIZE, "job_id": job.id, "batch_run_id": cycle_id})
+                
+                await self.process_one_job(job, job_id=str(job.id), batch_run_id=cycle_id)
                 jobs_processed += 1
 
                 # Check if job is still failed after processing
                 refreshed = self.db.jobs.find_one({"_id": job.id})
                 if refreshed and refreshed.get("status") == "failed":
-                    logger.warning("Job failed again on retry, skipping remaining failed jobs", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_id": job.id, "batch_run_id": batch_run_id})
-                    failed_retry_failed = True
+                    logger.warning("Job failed again on retry, skipping remaining failed jobs", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_id": job.id, "batch_run_id": cycle_id})
                     break
 
-                end_time = time.time()
-                elapsed_time = end_time - start_time
-                if elapsed_time < JINA_MIN_INTERVAL:
-                    sleep_needed = JINA_MIN_INTERVAL - elapsed_time
-                    logger.info("Processed faster than minimum interval; sleeping for safety", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_elapsed_s": elapsed_time, "sleep_s": sleep_needed, "batch_run_id": batch_run_id})
-                    await asyncio.sleep(sleep_needed)
-                else:
-                    logger.info("Processed without additional sleep", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_elapsed_s": elapsed_time, "batch_run_id": batch_run_id})
-
-            # If a failed job failed again, skip the rest of failed jobs and fill with pending jobs
+            # --- 2. Fill remaining capacity with Pending Jobs ---
             slots_left = WORKER_BATCH_SIZE - jobs_processed
-            for i in range(slots_left):
-                start_time = time.time()
-                logger.info("Batch capacity", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "current_slot": jobs_processed + 1, "batch_size": WORKER_BATCH_SIZE, "batch_run_id": batch_run_id})
-                job = self.db.get_and_lock_pending_job()
-                if not job:
-                    logger.info("No more pending jobs. Batch complete", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "jobs_processed": jobs_processed, "batch_run_id": batch_run_id})
-                    break
+            
+            if slots_left > 0:
+                # Optimized: Fetch a batch of Candidate IDs first (Lightweight)
+                candidate_ids = self.db.get_pending_job_ids_batch(limit=slots_left)
+                
+                if not candidate_ids:
+                    logger.info("No more pending jobs found via strategy", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "status": "empty_queue", "batch_run_id": cycle_id})
+                
+                for i, job_id in enumerate(candidate_ids):
+                    # Atomic Step: Try to lock this specific ID
+                    job = self.db.lock_specific_job(job_id)
+                    
+                    if not job:
+                        # Race condition: Someone else grabbed it between fetch and lock
+                        continue 
 
-                await self.process_one_job(job, job_id=str(job.id), batch_run_id=batch_run_id)
-                jobs_processed += 1
+                    logger.info("Processing pending job", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "current_slot": jobs_processed + 1, "batch_size": WORKER_BATCH_SIZE, "batch_run_id": cycle_id})
+                    
+                    await self.process_one_job(job, job_id=str(job.id), batch_run_id=cycle_id)
+                    jobs_processed += 1
+                    
+                    # Tiny yield to ensure we don't block the event loop if CPU bound
+                    await asyncio.sleep(0.01)
 
-                end_time = time.time()
-                elapsed_time = end_time - start_time
-                if elapsed_time < JINA_MIN_INTERVAL:
-                    sleep_needed = JINA_MIN_INTERVAL - elapsed_time
-                    logger.info("Processed faster than minimum interval; sleeping for safety", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_elapsed_s": elapsed_time, "sleep_s": sleep_needed, "batch_run_id": batch_run_id})
-                    await asyncio.sleep(sleep_needed)
-                else:
-                    logger.info("Processed without additional sleep", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_elapsed_s": elapsed_time, "batch_run_id": batch_run_id})
-
-            logger.info("Job processor batch complete", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "jobs_processed": jobs_processed, "status": "completed", "batch_run_id": batch_run_id})
+            logger.info("Job processor cycle complete", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "jobs_processed": jobs_processed, "status": "completed", "batch_run_id": cycle_id})
+            
+            return jobs_processed
 
         except Exception as e:
-            logger.exception("Unhandled critical error in worker batch", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "error_type": type(e).__name__, "error_details": str(e), "batch_run_id": batch_run_id})
+            logger.exception("Unhandled critical error in worker cycle", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "error_type": type(e).__name__, "error_details": str(e), "batch_run_id": cycle_id})
+            return jobs_processed
         finally:
-            logger.info("Job processor run finished", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "pipeline_stage": "batch_end", "jobs_processed": jobs_processed, "batch_run_id": batch_run_id})
-
+            logger.info("Job processor cycle finished", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "pipeline_stage": "cycle_end", "jobs_processed": jobs_processed, "batch_run_id": cycle_id})
 
 async def main():
     """Main function to run the service in a continuous loop."""

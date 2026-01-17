@@ -595,7 +595,7 @@ PLATFORM_CONFIG = {
 
     # =================================================================================
     
-   "default": {
+   "others": {
         "strategy": "text_stream",
         "start_of_content_phrases": [], # SAFETY: Never cut the top blindly on unknown sites.
         "end_of_content_phrases": [

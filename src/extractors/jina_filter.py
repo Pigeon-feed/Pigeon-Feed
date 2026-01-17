@@ -248,7 +248,7 @@ class Filter:
         except Exception:
             pass
 
-    def filter_text(self, raw_text: Optional[str], platform: str = "default", job_id: Optional[str] = None) -> str:
+    def filter_text(self, raw_text: Optional[str], platform: str = "others", job_id: Optional[str] = None) -> str:
         """
         Main Pipeline Entry Point.
         Accepts raw innerText (or markdown) and returns a compressed string.
@@ -275,10 +275,10 @@ class Filter:
 
         # 0. Setup
         platform_key = platform.lower()
-        config = PLATFORM_CONFIG[platform_key] if platform_key in PLATFORM_CONFIG else PLATFORM_CONFIG["default"]
+        config = PLATFORM_CONFIG[platform_key] if platform_key in PLATFORM_CONFIG else PLATFORM_CONFIG["others"]
         logger.info("Text filtering started", extra={
             "service": "JinaFilter",
-            "platform": platform_key if platform_key in PLATFORM_CONFIG else "default",
+            "platform": platform_key if platform_key in PLATFORM_CONFIG else "others",
             "input_length": len(raw_text),
             "event_category": "parsing",
             "job_id": job_id
@@ -348,7 +348,7 @@ class Filter:
         duration_ms = (time.time() - start_time) * 1000
         logger.info("Text filtering completed", extra={
             "service": "JinaFilter",
-            "platform": platform_key if platform_key in PLATFORM_CONFIG else "default",
+            "platform": platform_key if platform_key in PLATFORM_CONFIG else "others",
             "input_length": len(raw_text),
             "output_length": len(final_text),
             "blocks_kept": len(kept_blocks),
