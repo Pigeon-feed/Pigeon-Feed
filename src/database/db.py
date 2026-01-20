@@ -698,16 +698,14 @@ class Database:
             job_dict = self._dump_model(job)
             job_id = job_dict.get("_id") # Use the ID we generated
             
-            # Use job_url for uniqueness check
-            job_url = job_dict.get("job_url")
-            if not job_id or not job_url:
+            if not job_id:
                 logger.debug("Skipping job without _id or job_url.")
                 continue
 
             operations.append(
                 UpdateOne(
-                    {"job_url": job_url}, # Uniqueness constraint
-                    {"$setOnInsert": job_dict}, # Only insert if new
+                    {"_id": job_id},
+                    {"$setOnInsert": job_dict},
                     upsert=True
                 )
             )
@@ -865,7 +863,7 @@ class Database:
             {
                 "$match": {
                     "status": "pending",
-                    "published_time": { "$gte": max_age_cutoff_time }
+                    "added_at": { "$gte": max_age_cutoff_time }
                 }
             },
             
@@ -874,7 +872,7 @@ class Database:
                 "$addFields": {
                     "age_hours": {
                         "$divide": [
-                            {"$subtract": [now, "$published_time"]}, 
+                            {"$subtract": [now, "$added_at"]}, 
                             1000 * 60 * 60
                         ]
                     },

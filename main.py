@@ -68,45 +68,6 @@ except Exception as e:
         "event_category": "initialization"
     })
     job_discoverer = None
-
-async def run_job_discoverer():
-    """Wrapper to run the async job discoverer."""
-    if job_discoverer:
-        start_time = time.time()
-        try:
-            batch_run_id = str(uuid.uuid4())[:8]
-            logger.info("Job discoverer job started", extra={
-                "service": "JobDiscovererService",
-                "pipeline_stage": "discovery",
-                "event_category": "job_lifecycle",
-                "batch_run_id": batch_run_id,
-            })
-            await job_discoverer.run_once(batch_run_id=batch_run_id)
-            duration_ms = (time.time() - start_time) * 1000
-            logger.info("Job discoverer job completed", extra={
-                "service": "JobDiscovererService",
-                "pipeline_stage": "discovery",
-                "duration_ms": duration_ms,
-                "status": "success",
-                "batch_run_id": batch_run_id,
-                "event_category": "job_lifecycle"
-            })
-        except Exception as e:
-            duration_ms = (time.time() - start_time) * 1000
-            logger.exception("Job discoverer job failed", extra={
-                "service": "JobDiscovererService",
-                "pipeline_stage": "discovery",
-                "duration_ms": duration_ms,
-                "status": "failed",
-                "batch_run_id": batch_run_id,
-                "event_category": "job_lifecycle"
-            })
-    else:
-        logger.error("Job discoverer not initialized", extra={
-            "service": "JobDiscovererService",
-            "event_category": "initialization",
-            "status": "failed"
-        })
         
 # --- Updated Job Worker: Continuous Loop ---
 async def run_continuous_worker_loop():
@@ -170,10 +131,10 @@ async def main():
 
     # --- HIGH-PRIORITY ASYNC JOBS ---
     scheduler.add_job(
-        run_job_discoverer,
-        trigger="interval",
-        minutes=20,
-        id="job_discoverer",
+    lambda: asyncio.create_task(job_discoverer.run_once()),
+    trigger="interval", 
+    minutes=20, 
+    id="job_discoverer"
     )
 
     # --- LOW-PRIORITY SYNC (BLOCKING) JOBS ---
