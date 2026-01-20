@@ -10,9 +10,9 @@ from src.database.schemas import JobSchema
 
 job_discoverer = JobDiscovererService()
 async def main():
-    async with JobWorkerService() as worker:
-            await worker.run_batch_once(batch_run_id="test 001")
-    # await job_discoverer.run_once(batch_run_id="test 001")
+    # async with JobWorkerService() as worker:
+    #         await worker.run_batch_once(batch_run_id="test 001")
+    await job_discoverer.run_once(batch_run_id="test 001")
 
 if __name__ == "__main__":
     try:

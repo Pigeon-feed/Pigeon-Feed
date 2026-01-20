@@ -865,7 +865,7 @@ class Database:
             {
                 "$match": {
                     "status": "pending",
-                    "published_time": { "$gte": max_age_cutoff_time }
+                    "added_at": { "$gte": max_age_cutoff_time }
                 }
             },
             
@@ -874,7 +874,7 @@ class Database:
                 "$addFields": {
                     "age_hours": {
                         "$divide": [
-                            {"$subtract": [now, "$published_time"]}, 
+                            {"$subtract": [now, "$added_at"]}, 
                             1000 * 60 * 60
                         ]
                     },

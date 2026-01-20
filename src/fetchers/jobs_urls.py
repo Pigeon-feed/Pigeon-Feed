@@ -7,7 +7,7 @@ import time
 from bs4 import BeautifulSoup
 from urllib.parse import urlparse, urlunparse, parse_qs, urlencode
 from typing import List, Dict, Any, Optional
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from dateutil.parser import isoparse
 from src.config import logger
@@ -75,30 +75,30 @@ def clean_icims_url(url: str) -> str:
     except Exception:
         return url
 
-def clean_indeed_url(url: str) -> str:
-    """
-    Indeed: Extracts 'jk' or 'vjk' ID and forces structure: /viewjob?jk=<ID>
-    This handles cases where the job ID is buried in a search URL.
-    """
-    try:
-        parsed = urlparse(url)
-        qs = parse_qs(parsed.query)
+# def clean_indeed_url(url: str) -> str:
+#     """
+#     Indeed: Extracts 'jk' or 'vjk' ID and forces structure: /viewjob?jk=<ID>
+#     This handles cases where the job ID is buried in a search URL.
+#     """
+#     try:
+#         parsed = urlparse(url)
+#         qs = parse_qs(parsed.query)
         
-        # Check for 'jk' or 'vjk' (vjk usually maps to jk in viewjob)
-        job_key = None
-        if "jk" in qs:
-            job_key = qs["jk"][0]
-        elif "vjk" in qs:
-            job_key = qs["vjk"][0]
+#         # Check for 'jk' or 'vjk' (vjk usually maps to jk in viewjob)
+#         job_key = None
+#         if "jk" in qs:
+#             job_key = qs["jk"][0]
+#         elif "vjk" in qs:
+#             job_key = qs["vjk"][0]
             
-        if job_key:
-            # Reconstruct completely new URL
-            new_query = urlencode({"jk": job_key})
-            return urlunparse((parsed.scheme, parsed.netloc, "/viewjob", "", new_query, ""))
+#         if job_key:
+#             # Reconstruct completely new URL
+#             new_query = urlencode({"jk": job_key})
+#             return urlunparse((parsed.scheme, parsed.netloc, "/viewjob", "", new_query, ""))
             
-        return url
-    except Exception:
-        return url
+#         return url
+#     except Exception:
+#         return url
 
 def clean_oracle_url(url: str) -> str:
     """
@@ -309,7 +309,7 @@ PLATFORM_CONFIGS = {
         domain_keywords=["indeed.com", "indeed.in"],
         # Matches: /viewjob (Since cleaner forces this path)
         job_path_pattern=r"^/viewjob$", 
-        cleaner_func=clean_indeed_url
+        # cleaner_func=clean_indeed_url
     ),
 
     "unstop": PlatformConfig(
@@ -360,10 +360,9 @@ PLATFORM_CONFIGS = {
         job_path_pattern=r".*"
     )
 }
-
 # --- PROCESSOR CLASS ---
 
-class JobFeedProcessor:
+class JobFeedParser:
     def __init__(self, session: aiohttp.ClientSession):
         self.session = session
 
@@ -372,14 +371,12 @@ class JobFeedProcessor:
         hostname = urlparse(url).hostname
         if not hostname:
             return PLATFORM_CONFIGS["others"]
-
         hostname = hostname.lower()
         for key, config in PLATFORM_CONFIGS.items():
             if key == "others": continue
             for keyword in config.domain_keywords:
                 if keyword in hostname:
                     return config
-        
         return PLATFORM_CONFIGS["others"]
 
     def validate_and_clean_url(self, url: str) -> Optional[str]:
@@ -389,31 +386,19 @@ class JobFeedProcessor:
         3. Validates if it matches the 'Job Post' pattern.
         """
         try:
-            # 1. Detect Config (Using raw URL to ensure we don't break zappyhire yet)
             config = self._detect_platform_config(url)
-            
             clean_url = url
-
-            # 2. Cleaning Strategy
+            
             if config.cleaner_func:
-                # Use specific platform cleaner
                 clean_url = config.cleaner_func(url)
             else:
-                # Default: Strip query params and fragments for safety
                 parsed = urlparse(url)
                 clean_url = urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
-
-            # 3. Validate Path Pattern
-            # We parse again to check the path against regex
-            parsed_clean = urlparse(clean_url)
             
+            parsed_clean = urlparse(clean_url)
             if not re.match(config.job_path_pattern, parsed_clean.path):
-                # Only log debug to avoid flooding logs with noisy urls
-                # logger.debug(f"Validation Failed [{config.name}]: {clean_url}")
                 return None 
-
             return clean_url
-
         except Exception as e:
             logger.error(f"Url validation error for {url}: {e}")
             return None
@@ -473,37 +458,27 @@ class JobFeedProcessor:
             })
 
             return JobSchema(
-                id=job_id,
-                title=clean_title,
+                id=job_id, 
+                title=clean_title, 
                 job_url=final_url,
-                source_url=google_url,
+                source_url=google_url, 
                 source=job_source,
-                published_time=published_time,
+                published_time=published_time, 
                 category=feed.category,
-                status="pending",
-                company=None,
+                status="pending", 
+                company=None, 
                 location=None,
-                experience_required=None,
+                experience_required=None, 
                 salary_range=None,
-                job_type=None,
+                job_type=None, 
                 description_text=None,
             )
-
         except Exception as e:
-            duration_ms = (time.time() - start_time) * 1000
-            logger.exception("Error processing job entry", extra={
-                "url": google_url,
-                "feed_id": feed.id,
-                "category": feed.category,
-                "event_category": "content_fetch",
-                "pipeline_stage": "fetch",
-                "duration_ms": duration_ms,
-                "status": "failed"
-            })
+            logger.debug(f"Entry processing failed: {e}")
             return None
 
-    async def fetch_and_process_feed(self, feed: RssFeedSchema) -> List[JobSchema]:
-        """Main entry point for processing a feed."""
+    async def parse_feed(self, feed: RssFeedSchema) -> List[JobSchema]:
+        """Simplified main method - just fetch RSS and return JobSchemas."""
         start_time = time.time()
         url = feed.id
 
@@ -512,85 +487,41 @@ class JobFeedProcessor:
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8"
         }
 
-        logger.info("Fetching feed", extra={
-            "feed_id": feed.id,
-            "feed_url": url,
-            "category": feed.category,
-            "event_category": "content_fetch",
-            "pipeline_stage": "fetch"
-        })
-
         try:
-            async with self.session.get(url, timeout=30, headers=headers) as response:
+            async with self.session.get(url, timeout=aiohttp.ClientTimeout(total=30), 
+                                      headers=headers) as response:
                 if response.status != 200:
-                    duration_ms = (time.time() - start_time) * 1000
-                    logger.warning("Feed fetch failed with non-200 status", extra={
-                        "feed_id": feed.id,
-                        "feed_url": url,
-                        "status_code": response.status,
-                        "category": feed.category,
-                        "event_category": "content_fetch",
-                        "pipeline_stage": "fetch",
-                        "duration_ms": duration_ms
+                    logger.warning("Feed fetch failed", extra={
+                        "feed_id": feed.id, "status": response.status
                     })
                     return []
 
-                feed_xml = await response.text()
-                parsed_feed = feedparser.parse(feed_xml)
+                xml_content = await response.text()
+                parsed_feed = feedparser.parse(xml_content)
 
                 if not parsed_feed.entries:
-                    duration_ms = (time.time() - start_time) * 1000
-                    logger.info("Feed fetch completed with no entries", extra={
-                        "feed_id": feed.id,
-                        "feed_url": url,
-                        "category": feed.category,
-                        "event_category": "content_fetch",
-                        "pipeline_stage": "fetch",
-                        "duration_ms": duration_ms,
-                        "status": "no_content"
-                    })
+                    logger.info("No entries in feed", extra={"feed_id": feed.id})
                     return []
 
+                # Process entries concurrently (limit to 20 for Google Alerts)
                 tasks = [
                     self._process_single_entry(entry, feed)
-                    for entry in parsed_feed.entries
+                    for entry in parsed_feed.entries[:20]
                 ]
-                processed_jobs = await asyncio.gather(*tasks)
+                processed_jobs = await asyncio.gather(*tasks, return_exceptions=True)
                 
-                jobs_result = [job for job in processed_jobs if job is not None]
+                jobs_result = [job for job in processed_jobs if isinstance(job, JobSchema)]
+                
                 duration_ms = (time.time() - start_time) * 1000
-                logger.info("Feed fetch and processing completed", extra={
-                    "feed_id": feed.id,
-                    "feed_url": url,
-                    "category": feed.category,
-                    "entry_count": len(parsed_feed.entries),
-                    "job_count": len(jobs_result),
-                    "event_category": "content_fetch",
-                    "pipeline_stage": "fetch",
-                    "duration_ms": duration_ms,
-                    "status": "success"
+                logger.info("Feed parsed successfully", extra={
+                    "feed_id": feed.id, "entries": len(parsed_feed.entries),
+                    "valid_jobs": len(jobs_result), "duration_ms": duration_ms
                 })
                 return jobs_result
-            
-        except asyncio.TimeoutError:
-            # Catch Timeout specifically to log it clearly without a massive traceback
-            duration_ms = (time.time() - start_time) * 1000
-            logger.warning("Feed fetch timed out", extra={
-                "feed_id": feed.id,
-                "duration_ms": duration_ms,
-                "status": "timeout"
-            })
-            return []
 
+        except asyncio.TimeoutError:
+            logger.warning("Feed fetch timed out", extra={"feed_id": feed.id})
+            return []
         except Exception as e:
-            duration_ms = (time.time() - start_time) * 1000
-            logger.exception("Critical error fetching feed", extra={
-                "feed_id": feed.id,
-                "feed_url": url,
-                "category": feed.category,
-                "event_category": "content_fetch",
-                "pipeline_stage": "fetch",
-                "duration_ms": duration_ms,
-                "status": "failed"
-            })
+            logger.exception("Feed parsing failed", extra={"feed_id": feed.id})
             return []
