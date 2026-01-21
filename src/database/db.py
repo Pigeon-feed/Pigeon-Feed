@@ -75,7 +75,6 @@ class Database:
         self.rss_feeds.create_index(
             [("is_active", DESCENDING), ("last_checked_at", ASCENDING)]
         )
-        self.jobs.create_index([("job_url", ASCENDING)], unique=True)
         self.jobs.create_index(
             [("status", ASCENDING), ("published_time", DESCENDING)]
         )

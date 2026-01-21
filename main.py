@@ -68,6 +68,20 @@ except Exception as e:
         "event_category": "initialization"
     })
     job_discoverer = None
+
+async def run_job_discoverer():
+    if job_discoverer:
+        batch_run_id = str(uuid.uuid4())[:8]
+        logger.info("Scheduled job discoverer started", extra={
+            "service": "JobDiscovererService",
+            "batch_run_id": batch_run_id
+        })
+        try:
+            await job_discoverer.run_once(batch_run_id)
+        except Exception as e:
+            logger.exception("Scheduled job discoverer failed", extra={
+                "batch_run_id": batch_run_id
+            })
         
 # --- Updated Job Worker: Continuous Loop ---
 async def run_continuous_worker_loop():
@@ -127,14 +141,13 @@ async def main():
         "status": "success"
     })
     
-    # --- 3. Add Jobs (Corrected) ---
 
     # --- HIGH-PRIORITY ASYNC JOBS ---
     scheduler.add_job(
-    lambda: asyncio.create_task(job_discoverer.run_once()),
-    trigger="interval", 
-    minutes=20, 
-    id="job_discoverer"
+        run_job_discoverer,
+        trigger="interval", 
+        minutes=20, 
+        id="job_discoverer",
     )
 
     # --- LOW-PRIORITY SYNC (BLOCKING) JOBS ---
