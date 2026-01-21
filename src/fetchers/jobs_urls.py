@@ -75,30 +75,11 @@ def clean_icims_url(url: str) -> str:
     except Exception:
         return url
 
-# def clean_indeed_url(url: str) -> str:
-#     """
-#     Indeed: Extracts 'jk' or 'vjk' ID and forces structure: /viewjob?jk=<ID>
-#     This handles cases where the job ID is buried in a search URL.
-#     """
-#     try:
-#         parsed = urlparse(url)
-#         qs = parse_qs(parsed.query)
-        
-#         # Check for 'jk' or 'vjk' (vjk usually maps to jk in viewjob)
-#         job_key = None
-#         if "jk" in qs:
-#             job_key = qs["jk"][0]
-#         elif "vjk" in qs:
-#             job_key = qs["vjk"][0]
-            
-#         if job_key:
-#             # Reconstruct completely new URL
-#             new_query = urlencode({"jk": job_key})
-#             return urlunparse((parsed.scheme, parsed.netloc, "/viewjob", "", new_query, ""))
-            
-#         return url
-#     except Exception:
-#         return url
+def clean_indeed_url(url: str) -> str:
+    """
+    Indeed: Extracts urls and returns them, no changes needed.
+    """    
+    return url
 
 def clean_oracle_url(url: str) -> str:
     """
@@ -309,7 +290,7 @@ PLATFORM_CONFIGS = {
         domain_keywords=["indeed.com", "indeed.in"],
         # Matches: /viewjob (Since cleaner forces this path)
         job_path_pattern=r"^/viewjob$", 
-        # cleaner_func=clean_indeed_url
+        cleaner_func=clean_indeed_url
     ),
 
     "unstop": PlatformConfig(

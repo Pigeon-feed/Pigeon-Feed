@@ -691,42 +691,30 @@ class Database:
         """Bulk insert new jobs if they don't already exist (based on job_url)."""
         if not jobs:
             return 0
-
-        operations = []
-        for job in jobs:
-            job_dict = self._dump_model(job)
-            job_id = job_dict.get("_id") # Use the ID we generated
+        
+        total_inserted = 0
+        BATCH_SIZE = 100
+        
+        for i in range(0, len(jobs), BATCH_SIZE):
+            batch = jobs[i:i+BATCH_SIZE]
+            operations = []
+            for job in batch:
+                job_dict = self._dump_model(job)
+                if job_dict.get("_id"):
+                    operations.append(
+                        UpdateOne(
+                            {"_id": job_dict["_id"]},
+                            {"$setOnInsert": job_dict},
+                            upsert=True
+                        )
+                    )
             
-            if not job_id:
-                logger.debug("Skipping job without _id or job_url.")
-                continue
+            if operations:
+                result = self.jobs.bulk_write(operations, ordered=False)
+                total_inserted += result.upserted_count
+        
+        return total_inserted
 
-            operations.append(
-                UpdateOne(
-                    {"_id": job_id},
-                    {"$setOnInsert": job_dict},
-                    upsert=True
-                )
-            )
-
-        if not operations:
-            return 0
-
-        start_time = time.time()
-        result = self.jobs.bulk_write(operations, ordered=False)
-        inserted = getattr(result, "upserted_count", 0)
-        duration_ms = int((time.time() - start_time) * 1000)
-        logger.info(
-            "Bulk jobs upsert completed",
-            extra={
-                "service": "Database",
-                "event_category": "jobs",
-                "inserted_count": inserted,
-                "duration_ms": duration_ms,
-                "status": "completed",
-            },
-        )
-        return inserted
     
     def get_digestbot_chat_history(self):
         """Fetches the stored Gemini chat history for DigestBot."""
