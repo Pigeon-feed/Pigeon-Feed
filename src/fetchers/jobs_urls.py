@@ -423,9 +423,7 @@ class JobFeedParser:
             # Use improved title cleaner
             clean_title = clean_job_title(entry.get('title', ''))
             published_time = self._parse_published_time(entry.get('published', ''))
-            url_part = hashlib.md5(final_url.encode()).hexdigest()[:20]
-            title_part = hashlib.md5(clean_title.lower().encode()).hexdigest()[:8]
-            job_id = f"{url_part}{title_part}"
+            job_id = hashlib.md5(final_url.encode()).hexdigest()
             job_source = feed.platform if feed.platform in ("wellfound", "linkedin") else config.name
 
             duration_ms = (time.time() - start_time) * 1000

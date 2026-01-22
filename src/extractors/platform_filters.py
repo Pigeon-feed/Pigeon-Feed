@@ -1,6 +1,9 @@
 PLATFORM_CONFIG = {
     "linkedin": {
         "strategy": "text_stream",
+        "start_of_content_phrases": [
+            "expand search"
+        ],
         "end_of_content_phrases": [
             "show more",
             # The most reliable cut. Appears immediately after Job Function/Industry
@@ -32,7 +35,7 @@ PLATFORM_CONFIG = {
             
             # Generic Buttons (Only removed if line < 80 chars)
             "easy apply",
-            "save job"
+            "save job",
         ]
     },
     
