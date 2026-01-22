@@ -3,11 +3,31 @@ services:
     container_name: pigeon_feed
     build:
       context: .
+    restart: always
     environment:
-      - OCI_SECRET_ID
-      - DEVELOPMENT_MODE
+      # --- CONTROL FLAGS ---
+      # Default to 'prod'. If you want to force dev, change this to 'dev'.
+      - APP_MODE=prod
+      
+      # --- OCI VAULT (Primary Prod Method) ---
+      # Pass this from your server's actual environment variable
+      - OCI_SECRET_ID=${OCI_SECRET_ID}
+      
+      # (Optional) If you use OCI Config file auth instead of Instance Principal
+      # - OCI_CLI_AUTH=file 
+
     volumes:
+      # 1. Temp files storage
       - ./temp_files:/app/temp_files
+      
+      # 2. EMERGENCY FALLBACK (Uncomment if OCI is down/missing)
+      # If you need to force a local secrets.json file into the container:
+      # - ./secrets.json:/app/secrets.json:ro
+
+      # 3. LOCAL DEBUGGING (Uncomment to test OCI from your laptop)
+      # Mount your local OCI keys so the container can act like the server
+      # - ~/.oci:/home/appuser/.oci:ro
+
     logging:
       driver: "json-file"
       options:

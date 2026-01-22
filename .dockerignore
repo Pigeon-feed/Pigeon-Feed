@@ -33,3 +33,5 @@
 LICENSE
 README.md
 temp_files/
+secrets.json
+secrets.dev.json

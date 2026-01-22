@@ -9,116 +9,148 @@ import threading
 from pythonjsonlogger import jsonlogger
 import sys
 
-load_dotenv()
+# load_dotenv() # Not needed if we are strictly using secrets.json / OCI now, but kept if you have other uses.
 
-def load_oci_secrets():
-    """Fetches JSON secret from OCI Vault and injects into environment."""
-    if os.getenv("DEVELOPMENT_MODE") == "1":
-        print("Development mode detected; skipping OCI secrets load.")
-        return
+# --- 1. DETERMINE MODE FROM CLI ARGS (Run immediately) ---
+RUN_MODE = os.getenv("APP_MODE", "prod").lower()
 
-        
-    secret_id = os.getenv("OCI_SECRET_ID")
-    if not secret_id or secret_id.strip() == "" or secret_id == None:
-        print("No OCI_SECRET_ID found; skipping OCI secrets load.")
-        return
-    
+if "--mode" in sys.argv:
     try:
-        import oci
-        # Use Instance Principal for Auth (No keys needed on disk)
-        signer = oci.auth.signers.InstancePrincipalsSecurityTokenSigner()
-        client = oci.secrets.SecretsClient({}, signer=signer)
-        
-        response = client.get_secret_bundle(secret_id)
-        base64_payload = response.data.secret_bundle_content.content
-        secret_str = base64.b64decode(base64_payload).decode('utf-8')
-        
-        try:
-            # 1. Try parsing as JSON first
-            secrets_dict = json.loads(secret_str)
-            print("OCI Secret format detected: JSON")
-        except json.JSONDecodeError:
-            # 2. If JSON fails, assume it's KEY=VALUE (.env format)
-            print("OCI Secret format detected: KEY=VALUE (parsing as .env)")
-            secrets_dict = {}
-            # simple parsing of KEY=VALUE lines
-            for line in secret_str.splitlines():
-                if '=' in line and not line.startswith('#'):
-                    key, value = line.split('=', 1)
-                    # Remove surrounding quotes if present
-                    secrets_dict[key.strip()] = value.strip().strip("'").strip('"')
+        idx = sys.argv.index("--mode")
+        if idx + 1 < len(sys.argv):
+            RUN_MODE = sys.argv[idx + 1].lower()
+    except ValueError:
+        pass
 
-        # Inject into environment
-        count = 0
-        for key, value in secrets_dict.items():
-            os.environ[key] = str(value)
-            count += 1
-        
-        print(f"Successfully loaded {count} secrets from OCI Vault.")
-    except Exception as e:
-        print(f"Failed to load OCI secrets: {e}. Falling back to local env.")
-        
-load_oci_secrets()
+def load_secrets(mode):
+    """
+    Logic:
+    - If mode='dev': Only load secrets.dev.json.
+    - If mode='prod': 
+        1. Try OCI Vault.
+        2. If OCI fails/missing, fallback to secrets.json.
+    """
+    secrets_data = {}
+
+    # --- CASE 1: DEVELOPMENT ---
+    if mode == "dev":
+        print("[DEV] Loading local secrets.dev.json...")
+        try:
+            with open("secrets.dev.json", "r") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            print("CRITICAL: secrets.dev.json not found!")
+            sys.exit(1)
+        except json.JSONDecodeError as e:
+            print(f"CRITICAL: Invalid JSON in secrets.dev.json: {e}")
+            sys.exit(1)
+
+    # --- CASE 2: PRODUCTION (OCI -> Fallback File) ---
+    print("[PROD] Initializing...")
+    
+    # Attempt 1: OCI Vault
+    secret_id = os.getenv("OCI_SECRET_ID")
+    if secret_id:
+        print("[PROD] OCI_SECRET_ID found. Attempting to fetch from Vault...")
+        try:
+            import oci
+            # Use Instance Principal (server) or Config File (local if configured)
+            try:
+                signer = oci.auth.signers.InstancePrincipalsSecurityTokenSigner()
+                client = oci.secrets.SecretsClient({}, signer=signer)
+            except Exception:
+                # Fallback for local testing of Prod OCI (if you have ~/.oci/config)
+                client = oci.secrets.SecretsClient(oci.config.from_file())
+
+            response = client.get_secret_bundle(secret_id)
+            base64_payload = response.data.secret_bundle_content.content
+            secret_str = base64.b64decode(base64_payload).decode('utf-8')
+            
+            print("[PROD] Success: Loaded secrets from OCI Vault.")
+            return json.loads(secret_str)
+        except Exception as e:
+            print(f"[PROD] Warning: OCI Vault fetch failed ({e}).")
+            # Don't exit yet! Fall through to file check.
+    else:
+        print("[PROD] No OCI_SECRET_ID env var found. Skipping Vault.")
+
+    # Attempt 2: Local secrets.json Fallback
+    print("[PROD] Attempting fallback to local 'secrets.json'...")
+    try:
+        with open("secrets.json", "r") as f:
+            print("[PROD] Success: Loaded secrets from local secrets.json.")
+            return json.load(f)
+    except FileNotFoundError:
+        print("CRITICAL [PROD]: OCI failed AND secrets.json not found.")
+        sys.exit(1)
+    except json.JSONDecodeError as e:
+        print(f"CRITICAL [PROD]: Invalid JSON in secrets.json: {e}")
+        sys.exit(1)
+
+    return secrets_data
+
+# --- LOAD SECRETS ONCE ---
+SECRETS = load_secrets(RUN_MODE)
 
 # A lock to ensure that the key index is updated atomically in a multi-threaded environment.
 key_lock = threading.Lock()
 
 class Config:
-    _usernames_str = os.getenv("INSTA_USERNAMES")
-    _passwords_str = os.getenv("INSTA_PASSWORDS")
-
-    INSTA_USERNAMES = (
-        [u.strip() for u in _usernames_str.split(",")] if _usernames_str else []
-    )
-    INSTA_PASSWORDS = (
-        [p.strip() for p in _passwords_str.split(",")] if _passwords_str else []
-    )
+    # --- MAPPING: Instagram ---
+    # Parses the list of objects from JSON: [{"username": "...", "password": "..."}]
+    _insta_accounts_data = SECRETS.get("instagram", {}).get("accounts", [])
+    
+    INSTA_USERNAMES = [acc.get("username") for acc in _insta_accounts_data]
+    INSTA_PASSWORDS = [acc.get("password") for acc in _insta_accounts_data]
 
     INSTA_ACCOUNTS = list(zip(INSTA_USERNAMES, INSTA_PASSWORDS))
 
     # --- UPDATED: GROQ KEYS SETUP ---
-    _groq_keys_str = os.getenv("GROQ_API_KEYS" if os.getenv("DEVELOPMENT_MODE") != "1" else "GROQ_API_KEY_DEV")
-    GROQ_API_KEYS = (
-        [k.strip() for k in _groq_keys_str.split(",")] if _groq_keys_str else []
-    )
+    # Parses the list of objects: [{"key": "..."}]
+    _groq_data = SECRETS.get("llm", {}).get("groq", [])
+    GROQ_API_KEYS = [item.get("key") for item in _groq_data if "key" in item]
+    
     # Initialize the index for the current Groq API key.
     _current_groq_key_index = 0
 
     # --- GEMINI KEYS SETUP ---
-    GEMINI_API_KEY_DIGEST = os.getenv("GEMINI_API_KEY_DIGEST") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GEMINI_API_KEY_DEV")
-    GEMINI_API_KEY_FINAL_SUMMARIZER = os.getenv("GEMINI_API_KEY_FINAL_SUMMARIZER") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GEMINI_API_KEY_DEV")
-    _api_keys_str = os.getenv("GEMINI_API_KEYS") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GEMINI_API_KEY_DEV")
-    GEMINI_API_KEYS = (
-        [k.strip() for k in _api_keys_str.split(",")] if _api_keys_str else []
-    )
+    _gemini_data = SECRETS.get("llm", {}).get("gemini", [])
+    GEMINI_API_KEYS = [item.get("key") for item in _gemini_data if "key" in item]
+
+    # Map specific keys based on ID or usage if needed (fallback to first/last if specific IDs aren't strictly required by logic)
+    # Using defaults from the list to ensure variables exist
+    GEMINI_API_KEY_DIGEST = GEMINI_API_KEYS[0] if GEMINI_API_KEYS else None
+    GEMINI_API_KEY_FINAL_SUMMARIZER = GEMINI_API_KEYS[-1] if GEMINI_API_KEYS else None
 
     # Initialize the index for the current Gemini API key.
     _current_api_key_index = 0
 
-    FORCE_CHECK_ALL = 0
-    MONGO_URI = (
-        os.getenv("MONGO_URI_DEV")
-        if os.getenv("DEVELOPMENT_MODE") == "1"
-        else os.getenv("MONGO_URI")
-    )
-    TELEGRAM_BOT_TOKEN = (
-        os.getenv("TELEGRAM_BOT_TOKEN_DEV")
-        if os.getenv("DEVELOPMENT_MODE") == "1"
-        else os.getenv("TELEGRAM_BOT_TOKEN")
-    )
-    TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+    FORCE_CHECK_ALL = SECRETS.get("flags", {}).get("force_check_all", 0)
     
-    BOT_SERVICE_URL = os.getenv("BOT_SERVICE_URL_DEV") if os.getenv("DEVELOPMENT_MODE") == "1" else os.getenv("BOT_SERVICE_URL")
-    WORKER_API_KEY = os.getenv("WORKER_API_KEY_DEV") if os.getenv("DEVELOPMENT_MODE") == "1" else os.getenv("WORKER_API_KEY")
+    # --- DATABASE ---
+    MONGO_URI = SECRETS.get("databases", {}).get("mongo_uri")
     
-    QDRANT_URL = os.getenv("QDRANT_URL", "https://YOUR-CLUSTER.cloud.qdrant.io")
-    QDRANT_API_KEY = os.getenv("QDRANT_API_KEY")
+    # --- TELEGRAM ---
+    TELEGRAM_BOT_TOKEN = SECRETS.get("telegram", {}).get("bot_token")
+    TELEGRAM_CHAT_ID = SECRETS.get("telegram", {}).get("chat_id")
     
-    PIGEON_CLAW_API_URL = os.getenv("PIGEON_CLAW_API_URL_DEV") if os.getenv("DEVELOPMENT_MODE") == "1" else os.getenv("PIGEON_CLAW_API_URL")
-    PIGEON_CLAW_API_KEY = os.getenv("PIGEON_CLAW_API_KEY_DEV") if os.getenv("DEVELOPMENT_MODE") == "1" else os.getenv("PIGEON_CLAW_API_KEY")
+    # --- URLS ---
+    BOT_SERVICE_URL = SECRETS.get("urls", {}).get("bot_service_url")
+    PIGEON_CLAW_API_URL = SECRETS.get("urls", {}).get("pigeon_claw_api_url")
+    
+    # --- INTERNAL ---
+    WORKER_API_KEY = SECRETS.get("internal", {}).get("worker_api_key")
+    PIGEON_CLAW_API_KEY = SECRETS.get("internal", {}).get("pigeon_claw_api_key")
+    
+    # --- EXTERNAL ---
+    QDRANT_URL = SECRETS.get("external", {}).get("qdrant_url")
+    QDRANT_API_KEY = SECRETS.get("external", {}).get("qdrant_api_key")
     
     TEMP_DIR = "temp_files"
-    LOG_LEVEL = logging.DEBUG if os.getenv("LOG_LEVEL") == "DEBUG" else logging.INFO
+    
+    # --- LOGGING ---
+    _log_level_str = SECRETS.get("flags", {}).get("log_level", "INFO")
+    LOG_LEVEL = getattr(logging, _log_level_str.upper(), logging.INFO)
 
     @staticmethod
     def get_random_account():
@@ -204,23 +236,34 @@ class Config:
 
     @staticmethod
     def validate():
-        if not all(
-            [
-                Config.INSTA_USERNAMES,
-                Config.INSTA_PASSWORDS,
-                Config.GEMINI_API_KEYS,
-                Config.GROQ_API_KEYS, # Added validation for Groq
-                Config.MONGO_URI,
-                Config.TELEGRAM_CHAT_ID,
-                Config.TELEGRAM_BOT_TOKEN,
-            ]
-        ):
-            raise ValueError(
-                "Missing required env vars in .env (check GEMINI_API_KEYS and GROQ_API_KEYS)"
-            )
+        # 1. Define the map of "Variable Name" -> Value
+        required_vars = {
+            "INSTA_USERNAMES": Config.INSTA_USERNAMES,
+            "INSTA_PASSWORDS": Config.INSTA_PASSWORDS,
+            "GEMINI_API_KEYS": Config.GEMINI_API_KEYS,
+            "GROQ_API_KEYS": Config.GROQ_API_KEYS,
+            "MONGO_URI": Config.MONGO_URI,
+            "TELEGRAM_CHAT_ID": Config.TELEGRAM_CHAT_ID,
+            "TELEGRAM_BOT_TOKEN": Config.TELEGRAM_BOT_TOKEN,
+            "WORKER_API_KEY": Config.WORKER_API_KEY,
+            "PIGEON_CLAW_API_KEY": Config.PIGEON_CLAW_API_KEY,
+            "PIGEON_CLAW_API_URL": Config.PIGEON_CLAW_API_URL,
+            "QDRANT_URL": Config.QDRANT_URL,
+            "QDRANT_API_KEY": Config.QDRANT_API_KEY,
+            "BOT_SERVICE_URL": Config.BOT_SERVICE_URL, # Added this (was in your JSON)
+        }
+
+        # 2. Check for missing values
+        missing = [key for key, value in required_vars.items() if not value]
+
+        if missing:
+            # Joins the missing keys into a readable string
+            raise ValueError(f"CRITICAL: Missing required secrets: {', '.join(missing)}")
+
+        # 3. Check for Logic Errors (Mismatching lists)
         if len(Config.INSTA_USERNAMES) != len(Config.INSTA_PASSWORDS):
             raise ValueError(
-                "The number of INSTA_USERNAMES and INSTA_PASSWORDS in .env must be the same."
+                "CRITICAL: INSTA_USERNAMES and INSTA_PASSWORDS lists must have the same length."
             )
 
 # --- LOGGING CONFIGURATION (JSON for Grafana) ---

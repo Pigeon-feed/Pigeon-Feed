@@ -1,6 +1,7 @@
 import asyncio
 import time
 import uuid
+import sys
 from src.config import Config, logger
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.executors.pool import ThreadPoolExecutor
@@ -190,9 +191,17 @@ async def main():
     #     executor='blocking_pool'  # <-- Run in thread pool
     # )
 
+    # Determine mode for display
+    mode = "dev"
+    if "--mode" in sys.argv:
+        try:
+            mode = sys.argv[sys.argv.index("--mode") + 1]
+        except IndexError:
+            pass
 
     print("=" * 50)
     print("Worker Service is running.")
+    print(f"  - Mode: {mode}")
     print("  - [Background] Job Discoverer: Every 20 mins")
     print("  - [Foreground] Job Worker:     Continuous Loop (Prefetch & Pace)")
     print("Press Ctrl+C to exit.")

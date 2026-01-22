@@ -2,7 +2,8 @@
 ARG PYTHON_VERSION=3.12.3
 FROM python:${PYTHON_VERSION}-slim as base
 
-# Install Tesseract-OCR, ffmpeg (for moviepy), AND the OpenGL library (for OpenCV)
+# 1. Install System Dependencies
+# Tesseract, FFmpeg, OpenGL (for OpenCV), and git (sometimes needed for specific pip packages)
 RUN apt-get update && apt-get install -y \
     tesseract-ocr \
     ffmpeg \
