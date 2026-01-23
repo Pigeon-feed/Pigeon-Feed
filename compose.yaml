@@ -22,7 +22,7 @@ services:
       
       # 2. EMERGENCY FALLBACK (Uncomment if OCI is down/missing)
       # If you need to force a local secrets.json file into the container:
-      # - ./secrets.json:/app/secrets.json:ro
+      - ./secrets.dev.json:/app/secrets.dev.json
 
       # 3. LOCAL DEBUGGING (Uncomment to test OCI from your laptop)
       # Mount your local OCI keys so the container can act like the server

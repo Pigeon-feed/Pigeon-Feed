@@ -1,7 +1,33 @@
-import asyncio
-import time
-import uuid
 import sys
+import os
+import argparse
+import asyncio
+import uuid
+# --- STEP 1: PARSE ARGUMENTS FIRST ---
+# We do this BEFORE importing 'src.config' so the environment is set up correctly.
+parser = argparse.ArgumentParser(description="PigeonFeed Application")
+parser.add_argument(
+    "--mode", 
+    choices=["dev", "prod"], 
+    help="App running mode (dev or prod)",
+    required=False # We set False so we can raise a custom exception below
+)
+
+# Use parse_known_args to avoid crashing if other libs (like apscheduler) add args
+args, unknown = parser.parse_known_args()
+
+# --- STEP 2: FAIL FAST CHECK ---
+if not args.mode:
+    print("❌ STARTUP ERROR: You must specify a mode.")
+    print("   Usage: python main.py --mode dev  OR  python main.py --mode prod")
+    sys.exit(1)
+
+# --- STEP 3: SET THE BRIDGE VARIABLE ---
+# Inject mode into environment so config.py can read it passively
+os.environ["APP_MODE"] = args.mode
+print(f"🚀 Booting Application in {args.mode.upper()} mode...")
+
+# --- STEP 4: IMPORT REMAINING MODULES ---
 from src.config import Config, logger
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.executors.pool import ThreadPoolExecutor

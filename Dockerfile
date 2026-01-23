@@ -39,4 +39,7 @@ ENV HF_HOME /app/cache
 
 USER appuser
 
-CMD ["python", "main.py"]
+# for production
+CMD ["python", "main.py", "--mode", "prod"]
+# for development
+# CMD ["python", "main.py", "--mode", "dev"]
