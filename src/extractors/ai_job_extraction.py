@@ -92,6 +92,23 @@ TYPESCRIPT DEFINITION:
 {TS_SCHEMA}
 """
 
+# Simplified Gemini system prompt: only concise extraction instructions, no schema.
+SYSTEM_PROMPT_GEMINI = """
+You are an expert HR Data Extraction AI.
+Extract structured job details from the provided job description text.
+
+Instructions:
+- Standardize location to 'Remote', 'Hybrid', or 'Onsite'. If specific cities are listed, use the city name (e.g. "Bangalore, India"). If 3 or more distinct cities are listed, return 'Multiple Locations'.
+- job_type must be "Full-time", "Part-time", "Internship", or null.
+- For experience_required: Extract literal numeric values like '1-3 years', '3+ years'. If no numbers, standardize as 'Entry-level', 'Mid-level', 'Senior-level', or 'Principal'. If not found, use null.
+- salary_range: Extract the exact salary text found (e.g., '$120k - $160k', '₹12-18 LPA'). If multiple numbers exist, prioritize the one near [COMPENSATION] tag.
+- tech_stack_must_have: Only strict requirements.
+- tech_stack_good_to_have: Only nice-to-have or bonus technologies.
+- job_summary: A concise 1-sentence summary of the role.
+- Use null (not "N/A") for missing fields.
+- Return only valid JSON.
+"""
+
 
 # --- 🛠️ HELPER: TIME PARSER ---
 def parse_duration_string(duration_str: str) -> float:
@@ -309,15 +326,16 @@ class Extractor:
 
                 gemini_attempt_start = time.time()
                 
-                # New SDK Usage
+                # FIX: Concatenate system and user prompt as a single string for Gemini
+                gemini_full_prompt = SYSTEM_PROMPT_GEMINI + "\n\n" + user_prompt
+
                 response = await client.aio.models.generate_content(
-                    model='gemini-2.0-flash-lite',
-                    contents=user_prompt,
+                    model='gemini-flash-latest',
+                    contents=gemini_full_prompt,
                     config=types.GenerateContentConfig(
                         temperature=0.0,
                         response_mime_type='application/json',
                         response_schema=GEMINI_JSON_SCHEMA,
-                        system_instruction="You are an expert HR Data Extractor. Extract details based on the JSON schema provided."
                     )
                 )
                 
@@ -352,7 +370,7 @@ class Extractor:
                     "provider": "Gemini",
                     "attempt": i + 1,
                     "is_rate_limit": is_rate_limit,
-                    "error": str(e)[:100],
+                    "error": str(e),
                     "job_id": job_id
                 })
                 errors_collected.append(f"Gemini-{i+1}: {'Rate Limit' if is_rate_limit else str(e)[:50]}")
