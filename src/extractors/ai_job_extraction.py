@@ -255,9 +255,11 @@ class Extractor:
                 )
 
                 groq_duration_ms = (time.time() - groq_attempt_start) * 1000
+                input_tokens = 0
+                output_tokens = 0
                 if hasattr(chat_completion, 'usage') and chat_completion.usage:
-                     input_tokens = chat_completion.usage.prompt_tokens
-                     output_tokens = chat_completion.usage.completion_tokens
+                    input_tokens = chat_completion.usage.prompt_tokens or 0
+                    output_tokens = chat_completion.usage.completion_tokens or 0
 
                 logger.info("Groq extraction successful", extra={
                     "service": "JobExtractor",
