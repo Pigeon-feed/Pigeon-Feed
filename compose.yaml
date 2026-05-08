@@ -1,6 +1,7 @@
 services:
   server:
     container_name: pigeon_feed
+    restart: always
     build:
       context: .
     environment:
