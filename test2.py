@@ -555,3 +555,52 @@ technology leadership and executive roles
 # secret_content = base64.b64decode(base64_payload).decode('utf-8')
 
 # print(f"Secret value: {secret_content}")
+
+
+
+# =============================================================================
+# PROMPT FOR CREATING CONTEXT SYSTEM FOR AI AGENTS
+"""
+You are an expert Software Architect and AI Operations Engineer. Your task is to design and generate a hyper-efficient, lean documentation system for this project specifically designed to be read by AI coding agents (like Cursor, Windsurf, or CLI agents). 
+
+I need a "Hub-and-Spoke" context system.
+
+### PHASE 1: Design & Plan
+First, analyze my project structure and propose a documentation architecture. 
+1. The Hub: A root file (e.g., `.ai/agent.md`) that acts as the master context and table of contents.
+2. The Spokes: Module-specific markdown files (e.g., `.ai/modules/auth.md`, `.ai/modules/database.md`).
+
+Output a brief plan detailing:
+- The exact file tree you will create inside an `.ai/` directory.
+- A 1-sentence summary of what will be in each file.
+Wait for my approval before moving to Phase 2.
+
+### PHASE 2: Execution & Constraints
+Once I approve the plan, generate the actual Markdown content for each file. 
+
+CRITICAL CONSTRAINTS FOR THE MARKDOWN FILES:
+- **Zero Bloat:** Do not include greetings, fluff, or generic coding advice (e.g., "write clean code"). AIs already know how to code. 
+- **High Information Density:** Use bullet points, strict directory paths, and minimal prose.
+- **Context Routing:** The root `agent.md` MUST explicitly tell the AI *when* to look at other files. (Example: "If working on user login, you MUST read `.ai/modules/auth.md` before writing code").
+- **State the Tech Stack:** Exact versions of frameworks, languages, and core libraries must be in the root file.
+- **Architectural Rules:** State whether we use functional components, OOP, specific state management, or specific error handling patterns.
+
+### Template for Root `agent.md`:
+# Project Overview
+[1-2 sentences on what the app does]
+
+# Tech Stack
+- [Framework/Language + Version]
+- [Database]
+
+# Architecture & Rules
+- [Core pattern used]
+- [Global error handling rule]
+
+# Context Map (CRITICAL)
+- **Authentication/Users:** -> Read `.ai/modules/auth.md`
+- **Billing/Payments:** -> Read `.ai/modules/billing.md`
+- [Add relevant modules based on my project]
+
+Please begin Phase 1 by analyzing my project and providing the proposed file structure.
+"""
