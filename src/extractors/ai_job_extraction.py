@@ -227,7 +227,7 @@ class Extractor:
                     model="llama-3.1-8b-instant",
                     temperature=0.0,
                     response_format={"type": "json_object"},
-                    max_tokens=4096,
+                    max_completion_tokens=400,
                 )
 
                 groq_duration_ms = (time.time() - groq_attempt_start) * 1000
