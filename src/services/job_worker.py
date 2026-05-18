@@ -257,6 +257,13 @@ class JobWorkerService:
                 self.db.update_job_status(job_id, "failed")
                 return
 
+            # --- Check for closed application indicators ---
+            is_closed, matched_phrase = self.filter.is_application_closed(text_content, source_key)
+            if is_closed:
+                logger.info("Job application closed, skipping", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_id": job_id, "matched_phrase": matched_phrase, "status": "closed", "batch_run_id": batch_run_id})
+                self.db.update_job_status(job_id, "closed")
+                return
+
             # --- Filter and extract ---
             filtered_text = self.filter.filter_text(text_content, platform=source_key, job_id=job_id)
             extracted_data = await self.extractor.extract_details_with_ai(filtered_text, job_id=job_id)

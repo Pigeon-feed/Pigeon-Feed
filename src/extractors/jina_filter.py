@@ -33,6 +33,21 @@ REGEX_PATTERNS = {
     "HEADER": re.compile(r'^(?!search|menu).{3,60}(?<![.,;])$', re.IGNORECASE)
 }
 
+CLOSED_APPLICATION_PHRASES: Dict[str, List[str]] = {
+    "linkedin": [
+        "no longer accepting applications",
+        "no longer",
+        "application closed",
+        "closed applications",
+        "get notified when a new job is posted",
+    ],
+    "indeed": [
+        "this job has expired",
+        "this job is no longer available",
+        "employer is not accepting applications",
+    ],
+}
+
 GLOBAL_NOISE_PATTERNS = {
     # Social / Upsell
     "see who", "see how", "get advice", "am i a good fit", 
@@ -247,6 +262,17 @@ class Filter:
             )
         except Exception:
             pass
+
+    def is_application_closed(self, text: str, platform: str) -> Tuple[bool, Optional[str]]:
+        """
+        Checks raw Jina content for platform-specific phrases that indicate
+        a job is no longer accepting applications.
+        Returns (is_closed, matched_phrase).
+        """
+        phrases = CLOSED_APPLICATION_PHRASES.get(platform.lower(), [])
+        text_lower = text.lower()
+        matched = next((p for p in phrases if p in text_lower), None)
+        return matched is not None, matched
 
     def filter_text(self, raw_text: Optional[str], platform: str = "others", job_id: Optional[str] = None) -> str:
         """
