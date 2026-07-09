@@ -1,0 +1,42 @@
+"""Source-adapter contract for the jobs backbone.
+
+An adapter's ONLY job is to fetch: `fetch() -> list[RawJob]`. No DB writes, no
+classify/ghost/dedup, no bot push -- all of that is the ingest pipeline's job
+(Stage D). This keeps sources swappable: turning one off can't touch the others.
+
+Date normalization IS the adapter's responsibility (each source has its own date
+format), so RawJob.published is always a real datetime or None -- never a now()
+guess (that would break the freshness gate + ghost-age signal downstream).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from typing import List, Optional, Protocol, runtime_checkable
+
+
+@dataclass
+class RawJob:
+    """A job as a source produced it, before the pipeline classifies/ghost-filters/
+    dedups/writes it."""
+    title: str
+    url: str
+    company: str = ""
+    location: str = "India"
+    job_type: Optional[str] = None
+    published: Optional[datetime] = None   # real posted date, or None if unknown
+    experience: Optional[str] = None
+    source: str = ""        # job domain, e.g. "greenhouse.io", "naukri.com"
+    source_tag: str = ""    # provenance, e.g. "ats:greenhouse", "jobspy:indeed:India"
+    extra: str = ""         # extra text (description/dept) to strengthen classification
+
+
+@runtime_checkable
+class SourceAdapter(Protocol):
+    """Structural type every source adapter satisfies."""
+    name: str               # stable id, e.g. "jobspy", "naukri", "ats"
+    needs_enrichment: bool  # False = structured (lands processed); True = RSS (pending)
+    source_scoped: bool     # True when the source already scoped to tech -> trust it
+
+    def fetch(self) -> List[RawJob]:
+        ...
