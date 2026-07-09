@@ -18,3 +18,12 @@ def test_job_locking_logic(mock_db):
     # Second lock fails: no longer pending
     second = mock_db.lock_specific_job("test_id_123")
     assert second is None
+
+
+def test_ttl_index_on_expireat_exists(mock_db):
+    # _create_indexes ran at Database init; the TTL index must be on expireAt
+    info = mock_db.jobs.index_information()
+    has_expireat = any(
+        any(field == "expireAt" for field, _dir in idx.get("key", []))
+        for idx in info.values())
+    assert has_expireat

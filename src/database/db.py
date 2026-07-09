@@ -73,6 +73,9 @@ class Database:
         # field and the `expireAt` TTL index land in Stage G / Stage I; this index is
         # prepared here so the delivery worker's poll is covered from day one.
         self.jobs.create_index([("status", ASCENDING), ("delivered", ASCENDING)])
+        # Native TTL: delete each job when now > expireAt (retention lives on the doc).
+        # Replaces the clear_expired_jobs janitor cron.
+        self.jobs.create_index([("expireAt", ASCENDING)], expireAfterSeconds=0)
         logger.debug("Database indexes created", extra={
             "service": "Database",
             "operation": "index_creation",

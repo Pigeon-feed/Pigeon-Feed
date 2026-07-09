@@ -1,6 +1,9 @@
 from pydantic import BaseModel, Field, ConfigDict
 from typing import Optional, List
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+
+# Default retention: jobs expire 14 days after they're created (Mongo TTL index on expireAt).
+_RETENTION_DAYS = 14
 
 
 # feed is jobs-only since the news split. The former news schemas (ChannelSchema,
@@ -93,5 +96,6 @@ class JobSchema(BaseModel):
         default=False, description="True once the delivery worker has pushed this to the bot"
     )
     expireAt: Optional[datetime] = Field(
-        None, description="Mongo TTL expiry (added_at + retention window); drives the TTL index"
+        default_factory=lambda: datetime.now(timezone.utc) + timedelta(days=_RETENTION_DAYS),
+        description="Mongo TTL expiry (created + retention window); drives the TTL index",
     )
