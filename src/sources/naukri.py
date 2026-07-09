@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from src.config import Config, logger
 from src.database.db import Database
 from src.database.schemas import JobSchema
-from src.services.ats_ingester import classify_category, guess_experience, _push_to_bot, _is_blocked
+from src.sources.ats import classify_category, guess_experience, _push_to_bot, _is_blocked
 from src.pipeline.ghost import hard_reject, ghost_tier, dedup_key, dedup_against_db, parse_relative_date
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -43,7 +43,7 @@ def fetch_naukri(keywords=None, pages=3):
     JSON. Must be HEADED — Naukri's Akamai edge returns 'Access Denied' to headless
     Chromium (even patchright-headless), but a headed browser passes AND its JS mints
     the reCAPTCHA token so the API returns 200. On a headless server run under xvfb
-    (e.g. `xvfb-run -a python -m src.services.naukri_browser`)."""
+    (e.g. `xvfb-run -a python -m src.sources.naukri`)."""
     from patchright.sync_api import sync_playwright   # stealth Playwright drop-in
     keywords = keywords or KEYWORDS
     captured = []

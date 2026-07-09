@@ -19,7 +19,7 @@ class AtsAdapter:
         self.max_boards = max_boards
 
     def fetch(self) -> List[RawJob]:
-        from src.services.ats_ingester import FETCHERS, ATS_NAME, ATS_SOURCE, _boards_col, is_india
+        from src.sources.ats import FETCHERS, ATS_NAME, ATS_SOURCE, _boards_col, is_india
         boards = list(_boards_col().find(
             {"is_active": True, "has_india": True, "is_blocked": {"$ne": True}}))
         if self.max_boards:

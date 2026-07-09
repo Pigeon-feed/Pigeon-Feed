@@ -25,7 +25,7 @@ class TestWellfoundAdapter:
              "published": datetime(2026, 6, 1, tzinfo=timezone.utc)},
             {"title": "", "url": "https://wellfound.com/jobs/2"},   # dropped: no title
         ]
-        mocker.patch("src.services.wellfound_browser.fetch_wellfound", return_value=rows)
+        mocker.patch("src.sources.wellfound.fetch_wellfound", return_value=rows)
 
         jobs = WellfoundAdapter().fetch()
 
@@ -46,7 +46,7 @@ class TestNaukriAdapter:
     def test_parses_relative_posted_date(self, mocker):
         rows = [{"title": "Full Stack Developer", "company": "Acme", "location": "Pune",
                  "exp": "2-4 yrs", "url": "https://naukri.com/j/1", "published": "3 Days Ago"}]
-        mocker.patch("src.services.naukri_browser.fetch_naukri", return_value=rows)
+        mocker.patch("src.sources.naukri.fetch_naukri", return_value=rows)
 
         jobs = NaukriAdapter().fetch()
 
@@ -64,8 +64,8 @@ class TestNicheAdapter:
         fake = {"unstop": lambda s, **k: rows,
                 "cutshort": lambda s, **k: [],
                 "internshala": lambda s, **k: []}
-        mocker.patch("src.services.niche_ingester.FETCHERS", fake)
-        mocker.patch("src.services.niche_ingester._session", return_value=None)
+        mocker.patch("src.sources.niche.FETCHERS", fake)
+        mocker.patch("src.sources.niche._session", return_value=None)
 
         jobs = NicheAdapter().fetch()
 
@@ -77,10 +77,10 @@ class TestNicheAdapter:
     def test_deduplicates_within_batch(self, mocker):
         rows = [{"title": "A", "url": "https://x/1", "src": "unstop"},
                 {"title": "B", "url": "https://x/1", "src": "unstop"}]  # same url
-        mocker.patch("src.services.niche_ingester.FETCHERS",
+        mocker.patch("src.sources.niche.FETCHERS",
                      {"unstop": lambda s, **k: rows, "cutshort": lambda s, **k: [],
                       "internshala": lambda s, **k: []})
-        mocker.patch("src.services.niche_ingester._session", return_value=None)
+        mocker.patch("src.sources.niche._session", return_value=None)
 
         jobs = NicheAdapter(sources=["unstop"]).fetch()
 
@@ -132,11 +132,11 @@ class TestAtsAdapter:
                    "board_url": "https://boards.greenhouse.io/acme"}]
         col = mocker.Mock()
         col.find.return_value = boards
-        mocker.patch("src.services.ats_ingester._boards_col", return_value=col)
+        mocker.patch("src.sources.ats._boards_col", return_value=col)
         jobs_data = [{"title": "Backend Engineer", "location": "Bengaluru, India",
                       "url": "https://boards.greenhouse.io/acme/jobs/1",
                       "job_type": "Full-time", "published": datetime(2026, 6, 1, tzinfo=timezone.utc)}]
-        mocker.patch.dict("src.services.ats_ingester.FETCHERS",
+        mocker.patch.dict("src.sources.ats.FETCHERS",
                           {"gh": lambda slug: ("Acme Corp", jobs_data)})
 
         jobs = AtsAdapter().fetch()
@@ -155,12 +155,12 @@ class TestWorkdayAdapter:
                    "company_name": "Acme"}]
         col = mocker.Mock()
         col.find.return_value = boards
-        mocker.patch("src.services.workday_ingester._wd_col", return_value=col)
-        mocker.patch("src.services.workday_ingester._sess", return_value=None)
+        mocker.patch("src.sources.workday._wd_col", return_value=col)
+        mocker.patch("src.sources.workday._sess", return_value=None)
         rows = [{"title": "Data Engineer", "location": "Hyderabad, India",
                  "url": "https://acme.wd1.myworkdayjobs.com/External/job/1",
                  "posted": "Posted 2 Days Ago"}]
-        mocker.patch("src.services.workday_ingester._fetch", return_value=(rows, 1))
+        mocker.patch("src.sources.workday._fetch", return_value=(rows, 1))
 
         jobs = WorkdayAdapter().fetch()
 

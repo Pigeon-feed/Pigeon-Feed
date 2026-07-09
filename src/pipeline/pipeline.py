@@ -9,7 +9,7 @@ pipeline NEVER pushes to the bot.
 The India filter is NOT here: global adapters (ATS/Workday) apply it themselves;
 India-native sources must not be filtered (their "Remote" == India-remote).
 
-Shared classifier/ghost/dedup functions are imported from their current src.services
+Shared classifier/ghost/dedup functions are imported from their current src.sources
 homes; they physically move into this package at the Stage J cutover (when the old
 ingesters are deleted).
 """
@@ -20,7 +20,7 @@ from typing import Dict, List, Optional
 from src.config import logger
 from src.database.db import Database
 from src.database.schemas import JobSchema
-from src.services.ats_ingester import classify_category, guess_experience, _is_blocked
+from src.sources.ats import classify_category, guess_experience, _is_blocked
 from src.pipeline.ghost import hard_reject, ghost_tier, dedup_key, dedup_against_db
 
 

@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from src.config import Config, logger
 from src.database.db import Database
 from src.database.schemas import JobSchema
-from src.services.ats_ingester import (classify_category, guess_experience, _push_to_bot,
+from src.sources.ats import (classify_category, guess_experience, _push_to_bot,
                                        _is_blocked, _get_text, _cc_latest, is_india)
 from src.pipeline.ghost import hard_reject, ghost_tier, dedup_key, dedup_against_db, parse_relative_date
 

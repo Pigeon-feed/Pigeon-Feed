@@ -21,7 +21,7 @@ class JobSpyAdapter:
     def fetch(self) -> List[RawJob]:
         from jobspy import scrape_jobs   # lazy: heavy dep
         from src.config import Config, logger
-        from src.services.jobspy_ingester import (
+        from src.sources.jobspy import (
             _clean, _pub, _job_type, SITE_SOURCE, CATEGORY_TERMS, DEFAULT_LOCATIONS)
 
         proxies = getattr(Config, "JOBSPY_PROXIES", None)

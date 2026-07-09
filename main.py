@@ -9,12 +9,12 @@ from apscheduler.executors.pool import ThreadPoolExecutor
 from src.maintenance import run_janitor
 from src.discovery.discoverer import JobDiscovererService
 from src.enrichment.service import JobWorkerService
-from src.services.ats_ingester import run_ats_registry_refresh, run_ats_ingest
-from src.services.jobspy_ingester import run_jobspy_ingest
-from src.services.niche_ingester import run_niche_ingest
-from src.services.naukri_browser import run_naukri_ingest
-from src.services.workday_ingester import run_workday_registry_refresh, run_workday_ingest
-from src.services.wellfound_browser import run_wellfound_ingest
+from src.sources.ats import run_ats_registry_refresh, run_ats_ingest
+from src.sources.jobspy import run_jobspy_ingest
+from src.sources.niche import run_niche_ingest
+from src.sources.naukri import run_naukri_ingest
+from src.sources.workday import run_workday_registry_refresh, run_workday_ingest
+from src.sources.wellfound import run_wellfound_ingest
 
 # --- Service Instances & Wrappers ---
 

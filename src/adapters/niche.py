@@ -15,7 +15,7 @@ class NicheAdapter:
         self.fresh = fresh
 
     def fetch(self) -> List[RawJob]:
-        from src.services.niche_ingester import FETCHERS, SRC_DOMAIN, _session, _pub
+        from src.sources.niche import FETCHERS, SRC_DOMAIN, _session, _pub
         depth = {"unstop": {"pages": 3 if self.fresh else 60},
                  "internshala": {"pages_per_cat": 2 if self.fresh else 10},
                  "cutshort": {}}

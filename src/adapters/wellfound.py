@@ -14,7 +14,7 @@ class WellfoundAdapter:
         self.roles = roles
 
     def fetch(self) -> List[RawJob]:
-        from src.services.wellfound_browser import fetch_wellfound
+        from src.sources.wellfound import fetch_wellfound
         rows = fetch_wellfound(roles=self.roles)
         out = []
         for r in rows:
