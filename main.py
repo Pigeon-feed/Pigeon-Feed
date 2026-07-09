@@ -13,6 +13,12 @@ from src.services.worker import cleanup_stuck_jobs_and_temp_files
 # from src.services.twitter_discoverer import TwitterDiscovererService
 from src.services.job_discoverer import JobDiscovererService
 from src.services.job_worker import JobWorkerService
+from src.services.ats_ingester import run_ats_registry_refresh, run_ats_ingest
+from src.services.jobspy_ingester import run_jobspy_ingest
+from src.services.niche_ingester import run_niche_ingest
+from src.services.naukri_browser import run_naukri_ingest
+from src.services.workday_ingester import run_workday_registry_refresh, run_workday_ingest
+from src.services.wellfound_browser import run_wellfound_ingest
 # --- Service Instances & Wrappers ---
 
 # try:
@@ -158,6 +164,80 @@ async def main():
         id="janitor_job",
         executor='blocking_pool'  # <-- Run in thread pool
     )
+
+    # --- ATS Ingester (direct-from-careers supply). Only scheduled if enabled. ---
+    # Two cadences: registry refresh is expensive + boards change slowly (every 2
+    # weeks); job ingest is cheap + jobs change fast (every 6h).
+    if Config.ATS_INGESTER_ENABLED:
+        scheduler.add_job(
+            run_ats_registry_refresh,
+            trigger="interval",
+            days=14,
+            id="ats_registry_refresh_job",
+            executor='blocking_pool'
+        )
+        scheduler.add_job(
+            run_ats_ingest,
+            trigger="interval",
+            hours=3,
+            id="ats_ingest_job",
+            executor='blocking_pool'
+        )
+        logger.info("ATS ingester scheduled (registry every 14d, ingest every 6h)",
+                    extra={"event_category": "initialization", "ats_deliver": Config.ATS_DELIVER,
+                           "enum_cap": Config.ATS_ENUM_CAP})
+
+    # --- JobSpy Ingester (T1 volume: Indeed/Naukri/LinkedIn India). Gated. ---
+    if Config.JOBSPY_ENABLED:
+        scheduler.add_job(
+            run_jobspy_ingest,
+            trigger="interval",
+            hours=1,
+            id="jobspy_ingest_job",
+            executor='blocking_pool'
+        )
+        logger.info("JobSpy ingester scheduled (every 1h)", extra={"event_category": "initialization",
+                    "jobspy_deliver": Config.JOBSPY_DELIVER, "proxies": bool(Config.JOBSPY_PROXIES)})
+
+    # --- Niche India sources (Unstop/Cutshort/Internshala). Gated. ---
+    if Config.NICHE_ENABLED:
+        scheduler.add_job(
+            run_niche_ingest,
+            trigger="interval",
+            hours=2,
+            id="niche_ingest_job",
+            executor='blocking_pool'
+        )
+        logger.info("Niche ingester scheduled (every 2h)", extra={"event_category": "initialization",
+                    "niche_deliver": Config.NICHE_DELIVER})
+
+    # --- Naukri browser fetcher (HEADED Chromium via xvfb). Gated. ---
+    if Config.NAUKRI_ENABLED:
+        scheduler.add_job(
+            run_naukri_ingest,
+            trigger="interval",
+            hours=3,
+            id="naukri_ingest_job",
+            executor='blocking_pool'
+        )
+        logger.info("Naukri browser scheduled (every 3h)", extra={"event_category": "initialization",
+                    "naukri_deliver": Config.NAUKRI_DELIVER})
+
+    # --- Workday (MNC/GCC via wday/cxs). Registry 14d, ingest 8h. Gated. ---
+    if Config.WORKDAY_ENABLED:
+        scheduler.add_job(run_workday_registry_refresh, trigger="interval", days=14,
+                          id="workday_registry_job", executor='blocking_pool')
+        scheduler.add_job(run_workday_ingest, trigger="interval", hours=4,
+                          id="workday_ingest_job", executor='blocking_pool')
+        logger.info("Workday scheduled (registry 14d, ingest 8h)", extra={"event_category": "initialization",
+                    "workday_deliver": Config.WORKDAY_DELIVER})
+
+    # --- Wellfound (startup jobs, HEADED browser via xvfb). Gated. ---
+    if Config.WELLFOUND_ENABLED:
+        scheduler.add_job(run_wellfound_ingest, trigger="interval", hours=3,
+                          id="wellfound_ingest_job", executor='blocking_pool')
+        logger.info("Wellfound scheduled (every 3h)", extra={"event_category": "initialization",
+                    "wellfound_deliver": Config.WELLFOUND_DELIVER})
 
     # scheduler.add_job(
     #     run_twitter_job,

@@ -167,7 +167,9 @@ class JobSchema(BaseModel):
         description="Category detected from the source RSS feed, e.g., 'Development'",
     )
 
-    published_time: datetime = Field(..., description="When the job was published")
+    published_time: Optional[datetime] = Field(
+        None, description="Real posted date (None if the source doesn't expose one)"
+    )
     added_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
     job_summary: Optional[str] = Field(
@@ -197,6 +199,14 @@ class JobSchema(BaseModel):
     )
     error_message: Optional[str] = Field(
         None, description="Error message if status is 'failed'"
+    )
+
+    # --- Ingester hygiene (ATS / JobSpy tiers) ---
+    dedup_key: Optional[str] = Field(
+        None, description="Fuzzy key (company + normalized title) for cross-posting dedup"
+    )
+    ghost_tier: Optional[str] = Field(
+        None, description="Ghost-filter verdict: likely_real | caution | likely_ghost"
     )
 
 

@@ -86,6 +86,7 @@ class Database:
             sparse=True
         )
         self.jobs.create_index([("status", ASCENDING), ("category", ASCENDING)])
+        self.jobs.create_index([("dedup_key", ASCENDING)], sparse=True)
         logger.debug("Database indexes created", extra={
             "service": "Database",
             "operation": "index_creation",

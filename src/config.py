@@ -116,7 +116,53 @@ class Config:
     
     PIGEON_CLAW_API_URL = os.getenv("PIGEON_CLAW_API_URL_DEV") if os.getenv("DEVELOPMENT_MODE") == "1" else os.getenv("PIGEON_CLAW_API_URL")
     PIGEON_CLAW_API_KEY = os.getenv("PIGEON_CLAW_API_KEY_DEV") if os.getenv("DEVELOPMENT_MODE") == "1" else os.getenv("PIGEON_CLAW_API_KEY")
-    
+
+    # --- ATS Ingester (T2 direct-from-company-careers supply). Both default OFF. ---
+    ATS_INGESTER_ENABLED = os.getenv("ATS_INGESTER_ENABLED", "0") == "1"  # run the scheduled jobs at all
+    ATS_DELIVER = os.getenv("ATS_DELIVER", "0") == "1"                    # push ingested jobs to real users
+    # slugs enumerated per host from Common Crawl during registry refresh. Higher =
+    # more boards discovered = more India jobs, but slower/heavier. Tune on server.
+    ATS_ENUM_CAP = int(os.getenv("ATS_ENUM_CAP", "2500"))
+
+    # --- JobSpy Ingester (T1 volume: Indeed/Naukri/LinkedIn India). Default OFF. ---
+    JOBSPY_ENABLED = os.getenv("JOBSPY_ENABLED", "0") == "1"
+    JOBSPY_DELIVER = os.getenv("JOBSPY_DELIVER", "0") == "1"
+    # residential proxies ("user:pass@host:port", comma-separated) — REQUIRED to
+    # unlock Naukri (recaptcha) + LinkedIn (rate-limit). Indeed works without them.
+    _jobspy_proxies = os.getenv("JOBSPY_PROXIES")
+    JOBSPY_PROXIES = [p.strip() for p in _jobspy_proxies.split(",")] if _jobspy_proxies else None
+
+    # --- Niche India sources (Unstop / Cutshort / Internshala). Default OFF. ---
+    NICHE_ENABLED = os.getenv("NICHE_ENABLED", "0") == "1"
+    NICHE_DELIVER = os.getenv("NICHE_DELIVER", "0") == "1"
+
+    # --- Naukri browser fetcher (HEADED Chromium; needs xvfb on server). Default OFF. ---
+    NAUKRI_ENABLED = os.getenv("NAUKRI_ENABLED", "0") == "1"
+    NAUKRI_DELIVER = os.getenv("NAUKRI_DELIVER", "0") == "1"
+    NAUKRI_HEADLESS = os.getenv("NAUKRI_HEADLESS", "0") == "1"  # keep 0 — headless is Access-Denied
+
+    # --- Freshness: only NOTIFY users about jobs posted within this window (hours).
+    # Jobs older than this are still stored (dedup/corpus) but never pushed — so a
+    # deep board backfill of months-old jobs can't spam users. Founder chose 24h.
+    MAX_DELIVER_AGE_HOURS = int(os.getenv("MAX_DELIVER_AGE_HOURS", "24"))
+    # Scheduled runs fetch SHALLOW (newest pages only) so hourly cycles catch new
+    # jobs cheaply; set FRESH_MODE=0 for a deep one-off backfill. JobSpy asks its
+    # boards only for jobs newer than JOBSPY_HOURS_OLD (its native recency filter).
+    FRESH_MODE = os.getenv("FRESH_MODE", "1") == "1"
+    JOBSPY_HOURS_OLD = int(os.getenv("JOBSPY_HOURS_OLD", "48"))
+    # Optional Groq LLM fallback for categorizing titles the rules can't place (novel
+    # roles). OFF by default (spares Groq quota shared with the RSS extractor); cached.
+    CATEGORY_LLM = os.getenv("CATEGORY_LLM", "0") == "1"
+
+    # --- Wellfound browser fetcher (startup jobs; HEADED + DataDome; needs xvfb). OFF. ---
+    WELLFOUND_ENABLED = os.getenv("WELLFOUND_ENABLED", "0") == "1"
+    WELLFOUND_DELIVER = os.getenv("WELLFOUND_DELIVER", "0") == "1"
+
+    # --- Workday ingester (MNC/GCC careers via wday/cxs JSON API). Default OFF. ---
+    WORKDAY_ENABLED = os.getenv("WORKDAY_ENABLED", "0") == "1"
+    WORKDAY_DELIVER = os.getenv("WORKDAY_DELIVER", "0") == "1"
+    WORKDAY_ENUM_CAP = int(os.getenv("WORKDAY_ENUM_CAP", "1500"))
+
     TEMP_DIR = "temp_files"
     LOG_LEVEL = logging.DEBUG if os.getenv("LOG_LEVEL") == "DEBUG" else logging.INFO
 
