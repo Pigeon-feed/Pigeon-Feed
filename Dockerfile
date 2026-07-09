@@ -2,12 +2,8 @@
 ARG PYTHON_VERSION=3.12.3
 FROM python:${PYTHON_VERSION}-slim as base
 
-# Install Tesseract-OCR, ffmpeg (for moviepy), AND the OpenGL library (for OpenCV)
-RUN apt-get update && apt-get install -y \
-    tesseract-ocr \
-    ffmpeg \
-    libgl1 \
-    && rm -rf /var/lib/apt/lists/*
+# feed is jobs-only: the OCR/video/OpenGL system libs (tesseract-ocr, ffmpeg, libgl1)
+# were only for the insta/twitter media pipeline, which now lives in ../pigeon-news-wip.
 
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1

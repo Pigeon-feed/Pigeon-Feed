@@ -250,23 +250,17 @@ class Config:
 
     @staticmethod
     def validate():
+        # jobs-only: news (insta / Gemini) requirements were removed with the news split.
         if not all(
             [
-                Config.INSTA_USERNAMES,
-                Config.INSTA_PASSWORDS,
-                Config.GEMINI_API_KEYS,
-                Config.GROQ_API_KEYS, # Added validation for Groq
+                Config.GROQ_API_KEYS,
                 Config.MONGO_URI,
                 Config.TELEGRAM_CHAT_ID,
                 Config.TELEGRAM_BOT_TOKEN,
             ]
         ):
             raise ValueError(
-                "Missing required env vars in .env (check GEMINI_API_KEYS and GROQ_API_KEYS)"
-            )
-        if len(Config.INSTA_USERNAMES) != len(Config.INSTA_PASSWORDS):
-            raise ValueError(
-                "The number of INSTA_USERNAMES and INSTA_PASSWORDS in .env must be the same."
+                "Missing required env vars in .env (check GROQ_API_KEYS and MONGO_URI)"
             )
 
 # --- LOGGING CONFIGURATION (JSON for Grafana) ---
