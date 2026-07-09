@@ -24,3 +24,12 @@ dependencies = [
     "sentence-transformers>=5.5.0",
     "uuid>=1.30",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "pytest-mock>=3.14",
+    "pytest-timeout>=2.3",
+    "mongomock>=4.1",
+]

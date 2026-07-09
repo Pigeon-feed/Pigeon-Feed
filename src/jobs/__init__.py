@@ -1,0 +1,1 @@
+"""PigeonFeed jobs domain (Phase 1 backbone). Self-contained job-ingestion package: source adapters -> ingest pipeline -> enrichment (RSS) -> paced delivery. Designed so the eventual repo split is an extraction."""
