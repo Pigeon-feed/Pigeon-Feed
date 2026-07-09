@@ -1,16 +1,14 @@
 """
-ATS Ingester — pulls jobs DIRECTLY from public ATS job-board JSON APIs
-(Greenhouse / Lever / Ashby / SmartRecruiters / Workable), filters to India,
-classifies category, and writes structured JobSchema docs straight into the
-`jobs` collection (status='processed', bypassing Jina/Groq — fields are already
-clean). Maintains a company->ATS registry in the `ats_boards` collection.
+ATS source — the fetch + registry layer for the ATS adapter (adapters/ats.py).
 
-This is the T2 "differentiation" supply: startup/product/GCC roles that never
-show up in the Google-Alerts RSS feed. Every posting has a stable ATS id, so
-dedup is free (job _id = md5(job_url)).
+Pulls jobs DIRECTLY from public ATS job-board JSON APIs (Greenhouse / Lever / Ashby /
+SmartRecruiters / Workable / Breezy / Keka / Zoho / greytHR / Zappyhire) and maintains
+the company->ATS registry in the `ats_boards` collection (Common Crawl + OSS-repo slug
+enumeration). Every posting has a stable ATS id, so dedup is free (job _id = md5(url)).
 
-Safety: user delivery (push to the bot) is gated behind Config.ATS_DELIVER, and
-the whole scheduled job behind Config.ATS_INGESTER_ENABLED — both default OFF.
+Classification / ghost-filtering / dedup / write live in the pipeline; category +
+India + staffing intelligence in pipeline/categorize; delivery in the delivery worker.
+The whole scheduled registry refresh is gated behind Config.ATS_INGESTER_ENABLED (OFF).
 """
 import os
 import re
@@ -26,92 +24,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 from src.config import Config, logger
 from src.database.db import Database
-from src.database.schemas import JobSchema
-from src.pipeline.ghost import hard_reject, ghost_tier, dedup_key, dedup_against_db
+from src.pipeline.categorize import is_india, _is_blocked
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
 _CTX = ssl.create_default_context()
-
-INDIA_RE = re.compile(
-    r"\b(india|bharat|bangalore|bengaluru|hyderabad|pune|navi mumbai|mumbai|new delhi|delhi|"
-    r"gurgaon|gurugram|greater noida|noida|chennai|kolkata|ahmedabad|jaipur|indore|kochi|cochin|"
-    r"coimbatore|mysore|mysuru|nagpur|thane|chandigarh|mohali|trivandrum|thiruvananthapuram|"
-    r"lucknow|kanpur|bhopal|bhubaneswar|visakhapatnam|vizag|surat|vadodara|rajkot|nashik|"
-    r"faridabad|ghaziabad|patna|ranchi|guwahati|dehradun|goa|vijayawada|madurai)\b", re.I)
-# NOTE: deliberately NO bare "in"/"ind" tokens — they false-match Indiana ("…, IN"),
-# Indianapolis, etc. and would pull US jobs into the India feed. "india" already
-# covers "Pan India", "Remote - India", "India - Remote".
-
-# ordered so specific categories win over generic "engineer"/"developer"
-CATEGORY_RULES = [
-    ("cybersecurity and infosec", ["security engineer", "infosec", "cybersecurity", "cyber security",
-        "penetration", "appsec", "devsecops", "soc analyst", "threat", "vulnerability", "security analyst",
-        "security architect", "iam ", "grc ", "red team", "blue team", "incident response", "malware",
-        "cryptograph", "ethical hack", "pentest", "pen test", "security operations"]),
-    ("data science and ai", ["data scientist", "data engineer", "machine learning", "ml engineer",
-        "applied scientist", "research scientist", "data analyst", "analytics engineer", "nlp",
-        "computer vision", "deep learning", "ai engineer", "ai/ml", "ml/ai", "genai", "generative ai",
-        " llm", "prompt engineer", "mlops", "ml ops", "ai researcher", "applied ai", "ai scientist",
-        "business intelligence", "\bbi\b", "bi engineer", "data platform", "quantitative", "decision scientist",
-        "analytics", "big data"]),
-    ("cloud, devops and infrastructure", ["devops", "sre", "site reliability", "cloud engineer",
-        "cloud architect", "infrastructure", "platform engineer", "platform reliability", "kubernetes",
-        "systems engineer", "network engineer", "reliability engineer", "observability", "terraform",
-        "cloud native", "aws engineer", "azure engineer", "gcp engineer", "infra engineer"]),
-    ("qa and testing", ["qa engineer", "quality assurance", "test engineer", "sdet", "automation test",
-        "test automation", "qa automation", " qa ", "tester", "quality engineer", "quality analyst",
-        "test analyst", "performance test", "sqa"]),
-    ("ui/ux and product design", ["ux ", "ui ", "ux/ui", "ui/ux", "product design", "ux designer",
-        "ui designer", "user experience", "interaction design", "visual design", "product designer",
-        "ux researcher", "design engineer", "design system"]),
-    ("product and project management", ["product manager", "program manager", "project manager",
-        "product owner", "scrum master", "technical program", "associate product", "apm", "product analyst",
-        "delivery manager", "agile coach", "technical product"]),
-    ("it support and administration", ["it support", "help desk", "helpdesk", "system administrator",
-        "sysadmin", "it admin", "desktop support", "technical support engineer", "it technician",
-        "it operations", "it executive", "it engineer", "network admin", "service desk", "noc "]),
-    ("software engineering and development", ["software engineer", "software developer", "sde", "swe",
-        "backend", "back end", "frontend", "front end", "full stack", "fullstack", "full-stack",
-        "android", "ios ", "mobile engineer", "web developer", "api engineer",
-        "software architect", "solution architect", "solutions engineer", "developer advocate",
-        "application developer", "integration engineer", "automation engineer", "embedded", "firmware",
-        "blockchain", "solidity", "web3", "golang", "rust developer", "python developer", "java developer",
-        ".net", "node.js", "react developer", "salesforce developer", "sap ", "erp ", "game developer",
-        "unity developer", "member of technical staff", "\bmts\b", "platform developer"]),
-]
-
-# Clearly NON-tech roles -> drop even if a broad tech word appears (e.g. "Sales Engineer").
-NON_TECH_RE = re.compile(
-    r"\b(sales|business development|\bbd\b|marketing|\bseo\b|content writer|copywriter|social media|"
-    r"human resource|\bhr\b|recruit(er|ment|ing)|talent acquisition|finance|account(ant|ing|s)|auditor|"
-    r"\btax\b|legal|lawyer|paralegal|compliance|nurse|doctor|physician|pharmacist|teacher|tutor|faculty|"
-    r"professor|lecturer|driver|delivery boy|warehouse|chef|cook|waiter|receptionist|front desk|telecaller|"
-    r"call cent(er|re)|\bbpo\b|field sales|retail|cashier|housekeeping|electrician|plumber|civil engineer|"
-    r"mechanical engineer|electrical engineer|chemical engineer|production engineer|site engineer|"
-    r"sales engineer|service engineer|interior design|jewellery|real estate|insurance|"
-    r"relationship manager|branch manager|store manager|barista|beautician|counsell?or|dietitian)\b", re.I)
-
-# Any of these = a tech/IT signal; keep (default to software) even if not in a specific bucket.
-BROAD_TECH_RE = re.compile(
-    r"(engineer|developer|software|programmer|coding|technical|\bit\b|\bict\b|sysadmin|devops|\bsre\b|"
-    r"backend|back.end|frontend|front.end|full.?stack|\bapi\b|database|\bsql\b|\bqa\b|\bsdet\b|automation|"
-    r"\bml\b|machine learning|\bai\b|data scien|data engineer|analytics|cloud|kubernetes|docker|cyber|"
-    r"infosec|security|platform|architect|blockchain|web3|firmware|embedded|salesforce|\bsap\b|\berp\b|\bux\b|\bui\b)",
-    re.I)
-
-FRESHER = ["intern", "graduate", "new grad", "new-grad", "entry", "junior", "associate", "fresher",
-    "campus", "apprentice", "trainee", "early career", "early-career", "university", "0-1", "0-2"]
-SENIOR = ["senior", "staff ", "principal", "lead ", "manager", "head of", "director", " vp ",
-    "architect", "sr.", "sr "]
-
-# Recruiter/staffing shells to skip (company-name substrings). India ATS boards are
-# heavy with these; they pad pipelines and rarely lead to real hires (see RESEARCH.md).
-BLOCKLIST_NAME = ["consulting", "consultancy", "staffing", "recruitment", "recruiters", "manpower",
-    "hr services", "hr solutions", "talent solutions", "outsourcing", "placement", "workforce",
-    "resourcing", "global services", "squircle", "t-systems", "altisource", "necsws", "randstad",
-    "adecco", "teamlease", "quess", "aptask", "collabera", "mindlance",
-    # job aggregators / reposters (not real employers — would duplicate feed + reposts):
-    "jobgether", "remoterocketship", "crossover", "turing.com", "wellfound", "jobright"]
 
 # Public job-list repos to seed slugs from — the ONLY enumeration path for Lever
 # (Common Crawl can't see it: robots.txt-blocked). Slugs are regexed out of the text.
@@ -370,73 +286,6 @@ def _epoch_or_iso(v):
     except Exception:
         return None
 
-def is_india(loc):
-    return bool(INDIA_RE.search(loc or ""))
-
-_CAT_CACHE = {}
-CATEGORIES = [c for c, _ in CATEGORY_RULES]
-
-def classify_category(title, extra="", source_scoped=False):
-    """Bucket a job into one of the 8 tech categories, or None to DROP (non-tech).
-    Robust to emerging/unknown roles: an unrecognized title with any tech signal is
-    KEPT (defaulted to software) rather than dropped — only clearly non-tech drops.
-      title        : job title
-      extra        : department/description text to strengthen the signal
-      source_scoped: True when the SOURCE already scoped to tech (e.g. Unstop's IT
-                     category, JobSpy tech search) -> trust it, don't drop unknowns.
-    """
-    t = " " + (title or "").lower() + " "
-    for cat, kws in CATEGORY_RULES:           # 1) specific tech bucket wins (checked first)
-        if any(k in t for k in kws):
-            return cat
-    blob = t + " " + (extra or "").lower()
-    if NON_TECH_RE.search(blob):              # 2) clearly non-tech -> drop
-        return None
-    if BROAD_TECH_RE.search(blob) or source_scoped:  # 3) tech signal / tech-scoped source -> keep
-        return "software engineering and development"
-    return _llm_category(title, extra)        # 4) truly ambiguous -> optional LLM (else None)
-
-
-def _llm_category(title, extra=""):
-    """Optional Groq classifier for titles the rules can't place (novel roles / edge
-    cases). Gated by CATEGORY_LLM (default OFF to spare Groq quota); cached per title."""
-    if not getattr(Config, "CATEGORY_LLM", False) or not title:
-        return None
-    key = title.strip().lower()[:120]
-    if key in _CAT_CACHE:
-        return _CAT_CACHE[key]
-    result = None
-    try:
-        from openai import OpenAI
-        gk = Config.get_current_groq_key()
-        if gk:
-            client = OpenAI(base_url="https://api.groq.com/openai/v1", api_key=gk)
-            opts = "; ".join(CATEGORIES)
-            r = client.chat.completions.create(
-                model="llama-3.1-8b-instant", temperature=0.0, max_tokens=20,
-                messages=[{"role": "user", "content":
-                    f"Classify this job into EXACTLY one of these categories, or reply 'none' if it is "
-                    f"NOT a software/IT/tech role. Categories: {opts}. "
-                    f"Job title: {title}. {('Context: ' + extra[:200]) if extra else ''} "
-                    f"Reply with only the category text or 'none'."}])
-            ans = (r.choices[0].message.content or "").strip().lower()
-            result = next((c for c in CATEGORIES if c in ans or ans in c), None)
-    except Exception:
-        result = None
-    _CAT_CACHE[key] = result
-    return result
-
-def guess_experience(title):
-    t = (title or "").lower()
-    if any(k in t for k in FRESHER):
-        return "Entry-level"
-    if any(k in t for k in SENIOR):
-        return "Senior-level"
-    m = re.search(r"(\d+)\s*\+?\s*(?:-\s*\d+)?\s*years", t)
-    if m:
-        return f"{m.group(1)}+ years"
-    return None  # unspecified -> scorer treats as match-all
-
 def _job_id(url):
     return hashlib.md5((url or "").encode("utf-8")).hexdigest()
 
@@ -509,10 +358,6 @@ def _oss_seed_slugs():
             if s.lower() not in JUNK:
                 seeds["as"].add(s.lower())
     return seeds
-
-def _is_blocked(company_name):
-    n = (company_name or "").lower()
-    return any(b in n for b in BLOCKLIST_NAME)
 
 
 # ------------------------- registry (ats_boards collection) -------------------------
@@ -592,112 +437,6 @@ def _board_url(ats, slug):
             "zp": f"https://recruitcareers.zappyhire.com/{slug}"}.get(ats, "")
 
 
-# ------------------------- ingest -------------------------
-def ingest(deliver=False, max_boards=None, max_deliver=200):
-    """Fetch India jobs from active India-yielding boards, classify, dedup into
-    `jobs` (status=processed). Optionally push net-new to the bot (gated)."""
-    db = Database()
-    boards = list(_boards_col().find({"is_active": True, "has_india": True, "is_blocked": {"$ne": True}}))
-    if max_boards:
-        boards = boards[:max_boards]
-    logger.info("ATS ingest starting", extra={"service": "ATSIngester", "boards": len(boards), "deliver": deliver})
-
-    ats_by_name = {v: k for k, v in ATS_NAME.items()}
-    new_schemas, delivered = [], 0
-    now = datetime.now(timezone.utc)
-    dropped = {"scam": 0, "ghost": 0}
-
-    for b in boards:
-        ats = ats_by_name.get(b["ats"])
-        if not ats:
-            continue
-        try:
-            res = FETCHERS[ats](b["slug"])
-        except Exception:
-            res = None
-        if not res:
-            continue
-        company, jobs = res
-        for j in jobs:
-            if not j["url"] or not is_india(j["location"]):
-                continue
-            cat = classify_category(j["title"])
-            if not cat:                     # non-tech -> skip (quality gate)
-                continue
-            if hard_reject(j["title"]):     # scam rail
-                dropped["scam"] += 1; continue
-            pub = j.get("published")   # real date or None (never fake now())
-            tier, _s, _r = ghost_tier(j["title"], pub, now)
-            if tier == "likely_ghost":
-                dropped["ghost"] += 1; continue
-            schema = JobSchema(
-                _id=_job_id(j["url"]), title=j["title"].strip()[:200], company=company,
-                location=j["location"].strip()[:120],
-                job_type=("Internship" if "intern" in j["title"].lower() else (j.get("job_type") or "Full-time")),
-                job_url=j["url"], source_url=b["board_url"], source=ATS_SOURCE[ats], category=cat,
-                published_time=pub, experience_required=guess_experience(j["title"]),
-                job_summary=f"{cat.title()} role at {company} ({j['location']}). Direct from company careers page.",
-                status="processed", updated_at=now,
-                dedup_key=dedup_key(j["title"], company), ghost_tier=tier,
-            )
-            new_schemas.append(schema)
-
-    # fuzzy dedup (collapse cross-posted / near-dup roles vs batch + DB), then insert
-    new_schemas = dedup_against_db(new_schemas, db.jobs)
-    inserted = db.add_jobs(new_schemas)
-    logger.info("ATS ingest wrote jobs", extra={"service": "ATSIngester", "candidates": len(new_schemas),
-                "net_new": inserted, "dropped_scam": dropped["scam"], "dropped_ghost": dropped["ghost"],
-                "event_category": "job_lifecycle"})
-
-    # delivery is gated + capped; only push jobs that were actually net-new this run
-    if deliver and inserted:
-        net_new_ids = _which_are_new(new_schemas)
-        for schema in new_schemas:
-            if delivered >= max_deliver:
-                break
-            if schema.id not in net_new_ids:
-                continue
-            if _push_to_bot(schema):
-                delivered += 1
-            time.sleep(0.2)
-        logger.info("ATS ingest delivered", extra={"service": "ATSIngester", "delivered": delivered})
-
-    return {"candidates": len(new_schemas), "net_new": inserted, "delivered": delivered}
-
-def _which_are_new(schemas):
-    """Return the set of ids that are present in DB as ATS-sourced (i.e., we own them)."""
-    ids = [s.id for s in schemas]
-    found = Database().jobs.find({"_id": {"$in": ids}, "source": {"$in": list(ATS_SOURCE.values())}}, {"_id": 1})
-    return {d["_id"] for d in found}
-
-def is_fresh(schema, max_age_hours=None):
-    """Freshness gate: only deliver jobs posted within the window. Jobs are still
-    STORED for dedup/corpus — this only controls whether we NOTIFY users, so a
-    months-old job discovered net-new on a deep board scan never gets pushed."""
-    max_age = max_age_hours if max_age_hours is not None else getattr(Config, "MAX_DELIVER_AGE_HOURS", 72)
-    pt = getattr(schema, "published_time", None)
-    if not pt:
-        return False                      # unknown date -> don't spam users (be conservative)
-    if pt.tzinfo is None:
-        pt = pt.replace(tzinfo=timezone.utc)
-    age_h = (datetime.now(timezone.utc) - pt).total_seconds() / 3600.0
-    return 0 <= age_h <= max_age
-
-def _push_to_bot(schema):
-    if not Config.BOT_SERVICE_URL:
-        return False
-    if not is_fresh(schema):              # <-- freshness gate: never notify about stale jobs
-        return False
-    payload = {"id": schema.id, "title": schema.title, "job_url": schema.job_url, "company": schema.company,
-               "category": schema.category, "location": schema.location, "job_type": schema.job_type,
-               "experience_required": schema.experience_required, "salary_range": schema.salary_range,
-               "job_summary": schema.job_summary, "tech_stack_must_have": schema.tech_stack_must_have,
-               "tech_stack_good_to_have": schema.tech_stack_good_to_have}
-    status = _post_json(f"{Config.BOT_SERVICE_URL}/api/v1/job-alert", payload,
-                        {"Authorization": f"Bearer {Config.WORKER_API_KEY}"})
-    return status == 200
-
-
 # ------------------------- scheduler entrypoint -------------------------
 def run_ats_registry_refresh():
     """SLOW cadence (e.g., every 2 weeks): rebuild the company->ATS registry from
@@ -705,20 +444,3 @@ def run_ats_registry_refresh():
     if not getattr(Config, "ATS_INGESTER_ENABLED", False):
         return
     refresh_registry()
-
-def run_ats_ingest():
-    """FAST cadence (e.g., every 6h): fetch fresh jobs from known India boards.
-    Bootstraps the registry once if it's still empty. Delivery gated by ATS_DELIVER."""
-    if not getattr(Config, "ATS_INGESTER_ENABLED", False):
-        return
-    if _boards_col().estimated_document_count() == 0:
-        refresh_registry()
-    ingest(deliver=getattr(Config, "ATS_DELIVER", False))
-
-
-if __name__ == "__main__":
-    # Standalone controlled run: refresh registry + ingest, NO delivery by default.
-    print("Refreshing ATS registry (Common Crawl + OSS repos)...")
-    print(refresh_registry())
-    print("Ingesting India tech jobs (deliver=False)...")
-    print(ingest(deliver=False))

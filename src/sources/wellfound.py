@@ -14,10 +14,6 @@ import hashlib
 from datetime import datetime, timezone
 
 from src.config import Config, logger
-from src.database.db import Database
-from src.database.schemas import JobSchema
-from src.sources.ats import classify_category, guess_experience, _push_to_bot
-from src.pipeline.ghost import hard_reject, ghost_tier, dedup_key, dedup_against_db
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 ROLES = ["software-engineer", "data-scientist", "devops-engineer", "machine-learning-engineer",
@@ -83,55 +79,3 @@ def fetch_wellfound(roles=None):
                             "url": url, "job_type": n.get("jobType"), "published": _epoch(n.get("liveStartAt"))})
         browser.close()
     return out
-
-
-def ingest(deliver=False, roles=None, max_deliver=200):
-    rows = fetch_wellfound(roles=roles)
-    db = Database()
-    now = datetime.now(timezone.utc)
-    schemas, dropped = [], {"scam": 0, "ghost": 0}
-    for j in rows:
-        title = (j.get("title") or "").strip()
-        url = j.get("url") or ""
-        if not title or not url:
-            continue
-        cat = classify_category(title, source_scoped=True)   # /role/ pages are tech-scoped
-        if not cat:
-            continue
-        if hard_reject(title):
-            dropped["scam"] += 1; continue
-        pub = j.get("published")
-        tier, _s, _r = ghost_tier(title, pub, now)
-        if tier == "likely_ghost":
-            dropped["ghost"] += 1; continue
-        schemas.append(JobSchema(
-            _id=_job_id(url), title=title[:200], company="", location=(j.get("location") or "India")[:120],
-            job_type=(j.get("job_type") or "Full-time"), job_url=url, source_url="wellfound:browser",
-            source="wellfound.com", category=cat, published_time=pub,
-            experience_required=guess_experience(title),
-            job_summary=f"{cat.title()} startup role ({j.get('location')}). Via Wellfound.",
-            status="processed", updated_at=now,
-            dedup_key=dedup_key(title, j.get("location") or ""), ghost_tier=tier))
-
-    schemas = dedup_against_db(schemas, db.jobs)
-    inserted = db.add_jobs(schemas)
-    logger.info("Wellfound ingest wrote jobs", extra={"service": "Wellfound", "fetched": len(rows),
-                "candidates": len(schemas), "net_new": inserted, "dropped": dropped, "event_category": "job_lifecycle"})
-    delivered = 0
-    if deliver and inserted:
-        found = {d["_id"] for d in db.jobs.find({"_id": {"$in": [s.id for s in schemas]}, "source": "wellfound.com"}, {"_id": 1})}
-        for s in schemas:
-            if delivered >= max_deliver:
-                break
-            if s.id in found and _push_to_bot(s):
-                delivered += 1
-    return {"fetched": len(rows), "candidates": len(schemas), "net_new": inserted, "dropped": dropped, "delivered": delivered}
-
-
-def run_wellfound_ingest():
-    if getattr(Config, "WELLFOUND_ENABLED", False):
-        ingest(deliver=getattr(Config, "WELLFOUND_DELIVER", False))
-
-
-if __name__ == "__main__":
-    print(ingest(deliver=False, roles=["software-engineer", "data-scientist", "product-manager"]))

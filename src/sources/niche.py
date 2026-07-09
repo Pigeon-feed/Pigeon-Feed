@@ -11,10 +11,7 @@ import hashlib
 from datetime import datetime, timezone
 
 from src.config import Config, logger
-from src.database.db import Database
-from src.database.schemas import JobSchema
-from src.sources.ats import classify_category, guess_experience, _push_to_bot, _is_blocked
-from src.pipeline.ghost import hard_reject, ghost_tier, dedup_key, dedup_against_db, parse_relative_date
+from src.pipeline.ghost import parse_relative_date
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 SRC_DOMAIN = {"unstop": "unstop.com", "internshala": "internshala.com", "cutshort": "cutshort.io"}
@@ -160,84 +157,3 @@ def fetch_internshala(session, pages_per_cat=10):
 
 
 FETCHERS = {"unstop": fetch_unstop, "cutshort": fetch_cutshort, "internshala": fetch_internshala}
-
-
-# ---------------- ingest ----------------
-def ingest(deliver=False, sources=None, max_deliver=200, fresh=True):
-    sources = sources or ["unstop", "cutshort", "internshala"]
-    # shallow (newest pages) for frequent scheduled runs; deep for a one-off backfill
-    depth = {"unstop": {"pages": 3 if fresh else 60},
-             "internshala": {"pages_per_cat": 2 if fresh else 10},
-             "cutshort": {}}
-    session = _session()
-    db = Database()
-    now = datetime.now(timezone.utc)
-    schemas, seen = [], set()
-    dropped = {"scam": 0, "ghost": 0, "nontech": 0}
-
-    for src in sources:
-        try:
-            rows = FETCHERS[src](session, **depth.get(src, {}))
-        except Exception as e:
-            logger.warning("Niche fetch failed", extra={"service": "NicheIngester", "src": src,
-                           "error_type": type(e).__name__, "error": str(e)[:150]})
-            continue
-        logger.info("Niche source fetched", extra={"service": "NicheIngester", "src": src, "rows": len(rows)})
-        for j in rows:
-            url = (j.get("url") or "").strip()
-            title = (j.get("title") or "").strip()
-            if not url or not title or url in seen:
-                continue
-            cat = classify_category(title, source_scoped=True)   # Unstop IT / Internshala tech cats
-            if not cat:
-                dropped["nontech"] += 1; continue
-            company = (j.get("company") or "").strip()
-            if hard_reject(f"{title} {company}"):
-                dropped["scam"] += 1; continue
-            pub = _pub(j.get("published"))
-            tier, _s, _r = ghost_tier(title, pub, now, is_staffing=_is_blocked(company))
-            if tier == "likely_ghost":
-                dropped["ghost"] += 1; continue
-            seen.add(url)
-            schemas.append(JobSchema(
-                _id=_job_id(url), title=title[:200], company=company[:120],
-                location=(j.get("location") or "India")[:120],
-                job_type=("Internship" if "intern" in title.lower() else "Full-time"),
-                job_url=url, source_url=f"niche:{src}", source=SRC_DOMAIN[src], category=cat,
-                published_time=pub, experience_required=(j.get("exp") or guess_experience(title)),
-                job_summary=f"{cat.title()} role at {company}. Via {src}.",
-                status="processed", updated_at=now,
-                dedup_key=dedup_key(title, company), ghost_tier=tier))
-
-    schemas = dedup_against_db(schemas, db.jobs)
-    inserted = db.add_jobs(schemas)
-    logger.info("Niche ingest wrote jobs", extra={"service": "NicheIngester", "sources": sources,
-                "candidates": len(schemas), "net_new": inserted, "dropped": dropped,
-                "event_category": "job_lifecycle"})
-
-    delivered = 0
-    if deliver and inserted:
-        new_ids = _which_are_new([s.id for s in schemas])
-        for s in schemas:
-            if delivered >= max_deliver:
-                break
-            if s.id in new_ids and _push_to_bot(s):
-                delivered += 1
-        logger.info("Niche ingest delivered", extra={"service": "NicheIngester", "delivered": delivered})
-
-    return {"candidates": len(schemas), "net_new": inserted, "dropped": dropped, "delivered": delivered}
-
-
-def _which_are_new(ids):
-    found = Database().jobs.find({"_id": {"$in": ids}, "source": {"$in": list(SRC_DOMAIN.values())}}, {"_id": 1})
-    return {d["_id"] for d in found}
-
-
-def run_niche_ingest():
-    if not getattr(Config, "NICHE_ENABLED", False):
-        return
-    ingest(deliver=getattr(Config, "NICHE_DELIVER", False), fresh=getattr(Config, "FRESH_MODE", True))
-
-
-if __name__ == "__main__":
-    print(ingest(deliver=False))

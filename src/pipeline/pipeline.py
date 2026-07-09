@@ -20,7 +20,7 @@ from typing import Dict, List, Optional
 from src.config import logger
 from src.database.db import Database
 from src.database.schemas import JobSchema
-from src.sources.ats import classify_category, guess_experience, _is_blocked
+from src.pipeline.categorize import classify_category, guess_experience, _is_blocked
 from src.pipeline.ghost import hard_reject, ghost_tier, dedup_key, dedup_against_db
 
 
