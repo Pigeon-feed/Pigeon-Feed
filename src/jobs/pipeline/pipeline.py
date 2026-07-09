@@ -33,7 +33,7 @@ def _summary(category: str, company: str) -> str:
 
 
 def to_schema(raw, category: str, tier: str, *, status: str, expire_at: datetime,
-              now: datetime) -> JobSchema:
+              now: datetime, delivered: bool = False) -> JobSchema:
     """Build a JobSchema from a RawJob + the pipeline's classify/ghost verdicts."""
     title = raw.title.strip()
     return JobSchema(
@@ -51,7 +51,7 @@ def to_schema(raw, category: str, tier: str, *, status: str, expire_at: datetime
         job_summary=_summary(category, raw.company),
         status=status,
         updated_at=now,
-        delivered=False,
+        delivered=delivered,
         expireAt=expire_at,
         dedup_key=dedup_key(title, raw.company),
         ghost_tier=tier,
@@ -59,15 +59,20 @@ def to_schema(raw, category: str, tier: str, *, status: str, expire_at: datetime
 
 
 def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
-           db=None, now: Optional[datetime] = None, retention_days: int = 14) -> Dict:
+           deliverable: bool = True, db=None, now: Optional[datetime] = None,
+           retention_days: int = 14) -> Dict:
     """Run RawJobs through classify -> ghost -> build -> dedup -> write. Returns stats.
 
     status is 'pending' when needs_enrichment (RSS -> enrichment worker) else 'processed'.
+    When `deliverable` is False the job is written with delivered=True so the delivery
+    worker skips it (the source is ingested-but-not-delivered).
     """
     db = db or Database()
     now = now or datetime.now(timezone.utc)
     status = "pending" if needs_enrichment else "processed"
     expire_at = now + timedelta(days=retention_days)
+    # delivered=True means "no delivery pending" -> the delivery worker skips it
+    delivered_flag = not deliverable
 
     schemas, seen = [], set()
     dropped = {"nontech": 0, "scam": 0, "ghost": 0}
@@ -90,7 +95,8 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
             dropped["ghost"] += 1
             continue
         seen.add(url)
-        schemas.append(to_schema(r, category, tier, status=status, expire_at=expire_at, now=now))
+        schemas.append(to_schema(r, category, tier, status=status, expire_at=expire_at,
+                                 now=now, delivered=delivered_flag))
 
     candidates = len(schemas)
     survivors = dedup_against_db(schemas, db.jobs)

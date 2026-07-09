@@ -1,0 +1,54 @@
+"""Delivery worker — the SINGLE component that pushes processed jobs to the bot.
+
+Polls {status: processed, delivered: false} that are still FRESH (posted within
+MAX_DELIVER_AGE_HOURS), posts each once via BotClient, marks delivered, paced.
+Stale/unknown-date jobs are never delivered (the freshness filter excludes them; they
+are cleaned by the TTL later). Per-user cap + fingerprint dedup live on the BOT side
+(Stage H). Gated by DELIVERY_ENABLED (default OFF).
+"""
+import time
+from datetime import datetime, timezone, timedelta
+from typing import Dict, Optional
+
+from src.config import Config, logger
+from src.database.db import Database
+from src.jobs.delivery.bot_client import BotClient, job_payload
+
+
+def deliver_pending(db=None, client=None, max_deliver: Optional[int] = None,
+                    pace_seconds: Optional[float] = None, max_age_hours: Optional[float] = None,
+                    now: Optional[datetime] = None) -> Dict:
+    """Deliver fresh, processed, undelivered jobs. Returns {delivered, failed}."""
+    db = db or Database()
+    client = client or BotClient()
+    max_deliver = max_deliver if max_deliver is not None else getattr(Config, "DELIVERY_MAX_PER_RUN", 200)
+    pace_seconds = pace_seconds if pace_seconds is not None else getattr(Config, "DELIVERY_PACE_SECONDS", 0.2)
+    max_age_hours = max_age_hours if max_age_hours is not None else getattr(Config, "MAX_DELIVER_AGE_HOURS", 24)
+    now = now or datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=max_age_hours)
+
+    cursor = (db.jobs.find({"status": "processed", "delivered": {"$ne": True},
+                            "published_time": {"$gte": cutoff}})
+              .sort("published_time", -1).limit(max_deliver))
+
+    delivered, failed = 0, 0
+    for doc in cursor:
+        if client.post_job_alert(job_payload(doc)):
+            db.jobs.update_one({"_id": doc["_id"]}, {"$set": {"delivered": True}})
+            delivered += 1
+        else:
+            failed += 1
+        if pace_seconds:
+            time.sleep(pace_seconds)
+
+    stats = {"delivered": delivered, "failed": failed}
+    logger.info("Delivery run complete", extra={
+        "service": "Delivery", "event_category": "job_lifecycle", **stats})
+    return stats
+
+
+def run_delivery():
+    """Scheduled entrypoint. Gated by DELIVERY_ENABLED (default OFF)."""
+    if not getattr(Config, "DELIVERY_ENABLED", False):
+        return
+    deliver_pending()

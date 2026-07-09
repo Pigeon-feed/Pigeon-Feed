@@ -80,6 +80,13 @@ def test_dedup_drops_key_already_in_db():
     assert stats["written"] == 0
 
 
+def test_non_deliverable_source_marks_delivered_true():
+    # ingested-but-not-delivered: delivered=True so the delivery worker skips it
+    db = _FakeDB()
+    pipeline.ingest([_raw()], source_scoped=False, deliverable=False, db=db, now=NOW)
+    assert db.added[0].delivered is True
+
+
 def test_pending_status_when_needs_enrichment():
     db = _FakeDB()
     pipeline.ingest([_raw()], source_scoped=False, needs_enrichment=True, db=db, now=NOW)

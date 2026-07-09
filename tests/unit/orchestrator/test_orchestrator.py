@@ -19,8 +19,9 @@ class _FakeAdapter:
         return self._raws
 
 
-def _spec(adapter, name="test", flag="X"):
-    return SourceSpec(name=name, factory=lambda: adapter, cadence_h=1, enabled_flag=flag)
+def _spec(adapter, name="test", flag="X", deliver_flag="Y"):
+    return SourceSpec(name=name, factory=lambda: adapter, cadence_h=1,
+                      enabled_flag=flag, deliver_flag=deliver_flag)
 
 
 def test_run_source_runs_pipeline_and_records_ok(mocker):
@@ -36,6 +37,7 @@ def test_run_source_runs_pipeline_and_records_ok(mocker):
     # pipeline got the adapter's flags
     assert orchestrator.pipeline.ingest.call_args.kwargs["source_scoped"] is True
     assert orchestrator.pipeline.ingest.call_args.kwargs["needs_enrichment"] is False
+    assert "deliverable" in orchestrator.pipeline.ingest.call_args.kwargs
     db.record_source_health.assert_called_once()
     assert db.record_source_health.call_args.kwargs["ok"] is True
 

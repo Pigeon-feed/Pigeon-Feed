@@ -31,22 +31,27 @@ class SourceSpec:
     factory: Callable[[], object]   # returns a fresh adapter instance
     cadence_h: float                # scheduler interval (hours) at cutover
     enabled_flag: str               # Config attribute that gates this source
+    deliver_flag: str               # Config attribute that gates DELIVERY of this source
 
     @property
     def enabled(self) -> bool:
         return bool(getattr(Config, self.enabled_flag, False))
 
+    @property
+    def deliver(self) -> bool:
+        return bool(getattr(Config, self.deliver_flag, False))
 
-# The single source registry. All gated OFF by default (via the Config flags).
+
+# The single source registry. All ingestion + delivery gated OFF by default (Config flags).
 SOURCES: List[SourceSpec] = [
-    SourceSpec("ats", lambda: AtsAdapter(), 3, "ATS_INGESTER_ENABLED"),
+    SourceSpec("ats", lambda: AtsAdapter(), 3, "ATS_INGESTER_ENABLED", "ATS_DELIVER"),
     SourceSpec("jobspy", lambda: JobSpyAdapter(
         hours_old=(getattr(Config, "JOBSPY_HOURS_OLD", 48) if _fresh() else 336),
-        results_per_query=(40 if _fresh() else 100)), 1, "JOBSPY_ENABLED"),
-    SourceSpec("niche", lambda: NicheAdapter(fresh=_fresh()), 2, "NICHE_ENABLED"),
-    SourceSpec("naukri", lambda: NaukriAdapter(pages=(3 if _fresh() else 8)), 3, "NAUKRI_ENABLED"),
-    SourceSpec("workday", lambda: WorkdayAdapter(), 4, "WORKDAY_ENABLED"),
-    SourceSpec("wellfound", lambda: WellfoundAdapter(), 3, "WELLFOUND_ENABLED"),
+        results_per_query=(40 if _fresh() else 100)), 1, "JOBSPY_ENABLED", "JOBSPY_DELIVER"),
+    SourceSpec("niche", lambda: NicheAdapter(fresh=_fresh()), 2, "NICHE_ENABLED", "NICHE_DELIVER"),
+    SourceSpec("naukri", lambda: NaukriAdapter(pages=(3 if _fresh() else 8)), 3, "NAUKRI_ENABLED", "NAUKRI_DELIVER"),
+    SourceSpec("workday", lambda: WorkdayAdapter(), 4, "WORKDAY_ENABLED", "WORKDAY_DELIVER"),
+    SourceSpec("wellfound", lambda: WellfoundAdapter(), 3, "WELLFOUND_ENABLED", "WELLFOUND_DELIVER"),
 ]
 
 SOURCES_BY_NAME: Dict[str, SourceSpec] = {s.name: s for s in SOURCES}
@@ -67,6 +72,7 @@ def run_source(spec: SourceSpec, db=None) -> Optional[dict]:
             raws,
             source_scoped=getattr(adapter, "source_scoped", False),
             needs_enrichment=getattr(adapter, "needs_enrichment", False),
+            deliverable=spec.deliver,
             db=db,
         )
         db.record_source_health(spec.name, ok=True, counts=stats)

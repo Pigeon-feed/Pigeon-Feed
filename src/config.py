@@ -145,6 +145,12 @@ class Config:
     # Jobs older than this are still stored (dedup/corpus) but never pushed — so a
     # deep board backfill of months-old jobs can't spam users. Founder chose 24h.
     MAX_DELIVER_AGE_HOURS = int(os.getenv("MAX_DELIVER_AGE_HOURS", "24"))
+    # --- Delivery worker (Phase 1): the SINGLE component that pushes processed jobs to the
+    # bot. Global kill switch (per-source delivery is gated by the *_DELIVER flags, applied
+    # at ingest via the pipeline's `deliverable`). Default OFF. ---
+    DELIVERY_ENABLED = os.getenv("DELIVERY_ENABLED", "0") == "1"
+    DELIVERY_MAX_PER_RUN = int(os.getenv("DELIVERY_MAX_PER_RUN", "200"))
+    DELIVERY_PACE_SECONDS = float(os.getenv("DELIVERY_PACE_SECONDS", "0.2"))
     # Scheduled runs fetch SHALLOW (newest pages only) so hourly cycles catch new
     # jobs cheaply; set FRESH_MODE=0 for a deep one-off backfill. JobSpy asks its
     # boards only for jobs newer than JOBSPY_HOURS_OLD (its native recency filter).
