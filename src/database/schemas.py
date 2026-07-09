@@ -87,3 +87,11 @@ class JobSchema(BaseModel):
     ghost_tier: Optional[str] = Field(
         None, description="Ghost-filter verdict: likely_real | caution | likely_ghost"
     )
+
+    # --- Phase 1 delivery / retention ---
+    delivered: bool = Field(
+        default=False, description="True once the delivery worker has pushed this to the bot"
+    )
+    expireAt: Optional[datetime] = Field(
+        None, description="Mongo TTL expiry (added_at + retention window); drives the TTL index"
+    )

@@ -1,0 +1,100 @@
+"""Ingest pipeline (the single writer) — classify -> ghost -> build -> dedup -> write.
+
+Uses a controllable fake DB (records what add_jobs receives, drives dedup via jobs.find)
+so the pipeline logic is tested without a real Mongo.
+"""
+from datetime import datetime, timezone, timedelta
+from unittest.mock import MagicMock
+
+from src.jobs.adapters.base import RawJob
+from src.jobs.pipeline import pipeline
+from src.services.ghost_filter import dedup_key
+
+NOW = datetime(2026, 7, 1, tzinfo=timezone.utc)
+
+
+class _FakeDB:
+    def __init__(self, existing_keys=()):
+        self.jobs = MagicMock()
+        self.jobs.find.return_value = [{"dedup_key": k} for k in existing_keys]
+        self.added = None
+
+    def add_jobs(self, schemas):
+        self.added = list(schemas)
+        return len(self.added)
+
+
+def _raw(**kw):
+    d = dict(title="Software Engineer", url="https://x/1", company="Acme",
+             location="Bengaluru, India", source="greenhouse.io", source_tag="board", extra="")
+    d.update(kw)
+    return RawJob(**d)
+
+
+def test_writes_processed_job_with_delivery_fields():
+    db = _FakeDB()
+    stats = pipeline.ingest([_raw()], source_scoped=False, db=db, now=NOW)
+
+    assert stats["written"] == 1
+    j = db.added[0]
+    assert j.status == "processed"
+    assert j.delivered is False
+    assert j.expireAt == NOW + timedelta(days=14)
+    assert j.category == "software engineering and development"
+    assert j.ghost_tier in ("likely_real", "caution")
+    assert j.source == "greenhouse.io"
+
+
+def test_drops_non_tech():
+    db = _FakeDB()
+    stats = pipeline.ingest([_raw(title="Sales Executive")], source_scoped=False, db=db, now=NOW)
+    assert stats["written"] == 0
+    assert stats["dropped"]["nontech"] == 1
+
+
+def test_drops_scam():
+    db = _FakeDB()
+    stats = pipeline.ingest(
+        [_raw(title="Software Engineer", extra="pay registration fee of rs 500")],
+        source_scoped=False, db=db, now=NOW)
+    assert stats["dropped"]["scam"] == 1
+    assert stats["written"] == 0
+
+
+def test_drops_likely_ghost():
+    db = _FakeDB()
+    # tech title (passes classify) that is old (+3) AND evergreen (+2) = 5 -> likely_ghost
+    stats = pipeline.ingest(
+        [_raw(title="Software Engineer Always Hiring", published=NOW - timedelta(days=100))],
+        source_scoped=False, db=db, now=NOW)
+    assert stats["dropped"]["ghost"] == 1
+    assert stats["written"] == 0
+
+
+def test_dedup_drops_key_already_in_db():
+    key = dedup_key("Software Engineer", "Acme")
+    db = _FakeDB(existing_keys=[key])
+    stats = pipeline.ingest([_raw(title="Software Engineer", company="Acme")],
+                            source_scoped=False, db=db, now=NOW)
+    assert stats["deduped"] == 1
+    assert stats["written"] == 0
+
+
+def test_pending_status_when_needs_enrichment():
+    db = _FakeDB()
+    pipeline.ingest([_raw()], source_scoped=False, needs_enrichment=True, db=db, now=NOW)
+    assert db.added[0].status == "pending"
+
+
+def test_source_scoped_keeps_unknown_tech_role():
+    db = _FakeDB()
+    stats = pipeline.ingest([_raw(title="Growth Hacker")], source_scoped=True, db=db, now=NOW)
+    assert stats["written"] == 1
+    assert db.added[0].category == "software engineering and development"
+
+
+def test_within_batch_url_dedup():
+    db = _FakeDB()
+    stats = pipeline.ingest([_raw(url="https://x/dup"), _raw(url="https://x/dup")],
+                            source_scoped=False, db=db, now=NOW)
+    assert stats["candidates"] == 1

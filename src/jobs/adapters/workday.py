@@ -1,8 +1,8 @@
 """Workday adapter — reads the workday_boards registry (MNC/GCC tenants) and fetches
 jobs per India-yielding board via the public wday/cxs JSON API.
 
-Registry-driven (reads the boards collection). Returns ALL fetched jobs; the India
-filter is applied uniformly in the Stage D pipeline. 'Posted X Days Ago' -> real date.
+Registry-driven (reads the boards collection). Workday boards are GLOBAL, so the
+adapter applies the India filter itself. 'Posted X Days Ago' -> real date.
 """
 from typing import List, Optional
 
@@ -20,6 +20,7 @@ class WorkdayAdapter:
 
     def fetch(self) -> List[RawJob]:
         from src.services.workday_ingester import _wd_col, _fetch, _sess
+        from src.services.ats_ingester import is_india
         from src.services.ghost_filter import parse_relative_date
         boards = list(_wd_col().find(
             {"is_active": True, "has_india": True, "is_blocked": {"$ne": True}}))
@@ -36,14 +37,15 @@ class WorkdayAdapter:
             for j in jobs:
                 url = j.get("url")
                 title = (j.get("title") or "").strip()
-                if not url or not title or url in seen:
+                loc = (j.get("location") or "").strip()
+                if not url or not title or url in seen or not is_india(loc):
                     continue
                 seen.add(url)
                 out.append(RawJob(
                     title=title,
                     url=url,
                     company=b.get("company_name", ""),
-                    location=j.get("location") or "India",
+                    location=loc or "India",
                     job_type="Full-time",
                     published=parse_relative_date(j.get("posted")),
                     source="myworkdayjobs.com",

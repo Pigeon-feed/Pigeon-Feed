@@ -1,8 +1,9 @@
 """ATS adapter — reads the ats_boards registry (Greenhouse/Lever/Ashby/SmartRec/
 Workable/Breezy/Keka/Zoho/greytHR/Zappyhire) and fetches jobs per India-yielding board.
 
-Registry-driven: reads the boards collection (input, not a write). Returns ALL fetched
-jobs incl. non-India — the India filter is applied uniformly in the Stage D pipeline.
+Registry-driven: reads the boards collection (input, not a write). ATS boards are
+GLOBAL, so the adapter applies the India filter itself (India-native sources like
+niche/naukri/wellfound must NOT be filtered — their "Remote" locations are India-remote).
 """
 from typing import List, Optional
 
@@ -18,7 +19,7 @@ class AtsAdapter:
         self.max_boards = max_boards
 
     def fetch(self) -> List[RawJob]:
-        from src.services.ats_ingester import FETCHERS, ATS_NAME, ATS_SOURCE, _boards_col
+        from src.services.ats_ingester import FETCHERS, ATS_NAME, ATS_SOURCE, _boards_col, is_india
         boards = list(_boards_col().find(
             {"is_active": True, "has_india": True, "is_blocked": {"$ne": True}}))
         if self.max_boards:
@@ -40,14 +41,15 @@ class AtsAdapter:
             for j in jobs:
                 url = j.get("url")
                 title = (j.get("title") or "").strip()
-                if not url or not title or url in seen:
+                loc = (j.get("location") or "").strip()
+                if not url or not title or url in seen or not is_india(loc):
                     continue
                 seen.add(url)
                 out.append(RawJob(
                     title=title,
                     url=url,
                     company=company or "",
-                    location=(j.get("location") or "India").strip(),
+                    location=loc or "India",
                     job_type=j.get("job_type"),
                     published=j.get("published"),   # real date or None (fetchers never fake now())
                     source=ATS_SOURCE[ats],
