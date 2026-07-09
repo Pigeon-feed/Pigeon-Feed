@@ -13,6 +13,8 @@ from src.jobs.adapters.wellfound import WellfoundAdapter
 from src.jobs.adapters.naukri import NaukriAdapter
 from src.jobs.adapters.niche import NicheAdapter
 from src.jobs.adapters.jobspy import JobSpyAdapter
+from src.jobs.adapters.ats import AtsAdapter
+from src.jobs.adapters.workday import WorkdayAdapter
 
 
 class TestWellfoundAdapter:
@@ -124,8 +126,55 @@ class TestJobSpyAdapter:
         assert j.published is not None
 
 
+class TestAtsAdapter:
+    def test_maps_board_jobs(self, mocker):
+        boards = [{"ats": "greenhouse", "slug": "acme",
+                   "board_url": "https://boards.greenhouse.io/acme"}]
+        col = mocker.Mock()
+        col.find.return_value = boards
+        mocker.patch("src.services.ats_ingester._boards_col", return_value=col)
+        jobs_data = [{"title": "Backend Engineer", "location": "Bengaluru, India",
+                      "url": "https://boards.greenhouse.io/acme/jobs/1",
+                      "job_type": "Full-time", "published": datetime(2026, 6, 1, tzinfo=timezone.utc)}]
+        mocker.patch.dict("src.services.ats_ingester.FETCHERS",
+                          {"gh": lambda slug: ("Acme Corp", jobs_data)})
+
+        jobs = AtsAdapter().fetch()
+
+        assert len(jobs) == 1
+        j = jobs[0]
+        assert j.company == "Acme Corp"
+        assert j.source == "greenhouse.io"
+        assert j.source_tag == "https://boards.greenhouse.io/acme"
+        assert j.published.year == 2026
+
+
+class TestWorkdayAdapter:
+    def test_maps_board_jobs_and_parses_date(self, mocker):
+        boards = [{"host": "acme.wd1.myworkdayjobs.com", "tenant": "acme", "site": "External",
+                   "company_name": "Acme"}]
+        col = mocker.Mock()
+        col.find.return_value = boards
+        mocker.patch("src.services.workday_ingester._wd_col", return_value=col)
+        mocker.patch("src.services.workday_ingester._sess", return_value=None)
+        rows = [{"title": "Data Engineer", "location": "Hyderabad, India",
+                 "url": "https://acme.wd1.myworkdayjobs.com/External/job/1",
+                 "posted": "Posted 2 Days Ago"}]
+        mocker.patch("src.services.workday_ingester._fetch", return_value=(rows, 1))
+
+        jobs = WorkdayAdapter().fetch()
+
+        assert len(jobs) == 1
+        j = jobs[0]
+        assert j.company == "Acme"
+        assert j.source == "myworkdayjobs.com"
+        assert j.source_tag == "acme.wd1.myworkdayjobs.com"
+        assert j.published is not None    # "Posted 2 Days Ago" -> real datetime
+
+
 @pytest.mark.parametrize("adapter", [
     WellfoundAdapter(), NaukriAdapter(), NicheAdapter(), JobSpyAdapter(),
+    AtsAdapter(), WorkdayAdapter(),
 ])
 def test_adapters_satisfy_protocol(adapter):
     assert isinstance(adapter, SourceAdapter)
