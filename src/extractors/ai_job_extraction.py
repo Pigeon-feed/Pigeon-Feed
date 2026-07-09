@@ -10,7 +10,7 @@ from src.notifier.bot_api_client import BotApiClient
 from src.config import logger, Config
 
 # --- CONFIGURATION & CONSTANTS ---
-TIME_UNIT_REGEX = re.compile(r'(\d+(?:\.\d+)?)(s|m|h|d|ms)')
+TIME_UNIT_REGEX = re.compile(r'(\d+(?:\.\d+)?)(ms|s|m|h|d)')  # 'ms' before 'm'/'s' so "500ms" != 500 min
 # Groq llama-3.1-8b-instant: 30 RPM per key = 1 request every 2 seconds
 # Add small buffer for network variability
 DEFAULT_COOLDOWN_SECONDS = 3.0

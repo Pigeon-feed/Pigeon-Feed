@@ -79,8 +79,7 @@ class _OneShotPool:
     ("2m", 120.0),
     ("1h", 3600.0),
     ("1m30s", 90.0),
-    # NOTE: "500ms" currently parses as 500 MINUTES (regex matches 'm' before 'ms') —
-    # a known minor bug in parse_duration_string; not asserted here. Flagged in LOG.
+    ("500ms", 0.5),   # 'ms' matched before 'm' (regression guard for the ordering fix)
 ])
 def test_parse_duration_string(text, expected):
     assert aije.parse_duration_string(text) == expected
