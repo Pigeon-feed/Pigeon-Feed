@@ -13,6 +13,7 @@ def job_payload(doc: Dict) -> Dict:
     """Map a job document to the bot's job-alert payload."""
     return {
         "id": doc.get("_id"),
+        "dedup_key": doc.get("dedup_key"),   # bot uses this for per-user fingerprint dedup
         "title": doc.get("title"),
         "job_url": doc.get("job_url"),
         "company": doc.get("company"),
