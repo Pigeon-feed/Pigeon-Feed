@@ -6,7 +6,7 @@ from typing import Optional, List, Dict, Any, Tuple
 
 from openai import AsyncOpenAI, RateLimitError
 
-from src.notifier.bot_api_client import BotApiClient
+from src.notifier.admin_alerts import BotApiClient
 from src.config import logger, Config
 
 # --- CONFIGURATION & CONSTANTS ---

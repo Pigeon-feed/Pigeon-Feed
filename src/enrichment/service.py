@@ -11,9 +11,9 @@ from src.database.vector_store import VectorStore, VectorStoreError
 from src.database.schemas import JobSchema
 from src.config import logger, Config
 
-from src.fetchers.inner_text import Fetcher
-from src.extractors.jina_filter import Filter
-from src.extractors.ai_job_extraction import Extractor
+from src.enrichment.content_fetch import Fetcher
+from src.enrichment.text_filter import Filter
+from src.enrichment.extraction import Extractor
 
 INDIAN_LOCATIONS = [
     # Tier 1 Tech Hubs
@@ -34,7 +34,7 @@ INDIAN_LOCATIONS = [
 
 # --- IMPORT BOT API CLIENT FOR ALERTS ---
 try:
-    from src.notifier.bot_api_client import BotApiClient
+    from src.notifier.admin_alerts import BotApiClient
 except ImportError:
     logger.warning("Could not import BotApiClient. Critical alerts disabled.")
 

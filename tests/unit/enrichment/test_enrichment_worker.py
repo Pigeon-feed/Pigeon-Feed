@@ -4,7 +4,7 @@ import asyncio
 from unittest.mock import MagicMock
 
 from src.enrichment.worker import EnrichmentWorker
-from src.services.job_worker import JobWorkerService
+from src.enrichment.service import JobWorkerService
 
 
 def test_overrides_the_push():

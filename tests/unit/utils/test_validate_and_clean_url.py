@@ -1,5 +1,5 @@
 import pytest
-from src.fetchers.jobs_urls import JobFeedParser
+from src.discovery.feed_parser import JobFeedParser
 
 
 @pytest.fixture

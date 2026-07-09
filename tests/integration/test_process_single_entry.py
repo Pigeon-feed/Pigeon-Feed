@@ -2,7 +2,7 @@ import pytest
 from types import SimpleNamespace
 from datetime import datetime
 
-from src.fetchers.jobs_urls import JobFeedParser
+from src.discovery.feed_parser import JobFeedParser
 from src.database.schemas import RssFeedSchema, JobSchema
 
 

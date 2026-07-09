@@ -19,7 +19,7 @@ from src.database.db import Database
 from src.database.schemas import JobSchema
 from src.services.ats_ingester import (classify_category, guess_experience, _push_to_bot,
                                        _is_blocked, _get_text, _cc_latest, is_india)
-from src.services.ghost_filter import hard_reject, ghost_tier, dedup_key, dedup_against_db, parse_relative_date
+from src.pipeline.ghost import hard_reject, ghost_tier, dedup_key, dedup_against_db, parse_relative_date
 
 _HOST_RE = re.compile(r"^([a-z0-9-]+)\.(wd\d+)\.myworkdayjobs\.com$")
 _LOCALE = re.compile(r"^[a-z]{2}(-[a-zA-Z]{2,})?$")   # en, en-US, de-DE ...

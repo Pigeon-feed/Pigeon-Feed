@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 
 from src.adapters.base import RawJob
 from src.pipeline import pipeline
-from src.services.ghost_filter import dedup_key
+from src.pipeline.ghost import dedup_key
 
 NOW = datetime(2026, 7, 1, tzinfo=timezone.utc)
 

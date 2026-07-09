@@ -17,7 +17,7 @@ from src.config import Config, logger
 from src.database.db import Database
 from src.database.schemas import JobSchema
 from src.services.ats_ingester import classify_category, guess_experience, _push_to_bot
-from src.services.ghost_filter import hard_reject, ghost_tier, dedup_key, dedup_against_db
+from src.pipeline.ghost import hard_reject, ghost_tier, dedup_key, dedup_against_db
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 ROLES = ["software-engineer", "data-scientist", "devops-engineer", "machine-learning-engineer",

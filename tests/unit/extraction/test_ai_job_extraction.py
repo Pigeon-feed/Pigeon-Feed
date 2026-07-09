@@ -9,7 +9,7 @@ import pytest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import src.extractors.ai_job_extraction as aije
+import src.enrichment.extraction as aije
 
 
 @pytest.fixture(autouse=True)

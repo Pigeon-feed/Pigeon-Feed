@@ -14,7 +14,7 @@ aren't enriched/embedded); extending embeddings to all sources is Phase 2.
 """
 from typing import Any, Dict, Optional
 
-from src.services.job_worker import JobWorkerService
+from src.enrichment.service import JobWorkerService
 
 
 class EnrichmentWorker(JobWorkerService):

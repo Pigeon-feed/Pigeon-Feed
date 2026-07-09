@@ -21,7 +21,7 @@ class WorkdayAdapter:
     def fetch(self) -> List[RawJob]:
         from src.services.workday_ingester import _wd_col, _fetch, _sess
         from src.services.ats_ingester import is_india
-        from src.services.ghost_filter import parse_relative_date
+        from src.pipeline.ghost import parse_relative_date
         boards = list(_wd_col().find(
             {"is_active": True, "has_india": True, "is_blocked": {"$ne": True}}))
         if self.max_boards:

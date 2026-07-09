@@ -1,6 +1,6 @@
 import pytest
 
-from src.fetchers.jobs_urls import (
+from src.discovery.feed_parser import (
     clean_remove_apply,
     clean_lever_url,
     clean_icims_url,

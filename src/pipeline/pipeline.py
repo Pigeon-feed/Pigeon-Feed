@@ -21,7 +21,7 @@ from src.config import logger
 from src.database.db import Database
 from src.database.schemas import JobSchema
 from src.services.ats_ingester import classify_category, guess_experience, _is_blocked
-from src.services.ghost_filter import hard_reject, ghost_tier, dedup_key, dedup_against_db
+from src.pipeline.ghost import hard_reject, ghost_tier, dedup_key, dedup_against_db
 
 
 def _job_id(url: str) -> str:

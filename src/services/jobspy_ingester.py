@@ -18,7 +18,7 @@ from src.database.db import Database
 from src.database.schemas import JobSchema
 # reuse the ATS tier's classifier / experience heuristic / bot-push (all light imports)
 from src.services.ats_ingester import classify_category, guess_experience, _push_to_bot, _is_blocked
-from src.services.ghost_filter import hard_reject, ghost_tier, dedup_key, dedup_against_db
+from src.pipeline.ghost import hard_reject, ghost_tier, dedup_key, dedup_against_db
 
 SITE_SOURCE = {"indeed": "indeed.com", "naukri": "naukri.com", "linkedin": "linkedin.com",
                "glassdoor": "glassdoor.com", "google": "google.com"}

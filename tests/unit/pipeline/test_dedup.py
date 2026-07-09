@@ -1,11 +1,11 @@
 """Fuzzy dedup operations: dedup_key (normalize away city/seniority/req-id/years)
 and dedup_against_db (within-batch collapse + drop keys already in the DB).
 
-Imported from src.services.ghost_filter for now; moves to src.pipeline in Stage D.
+Imported from src.pipeline.ghost for now; moves to src.pipeline in Stage D.
 """
 from unittest.mock import MagicMock
 
-from src.services.ghost_filter import dedup_key, dedup_against_db
+from src.pipeline.ghost import dedup_key, dedup_against_db
 from tests.conftest import make_job
 
 

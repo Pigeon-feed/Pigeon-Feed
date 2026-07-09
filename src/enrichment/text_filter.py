@@ -2,7 +2,7 @@ import re
 import time
 from typing import List, Dict, Optional, Tuple
 from src.config import logger
-from src.extractors.platform_filters import PLATFORM_CONFIG
+from src.enrichment.platform_filters import PLATFORM_CONFIG
 
 # --- CONSTANTS & PATTERNS ---
 MAX_TOKEN_LIMIT = 500  # Strict Target

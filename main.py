@@ -6,9 +6,9 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.executors.pool import ThreadPoolExecutor
 
 # --- Job services (feed is jobs-only; insta/twitter tech-news split out to ../pigeon-news-wip) ---
-from src.services.job_maintenance import run_janitor
-from src.services.job_discoverer import JobDiscovererService
-from src.services.job_worker import JobWorkerService
+from src.maintenance import run_janitor
+from src.discovery.discoverer import JobDiscovererService
+from src.enrichment.service import JobWorkerService
 from src.services.ats_ingester import run_ats_registry_refresh, run_ats_ingest
 from src.services.jobspy_ingester import run_jobspy_ingest
 from src.services.niche_ingester import run_niche_ingest

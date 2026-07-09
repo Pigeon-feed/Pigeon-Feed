@@ -16,7 +16,7 @@ class NaukriAdapter:
 
     def fetch(self) -> List[RawJob]:
         from src.services.naukri_browser import fetch_naukri
-        from src.services.ghost_filter import parse_relative_date
+        from src.pipeline.ghost import parse_relative_date
         rows = fetch_naukri(keywords=self.keywords, pages=self.pages)
         out = []
         for r in rows:

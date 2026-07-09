@@ -2,7 +2,7 @@ import pytest
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 from src.database.schemas import JobSchema, RssFeedSchema
-from src.services.job_discoverer import JobDiscovererService
+from src.discovery.discoverer import JobDiscovererService
 
 # --- FIXTURES ---
 
@@ -37,8 +37,8 @@ async def test_run_once_success_flow(mock_rss_feed, mock_job_data):
     """
     Verifies that run_once correctly processes a feed and saves the job.
     """
-    with patch("src.services.job_discoverer.Database") as MockDb, \
-         patch("src.services.job_discoverer.JobFeedParser") as MockParser:
+    with patch("src.discovery.discoverer.Database") as MockDb, \
+         patch("src.discovery.discoverer.JobFeedParser") as MockParser:
         
         db_instance = MockDb.return_value
         db_instance.get_all_active_rss_feeds.return_value = [mock_rss_feed]
@@ -61,8 +61,8 @@ async def test_run_once_handles_parser_failure(mock_rss_feed):
     """
     Ensures that even if the parser crashes, the feed is marked as checked.
     """
-    with patch("src.services.job_discoverer.Database") as MockDb, \
-         patch("src.services.job_discoverer.JobFeedParser") as MockParser:
+    with patch("src.discovery.discoverer.Database") as MockDb, \
+         patch("src.discovery.discoverer.JobFeedParser") as MockParser:
         
         db_instance = MockDb.return_value
         db_instance.get_all_active_rss_feeds.return_value = [mock_rss_feed]

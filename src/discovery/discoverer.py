@@ -5,7 +5,7 @@ from typing import List, Optional
 from src.database.db import Database
 from src.database.schemas import JobSchema, RssFeedSchema
 from src.config import logger
-from src.fetchers.jobs_urls import JobFeedParser
+from src.discovery.feed_parser import JobFeedParser
 
 # --- CONFIGURABLE CONSTANTS ---
 MAX_CONCURRENT_FEEDS = 8
