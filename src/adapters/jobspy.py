@@ -3,7 +3,7 @@ Scrapes per (tech-category-term x India-location) and maps DataFrame rows to Raw
 The JD text goes into `extra` so the pipeline's scam rail / classifier can use it."""
 from typing import List, Optional
 
-from src.jobs.adapters.base import RawJob
+from src.adapters.base import RawJob
 
 
 class JobSpyAdapter:

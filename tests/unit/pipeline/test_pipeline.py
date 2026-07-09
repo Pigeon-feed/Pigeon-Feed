@@ -6,8 +6,8 @@ so the pipeline logic is tested without a real Mongo.
 from datetime import datetime, timezone, timedelta
 from unittest.mock import MagicMock
 
-from src.jobs.adapters.base import RawJob
-from src.jobs.pipeline import pipeline
+from src.adapters.base import RawJob
+from src.pipeline import pipeline
 from src.services.ghost_filter import dedup_key
 
 NOW = datetime(2026, 7, 1, tzinfo=timezone.utc)

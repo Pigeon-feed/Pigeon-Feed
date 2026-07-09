@@ -3,7 +3,7 @@ never pushes to the bot."""
 import asyncio
 from unittest.mock import MagicMock
 
-from src.jobs.enrichment.worker import EnrichmentWorker
+from src.enrichment.worker import EnrichmentWorker
 from src.services.job_worker import JobWorkerService
 
 

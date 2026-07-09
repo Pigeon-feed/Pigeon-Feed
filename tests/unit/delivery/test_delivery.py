@@ -3,9 +3,9 @@ marks delivered, gated by DELIVERY_ENABLED."""
 from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
-from src.jobs.delivery import worker, bot_client
-from src.jobs.delivery.worker import deliver_pending
-from src.jobs.delivery.bot_client import BotClient, job_payload
+from src.delivery import worker, bot_client
+from src.delivery.worker import deliver_pending
+from src.delivery.bot_client import BotClient, job_payload
 
 NOW = datetime(2026, 7, 1, tzinfo=timezone.utc)
 

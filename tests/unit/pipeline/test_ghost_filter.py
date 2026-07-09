@@ -1,6 +1,6 @@
 """Ghost/scam filter operations: parse_relative_date, hard_reject, ghost_tier.
 
-Imported from src.services.ghost_filter for now; moves to src.jobs.pipeline in Stage D.
+Imported from src.services.ghost_filter for now; moves to src.pipeline in Stage D.
 """
 from datetime import datetime, timezone, timedelta
 

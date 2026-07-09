@@ -2,7 +2,7 @@
 Company name is hidden in Wellfound search results, so it's left blank."""
 from typing import List, Optional
 
-from src.jobs.adapters.base import RawJob
+from src.adapters.base import RawJob
 
 
 class WellfoundAdapter:

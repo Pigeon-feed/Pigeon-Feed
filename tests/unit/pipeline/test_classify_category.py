@@ -5,7 +5,7 @@ The classifier is fail-safe toward KEEPING tech: (1) a specific tech bucket wins
 tech-scoped source keeps (defaults to software) so emerging/unknown roles survive,
 (4) truly ambiguous falls to the optional LLM (off in tests -> None).
 
-Imported from src.services.ats_ingester for now; moves to src.jobs.pipeline in Stage D.
+Imported from src.services.ats_ingester for now; moves to src.pipeline in Stage D.
 """
 import pytest
 

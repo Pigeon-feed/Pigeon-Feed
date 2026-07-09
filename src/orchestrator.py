@@ -12,13 +12,13 @@ from typing import Callable, Dict, List, Optional
 
 from src.config import Config, logger
 from src.database.db import Database
-from src.jobs.pipeline import pipeline
-from src.jobs.adapters.ats import AtsAdapter
-from src.jobs.adapters.jobspy import JobSpyAdapter
-from src.jobs.adapters.niche import NicheAdapter
-from src.jobs.adapters.naukri import NaukriAdapter
-from src.jobs.adapters.workday import WorkdayAdapter
-from src.jobs.adapters.wellfound import WellfoundAdapter
+from src.pipeline import pipeline
+from src.adapters.ats import AtsAdapter
+from src.adapters.jobspy import JobSpyAdapter
+from src.adapters.niche import NicheAdapter
+from src.adapters.naukri import NaukriAdapter
+from src.adapters.workday import WorkdayAdapter
+from src.adapters.wellfound import WellfoundAdapter
 
 
 def _fresh() -> bool:

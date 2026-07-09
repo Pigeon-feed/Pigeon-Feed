@@ -12,7 +12,7 @@ from typing import Dict, Optional
 
 from src.config import Config, logger
 from src.database.db import Database
-from src.jobs.delivery.bot_client import BotClient, job_payload
+from src.delivery.bot_client import BotClient, job_payload
 
 
 def deliver_pending(db=None, client=None, max_deliver: Optional[int] = None,

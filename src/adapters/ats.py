@@ -7,7 +7,7 @@ niche/naukri/wellfound must NOT be filtered — their "Remote" locations are Ind
 """
 from typing import List, Optional
 
-from src.jobs.adapters.base import RawJob
+from src.adapters.base import RawJob
 
 
 class AtsAdapter:

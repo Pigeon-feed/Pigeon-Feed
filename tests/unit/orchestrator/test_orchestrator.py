@@ -1,8 +1,8 @@
 """Orchestrator: registry gating, per-source pipeline run, and failure isolation."""
 from unittest.mock import MagicMock
 
-from src.jobs import orchestrator
-from src.jobs.orchestrator import SourceSpec, run_source, run_all, enabled_sources
+from src import orchestrator
+from src.orchestrator import SourceSpec, run_source, run_all, enabled_sources
 
 
 class _FakeAdapter:

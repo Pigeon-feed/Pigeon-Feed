@@ -6,7 +6,7 @@ adapter applies the India filter itself. 'Posted X Days Ago' -> real date.
 """
 from typing import List, Optional
 
-from src.jobs.adapters.base import RawJob
+from src.adapters.base import RawJob
 
 
 class WorkdayAdapter:
