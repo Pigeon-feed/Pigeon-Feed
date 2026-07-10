@@ -21,8 +21,10 @@ from typing import Dict, List, Optional
 from src.config import logger
 from src.database.db import Database
 from src.database.schemas import JobSchema
-from src.pipeline.categorize import classify_category, guess_experience, _is_blocked
+from src.pipeline.categorize import classify_category, _is_blocked
 from src.pipeline.ghost import hard_reject, ghost_tier, dedup_key, dedup_against_db
+from src.pipeline.quality import quality_tier as compute_quality_tier
+from src.pipeline.normalize import normalize_location, normalize_experience
 
 
 _INTERN_RE = re.compile(r"\bintern(ship)?\b", re.I)   # word-bounded: not "internal"/"international"
@@ -37,21 +39,21 @@ def _summary(category: str, company: str) -> str:
 
 
 def to_schema(raw, category: str, tier: str, *, status: str, expire_at: datetime,
-              now: datetime, delivered: bool = False) -> JobSchema:
-    """Build a JobSchema from a RawJob + the pipeline's classify/ghost verdicts."""
+              now: datetime, delivered: bool = False, quality: str = "likely_real") -> JobSchema:
+    """Build a JobSchema from a RawJob + the pipeline's classify/ghost/quality verdicts."""
     title = raw.title.strip()
     return JobSchema(
         _id=_job_id(raw.url),
         title=title[:200],
         company=(raw.company or "")[:120],
-        location=(raw.location or "India")[:120],
+        location=normalize_location(raw.location)[:120],
         job_type=("Internship" if _INTERN_RE.search(title) else (raw.job_type or "Full-time")),
         job_url=raw.url,
         source_url=raw.source_tag or raw.source,
         source=raw.source,
         category=category,
         published_time=raw.published,
-        experience_required=(raw.experience or guess_experience(title)),
+        experience_required=normalize_experience(raw.experience, title),
         job_summary=_summary(category, raw.company),
         status=status,
         updated_at=now,
@@ -59,6 +61,8 @@ def to_schema(raw, category: str, tier: str, *, status: str, expire_at: datetime
         expireAt=expire_at,
         dedup_key=dedup_key(title, raw.company),
         ghost_tier=tier,
+        quality_tier=quality,
+        first_seen=now,
     )
 
 
@@ -98,26 +102,31 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
         if tier == "likely_ghost":
             dropped["ghost"] += 1
             continue
+        q_tier, _q_reasons = compute_quality_tier(getattr(r, "source", ""), tier)
         seen.add(url)
         schemas.append(to_schema(r, category, tier, status=status, expire_at=expire_at,
-                                 now=now, delivered=delivered_flag))
+                                 now=now, delivered=delivered_flag, quality=q_tier))
 
     candidates = len(schemas)
-    survivors = dedup_against_db(schemas, db.jobs)
+    survivors, repost_keys = dedup_against_db(schemas, db.jobs)
     deduped = candidates - len(survivors)
     written = db.add_jobs(survivors)
+    # reposts (dedup_key already in DB) bump repost_count on the existing docs -> the
+    # age-laundering signal that demotes evergreen/pipeline jobs to low_signal.
+    reposts = db.record_reposts(repost_keys) if repost_keys else 0
 
     stats = {
         "fetched": len(raws),
         "candidates": candidates,
         "deduped": deduped,
         "written": written,
+        "reposts": reposts,
         "dropped": dropped,
     }
     logger.info("Pipeline ingest complete", extra={
         "service": "Pipeline", "event_category": "job_lifecycle",
         "fetched": len(raws), "candidates": candidates, "deduped": deduped, "written": written,
-        "dropped_nontech": dropped["nontech"], "dropped_scam": dropped["scam"],
+        "reposts": reposts, "dropped_nontech": dropped["nontech"], "dropped_scam": dropped["scam"],
         "dropped_ghost": dropped["ghost"], "status": status,
     })
     return stats

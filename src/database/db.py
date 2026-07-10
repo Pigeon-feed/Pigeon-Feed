@@ -186,6 +186,32 @@ class Database:
 
         return total_inserted
 
+    def record_reposts(self, dedup_keys) -> int:
+        """A repost = an ingest whose dedup_key already exists in the DB. Bump repost_count
+        on the existing doc(s), then demote frequently-reposted (evergreen/pipeline =
+        age-laundering) jobs to low_signal (Phase 2 L1). Two simple ops (no aggregation
+        pipeline update) so it works on mongomock too. Best-effort."""
+        from src.pipeline.quality import REPOST_DEMOTE_THRESHOLD
+        keys = [k for k in (dedup_keys or []) if k]
+        if not keys:
+            return 0
+        try:
+            res = self.jobs.update_many(
+                {"dedup_key": {"$in": keys}},
+                {"$inc": {"repost_count": 1}},
+            )
+            self.jobs.update_many(
+                {"dedup_key": {"$in": keys},
+                 "repost_count": {"$gte": REPOST_DEMOTE_THRESHOLD},
+                 "quality_tier": {"$ne": "likely_ghost"}},
+                {"$set": {"quality_tier": "low_signal"}},
+            )
+            return res.modified_count
+        except Exception:
+            logger.exception("record_reposts failed", extra={
+                "service": "Database", "event_category": "jobs"})
+            return 0
+
     def update_job_status(self, job_id: str, new_status: str, error_message: Optional[str] = None):
         """
         Updates the status of a specific job (e.g., to 'failed' or 'processed').

@@ -31,8 +31,12 @@ def deliver_pending(db=None, client=None, max_deliver: Optional[int] = None,
     # live cursor over the same field it filters on can skip/re-yield docs; the per-job
     # pace sleep would also risk a server-side cursor timeout on a long run.
     # Oldest-fresh first (sort +1): don't starve jobs that are about to age past cutoff.
+    # quality gate (Phase 2 L1): suppress low_signal; $ne is fail-open on docs with no
+    # quality_tier yet (pre-Phase-2 / not-yet-backfilled) so a lagging backfill can't
+    # silently stop all delivery. likely_ghost is already dropped at ingest.
     docs = list(db.jobs.find({"status": "processed", "delivered": {"$ne": True},
-                              "published_time": {"$gte": cutoff}})
+                              "published_time": {"$gte": cutoff},
+                              "quality_tier": {"$ne": "low_signal"}})
                 .sort("published_time", 1).limit(max_deliver))
 
     delivered, failed = 0, 0

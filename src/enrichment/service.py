@@ -85,13 +85,20 @@ class JobWorkerService:
         """Initialize the job worker with all required services."""
         self.db = Database()
 
-        # Initialize vector store with startup health check
-        try:
-            self.vector_store = VectorStore()
-            if not self.vector_store.health_check():
-                logger.warning("VectorStore health check failed on startup", extra={"service": "JobWorkerService", "event_category": "initialization", "status": "degraded"})
-        except Exception as e:
-            logger.exception("Failed to initialize VectorStore", extra={"service": "JobWorkerService", "event_category": "initialization", "error_type": type(e).__name__, "error_details": str(e)})
+        # Initialize vector store with startup health check.
+        # USE_VECTOR_STORE gates the Qdrant/sentence-transformers path: Phase 2 embeds
+        # ALL jobs locally (fastembed) into Mongo via the L0 sweep, so the enrichment
+        # worker (EnrichmentWorker sets this False) no longer loads the heavy PyTorch
+        # model or writes to Qdrant.
+        if getattr(self, "USE_VECTOR_STORE", True):
+            try:
+                self.vector_store = VectorStore()
+                if not self.vector_store.health_check():
+                    logger.warning("VectorStore health check failed on startup", extra={"service": "JobWorkerService", "event_category": "initialization", "status": "degraded"})
+            except Exception as e:
+                logger.exception("Failed to initialize VectorStore", extra={"service": "JobWorkerService", "event_category": "initialization", "error_type": type(e).__name__, "error_details": str(e)})
+                self.vector_store = None
+        else:
             self.vector_store = None
 
         self.bot_service_url = Config.BOT_SERVICE_URL

@@ -114,7 +114,12 @@ def dedup_key(title, company):
 
 def dedup_against_db(schemas, jobs_collection):
     """schemas must each have .dedup_key set. Collapse within-batch by key, then
-    drop any whose key already exists in the DB. Returns survivors."""
+    drop any whose key already exists in the DB.
+
+    Returns (survivors, repost_keys): survivors = the genuinely-new schemas to write;
+    repost_keys = the set of dedup_keys that ALREADY existed in the DB (this ingest is a
+    repost of them) -> the caller bumps their repost_count (Phase 2 age-laundering signal).
+    """
     within = {}
     for s in schemas:
         k = getattr(s, "dedup_key", None)
@@ -127,4 +132,5 @@ def dedup_against_db(schemas, jobs_collection):
     for i in range(0, len(keys), 500):
         for d in jobs_collection.find({"dedup_key": {"$in": keys[i:i + 500]}}, {"dedup_key": 1}):
             existing.add(d.get("dedup_key"))
-    return [s for k, s in within.items() if not (isinstance(k, str) and k in existing)]
+    survivors = [s for k, s in within.items() if not (isinstance(k, str) and k in existing)]
+    return survivors, existing

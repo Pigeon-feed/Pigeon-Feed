@@ -34,6 +34,23 @@ async def run_job_discoverer():
             logger.exception("Scheduled job discoverer failed", extra={"batch_run_id": batch_run_id})
 
 
+def run_embed_sweep():
+    """Universal embedding (Phase 2 L0): drain embedding_status='pending' jobs into Mongo
+    BinData vectors, best-effort + off the ingest write path. Runs on the blocking pool."""
+    from src.database.db import Database
+    from src.pipeline.embed import embed_pending_jobs
+    db = Database()
+    total = 0
+    for _ in range(20):  # up to ~1280 jobs per sweep, then wait for the next tick
+        got = embed_pending_jobs(db, batch_limit=64).get("embedded", 0)
+        total += got
+        if got < 64:
+            break
+    if total:
+        logger.info("Embedding sweep complete", extra={
+            "service": "Embedder", "event_category": "vector_storage", "embedded": total})
+
+
 async def run_continuous_enrichment_loop():
     """Continuous RSS-enrichment processor: pending -> Jina+Groq+embed -> processed.
     Does NOT push (the delivery worker does). Pauses when the queue is empty."""
@@ -92,6 +109,11 @@ async def main():
     scheduler.add_job(run_workday_registry_refresh, trigger="interval", days=14,
                       id="workday_registry_refresh_job", executor="blocking_pool")
 
+    # --- Universal embedding sweep (Phase 2 L0): embed pending jobs into Mongo BinData
+    # (local fastembed), best-effort + off the ingest write path. ---
+    scheduler.add_job(run_embed_sweep, trigger="interval", minutes=3, id="embed_sweep_job",
+                      executor="blocking_pool")
+
     # --- Delivery: the single pusher. Polls processed+undelivered+fresh, posts to the
     # bot, paced. Self-gates on DELIVERY_ENABLED (default OFF). ---
     scheduler.add_job(run_delivery, trigger="interval", minutes=15, id="delivery_job",
@@ -102,6 +124,7 @@ async def main():
     print("  - [async]      RSS discoverer     : every 20 min")
     print("  - [foreground] RSS enrichment     : continuous loop")
     print(f"  - [pool]       Structured sources : {[s.name for s in SOURCES if s.enabled] or 'none enabled'}")
+    print("  - [pool]       Embedding sweep    : every 3 min (local MiniLM -> Mongo BinData)")
     print(f"  - [pool]       Delivery           : every 15 min ({'ON' if Config.DELIVERY_ENABLED else 'OFF'})")
     print("=" * 60)
 

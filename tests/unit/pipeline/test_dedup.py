@@ -40,16 +40,19 @@ class TestDedupAgainstDb:
             make_job(_id="b", dedup_key="k1"),
             make_job(_id="c", dedup_key="k2"),
         ]
-        survivors = dedup_against_db(schemas, self._coll())
+        survivors, repost_keys = dedup_against_db(schemas, self._coll())
         assert len(survivors) == 2
         assert {s.dedup_key for s in survivors} == {"k1", "k2"}
+        assert repost_keys == set()   # nothing existed in the DB
 
-    def test_drops_keys_already_in_db(self):
+    def test_drops_keys_already_in_db_and_reports_reposts(self):
         schemas = [make_job(_id="a", dedup_key="k1"), make_job(_id="c", dedup_key="k2")]
-        survivors = dedup_against_db(schemas, self._coll(existing_keys=["k1"]))
+        survivors, repost_keys = dedup_against_db(schemas, self._coll(existing_keys=["k1"]))
         assert [s.dedup_key for s in survivors] == ["k2"]
+        assert repost_keys == {"k1"}   # k1 was a repost of an existing job
 
     def test_missing_key_is_kept(self):
         schemas = [make_job(_id="a", dedup_key=None), make_job(_id="b", dedup_key=None)]
-        survivors = dedup_against_db(schemas, self._coll())
+        survivors, repost_keys = dedup_against_db(schemas, self._coll())
         assert len(survivors) == 2
+        assert repost_keys == set()

@@ -18,10 +18,15 @@ class _FakeDB:
         self.jobs = MagicMock()
         self.jobs.find.return_value = [{"dedup_key": k} for k in existing_keys]
         self.added = None
+        self.reposted = None
 
     def add_jobs(self, schemas):
         self.added = list(schemas)
         return len(self.added)
+
+    def record_reposts(self, keys):
+        self.reposted = list(keys)
+        return len(self.reposted)
 
 
 def _raw(**kw):
@@ -43,6 +48,15 @@ def test_writes_processed_job_with_delivery_fields():
     assert j.category == "software engineering and development"
     assert j.ghost_tier in ("likely_real", "caution")
     assert j.source == "greenhouse.io"
+    assert j.quality_tier == "verified_ats"   # greenhouse.io = ATS origin + clean
+    assert j.first_seen == NOW
+
+
+def test_aggregator_source_is_likely_real_not_verified():
+    db = _FakeDB()
+    pipeline.ingest([_raw(source="indeed.com", url="https://x/agg")],
+                    source_scoped=False, db=db, now=NOW)
+    assert db.added[0].quality_tier == "likely_real"
 
 
 def test_drops_non_tech():
@@ -78,6 +92,8 @@ def test_dedup_drops_key_already_in_db():
                             source_scoped=False, db=db, now=NOW)
     assert stats["deduped"] == 1
     assert stats["written"] == 0
+    assert stats["reposts"] == 1          # the existing key was recorded as a repost
+    assert db.reposted == [key]
 
 
 def test_non_deliverable_source_marks_delivered_true():

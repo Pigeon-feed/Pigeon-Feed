@@ -91,6 +91,24 @@ class JobSchema(BaseModel):
         None, description="Ghost-filter verdict: likely_real | caution | likely_ghost"
     )
 
+    # --- Phase 2 quality gate (L1) ---
+    first_seen: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc),
+        description="Earliest time we ingested this role; drives the age-laundering signal",
+    )
+    repost_count: int = Field(
+        default=0, description="How many times this role reappeared across ingest runs"
+    )
+    quality_tier: Optional[str] = Field(
+        None, description="verified_ats | likely_real | low_signal | likely_ghost"
+    )
+    embedding: Optional[bytes] = Field(
+        None, description="384-dim MiniLM vector as BinData float32 (Phase 2 L0)"
+    )
+    embedding_status: str = Field(
+        default="pending", description="pending | done | failed (universal-embedding sweep state)"
+    )
+
     # --- Phase 1 delivery / retention ---
     delivered: bool = Field(
         default=False, description="True once the delivery worker has pushed this to the bot"
