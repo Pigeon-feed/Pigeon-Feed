@@ -27,13 +27,24 @@ def deliver_pending(db=None, client=None, max_deliver: Optional[int] = None,
     now = now or datetime.now(timezone.utc)
     cutoff = now - timedelta(hours=max_age_hours)
 
-    cursor = (db.jobs.find({"status": "processed", "delivered": {"$ne": True},
-                            "published_time": {"$gte": cutoff}})
-              .sort("published_time", -1).limit(max_deliver))
+    # Materialize the batch FIRST: we flip `delivered` inside the loop, and iterating a
+    # live cursor over the same field it filters on can skip/re-yield docs; the per-job
+    # pace sleep would also risk a server-side cursor timeout on a long run.
+    # Oldest-fresh first (sort +1): don't starve jobs that are about to age past cutoff.
+    docs = list(db.jobs.find({"status": "processed", "delivered": {"$ne": True},
+                              "published_time": {"$gte": cutoff}})
+                .sort("published_time", 1).limit(max_deliver))
 
     delivered, failed = 0, 0
-    for doc in cursor:
-        if client.post_job_alert(job_payload(doc)):
+    for doc in docs:
+        try:
+            ok = client.post_job_alert(job_payload(doc))
+        except Exception:
+            # one wedged post must not abort the rest of the batch
+            logger.exception("Delivery post raised", extra={
+                "service": "Delivery", "job_id": doc.get("_id")})
+            ok = False
+        if ok:
             db.jobs.update_one({"_id": doc["_id"]}, {"$set": {"delivered": True}})
             delivered += 1
         else:

@@ -38,7 +38,7 @@ class NicheAdapter:
                     url=url,
                     company=(r.get("company") or "").strip(),
                     location=r.get("location") or "India",
-                    job_type=("Internship" if "intern" in title.lower() else "Full-time"),
+                    job_type="Full-time",   # Internship decided (word-bounded) by the pipeline
                     published=_pub(r.get("published")),
                     experience=r.get("exp"),
                     source=SRC_DOMAIN.get(tag, tag),

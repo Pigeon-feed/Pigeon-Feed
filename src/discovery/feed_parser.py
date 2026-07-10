@@ -384,15 +384,18 @@ class JobFeedParser:
             logger.error(f"Url validation error for {url}: {e}")
             return None
 
-    def _parse_published_time(self, entry_published: str) -> datetime:
-        """Safely parses RSS published time."""
+    def _parse_published_time(self, entry: Dict[str, Any]) -> datetime:
+        """Parse RSS published time. Prefer feedparser's already-parsed struct_time
+        (normalized to UTC — it handles RFC-822 numeric offsets like +0530 that
+        strptime's %Z rejects, which was silently dumping real dates to now())."""
+        parsed = entry.get("published_parsed") or entry.get("updated_parsed")
+        if parsed:
+            return datetime(*parsed[:6], tzinfo=timezone.utc)
+        raw = entry.get("published") or entry.get("updated") or ""
         try:
-            return isoparse(entry_published)
+            return isoparse(raw)
         except (ValueError, TypeError):
-            try:
-                return datetime.strptime(entry_published, "%a, %d %b %Y %H:%M:%S %Z")
-            except (ValueError, TypeError):
-                return datetime.now(timezone.utc)
+            return datetime.now(timezone.utc)
 
     async def _process_single_entry(self, entry: Dict[str, Any], feed: RssFeedSchema) -> Optional[JobSchema]:
         start_time = time.time()
@@ -422,7 +425,7 @@ class JobFeedParser:
             
             # Use improved title cleaner
             clean_title = clean_job_title(entry.get('title', ''))
-            published_time = self._parse_published_time(entry.get('published', ''))
+            published_time = self._parse_published_time(entry)
             job_id = hashlib.md5(final_url.encode()).hexdigest()
             job_source = feed.platform if feed.platform in ("wellfound", "linkedin") else config.name
 

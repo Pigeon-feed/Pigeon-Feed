@@ -32,10 +32,10 @@ def parse_relative_date(text, now=None):
         return now - timedelta(days=1)
     if re.search(r"\b(an?|few)\s+hours?\b", t) or (re.search(r"\bhours?\s+ago\b", t) and not re.search(r"\d", t)):
         return now - timedelta(hours=3)    # "a few hours ago" -> recent
-    m = re.search(r"(\d+)\s*\+?\s*(hour|day|week|month)", t)
+    m = re.search(r"(\d+)\s*\+?\s*(hour|day|week|month|year)", t)
     if m:
         n, unit = int(m.group(1)), m.group(2)
-        return now - timedelta(hours=n) if unit == "hour" else now - timedelta(days=n * {"day": 1, "week": 7, "month": 30}[unit])
+        return now - timedelta(hours=n) if unit == "hour" else now - timedelta(days=n * {"day": 1, "week": 7, "month": 30, "year": 365}[unit])
     return None
 
 # ---------------- 1. hard-reject rail (scam by definition) ----------------

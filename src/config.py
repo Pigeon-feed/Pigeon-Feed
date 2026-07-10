@@ -60,6 +60,25 @@ def load_oci_secrets():
         
 load_oci_secrets()
 
+
+def _int_env(name, default):
+    """int(os.getenv(name, default)) crashes when the var is SET-BUT-EMPTY (getenv
+    returns '' not the default). Treat empty/blank/garbage as the default."""
+    raw = (os.getenv(name) or "").strip()
+    try:
+        return int(raw) if raw else int(default)
+    except (TypeError, ValueError):
+        return int(default)
+
+
+def _float_env(name, default):
+    raw = (os.getenv(name) or "").strip()
+    try:
+        return float(raw) if raw else float(default)
+    except (TypeError, ValueError):
+        return float(default)
+
+
 # A lock to ensure that the key index is updated atomically in a multi-threaded environment.
 key_lock = threading.Lock()
 
@@ -122,7 +141,7 @@ class Config:
     ATS_DELIVER = os.getenv("ATS_DELIVER", "0") == "1"                    # push ingested jobs to real users
     # slugs enumerated per host from Common Crawl during registry refresh. Higher =
     # more boards discovered = more India jobs, but slower/heavier. Tune on server.
-    ATS_ENUM_CAP = int(os.getenv("ATS_ENUM_CAP", "2500"))
+    ATS_ENUM_CAP = _int_env("ATS_ENUM_CAP", 2500)
 
     # --- JobSpy Ingester (T1 volume: Indeed/Naukri/LinkedIn India). Default OFF. ---
     JOBSPY_ENABLED = os.getenv("JOBSPY_ENABLED", "0") == "1"
@@ -144,18 +163,18 @@ class Config:
     # --- Freshness: only NOTIFY users about jobs posted within this window (hours).
     # Jobs older than this are still stored (dedup/corpus) but never pushed — so a
     # deep board backfill of months-old jobs can't spam users. Founder chose 24h.
-    MAX_DELIVER_AGE_HOURS = int(os.getenv("MAX_DELIVER_AGE_HOURS", "24"))
+    MAX_DELIVER_AGE_HOURS = _int_env("MAX_DELIVER_AGE_HOURS", 24)
     # --- Delivery worker (Phase 1): the SINGLE component that pushes processed jobs to the
     # bot. Global kill switch (per-source delivery is gated by the *_DELIVER flags, applied
     # at ingest via the pipeline's `deliverable`). Default OFF. ---
     DELIVERY_ENABLED = os.getenv("DELIVERY_ENABLED", "0") == "1"
-    DELIVERY_MAX_PER_RUN = int(os.getenv("DELIVERY_MAX_PER_RUN", "200"))
-    DELIVERY_PACE_SECONDS = float(os.getenv("DELIVERY_PACE_SECONDS", "0.2"))
+    DELIVERY_MAX_PER_RUN = _int_env("DELIVERY_MAX_PER_RUN", 200)
+    DELIVERY_PACE_SECONDS = _float_env("DELIVERY_PACE_SECONDS", 0.2)
     # Scheduled runs fetch SHALLOW (newest pages only) so hourly cycles catch new
     # jobs cheaply; set FRESH_MODE=0 for a deep one-off backfill. JobSpy asks its
     # boards only for jobs newer than JOBSPY_HOURS_OLD (its native recency filter).
     FRESH_MODE = os.getenv("FRESH_MODE", "1") == "1"
-    JOBSPY_HOURS_OLD = int(os.getenv("JOBSPY_HOURS_OLD", "48"))
+    JOBSPY_HOURS_OLD = _int_env("JOBSPY_HOURS_OLD", 48)
     # Optional Groq LLM fallback for categorizing titles the rules can't place (novel
     # roles). OFF by default (spares Groq quota shared with the RSS extractor); cached.
     CATEGORY_LLM = os.getenv("CATEGORY_LLM", "0") == "1"
@@ -167,7 +186,7 @@ class Config:
     # --- Workday ingester (MNC/GCC careers via wday/cxs JSON API). Default OFF. ---
     WORKDAY_ENABLED = os.getenv("WORKDAY_ENABLED", "0") == "1"
     WORKDAY_DELIVER = os.getenv("WORKDAY_DELIVER", "0") == "1"
-    WORKDAY_ENUM_CAP = int(os.getenv("WORKDAY_ENUM_CAP", "1500"))
+    WORKDAY_ENUM_CAP = _int_env("WORKDAY_ENUM_CAP", 1500)
 
     TEMP_DIR = "temp_files"
     LOG_LEVEL = logging.DEBUG if os.getenv("LOG_LEVEL") == "DEBUG" else logging.INFO

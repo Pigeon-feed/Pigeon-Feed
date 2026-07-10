@@ -62,3 +62,29 @@ class TestEmergingAndScoped:
 
     def test_extra_context_can_supply_tech_signal(self):
         assert classify_category("Analyst", extra="python, sql, data pipelines") is not None
+
+
+class TestAuditRegressions:
+    """Cases the code audit found mis-bucketed. Guard against regression."""
+
+    @pytest.mark.parametrize("title,expected", [
+        # "\bbi\b" was a literal backspace in a plain string -> the substring never
+        # matched, so BI roles fell through. Now " bi " keeps them in data science.
+        ("BI Analyst", "data science and ai"),
+        ("BI Developer", "data science and ai"),
+        # "\bmts\b" (Member of Technical Staff) had the same literal-backspace bug.
+        ("MTS", "software engineering and development"),
+        ("MTS 2", "software engineering and development"),
+    ])
+    def test_word_token_rules_match(self, title, expected):
+        assert classify_category(title) == expected
+
+    @pytest.mark.parametrize("title", [
+        "Security Guard",     # was kept as software via BROAD_TECH's bare "security"
+        "Security Officer",
+        "Watchman",
+        "Electrician",
+        "Plumber",
+    ])
+    def test_manual_labour_dropped(self, title):
+        assert classify_category(title) is None

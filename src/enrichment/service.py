@@ -14,6 +14,7 @@ from src.config import logger, Config
 from src.enrichment.content_fetch import Fetcher
 from src.enrichment.text_filter import Filter
 from src.enrichment.extraction import Extractor
+from src.pipeline.ghost import dedup_key
 
 INDIAN_LOCATIONS = [
     # Tier 1 Tech Hubs
@@ -216,6 +217,9 @@ class JobWorkerService:
                     "salary_range": "",
                     "tech_stack_must_have": [],
                     "tech_stack_good_to_have": [],
+                    # RSS/Wellfound jobs skip the ingest pipeline, so stamp the cross-source
+                    # dedup key now (company is only known post-parse) for the bot's per-user dedup.
+                    "dedup_key": dedup_key(parsed_data["clean_title"], parsed_data["extracted_company"]),
                 }
                 self.db.update_job_details(job_id, update_data)
                 
@@ -292,6 +296,9 @@ class JobWorkerService:
                 "salary_range": salary,
                 "tech_stack_must_have": must_have_list,
                 "tech_stack_good_to_have": good_to_have_list,
+                # RSS jobs skip the ingest pipeline; stamp the cross-source dedup key now
+                # (company is only resolved by extraction) for the bot's per-user dedup.
+                "dedup_key": dedup_key(job.title, company),
             }
 
             self.db.update_job_details(job_id, update_data)
@@ -404,22 +411,6 @@ class JobWorkerService:
         finally:
             logger.info("Job processor cycle finished", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "pipeline_stage": "cycle_end", "jobs_processed": jobs_processed, "batch_run_id": cycle_id})
 
-async def main():
-    """Main function to run the service in a continuous loop."""
-    sleep_duration = 60 * 5  # 5 minutes
-    while True:
-        try:
-            async with JobWorkerService() as service:
-                await service.run_batch_once()
-        except Exception as e:
-            logger.error(f"Unexpected error in main loop: {e}", exc_info=True)
-
-        logger.info("Worker main loop sleeping", extra={"service": "JobWorkerService", "event_category": "lifecycle", "sleep_seconds": sleep_duration})
-        await asyncio.sleep(sleep_duration)
-
-
-if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        logger.info("AI job_worker service stopped by user", extra={"service": "JobWorkerService", "event_category": "lifecycle", "status": "stopped_by_user"})
+# NOTE: this module has no standalone entrypoint. The enrichment loop is driven by
+# feed/main.py -> run_continuous_enrichment_loop() -> EnrichmentWorker.run_continuous_cycle().
+# (A former main() here called a nonexistent run_batch_once() and would crash on launch.)

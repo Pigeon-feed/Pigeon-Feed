@@ -32,7 +32,7 @@ CATEGORY_RULES = [
         "applied scientist", "research scientist", "data analyst", "analytics engineer", "nlp",
         "computer vision", "deep learning", "ai engineer", "ai/ml", "ml/ai", "genai", "generative ai",
         " llm", "prompt engineer", "mlops", "ml ops", "ai researcher", "applied ai", "ai scientist",
-        "business intelligence", "\bbi\b", "bi engineer", "data platform", "quantitative", "decision scientist",
+        "business intelligence", " bi ", "bi engineer", "data platform", "quantitative", "decision scientist",
         "analytics", "big data"]),
     ("cloud, devops and infrastructure", ["devops", "sre", "site reliability", "cloud engineer",
         "cloud architect", "infrastructure", "platform engineer", "platform reliability", "kubernetes",
@@ -57,7 +57,7 @@ CATEGORY_RULES = [
         "application developer", "integration engineer", "automation engineer", "embedded", "firmware",
         "blockchain", "solidity", "web3", "golang", "rust developer", "python developer", "java developer",
         ".net", "node.js", "react developer", "salesforce developer", "sap ", "erp ", "game developer",
-        "unity developer", "member of technical staff", "\bmts\b", "platform developer"]),
+        "unity developer", "member of technical staff", " mts ", "platform developer"]),
 ]
 
 # Clearly NON-tech roles -> drop even if a broad tech word appears (e.g. "Sales Engineer").
@@ -66,7 +66,8 @@ NON_TECH_RE = re.compile(
     r"human resource|\bhr\b|recruit(er|ment|ing)|talent acquisition|finance|account(ant|ing|s)|auditor|"
     r"\btax\b|legal|lawyer|paralegal|compliance|nurse|doctor|physician|pharmacist|teacher|tutor|faculty|"
     r"professor|lecturer|driver|delivery boy|warehouse|chef|cook|waiter|receptionist|front desk|telecaller|"
-    r"call cent(er|re)|\bbpo\b|field sales|retail|cashier|housekeeping|electrician|plumber|civil engineer|"
+    r"call cent(er|re)|\bbpo\b|field sales|retail|cashier|housekeeping|security guard|security officer|"
+    r"watchman|bouncer|electrician|plumber|civil engineer|"
     r"mechanical engineer|electrical engineer|chemical engineer|production engineer|site engineer|"
     r"sales engineer|service engineer|interior design|jewellery|real estate|insurance|"
     r"relationship manager|branch manager|store manager|barista|beautician|counsell?or|dietitian)\b", re.I)
@@ -79,10 +80,10 @@ BROAD_TECH_RE = re.compile(
     r"infosec|security|platform|architect|blockchain|web3|firmware|embedded|salesforce|\bsap\b|\berp\b|\bux\b|\bui\b)",
     re.I)
 
-FRESHER = ["intern", "graduate", "new grad", "new-grad", "entry", "junior", "associate", "fresher",
-    "campus", "apprentice", "trainee", "early career", "early-career", "university", "0-1", "0-2"]
-SENIOR = ["senior", "staff ", "principal", "lead ", "manager", "head of", "director", " vp ",
-    "architect", "sr.", "sr "]
+# word-bounded so "intern" doesn't match "internal"/"international", "entry" not "data entry", etc.
+_FRESHER_RE = re.compile(r"\b(intern(ship)?|graduate|new[\s-]?grad|entry[\s-]?level|junior|jr|fresher|"
+                         r"campus|apprentice|trainee|early[\s-]?career|0-[12])\b", re.I)
+_SENIOR_RE = re.compile(r"\b(senior|sr|staff|principal|lead|head\s+of|director|vp|architect|manager)\b", re.I)
 
 # Recruiter/staffing shells to skip (company-name substrings). India ATS boards are
 # heavy with these; they pad pipelines and rarely lead to real hires (see RESEARCH.md).
@@ -143,19 +144,19 @@ def _llm_category(title, extra=""):
                     f"Job title: {title}. {('Context: ' + extra[:200]) if extra else ''} "
                     f"Reply with only the category text or 'none'."}])
             ans = (r.choices[0].message.content or "").strip().lower()
-            result = next((c for c in CATEGORIES if c in ans or ans in c), None)
+            result = next((c for c in CATEGORIES if ans and (c in ans or ans in c)), None)
     except Exception:
         result = None
     _CAT_CACHE[key] = result
     return result
 
 def guess_experience(title):
-    t = (title or "").lower()
-    if any(k in t for k in FRESHER):
+    t = title or ""
+    if _FRESHER_RE.search(t):
         return "Entry-level"
-    if any(k in t for k in SENIOR):
+    if _SENIOR_RE.search(t):
         return "Senior-level"
-    m = re.search(r"(\d+)\s*\+?\s*(?:-\s*\d+)?\s*years", t)
+    m = re.search(r"(\d+)\s*\+?\s*(?:-\s*\d+)?\s*years", t.lower())
     if m:
         return f"{m.group(1)}+ years"
     return None  # unspecified -> scorer treats as match-all

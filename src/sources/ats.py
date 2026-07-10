@@ -112,7 +112,7 @@ def fetch_ashby(slug):
         return None
     jobs = [{"title": j.get("title", ""), "location": j.get("location", "") or "",
              "url": j.get("jobUrl") or j.get("applicationUrl") or "",
-             "job_type": j.get("employmentType"), "published": j.get("publishedDate")} for j in d["jobs"]]
+             "job_type": j.get("employmentType"), "published": _epoch_or_iso(j.get("publishedDate"))} for j in d["jobs"]]
     return _slug_to_name(slug), jobs
 
 def fetch_smartrecruiters(slug):
@@ -126,7 +126,7 @@ def fetch_smartrecruiters(slug):
         jobs.append({"title": j.get("name", ""), "location": loc_str,
                      "url": f"https://jobs.smartrecruiters.com/{slug}/{j.get('id')}" if j.get("id") else "",
                      "job_type": (j.get("typeOfEmployment") or {}).get("label"),
-                     "published": j.get("releasedDate")})
+                     "published": _epoch_or_iso(j.get("releasedDate"))})
     return _slug_to_name(slug), jobs
 
 def fetch_workable(slug):
@@ -137,7 +137,7 @@ def fetch_workable(slug):
     jobs = [{"title": j.get("title", ""),
              "location": ", ".join(x for x in [j.get("city"), j.get("country")] if x),
              "url": j.get("url") or j.get("application_url") or "",
-             "job_type": j.get("employment_type"), "published": j.get("published_on")} for j in d["jobs"]]
+             "job_type": j.get("employment_type"), "published": _epoch_or_iso(j.get("published_on"))} for j in d["jobs"]]
     return name, jobs
 
 def _bz_part(v):
@@ -161,7 +161,7 @@ def fetch_breezy(slug):
         jobs.append({"title": j.get("name", ""), "location": loc_str,
                      "url": j.get("url") or f"https://{slug}.breezy.hr/p/{j.get('_id', '')}",
                      "job_type": jt.get("name") if isinstance(jt, dict) else jt,
-                     "published": j.get("published_date")})
+                     "published": _epoch_or_iso(j.get("published_date"))})
     return _slug_to_name(slug), jobs
 
 _KEKA_GUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -186,7 +186,7 @@ def fetch_keka(slug):
                                           locs[0].get("countryName")])) if locs else ""
         jobs.append({"title": j.get("title", ""), "location": loc_str,
                      "url": f"https://{slug}.keka.com/careers/jobdetails/{j.get('id')}",
-                     "job_type": j.get("jobType"), "published": j.get("publishedOn")})
+                     "job_type": j.get("jobType"), "published": _epoch_or_iso(j.get("publishedOn"))})
     return _slug_to_name(slug), jobs
 
 def _post_json_body(url, payload, timeout=15):

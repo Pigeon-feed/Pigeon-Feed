@@ -13,6 +13,7 @@ Shared classifier/ghost/dedup functions are imported from their current src.sour
 homes; they physically move into this package at the Stage J cutover (when the old
 ingesters are deleted).
 """
+import re
 import hashlib
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional
@@ -22,6 +23,9 @@ from src.database.db import Database
 from src.database.schemas import JobSchema
 from src.pipeline.categorize import classify_category, guess_experience, _is_blocked
 from src.pipeline.ghost import hard_reject, ghost_tier, dedup_key, dedup_against_db
+
+
+_INTERN_RE = re.compile(r"\bintern(ship)?\b", re.I)   # word-bounded: not "internal"/"international"
 
 
 def _job_id(url: str) -> str:
@@ -41,7 +45,7 @@ def to_schema(raw, category: str, tier: str, *, status: str, expire_at: datetime
         title=title[:200],
         company=(raw.company or "")[:120],
         location=(raw.location or "India")[:120],
-        job_type=("Internship" if "intern" in title.lower() else (raw.job_type or "Full-time")),
+        job_type=("Internship" if _INTERN_RE.search(title) else (raw.job_type or "Full-time")),
         job_url=raw.url,
         source_url=raw.source_tag or raw.source,
         source=raw.source,

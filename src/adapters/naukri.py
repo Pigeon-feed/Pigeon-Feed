@@ -29,7 +29,7 @@ class NaukriAdapter:
                 url=url,
                 company=(r.get("company") or "").strip(),
                 location=r.get("location") or "India",
-                job_type=("Internship" if "intern" in title.lower() else "Full-time"),
+                job_type="Full-time",   # Internship decided (word-bounded) by the pipeline
                 published=parse_relative_date(r.get("published")),
                 experience=r.get("exp"),
                 source="naukri.com",

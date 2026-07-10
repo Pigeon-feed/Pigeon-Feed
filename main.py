@@ -39,17 +39,24 @@ async def run_continuous_enrichment_loop():
     Does NOT push (the delivery worker does). Pauses when the queue is empty."""
     logger.info("Starting continuous enrichment loop...",
                 extra={"service": "EnrichmentWorker", "event_category": "initialization"})
+    # try INSIDE the loop: a single cycle (or worker-construction) failure must retry,
+    # not kill the loop. This is main's foreground task -- if it returns, the process
+    # exits and the scheduler (sources/delivery/discovery) dies with it.
     worker = None
-    try:
-        worker = EnrichmentWorker()
-        while True:
+    while True:
+        try:
+            if worker is None:
+                worker = EnrichmentWorker()
             processed = await worker.run_continuous_cycle()
             await asyncio.sleep(120 if processed == 0 else 1)
-    except asyncio.CancelledError:
-        logger.info("Enrichment loop cancelled.")
-    except Exception:
-        logger.exception("Critical crash in enrichment loop", extra={"service": "EnrichmentWorker"})
-        await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            logger.info("Enrichment loop cancelled.")
+            raise
+        except Exception:
+            logger.exception("Enrichment cycle failed; retrying in 30s",
+                             extra={"service": "EnrichmentWorker"})
+            worker = None  # rebuild next iteration in case the client/session is wedged
+            await asyncio.sleep(30)
 
 
 async def main():

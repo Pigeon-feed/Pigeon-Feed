@@ -49,23 +49,31 @@ def _job_id(url):
     return hashlib.md5((url or "").encode("utf-8")).hexdigest()
 
 def _pub(v):
+    # Return a REAL date or None -- never now() (RawJob contract): an undated job stamped
+    # "now" would jump the freshness queue + defeat the ghost-age gate.
     try:
-        import pandas as pd
-        if v is None or (isinstance(v, float) and pd.isna(v)):
-            return datetime.now(timezone.utc)
+        if v is None:
+            return None
+        try:                               # pandas guards only the NaN check, not parsing
+            import pandas as pd
+            if isinstance(v, float) and pd.isna(v):
+                return None
+        except Exception:
+            pass
         if hasattr(v, "to_pydatetime"):
             d = v.to_pydatetime()
             return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
         if isinstance(v, str):
-            return datetime.fromisoformat(v).replace(tzinfo=timezone.utc)
+            d = datetime.fromisoformat(v)
+            return d.astimezone(timezone.utc) if d.tzinfo else d.replace(tzinfo=timezone.utc)
         if hasattr(v, "year"):  # datetime.date
             return datetime(v.year, v.month, v.day, tzinfo=timezone.utc)
     except Exception:
         pass
-    return datetime.now(timezone.utc)
+    return None
 
 def _job_type(row, title):
     jt = row.get("job_type")
     if jt and str(jt).lower() not in ("nan", "none", ""):
         return str(jt)
-    return "Internship" if "intern" in title.lower() else "Full-time"
+    return "Full-time"   # Internship is decided (word-bounded) by the pipeline's to_schema
