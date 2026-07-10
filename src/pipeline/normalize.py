@@ -103,3 +103,26 @@ def normalize_experience(raw_exp, title: str = "") -> str:
 
     # unparseable free text -> prefer a title-based guess, else a tidy version of the raw
     return guess_experience(title) or s[:40]
+
+
+def experience_band(exp_str) -> str:
+    """Bucket a (normalized) experience string into a BOUNDED band — for metric labels +
+    per-experience log counts. One of: entry / junior / mid / senior / unknown."""
+    s = (exp_str or "").strip().lower()
+    if s in _NULLISH:
+        return "unknown"
+    if _ENTRY_RE.search(s) or "0-1" in s or "0-2" in s:
+        return "entry"
+    if _SENIOR_RE.search(s):
+        return "senior"
+    m = re.search(r"(\d+)", s)
+    if m:
+        y = int(m.group(1))
+        if y <= 1:
+            return "entry"
+        if y <= 3:
+            return "junior"
+        if y <= 6:
+            return "mid"
+        return "senior"
+    return "unknown"

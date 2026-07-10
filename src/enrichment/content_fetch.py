@@ -28,7 +28,7 @@ class Fetcher:
             "X-Return-Format": "text",
         }
 
-        logger.info("Fetching content from Jina", extra={
+        logger.debug("Fetching content from Jina", extra={
             "url": url,
             "event_category": "content_fetch",
             "pipeline_stage": "fetch",
@@ -41,7 +41,7 @@ class Fetcher:
                 if response.status == 200:
                     content = await response.text()
                     duration_ms = (time.time() - start_time) * 1000
-                    logger.info("Jina content fetched successfully", extra={
+                    logger.debug("Jina content fetched successfully", extra={
                         "url": url,
                         "event_category": "content_fetch",
                         "pipeline_stage": "fetch",
@@ -115,7 +115,7 @@ class Fetcher:
                     if response.status == 200:
                         data = await response.json()
                         duration_ms = (time.time() - start_time) * 1000
-                        logger.info("Pigeon Claw content fetched successfully", extra={
+                        logger.debug("Pigeon Claw content fetched successfully", extra={
                             "job_url": job_url,
                             "attempt": attempt + 1,
                             "event_category": "content_fetch",

@@ -96,3 +96,26 @@ class BotApiClient:
             f"<b>ACTION REQUIRED:</b>\n{action_required}"
         )
         return self.send_admin_alert(message)
+
+    def send_source_down_alert(self, source: str, failures: int, cooldown_until,
+                               last_error: str = "") -> bool:
+        """Circuit breaker opened for a source (Phase 3): it failed N runs in a row and is
+        auto-paused for a cooldown. Fired once, when the breaker trips."""
+        until = cooldown_until.strftime("%H:%M UTC") if cooldown_until else "?"
+        message = (
+            f"<b>🔴 SOURCE PAUSED: {source} 🔴</b>\n\n"
+            f"Failed <b>{failures}</b> runs in a row — circuit breaker OPEN.\n"
+            f"Auto-paused until <b>{until}</b> (will retry after).\n\n"
+            f"<b>Last error:</b>\n<code>{(last_error or 'n/a')[:300]}</code>"
+        )
+        return self.send_admin_alert(message)
+
+
+def try_admin_alert(send) -> bool:
+    """Best-effort wrapper: build a BotApiClient + call `send(client)`; never raises
+    (an alert failure must not break the pipeline run that triggered it)."""
+    try:
+        return bool(send(BotApiClient()))
+    except Exception:
+        logger.exception("Admin alert failed to send", extra={"event": "admin_alert_failed"})
+        return False

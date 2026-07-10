@@ -1,6 +1,7 @@
 import asyncio
+import time
 import uuid
-from src.config import Config, logger
+from src.config import Config, logger, run_context
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.executors.pool import ThreadPoolExecutor
 
@@ -25,13 +26,12 @@ except Exception:
 
 async def run_job_discoverer():
     if job_discoverer:
-        batch_run_id = str(uuid.uuid4())[:8]
-        logger.info("Scheduled job discoverer started",
-                    extra={"service": "JobDiscovererService", "batch_run_id": batch_run_id})
-        try:
-            await job_discoverer.run_once(batch_run_id)
-        except Exception:
-            logger.exception("Scheduled job discoverer failed", extra={"batch_run_id": batch_run_id})
+        with run_context("rss_discovery") as rid:
+            try:
+                await job_discoverer.run_once(rid)
+            except Exception:
+                logger.exception("Scheduled job discoverer failed",
+                                 extra={"event": "rss_discovery_failed", "service": "JobDiscovererService"})
 
 
 def run_embed_sweep():
@@ -39,16 +39,29 @@ def run_embed_sweep():
     BinData vectors, best-effort + off the ingest write path. Runs on the blocking pool."""
     from src.database.db import Database
     from src.pipeline.embed import embed_pending_jobs
-    db = Database()
-    total = 0
-    for _ in range(20):  # up to ~1280 jobs per sweep, then wait for the next tick
-        got = embed_pending_jobs(db, batch_limit=64).get("embedded", 0)
-        total += got
-        if got < 64:
-            break
-    if total:
-        logger.info("Embedding sweep complete", extra={
-            "service": "Embedder", "event_category": "vector_storage", "embedded": total})
+    with run_context("embed_sweep"):
+        db = Database()
+        t0 = time.perf_counter()
+        total, batches, errors = 0, 0, 0
+        for _ in range(20):  # up to ~1280 jobs per sweep, then wait for the next tick
+            res = embed_pending_jobs(db, batch_limit=64)
+            got = res.get("embedded", 0)
+            errors += 1 if res.get("error") else 0
+            total += got
+            batches += 1
+            if got < 64:
+                break
+        try:
+            pending_remaining = db.jobs.count_documents({"embedding_status": "pending"})
+        except Exception:
+            pending_remaining = None
+        if total or errors or pending_remaining:
+            logger.info("Embedding sweep complete", extra={
+                "event": "embedding_sweep_complete", "service": "Embedder",
+                "outcome": "error" if errors else "ok",
+                "embedded": total, "batches": batches, "errors": errors,
+                "pending_remaining": pending_remaining,
+                "duration_ms": int((time.perf_counter() - t0) * 1000)})
 
 
 async def run_continuous_enrichment_loop():
@@ -64,7 +77,8 @@ async def run_continuous_enrichment_loop():
         try:
             if worker is None:
                 worker = EnrichmentWorker()
-            processed = await worker.run_continuous_cycle()
+            with run_context("enrichment"):
+                processed = await worker.run_continuous_cycle()
             await asyncio.sleep(120 if processed == 0 else 1)
         except asyncio.CancelledError:
             logger.info("Enrichment loop cancelled.")

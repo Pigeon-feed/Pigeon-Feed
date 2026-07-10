@@ -188,6 +188,10 @@ class Config:
     WORKDAY_DELIVER = os.getenv("WORKDAY_DELIVER", "0") == "1"
     WORKDAY_ENUM_CAP = _int_env("WORKDAY_ENUM_CAP", 1500)
 
+    # --- Phase 3: source circuit breaker (auto-disable a source that keeps failing) ---
+    CIRCUIT_FAIL_THRESHOLD = _int_env("CIRCUIT_FAIL_THRESHOLD", 3)    # consecutive failing runs -> open
+    CIRCUIT_COOLDOWN_MINUTES = _int_env("CIRCUIT_COOLDOWN_MINUTES", 60)  # how long the breaker stays open
+
     TEMP_DIR = "temp_files"
     LOG_LEVEL = logging.DEBUG if os.getenv("LOG_LEVEL") == "DEBUG" else logging.INFO
 
@@ -288,6 +292,45 @@ class Config:
                 "Missing required env vars in .env (check GROQ_API_KEYS and MONGO_URI)"
             )
 
+# --- RUN CORRELATION (Phase 3 observability) ---
+# run_id ties a whole scheduled run (orchestrator -> pipeline -> delivery, or one
+# enrichment/embed/discovery cycle) into a single filterable unit; job_kind names it.
+# contextvars propagate across `await` AND into ThreadPoolExecutor tasks, so a run_id
+# minted at the apscheduler entrypoint appears on every log inside that run, with no
+# call-site changes (a Filter injects them onto every record).
+import contextvars
+import uuid as _uuid
+from contextlib import contextmanager
+
+run_id_var = contextvars.ContextVar("run_id", default="-")
+job_kind_var = contextvars.ContextVar("job_kind", default="-")
+
+
+class _ContextFilter(logging.Filter):
+    def filter(self, record):
+        record.run_id = run_id_var.get()
+        record.job_kind = job_kind_var.get()
+        return True
+
+
+def new_run_id() -> str:
+    return _uuid.uuid4().hex[:12]
+
+
+@contextmanager
+def run_context(job_kind: str, run_id: str = None):
+    """Bind a run_id + job_kind for the duration of a scheduled job. Every log emitted
+    inside (across await / thread-pool tasks) carries them."""
+    rid = run_id or new_run_id()
+    t_rid = run_id_var.set(rid)
+    t_kind = job_kind_var.set(job_kind)
+    try:
+        yield rid
+    finally:
+        run_id_var.reset(t_rid)
+        job_kind_var.reset(t_kind)
+
+
 # --- LOGGING CONFIGURATION (JSON for Grafana) ---
 
 # 1. Get the Root Logger (this affects ALL modules)
@@ -300,13 +343,15 @@ if root_logger.handlers:
 # 3. Create a StreamHandler (prints to Docker stdout)
 log_handler = logging.StreamHandler(sys.stdout)
 
-# 4. Define the JSON format
+# 4. Define the JSON format. run_id + job_kind come from the context Filter; `event`
+# (the canonical operation discriminator) + counts come from each call's extra={}.
 formatter = jsonlogger.JsonFormatter(
-    '%(asctime)s %(levelname)s %(message)s %(name)s %(filename)s %(lineno)d',
+    '%(asctime)s %(levelname)s %(message)s %(name)s %(filename)s %(lineno)d %(run_id)s %(job_kind)s',
     rename_fields={'asctime': 'timestamp', 'levelname': 'level'}
 )
 
 log_handler.setFormatter(formatter)
+log_handler.addFilter(_ContextFilter())
 
 # 5. Add handler and set level
 root_logger.addHandler(log_handler)

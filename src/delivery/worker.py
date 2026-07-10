@@ -10,7 +10,7 @@ import time
 from datetime import datetime, timezone, timedelta
 from typing import Dict, Optional
 
-from src.config import Config, logger
+from src.config import Config, logger, run_context
 from src.database.db import Database
 from src.delivery.bot_client import BotClient, job_payload
 
@@ -34,6 +34,7 @@ def deliver_pending(db=None, client=None, max_deliver: Optional[int] = None,
     # quality gate (Phase 2 L1): suppress low_signal; $ne is fail-open on docs with no
     # quality_tier yet (pre-Phase-2 / not-yet-backfilled) so a lagging backfill can't
     # silently stop all delivery. likely_ghost is already dropped at ingest.
+    t0 = time.perf_counter()
     docs = list(db.jobs.find({"status": "processed", "delivered": {"$ne": True},
                               "published_time": {"$gte": cutoff},
                               "quality_tier": {"$ne": "low_signal"}})
@@ -46,7 +47,7 @@ def deliver_pending(db=None, client=None, max_deliver: Optional[int] = None,
         except Exception:
             # one wedged post must not abort the rest of the batch
             logger.exception("Delivery post raised", extra={
-                "service": "Delivery", "job_id": doc.get("_id")})
+                "event": "delivery_post_failed", "service": "Delivery", "job_id": doc.get("_id")})
             ok = False
         if ok:
             db.jobs.update_one({"_id": doc["_id"]}, {"$set": {"delivered": True}})
@@ -56,9 +57,19 @@ def deliver_pending(db=None, client=None, max_deliver: Optional[int] = None,
         if pace_seconds:
             time.sleep(pace_seconds)
 
-    stats = {"delivered": delivered, "failed": failed}
+    oldest_age_min = None
+    if docs and docs[0].get("published_time"):
+        pt = docs[0]["published_time"]
+        if pt.tzinfo is None:
+            pt = pt.replace(tzinfo=timezone.utc)
+        oldest_age_min = int((now - pt).total_seconds() / 60)
+
+    stats = {"considered": len(docs), "delivered": delivered, "failed": failed}
     logger.info("Delivery run complete", extra={
-        "service": "Delivery", "event_category": "job_lifecycle", **stats})
+        "event": "delivery_run_complete", "service": "Delivery",
+        "outcome": "error" if (failed and not delivered) else "ok",
+        "considered": len(docs), "delivered": delivered, "failed": failed,
+        "oldest_age_min": oldest_age_min, "duration_ms": int((time.perf_counter() - t0) * 1000)})
     return stats
 
 
@@ -66,4 +77,5 @@ def run_delivery():
     """Scheduled entrypoint. Gated by DELIVERY_ENABLED (default OFF)."""
     if not getattr(Config, "DELIVERY_ENABLED", False):
         return
-    deliver_pending()
+    with run_context("delivery"):
+        deliver_pending()

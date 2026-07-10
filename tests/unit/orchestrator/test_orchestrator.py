@@ -26,6 +26,7 @@ def _spec(adapter, name="test", flag="X", deliver_flag="Y"):
 
 def test_run_source_runs_pipeline_and_records_ok(mocker):
     db = MagicMock()
+    db.is_source_in_cooldown.return_value = False   # breaker closed (Phase 3)
     mocker.patch.object(orchestrator.pipeline, "ingest",
                         return_value={"written": 3, "candidates": 3, "dropped": {}})
     spec = _spec(_FakeAdapter(raws=[1, 2, 3]))
@@ -44,6 +45,8 @@ def test_run_source_runs_pipeline_and_records_ok(mocker):
 
 def test_run_source_isolates_failure(mocker):
     db = MagicMock()
+    db.is_source_in_cooldown.return_value = False
+    db.record_source_health.return_value = {"tripped": False}   # not tripped -> no alert
     spec = _spec(_FakeAdapter(exc=RuntimeError("boom")))
 
     result = run_source(spec, db=db)   # must NOT raise

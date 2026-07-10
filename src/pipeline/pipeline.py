@@ -24,7 +24,7 @@ from src.database.schemas import JobSchema
 from src.pipeline.categorize import classify_category, _is_blocked
 from src.pipeline.ghost import hard_reject, ghost_tier, dedup_key, dedup_against_db
 from src.pipeline.quality import quality_tier as compute_quality_tier
-from src.pipeline.normalize import normalize_location, normalize_experience
+from src.pipeline.normalize import normalize_location, normalize_experience, experience_band
 
 
 _INTERN_RE = re.compile(r"\bintern(ship)?\b", re.I)   # word-bounded: not "internal"/"international"
@@ -115,18 +115,30 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
     # age-laundering signal that demotes evergreen/pipeline jobs to low_signal.
     reposts = db.record_reposts(repost_keys) if repost_keys else 0
 
+    # per-category / per-experience breakdown of what we actually wrote (survivors)
+    per_category, per_experience = {}, {}
+    for s in survivors:
+        per_category[s.category] = per_category.get(s.category, 0) + 1
+        band = experience_band(s.experience_required)
+        per_experience[band] = per_experience.get(band, 0) + 1
+
     stats = {
         "fetched": len(raws),
         "candidates": candidates,
+        "unique": candidates,          # survivors of within-batch + classify/ghost, pre-DB-dedup
         "deduped": deduped,
         "written": written,
         "reposts": reposts,
         "dropped": dropped,
+        "per_category": per_category,
+        "per_experience": per_experience,
     }
     logger.info("Pipeline ingest complete", extra={
-        "service": "Pipeline", "event_category": "job_lifecycle",
-        "fetched": len(raws), "candidates": candidates, "deduped": deduped, "written": written,
-        "reposts": reposts, "dropped_nontech": dropped["nontech"], "dropped_scam": dropped["scam"],
-        "dropped_ghost": dropped["ghost"], "status": status,
+        "event": "pipeline_ingest_complete", "service": "Pipeline",
+        "fetched": len(raws), "candidates": candidates, "unique": candidates,
+        "deduped": deduped, "written": written, "reposts": reposts,
+        "dropped_nontech": dropped["nontech"], "dropped_scam": dropped["scam"],
+        "dropped_ghost": dropped["ghost"], "per_category": per_category,
+        "per_experience": per_experience, "status": status,
     })
     return stats

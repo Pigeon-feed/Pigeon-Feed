@@ -176,7 +176,7 @@ class Extractor:
         start_time = time.time()
         time_budget = 30.0
         
-        logger.info("Starting AI job extraction", extra={
+        logger.debug("Starting AI job extraction", extra={
             "service": "JobExtractor",
             "event_category": "content_extraction",
             "pipeline_stage": "extraction",
@@ -237,7 +237,7 @@ class Extractor:
                     input_tokens = chat_completion.usage.prompt_tokens or 0
                     output_tokens = chat_completion.usage.completion_tokens or 0
 
-                logger.info("Groq extraction successful", extra={
+                logger.debug("Groq extraction successful", extra={
                     "service": "JobExtractor",
                     "provider": "Groq",
                     "key_mask": key_state.key_mask,

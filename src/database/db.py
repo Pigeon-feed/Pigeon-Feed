@@ -230,7 +230,7 @@ class Database:
         )
 
         if result.matched_count:
-            logger.info(
+            logger.debug(
                 "Job status updated",
                 extra={
                     "service": "Database",
@@ -269,7 +269,7 @@ class Database:
 
         if result.matched_count:
             status_val = data_dict.get('status', 'unknown')
-            logger.info(
+            logger.debug(
                 "Updated job details",
                 extra={
                     "service": "Database",
@@ -572,17 +572,50 @@ class Database:
 
         return [JobSchema(**doc) for doc in cursor]
 
-    # ------------------------------------------------------------------ Source health
+    # ------------------------------------------------------------------ Source health + circuit breaker
     def record_source_health(self, source: str, ok: bool, counts: Optional[Dict] = None,
-                             error: Optional[str] = None):
-        """Upserts a per-source health record (Phase 1 orchestrator; populated in Stage E)."""
-        self.source_health.update_one(
+                             error: Optional[str] = None, fail_threshold: int = 3,
+                             cooldown_minutes: int = 60) -> Dict:
+        """Upsert per-source health AND drive the circuit breaker (Phase 3).
+
+        On success: reset the failure streak + clear any cooldown.
+        On failure: increment the streak; when it reaches fail_threshold, OPEN the breaker
+        (disabled_until = now + cooldown) so the orchestrator skips the source until it
+        expires — no wasted fetches on a wedged source.
+        Returns {consecutive_failures, disabled_until, tripped} (tripped=True on the run
+        that opens the breaker, so the caller fires exactly one alert)."""
+        now = datetime.now(timezone.utc)
+        if ok:
+            self.source_health.update_one({"_id": source}, {"$set": {
+                "last_run": now, "ok": True, "counts": counts or {}, "error": None,
+                "consecutive_failures": 0, "disabled_until": None,
+            }}, upsert=True)
+            return {"consecutive_failures": 0, "disabled_until": None, "tripped": False}
+
+        doc = self.source_health.find_one_and_update(
             {"_id": source},
-            {"$set": {
-                "last_run": datetime.now(timezone.utc),
-                "ok": ok,
-                "counts": counts or {},
-                "error": error,
-            }},
-            upsert=True,
+            {"$set": {"last_run": now, "ok": False, "error": error},
+             "$inc": {"consecutive_failures": 1}},
+            upsert=True, return_document=ReturnDocument.AFTER,
         )
+        fails = (doc or {}).get("consecutive_failures", 1)
+        existing = (doc or {}).get("disabled_until")
+        if existing and existing.tzinfo is None:
+            existing = existing.replace(tzinfo=timezone.utc)
+        already_open = bool(existing and existing > now)
+        tripped = False
+        disabled_until = existing
+        if fails >= fail_threshold and not already_open:
+            disabled_until = now + timedelta(minutes=cooldown_minutes)
+            self.source_health.update_one({"_id": source},
+                                          {"$set": {"disabled_until": disabled_until}})
+            tripped = True
+        return {"consecutive_failures": fails, "disabled_until": disabled_until, "tripped": tripped}
+
+    def is_source_in_cooldown(self, source: str) -> bool:
+        """True if the circuit breaker is currently OPEN for this source (skip the run)."""
+        doc = self.source_health.find_one({"_id": source}, {"disabled_until": 1})
+        du = (doc or {}).get("disabled_until")
+        if du and du.tzinfo is None:
+            du = du.replace(tzinfo=timezone.utc)
+        return bool(du and du > datetime.now(timezone.utc))

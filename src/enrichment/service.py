@@ -145,7 +145,7 @@ class JobWorkerService:
                 timeout=15,
             ) as response:
                 if response.status == 200:
-                    logger.info("Job alert sent to Bot Service", extra={"service": "JobWorkerService", "event_category": "notification", "alert_id": alert_payload.get("id"), "status": "sent", "job_id": job_id})
+                    logger.debug("Job alert sent to Bot Service", extra={"service": "JobWorkerService", "event_category": "notification", "alert_id": alert_payload.get("id"), "status": "sent", "job_id": job_id})
                 else:
                     text = await response.text()
                     logger.error("Bot Service API failed", extra={"service": "JobWorkerService", "event_category": "notification", "status_code": response.status, "response_text": text, "job_id": job_id})
@@ -186,7 +186,7 @@ class JobWorkerService:
             )
 
             if success:
-                logger.info("Vector embedding stored", extra={"service": "JobWorkerService", "event_category": "vector_storage", "job_id": job_id, "status": "success"})
+                logger.debug("Vector embedding stored", extra={"service": "JobWorkerService", "event_category": "vector_storage", "job_id": job_id, "status": "success"})
             else:
                 logger.warning("Vector storage returned False", extra={"service": "JobWorkerService", "event_category": "vector_storage", "job_id": job_id, "status": "no_output"})
 
@@ -205,11 +205,11 @@ class JobWorkerService:
         Includes Smart Rate Limiting.
         """
         try:
-            logger.info("Processing job started", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_id": job_id, "title": job.title, "batch_run_id": batch_run_id})
+            logger.debug("Processing job started", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_id": job_id, "title": job.title, "batch_run_id": batch_run_id})
 
             # --- Handle Wellfound jobs (no scraping/fetching needed) ---
             if job.source and job.source.lower() == "wellfound":
-                logger.info("Processing Wellfound job (fast-path)", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_id": job_id, "source": job.source, "batch_run_id": batch_run_id})
+                logger.debug("Processing Wellfound job (fast-path)", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_id": job_id, "source": job.source, "batch_run_id": batch_run_id})
                 self.db.update_job_status(job_id, "processed")
                 parsed_data = self.fetcher.parse_wellfound_job(job)
                 
@@ -271,7 +271,7 @@ class JobWorkerService:
             # --- Check for closed application indicators ---
             is_closed, matched_phrase = self.filter.is_application_closed(text_content, source_key)
             if is_closed:
-                logger.info("Job application closed, skipping", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_id": job_id, "matched_phrase": matched_phrase, "status": "closed", "batch_run_id": batch_run_id})
+                logger.debug("Job application closed, skipping", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_id": job_id, "matched_phrase": matched_phrase, "status": "closed", "batch_run_id": batch_run_id})
                 self.db.update_job_status(job_id, "closed")
                 return
 
@@ -331,7 +331,7 @@ class JobWorkerService:
             if not vector_success:
                 logger.warning("Vector storage failed but continuing with alert send", extra={"service": "JobWorkerService", "event_category": "vector_storage", "job_id": job_id})
 
-            logger.info("Job processed", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_id": job_id, "vector_success": bool(vector_success), "status": "processed", "batch_run_id": batch_run_id})
+            logger.debug("Job processed", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_id": job_id, "vector_success": bool(vector_success), "status": "processed", "batch_run_id": batch_run_id})
 
             alert_payload = {
                 "id": job_id,
@@ -348,7 +348,7 @@ class JobWorkerService:
                 "tech_stack_good_to_have": good_to_have_list,
             }
 
-            logger.info("Alert payload prepared", extra={"service": "JobWorkerService", "event_category": "notification", "job_id": job_id, "alert_id": alert_payload.get("id"), "batch_run_id": batch_run_id})
+            logger.debug("Alert payload prepared", extra={"service": "JobWorkerService", "event_category": "notification", "job_id": job_id, "alert_id": alert_payload.get("id"), "batch_run_id": batch_run_id})
             await self.send_job_alert_to_bot(alert_payload, job_id=job_id)
 
         except Exception as e:
@@ -363,7 +363,7 @@ class JobWorkerService:
         # Generate cycle ID for logging traceability
         cycle_id = str(uuid.uuid4())[:8]
         
-        logger.info("Job processor cycle started", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "pipeline_stage": "cycle_start", "batch_run_id": cycle_id})
+        logger.debug("Job processor cycle started", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "pipeline_stage": "cycle_start", "batch_run_id": cycle_id})
         
         jobs_processed = 0
         try:
@@ -371,7 +371,7 @@ class JobWorkerService:
             failed_jobs = self.db.get_recent_failed_jobs(max_count=WORKER_BATCH_SIZE, within_hours=[1, 2])
             
             for i, job in enumerate(failed_jobs):
-                logger.info("Retrying failed job", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "current_slot": i + 1, "batch_size": WORKER_BATCH_SIZE, "job_id": job.id, "batch_run_id": cycle_id})
+                logger.debug("Retrying failed job", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "current_slot": i + 1, "batch_size": WORKER_BATCH_SIZE, "job_id": job.id, "batch_run_id": cycle_id})
                 
                 await self.process_one_job(job, job_id=str(job.id), batch_run_id=cycle_id)
                 jobs_processed += 1
@@ -390,7 +390,7 @@ class JobWorkerService:
                 candidate_ids = self.db.get_pending_job_ids_batch(limit=slots_left)
                 
                 if not candidate_ids:
-                    logger.info("No more pending jobs found via strategy", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "status": "empty_queue", "batch_run_id": cycle_id})
+                    logger.debug("No more pending jobs found via strategy", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "status": "empty_queue", "batch_run_id": cycle_id})
                 
                 for i, job_id in enumerate(candidate_ids):
                     # Atomic Step: Try to lock this specific ID
@@ -400,7 +400,7 @@ class JobWorkerService:
                         # Race condition: Someone else grabbed it between fetch and lock
                         continue 
 
-                    logger.info("Processing pending job", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "current_slot": jobs_processed + 1, "batch_size": WORKER_BATCH_SIZE, "batch_run_id": cycle_id})
+                    logger.debug("Processing pending job", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "current_slot": jobs_processed + 1, "batch_size": WORKER_BATCH_SIZE, "batch_run_id": cycle_id})
                     
                     await self.process_one_job(job, job_id=str(job.id), batch_run_id=cycle_id)
                     jobs_processed += 1
@@ -408,7 +408,7 @@ class JobWorkerService:
                     # Tiny yield to ensure we don't block the event loop if CPU bound
                     await asyncio.sleep(0.01)
 
-            logger.info("Job processor cycle complete", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "jobs_processed": jobs_processed, "status": "completed", "batch_run_id": cycle_id})
+            logger.info("Enrichment cycle complete", extra={"event": "enrichment_cycle_complete", "service": "EnrichmentWorker", "outcome": "ok", "attempted": jobs_processed, "batch_run_id": cycle_id})
             
             return jobs_processed
 
@@ -416,7 +416,7 @@ class JobWorkerService:
             logger.exception("Unhandled critical error in worker cycle", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "error_type": type(e).__name__, "error_details": str(e), "batch_run_id": cycle_id})
             return jobs_processed
         finally:
-            logger.info("Job processor cycle finished", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "pipeline_stage": "cycle_end", "jobs_processed": jobs_processed, "batch_run_id": cycle_id})
+            logger.debug("Job processor cycle finished", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "pipeline_stage": "cycle_end", "jobs_processed": jobs_processed, "batch_run_id": cycle_id})
 
 # NOTE: this module has no standalone entrypoint. The enrichment loop is driven by
 # feed/main.py -> run_continuous_enrichment_loop() -> EnrichmentWorker.run_continuous_cycle().
