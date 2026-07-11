@@ -22,7 +22,7 @@ import urllib.error
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 
-from src.config import Config, logger
+from src.config import Config, logger, run_context, in_current_context
 from src.database.db import Database
 from src.pipeline.categorize import is_india, _is_blocked
 
@@ -411,7 +411,8 @@ def refresh_registry(per_host_cap=None, max_workers=24):
                 "last_checked_at": datetime.now(timezone.utc)}
 
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
-        rows = [r for r in ex.map(probe, tasks) if r]
+        # in_current_context: raw executor threads don't inherit contextvars -> preserve run_id
+        rows = [r for r in ex.map(in_current_context(probe), tasks) if r]
 
     col = _boards_col()
     from pymongo import UpdateOne
@@ -423,8 +424,9 @@ def refresh_registry(per_host_cap=None, max_workers=24):
         res = col.bulk_write(ops, ordered=False)
         upserted = res.upserted_count
     india_boards = sum(1 for r in rows if r["has_india"] and not r["is_blocked"])
-    logger.info("ATS registry refreshed", extra={"service": "ATSIngester", "resolved": len(rows),
-                "india_boards": india_boards, "new_boards": upserted, "event_category": "job_lifecycle"})
+    logger.info("ATS registry refreshed", extra={
+        "event": "registry_refresh_complete", "service": "ATSIngester", "registry": "ats",
+        "outcome": "ok", "resolved": len(rows), "india_boards": india_boards, "new_boards": upserted})
     return {"resolved": len(rows), "india_boards": india_boards, "new": upserted,
             "blocked": sum(1 for r in rows if r["is_blocked"])}
 
@@ -443,4 +445,5 @@ def run_ats_registry_refresh():
     Common Crawl + OSS repos. Boards change slowly, so this is deliberately rare."""
     if not getattr(Config, "ATS_INGESTER_ENABLED", False):
         return
-    refresh_registry()
+    with run_context("ats_registry"):
+        refresh_registry()

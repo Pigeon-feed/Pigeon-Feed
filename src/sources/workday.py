@@ -14,7 +14,7 @@ import urllib.parse
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 
-from src.config import Config, logger
+from src.config import Config, logger, run_context, in_current_context
 from src.database.db import Database
 from src.sources.ats import _get_text, _cc_latest
 from src.pipeline.categorize import is_india, _is_blocked
@@ -109,18 +109,20 @@ def refresh_workday(cap=None, max_workers=16):
                 "last_checked_at": datetime.now(timezone.utc)}
 
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
-        rows = [r for r in ex.map(probe, cands) if r]
+        rows = [r for r in ex.map(in_current_context(probe), cands) if r]   # preserve run_id
     from pymongo import UpdateOne
     ops = [UpdateOne({"_id": r["_id"]},
                      {"$set": {k: r[k] for k in r if k != "_id"},
                       "$setOnInsert": {"added_at": datetime.now(timezone.utc)}}, upsert=True) for r in rows]
     up = _wd_col().bulk_write(ops, ordered=False).upserted_count if ops else 0
     ib = sum(1 for r in rows if r["has_india"] and not r["is_blocked"])
-    logger.info("Workday registry refreshed", extra={"service": "Workday", "resolved": len(rows),
-                "india_boards": ib, "new": up, "event_category": "job_lifecycle"})
+    logger.info("Workday registry refreshed", extra={
+        "event": "registry_refresh_complete", "service": "Workday", "registry": "workday",
+        "outcome": "ok", "resolved": len(rows), "india_boards": ib, "new_boards": up})
     return {"resolved": len(rows), "india_boards": ib, "new": up}
 
 
 def run_workday_registry_refresh():
     if getattr(Config, "WORKDAY_ENABLED", False):
-        refresh_workday()
+        with run_context("workday_registry"):
+            refresh_workday()

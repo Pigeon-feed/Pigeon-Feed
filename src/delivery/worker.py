@@ -12,6 +12,7 @@ from typing import Dict, Optional
 
 from src.config import Config, logger, run_context
 from src.database.db import Database
+from src import metrics
 from src.delivery.bot_client import BotClient, job_payload
 
 
@@ -39,6 +40,7 @@ def deliver_pending(db=None, client=None, max_deliver: Optional[int] = None,
                               "published_time": {"$gte": cutoff},
                               "quality_tier": {"$ne": "low_signal"}})
                 .sort("published_time", 1).limit(max_deliver))
+    metrics.delivery_queue_depth.set(len(docs))   # fresh deliverable awaiting push (capped at max_deliver)
 
     delivered, failed = 0, 0
     for doc in docs:
@@ -52,8 +54,15 @@ def deliver_pending(db=None, client=None, max_deliver: Optional[int] = None,
         if ok:
             db.jobs.update_one({"_id": doc["_id"]}, {"$set": {"delivered": True}})
             delivered += 1
+            metrics.jobs_delivered.labels("delivered").inc()
+            pt = doc.get("published_time")
+            if pt is not None:
+                if pt.tzinfo is None:
+                    pt = pt.replace(tzinfo=timezone.utc)
+                metrics.delivery_latency_seconds.observe(max(0.0, (now - pt).total_seconds()))
         else:
             failed += 1
+            metrics.jobs_delivered.labels("failed").inc()
         if pace_seconds:
             time.sleep(pace_seconds)
 

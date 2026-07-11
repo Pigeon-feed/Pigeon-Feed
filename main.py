@@ -53,6 +53,8 @@ def run_embed_sweep():
                 break
         try:
             pending_remaining = db.jobs.count_documents({"embedding_status": "pending"})
+            from src.metrics import embedding_backlog
+            embedding_backlog.set(pending_remaining)
         except Exception:
             pending_remaining = None
         if total or errors or pending_remaining:
@@ -95,6 +97,13 @@ async def main():
     Config.validate()
     logger.info("Configuration validation successful",
                 extra={"event_category": "initialization", "status": "success"})
+
+    # Phase 3b: expose /metrics for the host-native Grafana Alloy to scrape (feed is a
+    # long-lived process, so an in-process pull endpoint is correct -- not pushgateway).
+    from src.metrics import start_metrics_server
+    metrics_port = getattr(Config, "METRICS_PORT", 9109)
+    if start_metrics_server(metrics_port):
+        logger.info("Metrics server started", extra={"event": "metrics_server_started", "port": metrics_port})
 
     executors = {"blocking_pool": ThreadPoolExecutor(max_workers=3)}
     scheduler = AsyncIOScheduler(executors=executors)

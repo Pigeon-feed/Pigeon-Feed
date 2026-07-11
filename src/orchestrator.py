@@ -14,6 +14,7 @@ from typing import Callable, Dict, List, Optional
 
 from src.config import Config, logger, run_context
 from src.database.db import Database
+from src import metrics
 from src.notifier.admin_alerts import try_admin_alert
 from src.pipeline import pipeline
 from src.adapters.ats import AtsAdapter
@@ -99,6 +100,8 @@ def run_source(spec: SourceSpec, db=None) -> Optional[dict]:
             )
             pipeline_ms = int((time.perf_counter() - t1) * 1000)
             db.record_source_health(spec.name, ok=True, counts=stats, **_breaker_kwargs())
+            metrics.record_ingest(spec.name, stats)
+            metrics.record_source_run(spec.name, ok=True, duration_seconds=time.perf_counter() - t0)
 
             fetched = stats.get("fetched", 0) or 0
             logger.info("Source run complete", extra={
@@ -119,6 +122,8 @@ def run_source(spec: SourceSpec, db=None) -> Optional[dict]:
 
         except Exception as e:
             fetch_ms = int((time.perf_counter() - t0) * 1000)
+            metrics.record_source_run(spec.name, ok=False, duration_seconds=time.perf_counter() - t0)
+            metrics.errors_total.labels("Orchestrator", type(e).__name__).inc()
             res = {}
             try:
                 res = db.record_source_health(spec.name, ok=False, error=str(e)[:300], **_breaker_kwargs())

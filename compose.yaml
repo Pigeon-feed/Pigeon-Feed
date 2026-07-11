@@ -7,6 +7,11 @@ services:
     environment:
       - OCI_SECRET_ID
       - DEVELOPMENT_MODE
+      - METRICS_PORT
+    ports:
+      # Phase 3b: expose the Prometheus /metrics endpoint to the HOST only (127.0.0.1)
+      # so the host-native Grafana Alloy can scrape localhost:9109. Not publicly exposed.
+      - "127.0.0.1:9109:9109"
     volumes:
       - ./temp_files:/app/temp_files
     logging:
@@ -14,22 +19,8 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-  
-  promtail:
-    image: grafana/promtail:2.9.3
-    container_name: log_shipper
-    restart: always
-    volumes:
-      # Mount the Docker log directory (Read Only)
-      - /var/lib/docker/containers:/var/lib/docker/containers:ro
-      # Mount the config file
-      - ./promtail-config.yaml:/etc/promtail/config.yml
-      - promtail_data:/var/lib/promtail
-    environment:
-      - LOKI_URL
-      - LOKI_USER
-      - LOKI_PASSWORD
-    command: -config.file=/etc/promtail/config.yml -config.expand-env=true
 
-volumes:
-  promtail_data:
+  # Phase 3c: promtail RETIRED. Log shipping (and metrics scraping) is now handled by the
+  # host-native Grafana Alloy service (/etc/alloy/config.alloy) — see feed/config.alloy.
+  # Alloy reads container logs via the Docker API + scrapes 127.0.0.1:9109 (feed /metrics),
+  # so there is no log-shipper container here anymore.

@@ -191,6 +191,7 @@ class Config:
     # --- Phase 3: source circuit breaker (auto-disable a source that keeps failing) ---
     CIRCUIT_FAIL_THRESHOLD = _int_env("CIRCUIT_FAIL_THRESHOLD", 3)    # consecutive failing runs -> open
     CIRCUIT_COOLDOWN_MINUTES = _int_env("CIRCUIT_COOLDOWN_MINUTES", 60)  # how long the breaker stays open
+    METRICS_PORT = _int_env("METRICS_PORT", 9109)                    # Prometheus /metrics port (Alloy scrapes it)
 
     TEMP_DIR = "temp_files"
     LOG_LEVEL = logging.DEBUG if os.getenv("LOG_LEVEL") == "DEBUG" else logging.INFO
@@ -295,15 +296,39 @@ class Config:
 # --- RUN CORRELATION (Phase 3 observability) ---
 # run_id ties a whole scheduled run (orchestrator -> pipeline -> delivery, or one
 # enrichment/embed/discovery cycle) into a single filterable unit; job_kind names it.
-# contextvars propagate across `await` AND into ThreadPoolExecutor tasks, so a run_id
-# minted at the apscheduler entrypoint appears on every log inside that run, with no
-# call-site changes (a Filter injects them onto every record).
+# A Filter injects them onto every record, so no call-site changes are needed.
+#
+# Thread-boundary note (important): contextvars propagate across `await`, and
+# `asyncio.to_thread` copies the context into its worker. But a RAW ThreadPoolExecutor
+# (`ex.submit`/`ex.map`, `loop.run_in_executor(None, ...)`) does NOT copy contextvars to
+# its workers. We stay correct two ways: (1) we enter `run_context(...)` INSIDE each
+# scheduled job function (which itself runs on the apscheduler pool thread), so the var
+# is set on the same thread that reads it; (2) for logging-relevant work dispatched to a
+# raw executor, wrap the callable with `in_current_context()` below.
 import contextvars
 import uuid as _uuid
 from contextlib import contextmanager
 
 run_id_var = contextvars.ContextVar("run_id", default="-")
 job_kind_var = contextvars.ContextVar("job_kind", default="-")
+
+
+def in_current_context(fn):
+    """Wrap `fn` so that when it runs in another (raw ThreadPoolExecutor) thread it
+    re-applies a snapshot of the CURRENT run_id/job_kind before calling. Parallel-safe
+    (each worker sets its own thread-local vars), unlike sharing one copy_context()."""
+    snap_run_id = run_id_var.get()
+    snap_kind = job_kind_var.get()
+
+    def _wrapped(*args, **kwargs):
+        t1 = run_id_var.set(snap_run_id)
+        t2 = job_kind_var.set(snap_kind)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            run_id_var.reset(t1)
+            job_kind_var.reset(t2)
+    return _wrapped
 
 
 class _ContextFilter(logging.Filter):
