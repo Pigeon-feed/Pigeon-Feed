@@ -1,7 +1,9 @@
 [project]
 name = "pigeon-feed"
 version = "0.1.0"
-requires-python = ">=3.12"
+# Pinned to 3.12 (matches the Docker image, python:3.12.3-slim): python-jobspy needs
+# numpy==1.26.3, which has no 3.13 wheels. Bump both together if you move to 3.13.
+requires-python = ">=3.12,<3.13"
 dependencies = [
     "aiohttp>=3.13.5",
     "apscheduler>=3.11.2",
@@ -9,7 +11,9 @@ dependencies = [
     "curl-cffi>=0.7.0",
     "fastembed>=0.8.0",
     "feedparser>=6.0.12",
-    "numpy>=2.4.4",
+    # 1.26.3 exactly is what python-jobspy pins; fastembed/onnxruntime accept it too, so
+    # this floor lets both coexist (a >=2.4.4 floor forces a numpy that jobspy rejects).
+    "numpy>=1.26.3",
     "oci>=2.174.0",
     "openai>=2.36.0",
     "patchright>=1.48.0",
@@ -19,10 +23,8 @@ dependencies = [
     "pymongo>=4.17.0",
     "python-dateutil>=2.9.0.post0",
     "python-dotenv>=1.2.2",
-    # NOTE: python-jobspy is intentionally NOT here — it hard-pins numpy==1.26.3, which is
-    # unsatisfiable alongside numpy>=2.4.4 (fastembed/etc.), so uv.lock already excludes it
-    # and the JobSpy source can't be installed until that conflict is resolved. It's OFF by
-    # default; the adapter imports `jobspy` lazily and fails safe via the orchestrator.
+    # python-jobspy hard-pins numpy==1.26.3; kept working by the numpy>=1.26.3 floor above.
+    "python-jobspy>=1.1.80",
     "python-json-logger>=4.1.0",
     "python-telegram-bot>=22.7",
     "uuid>=1.30",
