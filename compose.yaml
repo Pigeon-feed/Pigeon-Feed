@@ -2,6 +2,9 @@ services:
   server:
     container_name: pigeon_feed
     restart: always
+    # CI/CD: the OCI server PULLS this pre-built arm64 image (built by GitHub Actions) so it
+    # never builds on the 2GB box. `build:` stays for local dev (`docker compose build`).
+    image: ghcr.io/pigeon-feed/pigeon-feed:${IMAGE_TAG:-latest}
     build:
       context: .
     environment:

@@ -150,7 +150,6 @@ async def test_worker_marks_closed_and_stops_pipeline():
     job = _make_linkedin_job("job-closed-001")
 
     with patch("src.enrichment.service.Database") as MockDb, \
-         patch("src.enrichment.service.VectorStore"), \
          patch("src.enrichment.service.Fetcher") as MockFetcher, \
          patch("src.enrichment.service.Filter") as MockFilter, \
          patch("src.enrichment.service.Extractor") as MockExtractor, \
@@ -186,7 +185,6 @@ async def test_worker_continues_pipeline_for_open_job():
     job = _make_linkedin_job("job-open-001")
 
     with patch("src.enrichment.service.Database") as MockDb, \
-         patch("src.enrichment.service.VectorStore"), \
          patch("src.enrichment.service.Fetcher") as MockFetcher, \
          patch("src.enrichment.service.Filter") as MockFilter, \
          patch("src.enrichment.service.Extractor") as MockExtractor, \

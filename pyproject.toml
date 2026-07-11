@@ -22,8 +22,6 @@ dependencies = [
     "python-jobspy>=1.1.80",
     "python-json-logger>=4.1.0",
     "python-telegram-bot>=22.7",
-    "qdrant-client>=1.18.0",
-    "sentence-transformers>=5.5.0",
     "uuid>=1.30",
 ]
 

@@ -31,7 +31,14 @@ COPY . .
 RUN mkdir -p /app/temp_files /app/cache && chown -R appuser:appuser /app
 
 ENV HF_HOME /app/cache
+ENV METRICS_PORT 9109
 
 USER appuser
+
+# Liveness: the Prometheus /metrics endpoint (started early in main.py) proves the app is
+# up. Uses stdlib urllib (no curl in the slim image). start-period covers OCI secret load
+# + DB connect before the metrics server binds.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
+  CMD python -c "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.getenv('METRICS_PORT','9109')+'/metrics', timeout=3)" || exit 1
 
 CMD ["python", "main.py"]

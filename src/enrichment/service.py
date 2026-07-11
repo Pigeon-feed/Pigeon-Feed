@@ -7,7 +7,6 @@ import uuid
 from datetime import datetime
 
 from src.database.db import Database
-from src.database.vector_store import VectorStore, VectorStoreError
 from src.database.schemas import JobSchema
 from src.config import logger, Config
 
@@ -85,21 +84,10 @@ class JobWorkerService:
         """Initialize the job worker with all required services."""
         self.db = Database()
 
-        # Initialize vector store with startup health check.
-        # USE_VECTOR_STORE gates the Qdrant/sentence-transformers path: Phase 2 embeds
-        # ALL jobs locally (fastembed) into Mongo via the L0 sweep, so the enrichment
-        # worker (EnrichmentWorker sets this False) no longer loads the heavy PyTorch
-        # model or writes to Qdrant.
-        if getattr(self, "USE_VECTOR_STORE", True):
-            try:
-                self.vector_store = VectorStore()
-                if not self.vector_store.health_check():
-                    logger.warning("VectorStore health check failed on startup", extra={"service": "JobWorkerService", "event_category": "initialization", "status": "degraded"})
-            except Exception as e:
-                logger.exception("Failed to initialize VectorStore", extra={"service": "JobWorkerService", "event_category": "initialization", "error_type": type(e).__name__, "error_details": str(e)})
-                self.vector_store = None
-        else:
-            self.vector_store = None
+        # Qdrant + sentence-transformers RETIRED (Phase 2): every job is embedded locally
+        # with fastembed into Mongo via the L0 sweep (embed_pending_jobs), so this worker
+        # holds no vector store. (vector_store.py + torch/qdrant deps removed with CI/CD.)
+        self.vector_store = None
 
         self.bot_service_url = Config.BOT_SERVICE_URL
         self.bot_api_key = Config.WORKER_API_KEY
@@ -124,8 +112,6 @@ class JobWorkerService:
     async def __aexit__(self, exc_type, exc, tb):
         await self.session.close()
         logger.info("HTTP session closed", extra={"service": "JobWorkerService", "event_category": "lifecycle", "pipeline_stage": "shutdown"})
-        if self.vector_store:
-            self.vector_store.close()
 
     async def send_job_alert_to_bot(self, alert_payload: Dict[str, Any], job_id: Optional[str] = None) -> None:
         """
@@ -169,35 +155,10 @@ class JobWorkerService:
         return str(salary) if salary is not None else "null"
 
     async def _store_job_embedding(self, job_id: str, text: str, metadata: dict) -> bool:
-        """
-        Store job embedding to vector database asynchronously.
-        """
-        if not self.vector_store:
-            logger.error("VectorStore not initialized. Cannot store embedding.", extra={"service": "JobWorkerService", "event_category": "vector_storage"})
-            return False
-
-        try:
-            logger.debug("Storing embedding for job", extra={"service": "JobWorkerService", "event_category": "vector_storage", "job_id": job_id})
-            success = await asyncio.to_thread(
-                self.vector_store.store_processed_data,
-                post_id=job_id,
-                text=text,
-                metadata=metadata,
-            )
-
-            if success:
-                logger.debug("Vector embedding stored", extra={"service": "JobWorkerService", "event_category": "vector_storage", "job_id": job_id, "status": "success"})
-            else:
-                logger.warning("Vector storage returned False", extra={"service": "JobWorkerService", "event_category": "vector_storage", "job_id": job_id, "status": "no_output"})
-
-            return success
-
-        except VectorStoreError as e:
-            logger.error("Vector storage failed for job", extra={"service": "JobWorkerService", "event_category": "vector_storage", "job_id": job_id, "error_type": type(e).__name__, "error_details": str(e)},)
-            return False
-        except Exception as e:
-            logger.exception("Unexpected error storing vector for job", extra={"service": "JobWorkerService", "event_category": "vector_storage", "job_id": job_id, "error_type": type(e).__name__, "error_details": str(e)})
-            return False
+        """Retired: embeddings are written to Mongo by the L0 universal-embedding sweep
+        (embed_pending_jobs), not here. No-op kept so the base worker's call sites are safe;
+        EnrichmentWorker (the one actually run) also overrides this."""
+        return False
 
     async def process_one_job(self, job: JobSchema, job_id: str, batch_run_id: Optional[str] = None) -> None:
         """
