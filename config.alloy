@@ -18,22 +18,22 @@
 // ============================================================================
 
 
-// ---------- METRICS: scrape feed + bot /metrics -> your EXISTING remote_write ----------
-prometheus.scrape "pigeon_apps" {
-  targets = [
-    { "__address__" = "127.0.0.1:9109",  "job" = "feed", "instance" = "feed" },
-    { "__address__" = "127.0.0.1:10000", "job" = "bot",  "instance" = "bot"  },  // bot uvicorn PORT (prod=10000); ensure it's published to 127.0.0.1
-  ]
+// ---------- METRICS: scrape feed /metrics -> your EXISTING remote_write ----------
+// FEED ONLY. The bot runs on Render (not this OCI host), so it can't be scraped here — it
+// ships its own telemetry to Grafana Cloud separately (see the note at the bottom).
+prometheus.scrape "pigeon_feed" {
+  targets         = [{ "__address__" = "127.0.0.1:9109", "job" = "feed", "instance" = "feed" }]
   metrics_path    = "/metrics"
   scrape_interval = "30s"
   forward_to      = [prometheus.remote_write.grafana_cloud.receiver]   // <-- your existing block
 }
 
 
-// ---------- LOGS: Docker containers -> Loki ----------
+// ---------- LOGS: feed's Docker containers -> Loki ----------
 // loki.source.docker reads container stdout via the Docker API, so it works whether the
 // daemon logging driver is json-file OR journald (this is why /var/lib/docker/containers/
 // *.log looked empty). Host-native Alloy touching the socket is fine (no container escape).
+// Only feed's containers run on this host, so only feed logs are shipped here.
 discovery.docker "containers" {
   host = "unix:///var/run/docker.sock"
 }
@@ -121,4 +121,18 @@ loki.write "grafana_cloud_logs" {
 //   // Alloy reads the systemd journal directly; the JSON line is in __journal_message,
 //   // so add `stage.json { source = "..." }` if the message needs unwrapping first.
 // }
+// ============================================================================
+
+
+// ============================================================================
+// BOT (hosted on Render — NOT this host) — telemetry ships separately.
+// This host Alloy cannot see the bot. To get the bot into the same Grafana Cloud:
+//   * Logs (recommended): make the bot log structured JSON (like feed's Phase 3a) and add
+//     an app-side Loki push handler that POSTs to Grafana Cloud Loki (LOKI_URL + basic auth)
+//     — a single Render service can't easily run an Alloy sidecar, so app-side push is
+//     cleanest. Reuse the same labels (service_name/level/event) so the dashboards work.
+//   * Metrics: the bot already exposes /metrics; either push via a tiny remote_write from
+//     the Render container, or skip until needed. Grafana Cloud can't scrape an arbitrary
+//     Render URL without an agent.
+// Not built yet — flagged as an optional follow-up.
 // ============================================================================
