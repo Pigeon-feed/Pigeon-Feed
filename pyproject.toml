@@ -19,7 +19,10 @@ dependencies = [
     "pymongo>=4.17.0",
     "python-dateutil>=2.9.0.post0",
     "python-dotenv>=1.2.2",
-    "python-jobspy>=1.1.80",
+    # NOTE: python-jobspy is intentionally NOT here — it hard-pins numpy==1.26.3, which is
+    # unsatisfiable alongside numpy>=2.4.4 (fastembed/etc.), so uv.lock already excludes it
+    # and the JobSpy source can't be installed until that conflict is resolved. It's OFF by
+    # default; the adapter imports `jobspy` lazily and fails safe via the orchestrator.
     "python-json-logger>=4.1.0",
     "python-telegram-bot>=22.7",
     "uuid>=1.30",

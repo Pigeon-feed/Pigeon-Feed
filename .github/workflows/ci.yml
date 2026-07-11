@@ -14,30 +14,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-          cache: pip
+          enable-cache: true
 
-      - name: requirements.txt <-> pyproject drift check
+      - name: requirements.txt covers every pyproject dependency
+        # requirements.txt is the uv-exported (pinned) set the Docker image installs; it must
+        # contain every top-level pyproject dep (this is the guard for the fastembed/
+        # prometheus-client omission that broke the image). Transitive extras are expected.
         run: |
           python - <<'PY'
           import tomllib, re, sys
           norm = lambda n: re.split(r'[<>=!~ ;]', n.strip())[0].lower().replace('_', '-')
           pp = {norm(d) for d in tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']}
-          req = {norm(l) for l in open('requirements.txt') if l.strip() and not l.startswith('#')}
-          missing, extra = pp - req, req - pp
-          if missing or extra:
-              print("DRIFT: requirements.txt != pyproject.  missing:", sorted(missing), " extra:", sorted(extra))
+          req = {norm(l) for l in open('requirements.txt') if l.strip() and not l.strip().startswith('#')}
+          missing = pp - req
+          if missing:
+              print("requirements.txt is MISSING pyproject deps:", sorted(missing))
+              print("regenerate: uv export --no-hashes --no-dev --no-emit-project --format requirements-txt -o requirements.txt")
               sys.exit(1)
-          print(f"OK: requirements.txt matches pyproject ({len(pp)} deps)")
+          print(f"OK: all {len(pp)} pyproject deps present in requirements.txt")
           PY
 
-      - name: Install dependencies
+      - name: Install (from the lockfile) + run tests
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pytest pytest-asyncio pytest-mock pytest-timeout mongomock
-
-      - name: Run tests
-        run: pytest -q -p no:cacheprovider
+          uv sync --frozen
+          uv run pytest -q -p no:cacheprovider
