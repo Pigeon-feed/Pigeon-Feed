@@ -452,10 +452,9 @@ class JobFeedParser:
                 status="pending", 
                 company=None, 
                 location=None,
-                experience_required=None, 
+                experience_required=None,
                 salary_range=None,
-                job_type=None, 
-                description_text=None,
+                job_type=None,
             )
         except Exception as e:
             logger.debug(f"Entry processing failed: {e}")

@@ -2,8 +2,9 @@ from pydantic import BaseModel, Field, ConfigDict
 from typing import Optional, List
 from datetime import datetime, timezone, timedelta
 
-# Default retention: jobs expire 14 days after they're created (Mongo TTL index on expireAt).
-_RETENTION_DAYS = 14
+# Default retention: jobs expire 10 days after they're created (Mongo TTL index on expireAt).
+# Cut from 14 (framework §9.4); repost/age-laundering memory lives longer in the seen_jobs ledger.
+_RETENTION_DAYS = 10
 
 
 # feed is jobs-only since the news split. The former news schemas (ChannelSchema,
@@ -85,22 +86,19 @@ class JobSchema(BaseModel):
 
     # --- Ingester hygiene (ATS / JobSpy tiers) ---
     dedup_key: Optional[str] = Field(
-        None, description="Fuzzy key (company + normalized title) for cross-posting dedup"
-    )
-    ghost_tier: Optional[str] = Field(
-        None, description="Ghost-filter verdict: likely_real | caution | likely_ghost"
+        None, description="Fuzzy key (company + normalized title + location) for cross-post dedup"
     )
 
-    # --- Phase 2 quality gate (L1) ---
+    # --- Quality (source-trust label; reposts live in the seen_jobs ledger now) ---
     first_seen: datetime = Field(
         default_factory=lambda: datetime.now(timezone.utc),
-        description="Earliest time we ingested this role; drives the age-laundering signal",
+        description="Earliest time we ingested this role",
     )
     repost_count: int = Field(
-        default=0, description="How many times this role reappeared across ingest runs"
+        default=0, description="Legacy field (repost memory now lives in the seen_jobs ledger)"
     )
     quality_tier: Optional[str] = Field(
-        None, description="verified_ats | likely_real | low_signal | likely_ghost"
+        None, description="Source-trust label: verified_ats | likely_real"
     )
     embedding: Optional[bytes] = Field(
         None, description="384-dim MiniLM vector as BinData float32 (Phase 2 L0)"

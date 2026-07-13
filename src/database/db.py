@@ -43,6 +43,7 @@ class Database:
             cls._instance.db = cls._instance.client["content_pipeline"]
             cls._instance.rss_feeds = cls._instance.db["rss_feeds"]
             cls._instance.jobs = cls._instance.db["jobs"]
+            cls._instance.seen_jobs = cls._instance.db["seen_jobs"]   # gap-aware repost ledger
             cls._instance.source_health = cls._instance.db["source_health"]
             cls._instance._create_indexes()
             logger.info("Database initialized with indexes", extra={
@@ -76,6 +77,12 @@ class Database:
         # Native TTL: delete each job when now > expireAt (retention lives on the doc).
         # Replaces the clear_expired_jobs janitor cron.
         self.jobs.create_index([("expireAt", ASCENDING)], expireAfterSeconds=0)
+        # seen_jobs ledger: gap-aware repost memory that OUTLIVES the shorter jobs TTL. TTL on
+        # last_seen (refreshed each ingest) -> a key not seen for SEEN_TTL_DAYS is forgotten, so
+        # its next appearance counts as new.
+        self.seen_jobs.create_index(
+            [("last_seen", ASCENDING)],
+            expireAfterSeconds=getattr(Config, "SEEN_TTL_DAYS", 60) * 86400)
         logger.debug("Database indexes created", extra={
             "service": "Database",
             "operation": "index_creation",
@@ -186,31 +193,71 @@ class Database:
 
         return total_inserted
 
-    def record_reposts(self, dedup_keys) -> int:
-        """A repost = an ingest whose dedup_key already exists in the DB. Bump repost_count
-        on the existing doc(s), then demote frequently-reposted (evergreen/pipeline =
-        age-laundering) jobs to low_signal (Phase 2 L1). Two simple ops (no aggregation
-        pipeline update) so it works on mongomock too. Best-effort."""
-        from src.pipeline.quality import REPOST_DEMOTE_THRESHOLD
-        keys = [k for k in (dedup_keys or []) if k]
-        if not keys:
-            return 0
-        try:
-            res = self.jobs.update_many(
-                {"dedup_key": {"$in": keys}},
-                {"$inc": {"repost_count": 1}},
-            )
-            self.jobs.update_many(
-                {"dedup_key": {"$in": keys},
-                 "repost_count": {"$gte": REPOST_DEMOTE_THRESHOLD},
-                 "quality_tier": {"$ne": "likely_ghost"}},
-                {"$set": {"quality_tier": "low_signal"}},
-            )
-            return res.modified_count
-        except Exception:
-            logger.exception("record_reposts failed", extra={
-                "service": "Database", "event_category": "jobs"})
-            return 0
+    def dedup_and_ledger(self, schemas, now=None, gap_days: Optional[int] = None):
+        """Gap-aware ledger dedup (replaces the old jobs-collection dedup + record_reposts).
+
+        For each schema (needs .dedup_key + .source):
+          - collapse WITHIN-batch by key, preferring an ATS-sourced member on a collision;
+          - a key last seen in the `seen_jobs` ledger within `gap_days` -> DROP (a recent /
+            continuous repost we already delivered);
+          - a key unseen, or last seen >= gap_days ago -> SURVIVOR (new, or a new-cycle repost
+            after a real gap -> treated as fresh, NOT demoted).
+        Records the ledger (first_seen/last_seen/repost_count) for EVERY key seen this run.
+        Returns (survivors, reposts_dropped). Ledger write is best-effort.
+        """
+        now = now or datetime.now(timezone.utc)
+        gap_days = gap_days if gap_days is not None else getattr(Config, "LEDGER_GAP_DAYS", 21)
+        from src.pipeline.quality import is_ats_source
+
+        # within-batch collapse, ATS preferred on collision; keyless kept as-is
+        within, keyless = {}, []
+        for s in schemas:
+            k = getattr(s, "dedup_key", None)
+            if not k:
+                keyless.append(s)
+                continue
+            cur = within.get(k)
+            if cur is None:
+                within[k] = s
+            elif is_ats_source(getattr(s, "source", "")) and not is_ats_source(getattr(cur, "source", "")):
+                within[k] = s
+        keys = list(within.keys())
+
+        # ledger lookup: last_seen per key
+        last_seen = {}
+        for i in range(0, len(keys), 500):
+            for d in self.seen_jobs.find({"_id": {"$in": keys[i:i + 500]}}, {"last_seen": 1}):
+                last_seen[d["_id"]] = d.get("last_seen")
+
+        cutoff = now - timedelta(days=gap_days)
+        survivors, reposts = list(keyless), 0
+        for k in keys:
+            ls = last_seen.get(k)
+            if ls is not None and ls.tzinfo is None:
+                ls = ls.replace(tzinfo=timezone.utc)
+            if ls is not None and ls >= cutoff:
+                reposts += 1                 # recent / continuous repost -> drop
+            else:
+                survivors.append(within[k])  # new, or a new-cycle repost after a gap -> fresh
+
+        # record the ledger for every key seen this run (survivors + reposts)
+        if keys:
+            def _uop(k):
+                return ({"_id": k},
+                        {"$set": {"last_seen": now}, "$inc": {"repost_count": 1},
+                         "$setOnInsert": {"first_seen": now}})
+            try:
+                self.seen_jobs.bulk_write(
+                    [UpdateOne(f, u, upsert=True) for f, u in map(_uop, keys)], ordered=False)
+            except Exception:
+                # mongomock's older bulk builder rejects pymongo's UpdateOne(sort=...) kwarg;
+                # fall back to per-doc upserts (still best-effort — never break ingest).
+                try:
+                    for f, u in map(_uop, keys):
+                        self.seen_jobs.update_one(f, u, upsert=True)
+                except Exception:
+                    logger.exception("seen_jobs ledger write failed", extra={"service": "Database"})
+        return survivors, reposts
 
     def update_job_status(self, job_id: str, new_status: str, error_message: Optional[str] = None):
         """

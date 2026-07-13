@@ -1,10 +1,11 @@
-"""Ghost/scam filter operations: parse_relative_date, hard_reject, ghost_tier.
+"""Scam + date helpers in src.pipeline.ghost: parse_relative_date, hard_reject.
 
-Imported from src.pipeline.ghost for now; moves to src.pipeline in Stage D.
+(The ghost_tier heuristics were removed as unreliable — framework §9.5. Scams are the only
+hard drop; repost/age-laundering is the gap-aware seen_jobs ledger.)
 """
 from datetime import datetime, timezone, timedelta
 
-from src.pipeline.ghost import parse_relative_date, hard_reject, ghost_tier
+from src.pipeline.ghost import parse_relative_date, hard_reject
 
 NOW = datetime(2026, 7, 1, tzinfo=timezone.utc)
 
@@ -57,37 +58,3 @@ class TestHardReject:
 
     def test_clean_job_not_rejected(self):
         assert not hard_reject("Senior Software Engineer at Google")
-
-
-class TestGhostTier:
-    def test_fresh_clean_job_is_likely_real(self):
-        tier, score, reasons = ghost_tier("Software Engineer", NOW, NOW)
-        assert tier == "likely_real"
-        assert score == 0
-
-    def test_data_entry_is_category_risk(self):
-        tier, score, reasons = ghost_tier("Data Entry Operator", NOW, NOW)
-        assert "category-risk" in reasons
-        assert tier == "caution"
-
-    def test_evergreen_flagged(self):
-        _, _, reasons = ghost_tier("Always hiring backend developers", NOW, NOW)
-        assert "evergreen" in reasons
-
-    def test_old_posting_adds_age_score(self):
-        _, score, reasons = ghost_tier("Software Engineer", NOW - timedelta(days=100), NOW)
-        assert "age>90d" in reasons
-        assert score == 3
-
-    def test_category_risk_plus_old_is_ghost(self):
-        tier, score, _ = ghost_tier("Data Entry", NOW - timedelta(days=100), NOW)
-        assert score >= 4
-        assert tier == "likely_ghost"
-
-    def test_staffing_poster_flagged(self):
-        _, _, reasons = ghost_tier("Software Engineer", NOW, NOW, is_staffing=True)
-        assert "staffing-poster" in reasons
-
-    def test_fresher_title_with_senior_requirement(self):
-        _, _, reasons = ghost_tier("Intern", NOW, NOW, description="8+ years experience required")
-        assert "fresher-title-senior-reqs" in reasons

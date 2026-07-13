@@ -1,17 +1,16 @@
 """Ingest pipeline — the single writer of the `jobs` collection.
 
 Consumes [RawJob] from any adapter and runs the uniform gauntlet:
-  normalize -> classify -> ghost (hard_reject + tier) -> build JobSchema
-  (status/delivered/expireAt) -> dedup vs DB -> bulk write.
-Returns stats. Delivery is a SEPARATE worker (Stage G) that polls the DB — the
-pipeline NEVER pushes to the bot.
+  normalize -> classify -> scam-reject -> quality-tier (source-trust) -> build JobSchema
+  (status/delivered/expireAt) -> gap-aware ledger dedup -> bulk write.
+Returns stats. Delivery is a SEPARATE worker that polls the DB — the pipeline NEVER
+pushes to the bot.
 
 The India filter is NOT here: global adapters (ATS/Workday) apply it themselves;
 India-native sources must not be filtered (their "Remote" == India-remote).
 
-Shared classifier/ghost/dedup functions are imported from their current src.sources
-homes; they physically move into this package at the Stage J cutover (when the old
-ingesters are deleted).
+Scam (hard_reject) is the ONLY hard drop; ghost heuristics were retired (framework §9.5) and
+repost/age-laundering is now the gap-aware seen_jobs ledger (db.dedup_and_ledger).
 """
 import re
 import hashlib
@@ -21,8 +20,8 @@ from typing import Dict, List, Optional
 from src.config import logger
 from src.database.db import Database
 from src.database.schemas import JobSchema
-from src.pipeline.categorize import classify_category, _is_blocked
-from src.pipeline.ghost import hard_reject, ghost_tier, dedup_key, dedup_against_db
+from src.pipeline.categorize import classify_category
+from src.pipeline.ghost import hard_reject, dedup_key
 from src.pipeline.quality import quality_tier as compute_quality_tier
 from src.pipeline.normalize import normalize_location, normalize_experience, experience_band
 
@@ -38,15 +37,16 @@ def _summary(category: str, company: str) -> str:
     return f"{category.title()} role at {company}." if company else f"{category.title()} role."
 
 
-def to_schema(raw, category: str, tier: str, *, status: str, expire_at: datetime,
+def to_schema(raw, category: str, *, status: str, expire_at: datetime,
               now: datetime, delivered: bool = False, quality: str = "likely_real") -> JobSchema:
-    """Build a JobSchema from a RawJob + the pipeline's classify/ghost/quality verdicts."""
+    """Build a JobSchema from a RawJob + the pipeline's classify/quality verdicts."""
     title = raw.title.strip()
+    loc = normalize_location(raw.location)
     return JobSchema(
         _id=_job_id(raw.url),
         title=title[:200],
         company=(raw.company or "")[:120],
-        location=normalize_location(raw.location)[:120],
+        location=loc[:120],
         job_type=("Internship" if _INTERN_RE.search(title) else (raw.job_type or "Full-time")),
         job_url=raw.url,
         source_url=raw.source_tag or raw.source,
@@ -59,8 +59,7 @@ def to_schema(raw, category: str, tier: str, *, status: str, expire_at: datetime
         updated_at=now,
         delivered=delivered,
         expireAt=expire_at,
-        dedup_key=dedup_key(title, raw.company),
-        ghost_tier=tier,
+        dedup_key=dedup_key(title, raw.company, loc),
         quality_tier=quality,
         first_seen=now,
     )
@@ -68,8 +67,8 @@ def to_schema(raw, category: str, tier: str, *, status: str, expire_at: datetime
 
 def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
            deliverable: bool = True, db=None, now: Optional[datetime] = None,
-           retention_days: int = 14) -> Dict:
-    """Run RawJobs through classify -> ghost -> build -> dedup -> write. Returns stats.
+           retention_days: int = 10) -> Dict:
+    """Run RawJobs through classify -> scam -> build -> ledger-dedup -> write. Returns stats.
 
     status is 'pending' when needs_enrichment (RSS -> enrichment worker) else 'processed'.
     When `deliverable` is False the job is written with delivered=True so the delivery
@@ -83,7 +82,7 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
     delivered_flag = not deliverable
 
     schemas, seen = [], set()
-    dropped = {"nontech": 0, "scam": 0, "ghost": 0}
+    dropped = {"nontech": 0, "scam": 0}
 
     for r in raws:
         url = (getattr(r, "url", "") or "").strip()
@@ -97,23 +96,19 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
         if hard_reject(f"{title} {r.extra} {r.company}"):
             dropped["scam"] += 1
             continue
-        tier, _score, _reasons = ghost_tier(title, r.published, now, description=r.extra,
-                                            is_staffing=_is_blocked(r.company))
-        if tier == "likely_ghost":
-            dropped["ghost"] += 1
-            continue
-        q_tier, _q_reasons = compute_quality_tier(getattr(r, "source", ""), tier)
+        # scam is the ONLY hard drop now (ghost heuristics retired). quality_tier is a
+        # source-trust label; repost/age-laundering is the gap-aware ledger (dedup_and_ledger).
+        q_tier = compute_quality_tier(getattr(r, "source", ""))
         seen.add(url)
-        schemas.append(to_schema(r, category, tier, status=status, expire_at=expire_at,
+        schemas.append(to_schema(r, category, status=status, expire_at=expire_at,
                                  now=now, delivered=delivered_flag, quality=q_tier))
 
     candidates = len(schemas)
-    survivors, repost_keys = dedup_against_db(schemas, db.jobs)
+    # gap-aware ledger dedup: collapse within-batch (prefer ATS), drop a key seen RECENTLY
+    # (a continuous repost), keep a key unseen or last seen long ago (new / new-cycle fresh).
+    survivors, reposts = db.dedup_and_ledger(schemas, now=now)
     deduped = candidates - len(survivors)
     written = db.add_jobs(survivors)
-    # reposts (dedup_key already in DB) bump repost_count on the existing docs -> the
-    # age-laundering signal that demotes evergreen/pipeline jobs to low_signal.
-    reposts = db.record_reposts(repost_keys) if repost_keys else 0
 
     # per-category / per-experience breakdown of what we actually wrote (survivors)
     per_category, per_experience = {}, {}
@@ -138,7 +133,7 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
         "fetched": len(raws), "candidates": candidates, "unique": candidates,
         "deduped": deduped, "written": written, "reposts": reposts,
         "dropped_nontech": dropped["nontech"], "dropped_scam": dropped["scam"],
-        "dropped_ghost": dropped["ghost"], "per_category": per_category,
+        "per_category": per_category,
         "per_experience": per_experience, "status": status,
     })
     return stats

@@ -1,12 +1,31 @@
-"""Workday adapter — reads the workday_boards registry (MNC/GCC tenants) and fetches
-jobs per India-yielding board via the public wday/cxs JSON API.
+"""Workday adapter — serves DUE boards from the local SQLite polling engine (src/registry)
+and fetches them CONCURRENTLY via the public wday/cxs JSON API.
 
-Registry-driven (reads the boards collection). Workday boards are GLOBAL, so the
-adapter applies the India filter itself. 'Posted X Days Ago' -> real date.
+Boards are seeded externally (BigQuery -> Mongo catalog -> SQLite); this adapter reads
+the due boards (capped), fetches each in a thread pool, applies the India filter, and
+records the per-board outcome so the backoff tiering can adapt. Workday boards are GLOBAL,
+so the India filter is applied here. 'Posted X Days Ago' -> real date.
+
+curl_cffi sessions are not safe to share across threads, so each pool thread gets its own
+(thread-local) session.
 """
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Optional
 
 from src.adapters.base import RawJob
+
+_local = threading.local()
+
+
+def _thread_session():
+    """One curl_cffi session per pool thread (reused across that thread's boards)."""
+    from src.sources.workday import _sess
+    s = getattr(_local, "session", None)
+    if s is None:
+        s = _sess()
+        _local.session = s
+    return s
 
 
 class WorkdayAdapter:
@@ -19,21 +38,24 @@ class WorkdayAdapter:
         self.pages = pages
 
     def fetch(self) -> List[RawJob]:
-        from src.sources.workday import _wd_col, _fetch, _sess
+        from src.config import Config, in_current_context
+        from src.registry import boards as registry
+        from src.sources.workday import _fetch
         from src.pipeline.categorize import is_india
         from src.pipeline.ghost import parse_relative_date
-        boards = list(_wd_col().find(
-            {"is_active": True, "has_india": True, "is_blocked": {"$ne": True}}))
-        if self.max_boards:
-            boards = boards[:self.max_boards]
 
-        session = _sess()
-        out, seen = [], set()
-        for b in boards:
+        limit = self.max_boards or getattr(Config, "WORKDAY_MAX_BOARDS_PER_RUN", 800)
+        due = registry.get_due_boards("workday", limit=limit)
+        if not due:
+            return []
+
+        def _fetch_board(b):
             try:
-                jobs, _total = _fetch(session, b["host"], b["tenant"], b["site"], pages=self.pages)
+                jobs, total = _fetch(_thread_session(), b["host"], b["tenant"], b["site"],
+                                     pages=self.pages)
             except Exception:
-                continue
+                return {"board": b, "raws": [], "india_count": 0, "total": 0, "ok": False}
+            raws, seen = [], set()
             for j in jobs:
                 url = j.get("url")
                 title = (j.get("title") or "").strip()
@@ -41,14 +63,24 @@ class WorkdayAdapter:
                 if not url or not title or url in seen or not is_india(loc):
                     continue
                 seen.add(url)
-                out.append(RawJob(
-                    title=title,
-                    url=url,
-                    company=b.get("company_name", ""),
-                    location=loc or "India",
-                    job_type="Full-time",
+                raws.append(RawJob(
+                    title=title, url=url, company=b.get("company_name", ""),
+                    location=loc or "India", job_type="Full-time",
                     published=parse_relative_date(j.get("posted")),
-                    source="myworkdayjobs.com",
-                    source_tag=b.get("host", "workday"),
+                    source="myworkdayjobs.com", source_tag=b.get("host", "workday"),
                 ))
+            return {"board": b, "raws": raws, "india_count": len(raws), "total": total, "ok": True}
+
+        workers = getattr(Config, "WORKDAY_FETCH_WORKERS", 24)
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            results = list(ex.map(in_current_context(_fetch_board), due))
+
+        out, seen = [], set()
+        for r in results:
+            for rj in r["raws"]:
+                if rj.url in seen:
+                    continue
+                seen.add(rj.url)
+                out.append(rj)
+        registry.record_board_results("workday", results)
         return out

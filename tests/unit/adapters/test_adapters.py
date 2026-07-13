@@ -128,11 +128,11 @@ class TestJobSpyAdapter:
 
 class TestAtsAdapter:
     def test_maps_board_jobs(self, mocker):
-        boards = [{"ats": "greenhouse", "slug": "acme",
-                   "board_url": "https://boards.greenhouse.io/acme"}]
-        col = mocker.Mock()
-        col.find.return_value = boards
-        mocker.patch("src.sources.ats._boards_col", return_value=col)
+        # the registry serves DUE boards (id "{code}:{slug}"); the adapter fetches them
+        due = [{"id": "gh:acme", "slug": "acme", "company_name": "Acme",
+                "board_url": "https://boards.greenhouse.io/acme"}]
+        mocker.patch("src.registry.boards.get_due_boards", return_value=due)
+        rec = mocker.patch("src.registry.boards.record_board_results")
         jobs_data = [{"title": "Backend Engineer", "location": "Bengaluru, India",
                       "url": "https://boards.greenhouse.io/acme/jobs/1",
                       "job_type": "Full-time", "published": datetime(2026, 6, 1, tzinfo=timezone.utc)}]
@@ -147,15 +147,19 @@ class TestAtsAdapter:
         assert j.source == "greenhouse.io"
         assert j.source_tag == "https://boards.greenhouse.io/acme"
         assert j.published.year == 2026
+        rec.assert_called_once()   # per-board outcome recorded back to the registry
+
+    def test_no_due_boards_returns_empty(self, mocker):
+        mocker.patch("src.registry.boards.get_due_boards", return_value=[])
+        assert AtsAdapter().fetch() == []
 
 
 class TestWorkdayAdapter:
     def test_maps_board_jobs_and_parses_date(self, mocker):
-        boards = [{"host": "acme.wd1.myworkdayjobs.com", "tenant": "acme", "site": "External",
-                   "company_name": "Acme"}]
-        col = mocker.Mock()
-        col.find.return_value = boards
-        mocker.patch("src.sources.workday._wd_col", return_value=col)
+        due = [{"id": "acme/External", "host": "acme.wd1.myworkdayjobs.com",
+                "tenant": "acme", "site": "External", "company_name": "Acme"}]
+        mocker.patch("src.registry.boards.get_due_boards", return_value=due)
+        mocker.patch("src.registry.boards.record_board_results")
         mocker.patch("src.sources.workday._sess", return_value=None)
         rows = [{"title": "Data Engineer", "location": "Hyderabad, India",
                  "url": "https://acme.wd1.myworkdayjobs.com/External/job/1",

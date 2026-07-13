@@ -32,9 +32,9 @@ def deliver_pending(db=None, client=None, max_deliver: Optional[int] = None,
     # live cursor over the same field it filters on can skip/re-yield docs; the per-job
     # pace sleep would also risk a server-side cursor timeout on a long run.
     # Oldest-fresh first (sort +1): don't starve jobs that are about to age past cutoff.
-    # quality gate (Phase 2 L1): suppress low_signal; $ne is fail-open on docs with no
-    # quality_tier yet (pre-Phase-2 / not-yet-backfilled) so a lagging backfill can't
-    # silently stop all delivery. likely_ghost is already dropped at ingest.
+    # quality gate: suppress low_signal; $ne is fail-open on docs with no quality_tier. NOTE:
+    # the pipeline no longer PRODUCES low_signal/likely_ghost (ghost retired, framework §9.5) — so
+    # this gate now only filters LEGACY docs; per-user quality is the bot's source_bar.
     t0 = time.perf_counter()
     docs = list(db.jobs.find({"status": "processed", "delivered": {"$ne": True},
                               "published_time": {"$gte": cutoff},

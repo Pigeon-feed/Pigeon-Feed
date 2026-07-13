@@ -1,44 +1,54 @@
-"""record_reposts (Phase 2 2a.4): bump repost_count on existing dedup_key docs and
-demote frequently-reposted (evergreen/pipeline = age-laundering) jobs to low_signal.
-Against mongomock (real $inc / $set behaviour)."""
+"""seen_jobs ledger — gap-aware repost dedup via db.dedup_and_ledger (mongomock).
+
+A key seen again WITHIN LEDGER_GAP_DAYS is a continuous repost -> dropped; seen again after a
+longer gap is a new hiring cycle -> re-delivered as fresh (framework §9.5).
+"""
+from datetime import datetime, timezone, timedelta
 from tests.conftest import make_job
-from src.pipeline.quality import REPOST_DEMOTE_THRESHOLD
+
+NOW = datetime(2026, 7, 1, tzinfo=timezone.utc)
 
 
-def _insert(db, _id, dedup_key, quality_tier="verified_ats", repost_count=0):
-    db.jobs.insert_one(make_job(
-        _id=_id, dedup_key=dedup_key, quality_tier=quality_tier,
-        repost_count=repost_count).model_dump(by_alias=True))
+def _job(dedup_key, source="greenhouse.io"):
+    return make_job(_id=dedup_key, dedup_key=dedup_key, source=source)
 
 
-def test_increments_repost_count(mock_db):
-    _insert(mock_db, "a", "k1")
-    assert mock_db.record_reposts(["k1"]) == 1
-    assert mock_db.jobs.find_one({"_id": "a"})["repost_count"] == 1
+def test_first_sighting_survives(mock_db):
+    survivors, reposts = mock_db.dedup_and_ledger([_job("k1")], now=NOW)
+    assert len(survivors) == 1 and reposts == 0
 
 
-def test_demotes_at_threshold(mock_db):
-    _insert(mock_db, "a", "k1", quality_tier="verified_ats",
-            repost_count=REPOST_DEMOTE_THRESHOLD - 1)
-    mock_db.record_reposts(["k1"])                       # crosses the threshold
-    doc = mock_db.jobs.find_one({"_id": "a"})
-    assert doc["repost_count"] == REPOST_DEMOTE_THRESHOLD
-    assert doc["quality_tier"] == "low_signal"
+def test_recent_repost_dropped(mock_db):
+    mock_db.dedup_and_ledger([_job("k1")], now=NOW)
+    # 5 days later (within the 21-day gap) -> continuous repost -> dropped
+    survivors, reposts = mock_db.dedup_and_ledger([_job("k1")], now=NOW + timedelta(days=5))
+    assert survivors == [] and reposts == 1
 
 
-def test_below_threshold_keeps_tier(mock_db):
-    _insert(mock_db, "a", "k1", quality_tier="verified_ats", repost_count=0)
-    mock_db.record_reposts(["k1"])
-    assert mock_db.jobs.find_one({"_id": "a"})["quality_tier"] == "verified_ats"
+def test_new_cycle_after_gap_survives(mock_db):
+    mock_db.dedup_and_ledger([_job("k1")], now=NOW)
+    # 30 days later (> 21-day gap) -> new cycle -> survivor (fresh, not demoted)
+    survivors, reposts = mock_db.dedup_and_ledger([_job("k1")], now=NOW + timedelta(days=30))
+    assert len(survivors) == 1 and reposts == 0
 
 
-def test_ghost_not_upgraded_or_touched(mock_db):
-    # a likely_ghost job that reposts a lot stays likely_ghost (not "demoted" to low_signal)
-    _insert(mock_db, "a", "k1", quality_tier="likely_ghost", repost_count=10)
-    mock_db.record_reposts(["k1"])
-    assert mock_db.jobs.find_one({"_id": "a"})["quality_tier"] == "likely_ghost"
+def test_gap_boundary_at_21_days_is_recent(mock_db):
+    mock_db.dedup_and_ledger([_job("k1")], now=NOW)
+    # exactly at the boundary: last_seen == cutoff -> still "recent" -> dropped
+    survivors, reposts = mock_db.dedup_and_ledger([_job("k1")], now=NOW + timedelta(days=21))
+    assert reposts == 1 and survivors == []
+
+
+def test_ledger_records_appearances_and_advances_last_seen(mock_db):
+    mock_db.dedup_and_ledger([_job("k1")], now=NOW)
+    mock_db.dedup_and_ledger([_job("k1")], now=NOW + timedelta(days=30))
+    entry = mock_db.seen_jobs.find_one({"_id": "k1"})
+    assert entry["repost_count"] == 2
+    ls = entry["last_seen"]
+    if ls.tzinfo is None:
+        ls = ls.replace(tzinfo=timezone.utc)
+    assert ls == NOW + timedelta(days=30)
 
 
 def test_empty_is_noop(mock_db):
-    assert mock_db.record_reposts([]) == 0
-    assert mock_db.record_reposts(None) == 0
+    assert mock_db.dedup_and_ledger([], now=NOW) == ([], 0)

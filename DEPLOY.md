@@ -50,6 +50,16 @@ the live DB (dev first):
 `/etc/alloy/config.alloy`, ensure the `alloy` user can read `/var/run/docker.sock` + has the
 `LOKI_*` env, then `systemctl restart alloy`. Promtail is already retired from `compose.yaml`.
 
+**4. Board registry (ATS/Workday SQLite polling engine)** — lives on the `registry_data`
+Docker volume at `/app/data/registry.db` (auto-created by `docker compose`), so a redeploy does
+NOT wipe it. On first run with `ATS_INGESTER_ENABLED` / `WORKDAY_ENABLED` set, it
+**auto-bootstraps** from the existing Mongo `ats_boards` / `workday_boards` catalog — no manual
+migration. BigQuery is the (future) quarterly seed refresh: run the BigQuery SQL, export it, then
+`python -m src.registry.import <kind> <file>` into the registry (the import CLI is finalized once
+the export format is decided — `upsert_seed` already implements the semantics). If the volume is
+ever lost, the registry simply re-bootstraps from Mongo on next start (the board catalog is safe
+in Mongo; only the live polling schedule re-warms over a few days).
+
 ## Notes
 - The image is built **arm64** (QEMU on the x86 runner) — the first build is slow but cached
   (`type=gha`). Deleting torch/sentence-transformers (done) keeps it lean.

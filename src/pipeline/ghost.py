@@ -1,15 +1,14 @@
 """
-Ghost / scam / dupe filter — shared by the ATS and JobSpy ingesters.
+Scam + dedup helpers — shared by the ingest pipeline.
 
-Three jobs (see RESEARCH.md §4):
-  1. hard_reject()  — outright scams (fee/deposit/WhatsApp-only/MLM...). DROP.
-  2. ghost_tier()   — weighted composite -> likely_real / caution / likely_ghost.
-                      Drop likely_ghost; tag the rest so the bot can deprioritise.
-  3. dedup_key() + dedup_against_db() — fuzzy dedup so the same role reposted across
-     cities / boards (Indeed cross-posts, aggregators) collapses to one.
+  1. hard_reject()  — outright scams (fee/deposit/WhatsApp-only/MLM...). The ONLY hard drop.
+  2. dedup_key()    — fuzzy key (company + normalized title + location) so the same role
+                      cross-posted across boards collapses; different locations stay separate.
 
-Pure functions; callers pass what they have (title, description, published_time,
-is_staffing). No network here.
+Ghost heuristics (age/evergreen/category/staffing/role-mismatch) were removed as unreliable
+(see .plan/specs/2026-07-13-quality-filtering-framework.md §9.5): repost/age-laundering is now
+the gap-aware seen_jobs ledger (db.dedup_and_ledger), source-trust is quality_tier, and the
+per-user quality bar is the bot's source_bar. Pure functions; no network here.
 """
 import re
 import hashlib
@@ -55,41 +54,7 @@ def hard_reject(text):
     return bool(_HARD_REJECT_RE.search(text or ""))
 
 
-# ---------------- 2. ghost tier (weighted composite) ----------------
-_EVERGREEN_RE = re.compile(
-    r"(always\s*hiring|building\s*a?\s*pipeline|future\s*opening|immediate\s*joiner|"
-    r"walk[\s-]*in\s*(?:daily|drive|interview)|multiple\s*positions|bulk\s*hiring|mass\s*hiring)", re.I)
-_CATEGORY_RISK_RE = re.compile(
-    r"(data\s*entry|form\s*filling|copy\s*paste|ad\s*posting|captcha|back\s*office\s*executive)", re.I)
-_SENIOR_YEARS_RE = re.compile(r"\b(1[0-9]|[5-9])\s*\+?\s*years\b", re.I)   # 5–19 yrs
-_FRESHER_TITLE_RE = re.compile(r"\b(intern|fresher|entry[\s-]*level|graduate|junior|trainee)\b", re.I)
-
-
-def ghost_tier(title, published_time, now, description="", is_staffing=False):
-    """Return (tier, score, reasons). Higher score = more ghost-like."""
-    t = title or ""
-    blob = f"{title or ''} {description or ''}"
-    score, reasons = 0, []
-
-    if published_time is not None and now is not None:
-        try:
-            age = (now - published_time).days
-            if age > 90:   score += 3; reasons.append("age>90d")
-            elif age > 60: score += 2; reasons.append("age>60d")
-            elif age > 30: score += 1; reasons.append("age>30d")
-        except Exception:
-            pass
-    if _EVERGREEN_RE.search(blob):       score += 2; reasons.append("evergreen")
-    if _CATEGORY_RISK_RE.search(t):      score += 3; reasons.append("category-risk")
-    if is_staffing:                      score += 2; reasons.append("staffing-poster")
-    if _FRESHER_TITLE_RE.search(t) and _SENIOR_YEARS_RE.search(blob):
-        score += 2; reasons.append("fresher-title-senior-reqs")
-
-    tier = "likely_ghost" if score >= 4 else ("caution" if score >= 2 else "likely_real")
-    return tier, score, reasons
-
-
-# ---------------- 3. fuzzy dedup ----------------
+# ---------------- 2. fuzzy dedup ----------------
 _REQID_RE  = re.compile(r"[\(\[]?\b(?:req|requisition|job|id|ref|jr|r|posting)[\s#:_\-]*\d{2,}[\)\]]?", re.I)
 _CITY_RE   = re.compile(
     r"\b(bangalore|bengaluru|hyderabad|pune|mumbai|navi\s*mumbai|new\s*delhi|delhi|gurgaon|gurugram|"
@@ -100,37 +65,17 @@ _SENIOR_RE = re.compile(r"\b(senior|sr|junior|jr|lead|staff|principal|associate|
 _YEARS_RE  = re.compile(r"\b\d+\s*\+?\s*(?:-\s*\d+\s*)?years?\b", re.I)
 
 
-def dedup_key(title, company):
-    """Normalize away city / seniority / req-id / years so the same role across
-    postings maps to one key. Keyed by company + normalized title."""
+def dedup_key(title, company, location=""):
+    """Normalize away city / seniority / req-id / years so the same role across postings maps
+    to one key. Keyed by company + normalized title + normalized location — so the same role
+    in DIFFERENT cities stays separate (delivered per location, framework §9.4) while cross-
+    posts of the same (company, role, location) collapse. The gap-aware collapse + ATS-preference
+    live in db.dedup_and_ledger."""
     t = (title or "").lower()
     for rx in (_REQID_RE, _YEARS_RE, _CITY_RE, _SENIOR_RE):
         t = rx.sub(" ", t)
     t = re.sub(r"[^a-z0-9 ]", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
     c = re.sub(r"[^a-z0-9]", "", (company or "").lower())
-    return hashlib.md5(f"{c}|{t}".encode("utf-8")).hexdigest()
-
-
-def dedup_against_db(schemas, jobs_collection):
-    """schemas must each have .dedup_key set. Collapse within-batch by key, then
-    drop any whose key already exists in the DB.
-
-    Returns (survivors, repost_keys): survivors = the genuinely-new schemas to write;
-    repost_keys = the set of dedup_keys that ALREADY existed in the DB (this ingest is a
-    repost of them) -> the caller bumps their repost_count (Phase 2 age-laundering signal).
-    """
-    within = {}
-    for s in schemas:
-        k = getattr(s, "dedup_key", None)
-        if k and k not in within:
-            within[k] = s
-        elif not k:
-            within[id(s)] = s  # no key -> keep as-is
-    keys = [k for k in within if isinstance(k, str)]
-    existing = set()
-    for i in range(0, len(keys), 500):
-        for d in jobs_collection.find({"dedup_key": {"$in": keys[i:i + 500]}}, {"dedup_key": 1}):
-            existing.add(d.get("dedup_key"))
-    survivors = [s for k, s in within.items() if not (isinstance(k, str) and k in existing)]
-    return survivors, existing
+    loc = re.sub(r"[^a-z0-9]", "", (location or "").lower())
+    return hashlib.md5(f"{c}|{t}|{loc}".encode("utf-8")).hexdigest()

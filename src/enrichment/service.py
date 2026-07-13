@@ -14,6 +14,7 @@ from src.enrichment.content_fetch import Fetcher
 from src.enrichment.text_filter import Filter
 from src.enrichment.extraction import Extractor
 from src.pipeline.ghost import dedup_key
+from src.pipeline.normalize import normalize_location
 
 INDIAN_LOCATIONS = [
     # Tier 1 Tech Hubs
@@ -187,7 +188,9 @@ class JobWorkerService:
                     "tech_stack_good_to_have": [],
                     # RSS/Wellfound jobs skip the ingest pipeline, so stamp the cross-source
                     # dedup key now (company is only known post-parse) for the bot's per-user dedup.
-                    "dedup_key": dedup_key(parsed_data["clean_title"], parsed_data["extracted_company"]),
+                    # Location-aware to match the structured path (framework §9.4).
+                    "dedup_key": dedup_key(parsed_data["clean_title"], parsed_data["extracted_company"],
+                                           normalize_location(parsed_data.get("extracted_location"))),
                 }
                 self.db.update_job_details(job_id, update_data)
                 
@@ -266,7 +269,8 @@ class JobWorkerService:
                 "tech_stack_good_to_have": good_to_have_list,
                 # RSS jobs skip the ingest pipeline; stamp the cross-source dedup key now
                 # (company is only resolved by extraction) for the bot's per-user dedup.
-                "dedup_key": dedup_key(job.title, company),
+                # Location-aware to match the structured path (framework §9.4).
+                "dedup_key": dedup_key(job.title, company, normalize_location(location)),
             }
 
             self.db.update_job_details(job_id, update_data)

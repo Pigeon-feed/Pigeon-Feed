@@ -62,30 +62,6 @@ class BotApiClient:
 
     # --- SPECIFIC ALERTS ---
 
-    def send_session_invalid_alert(self) -> bool:
-        message = (
-            "<b>⚠️ INSTAGRAM SESSION INVALID ⚠️</b>\n\n"
-            "The saved `session.json` file is invalid or expired. "
-            "System will attempt fallback credentials.\n\n"
-            "<i>Manual intervention may be required if fallback fails.</i>"
-        )
-        return self.send_admin_alert(message)
-
-    def send_session_stale_alert(self) -> bool:
-        message = (
-            "<b>🟡 INSTAGRAM SESSION STALE 🟡</b>\n\n"
-            "Session expired (401). Deleting stale session and re-logging in."
-        )
-        return self.send_admin_alert(message)
-
-    def send_total_login_failure_alert(self) -> bool:
-        message = (
-            "<b>🚨 CRITICAL: INSTAGRAM LOGIN FAILED 🚨</b>\n\n"
-            "All login methods failed (Session & Password).\n"
-            "<b>ACTION REQUIRED:</b> Manually create a new `session.json`."
-        )
-        return self.send_admin_alert(message)
-    
     def send_api_critical_alert(self, title: str, error_details: str, action_required: str) -> bool:
         """
         Sends a dynamic critical alert for API/AI failures.

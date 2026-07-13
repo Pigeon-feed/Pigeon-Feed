@@ -1,32 +1,43 @@
-"""Ingest pipeline (the single writer) — classify -> ghost -> build -> dedup -> write.
+"""Ingest pipeline (the single writer) — classify -> scam -> build -> ledger-dedup -> write.
 
-Uses a controllable fake DB (records what add_jobs receives, drives dedup via jobs.find)
+Uses a controllable fake DB (records what add_jobs receives, drives dedup via dedup_and_ledger)
 so the pipeline logic is tested without a real Mongo.
 """
 from datetime import datetime, timezone, timedelta
-from unittest.mock import MagicMock
 
 from src.adapters.base import RawJob
 from src.pipeline import pipeline
 from src.pipeline.ghost import dedup_key
+from src.pipeline.normalize import normalize_location
 
 NOW = datetime(2026, 7, 1, tzinfo=timezone.utc)
 
 
 class _FakeDB:
+    """Mimics db.dedup_and_ledger: within-batch collapse (first wins) + drop 'seen' keys."""
     def __init__(self, existing_keys=()):
-        self.jobs = MagicMock()
-        self.jobs.find.return_value = [{"dedup_key": k} for k in existing_keys]
+        self.existing = set(existing_keys)
         self.added = None
-        self.reposted = None
 
     def add_jobs(self, schemas):
         self.added = list(schemas)
         return len(self.added)
 
-    def record_reposts(self, keys):
-        self.reposted = list(keys)
-        return len(self.reposted)
+    def dedup_and_ledger(self, schemas, now=None, gap_days=None):
+        within, keyless = {}, []
+        for s in schemas:
+            k = getattr(s, "dedup_key", None)
+            if not k:
+                keyless.append(s)
+                continue
+            within.setdefault(k, s)
+        survivors, reposts = list(keyless), 0
+        for k, s in within.items():
+            if k in self.existing:
+                reposts += 1
+            else:
+                survivors.append(s)
+        return survivors, reposts
 
 
 def _raw(**kw):
@@ -44,11 +55,10 @@ def test_writes_processed_job_with_delivery_fields():
     j = db.added[0]
     assert j.status == "processed"
     assert j.delivered is False
-    assert j.expireAt == NOW + timedelta(days=14)
+    assert j.expireAt == NOW + timedelta(days=10)         # retention cut 14 -> 10
     assert j.category == "software engineering and development"
-    assert j.ghost_tier in ("likely_real", "caution")
     assert j.source == "greenhouse.io"
-    assert j.quality_tier == "verified_ats"   # greenhouse.io = ATS origin + clean
+    assert j.quality_tier == "verified_ats"               # greenhouse.io = ATS origin
     assert j.first_seen == NOW
 
 
@@ -75,29 +85,27 @@ def test_drops_scam():
     assert stats["written"] == 0
 
 
-def test_drops_likely_ghost():
+def test_old_evergreen_job_no_longer_ghost_dropped():
+    # ghost heuristics removed: an old "always hiring" tech role is now KEPT (ranked, not dropped)
     db = _FakeDB()
-    # tech title (passes classify) that is old (+3) AND evergreen (+2) = 5 -> likely_ghost
     stats = pipeline.ingest(
         [_raw(title="Software Engineer Always Hiring", published=NOW - timedelta(days=100))],
         source_scoped=False, db=db, now=NOW)
-    assert stats["dropped"]["ghost"] == 1
-    assert stats["written"] == 0
+    assert stats["written"] == 1
+    assert "ghost" not in stats["dropped"]
 
 
-def test_dedup_drops_key_already_in_db():
-    key = dedup_key("Software Engineer", "Acme")
+def test_dedup_drops_key_already_in_ledger():
+    key = dedup_key("Software Engineer", "Acme", normalize_location("Bengaluru, India"))
     db = _FakeDB(existing_keys=[key])
     stats = pipeline.ingest([_raw(title="Software Engineer", company="Acme")],
                             source_scoped=False, db=db, now=NOW)
     assert stats["deduped"] == 1
     assert stats["written"] == 0
-    assert stats["reposts"] == 1          # the existing key was recorded as a repost
-    assert db.reposted == [key]
+    assert stats["reposts"] == 1
 
 
 def test_non_deliverable_source_marks_delivered_true():
-    # ingested-but-not-delivered: delivered=True so the delivery worker skips it
     db = _FakeDB()
     pipeline.ingest([_raw()], source_scoped=False, deliverable=False, db=db, now=NOW)
     assert db.added[0].delivered is True

@@ -28,7 +28,9 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 COPY . .
 
-RUN mkdir -p /app/temp_files /app/cache && chown -R appuser:appuser /app
+# /app/data holds the SQLite board registry; chown so appuser can write it AND so a fresh
+# named volume mounted here inherits appuser ownership (Docker copies the dir's perms on first mount).
+RUN mkdir -p /app/temp_files /app/cache /app/data && chown -R appuser:appuser /app
 
 ENV HF_HOME /app/cache
 ENV METRICS_PORT 9109

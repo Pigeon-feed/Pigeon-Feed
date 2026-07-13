@@ -48,13 +48,13 @@ class SourceSpec:
 
 # The single source registry. All ingestion + delivery gated OFF by default (Config flags).
 SOURCES: List[SourceSpec] = [
-    SourceSpec("ats", lambda: AtsAdapter(), 3, "ATS_INGESTER_ENABLED", "ATS_DELIVER"),
+    SourceSpec("ats", lambda: AtsAdapter(), 0.5, "ATS_INGESTER_ENABLED", "ATS_DELIVER"),  # 30-min tick; next_poll_at gates real per-board cadence
     SourceSpec("jobspy", lambda: JobSpyAdapter(
         hours_old=(getattr(Config, "JOBSPY_HOURS_OLD", 48) if _fresh() else 336),
         results_per_query=(40 if _fresh() else 100)), 1, "JOBSPY_ENABLED", "JOBSPY_DELIVER"),
     SourceSpec("niche", lambda: NicheAdapter(fresh=_fresh()), 2, "NICHE_ENABLED", "NICHE_DELIVER"),
     SourceSpec("naukri", lambda: NaukriAdapter(pages=(3 if _fresh() else 8)), 3, "NAUKRI_ENABLED", "NAUKRI_DELIVER"),
-    SourceSpec("workday", lambda: WorkdayAdapter(), 4, "WORKDAY_ENABLED", "WORKDAY_DELIVER"),
+    SourceSpec("workday", lambda: WorkdayAdapter(), 0.5, "WORKDAY_ENABLED", "WORKDAY_DELIVER"),  # 30-min tick; backoff polling gates real cadence
     SourceSpec("wellfound", lambda: WellfoundAdapter(), 3, "WELLFOUND_ENABLED", "WELLFOUND_DELIVER"),
 ]
 

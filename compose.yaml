@@ -11,12 +11,17 @@ services:
       - OCI_SECRET_ID
       - DEVELOPMENT_MODE
       - METRICS_PORT
+      # Local SQLite board registry (ATS/Workday polling engine). Lives on the volume below
+      # so a redeploy doesn't wipe it (it re-bootstraps from the Mongo catalog if empty, but
+      # that loses live polling state). Default resolves onto /app/data (the mounted volume).
+      - REGISTRY_DB_PATH=${REGISTRY_DB_PATH:-/app/data/registry.db}
     ports:
       # Phase 3b: expose the Prometheus /metrics endpoint to the HOST only (127.0.0.1)
       # so the host-native Grafana Alloy can scrape localhost:9109. Not publicly exposed.
       - "127.0.0.1:9109:9109"
     volumes:
       - ./temp_files:/app/temp_files
+      - registry_data:/app/data     # persist the SQLite board registry across redeploys
     logging:
       driver: "json-file"
       options:
@@ -27,3 +32,6 @@ services:
   # host-native Grafana Alloy service (/etc/alloy/config.alloy) — see feed/config.alloy.
   # Alloy reads container logs via the Docker API + scrapes 127.0.0.1:9109 (feed /metrics),
   # so there is no log-shipper container here anymore.
+
+volumes:
+  registry_data:   # named volume for the SQLite board registry (survives redeploys)

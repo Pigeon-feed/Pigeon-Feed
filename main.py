@@ -11,8 +11,7 @@ from src.discovery.discoverer import JobDiscovererService     # RSS -> pending
 from src.enrichment.worker import EnrichmentWorker            # pending -> processed (no push)
 from src.orchestrator import SOURCES, run_source              # adapters -> pipeline -> processed
 from src.delivery.worker import run_delivery                  # processed -> bot (gated)
-from src.sources.ats import run_ats_registry_refresh          # ats_boards registry (14d)
-from src.sources.workday import run_workday_registry_refresh  # workday_boards registry (14d)
+from src.registry import boards as registry                   # SQLite board polling engine
 
 
 # --- RSS discoverer (produces pending jobs from Google-Alerts feeds) ---
@@ -115,6 +114,16 @@ async def main():
     scheduler.add_job(run_janitor, trigger="interval", hours=24, id="janitor_job",
                       executor="blocking_pool")
 
+    # --- Board registry: bootstrap the local SQLite polling engine from the durable Mongo
+    # catalog when empty (fresh box / wiped volume). No-op once populated -- never clobbers
+    # live polling state. Only for the registry-backed sources that are enabled. ---
+    from src.sources.ats import _boards_col
+    from src.sources.workday import _wd_col
+    if Config.ATS_INGESTER_ENABLED:
+        registry.bootstrap_from_mongo("ats", _boards_col())
+    if Config.WORKDAY_ENABLED:
+        registry.bootstrap_from_mongo("workday", _wd_col())
+
     # --- Structured sources: one scheduled job per ENABLED adapter, via the orchestrator.
     # Each runs fetch -> pipeline -> processed, fully isolated (a broken source can't
     # affect the others). All gated OFF by default (per-source *_ENABLED flags). ---
@@ -124,13 +133,6 @@ async def main():
                               id=f"src_{spec.name}", args=[spec], executor="blocking_pool")
             logger.info("Source scheduled", extra={"event_category": "initialization",
                         "source": spec.name, "cadence_h": spec.cadence_h, "deliver": spec.deliver})
-
-    # --- Registry refresh (slow cadence; populates the ATS/Workday board collections
-    # the adapters read). Each self-gates on its *_ENABLED flag. ---
-    scheduler.add_job(run_ats_registry_refresh, trigger="interval", days=14,
-                      id="ats_registry_refresh_job", executor="blocking_pool")
-    scheduler.add_job(run_workday_registry_refresh, trigger="interval", days=14,
-                      id="workday_registry_refresh_job", executor="blocking_pool")
 
     # --- Universal embedding sweep (Phase 2 L0): embed pending jobs into Mongo BinData
     # (local fastembed), best-effort + off the ingest write path. ---

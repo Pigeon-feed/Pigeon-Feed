@@ -83,18 +83,6 @@ def _float_env(name, default):
 key_lock = threading.Lock()
 
 class Config:
-    _usernames_str = os.getenv("INSTA_USERNAMES")
-    _passwords_str = os.getenv("INSTA_PASSWORDS")
-
-    INSTA_USERNAMES = (
-        [u.strip() for u in _usernames_str.split(",")] if _usernames_str else []
-    )
-    INSTA_PASSWORDS = (
-        [p.strip() for p in _passwords_str.split(",")] if _passwords_str else []
-    )
-
-    INSTA_ACCOUNTS = list(zip(INSTA_USERNAMES, INSTA_PASSWORDS))
-
     # --- UPDATED: GROQ KEYS SETUP ---
     _groq_keys_str = os.getenv("GROQ_API_KEYS" if os.getenv("DEVELOPMENT_MODE") != "1" else "GROQ_API_KEY_DEV")
     GROQ_API_KEYS = (
@@ -188,20 +176,44 @@ class Config:
     WORKDAY_DELIVER = os.getenv("WORKDAY_DELIVER", "0") == "1"
     WORKDAY_ENUM_CAP = _int_env("WORKDAY_ENUM_CAP", 1500)
 
+    # --- Repost / dedup ledger (seen_jobs): gap-aware repost memory that outlives the jobs TTL ---
+    # A key seen again within LEDGER_GAP_DAYS = a continuous repost -> dropped (already delivered).
+    # Seen again after a longer gap = a new hiring cycle -> re-delivered as fresh (not demoted).
+    LEDGER_GAP_DAYS = _int_env("LEDGER_GAP_DAYS", 21)
+    SEEN_TTL_DAYS = _int_env("SEEN_TTL_DAYS", 60)   # forget a key not seen for this long
+
     # --- Phase 3: source circuit breaker (auto-disable a source that keeps failing) ---
     CIRCUIT_FAIL_THRESHOLD = _int_env("CIRCUIT_FAIL_THRESHOLD", 3)    # consecutive failing runs -> open
     CIRCUIT_COOLDOWN_MINUTES = _int_env("CIRCUIT_COOLDOWN_MINUTES", 60)  # how long the breaker stays open
     METRICS_PORT = _int_env("METRICS_PORT", 9109)                    # Prometheus /metrics port (Alloy scrapes it)
 
+    # --- Board registry (local SQLite polling engine; Mongo is the durable catalog) ---
+    # The SQLite file holds the board catalog + live polling state (next_poll_at/tier/…).
+    # It's the hot read+write path for backoff polling, kept OFF the shared Atlas cluster.
+    # MUST live on a Docker volume in prod, else a redeploy wipes it (it re-bootstraps from
+    # the Mongo catalog when empty, so that's recoverable — but re-warms the schedule).
+    REGISTRY_DB_PATH = os.getenv("REGISTRY_DB_PATH", "data/registry.db")
+    # Per-run board caps: bound wall-clock + memory (we never fetch the whole 50k at once;
+    # the backoff schedule spreads the long tail across ticks).
+    ATS_MAX_BOARDS_PER_RUN = _int_env("ATS_MAX_BOARDS_PER_RUN", 800)
+    WORKDAY_MAX_BOARDS_PER_RUN = _int_env("WORKDAY_MAX_BOARDS_PER_RUN", 800)
+    # Concurrency for the per-board fetch (I/O-bound; thread stacks are tiny on the 2GB box).
+    ATS_FETCH_WORKERS = _int_env("ATS_FETCH_WORKERS", 32)
+    WORKDAY_FETCH_WORKERS = _int_env("WORKDAY_FETCH_WORKERS", 24)
+    # Backoff-polling tiers (India-recency). Poll intervals in HOURS; age thresholds in DAYS.
+    POLL_NEW_H = _float_env("POLL_NEW_H", 2)          # freshly-seeded board, probation
+    POLL_ACTIVE_H = _float_env("POLL_ACTIVE_H", 3)    # India job seen recently
+    POLL_COOLING_H = _float_env("POLL_COOLING_H", 24)
+    POLL_COLD_H = _float_env("POLL_COLD_H", 72)
+    POLL_INACTIVE_H = _float_env("POLL_INACTIVE_H", 336)  # 14d
+    POLL_COOLING_DAYS = _int_env("POLL_COOLING_DAYS", 14)   # active if India ≤ this
+    POLL_COLD_DAYS = _int_env("POLL_COLD_DAYS", 45)         # cooling up to this
+    POLL_INACTIVE_DAYS = _int_env("POLL_INACTIVE_DAYS", 90) # cold up to this, else inactive
+    POLL_PROBATION_CHECKS = _int_env("POLL_PROBATION_CHECKS", 3)  # new-board tries before demote
+    POLL_MAX_BOARD_FAILURES = _int_env("POLL_MAX_BOARD_FAILURES", 8)  # consecutive errors -> deactivate
+
     TEMP_DIR = "temp_files"
     LOG_LEVEL = logging.DEBUG if os.getenv("LOG_LEVEL") == "DEBUG" else logging.INFO
-
-    @staticmethod
-    def get_random_account():
-        """Returns a random (username, password) tuple from the list."""
-        if not Config.INSTA_ACCOUNTS:
-            return None, None
-        return random.choice(Config.INSTA_ACCOUNTS)
 
     # --- GEMINI KEY METHODS ---
     @staticmethod

@@ -1,53 +1,29 @@
 """
-ATS source — the fetch + registry layer for the ATS adapter (adapters/ats.py).
+ATS source — the per-board fetch layer for the ATS adapter (adapters/ats.py).
 
 Pulls jobs DIRECTLY from public ATS job-board JSON APIs (Greenhouse / Lever / Ashby /
-SmartRecruiters / Workable / Breezy / Keka / Zoho / greytHR / Zappyhire) and maintains
-the company->ATS registry in the `ats_boards` collection (Common Crawl + OSS-repo slug
-enumeration). Every posting has a stable ATS id, so dedup is free (job _id = md5(url)).
+SmartRecruiters / Workable / Breezy / Keka / Zoho / greytHR / Zappyhire). Every posting
+has a stable ATS id, so dedup is free (job _id = md5(url)).
 
-Classification / ghost-filtering / dedup / write live in the pipeline; category +
-India + staffing intelligence in pipeline/categorize; delivery in the delivery worker.
-The whole scheduled registry refresh is gated behind Config.ATS_INGESTER_ENABLED (OFF).
+Board DISCOVERY is no longer done here (Common Crawl + OSS-repo enumeration retired):
+boards are seeded externally by BigQuery into the Mongo catalog (`ats_boards`) and served
+to the adapter from the local SQLite polling engine (src/registry). `_boards_col()`
+remains as the durable-catalog accessor the registry bootstrap reads. Classification /
+ghost-filtering / dedup / write live in the pipeline.
 """
-import os
 import re
 import ssl
 import json
 import time
 import hashlib
 import urllib.request
-import urllib.parse
 import urllib.error
 from datetime import datetime, timezone
-from concurrent.futures import ThreadPoolExecutor
 
-from src.config import Config, logger, run_context, in_current_context
 from src.database.db import Database
-from src.pipeline.categorize import is_india, _is_blocked
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
 _CTX = ssl.create_default_context()
-
-# Public job-list repos to seed slugs from — the ONLY enumeration path for Lever
-# (Common Crawl can't see it: robots.txt-blocked). Slugs are regexed out of the text.
-OSS_SEED_URLS = [
-    "https://raw.githubusercontent.com/SimplifyJobs/Summer2026-Internships/dev/README.md",
-    "https://raw.githubusercontent.com/SimplifyJobs/New-Grad-Positions/dev/README.md",
-    "https://raw.githubusercontent.com/speedyapply/2027-SWE-College-Jobs/main/README.md",
-    "https://raw.githubusercontent.com/speedyapply/2027-SWE-College-Jobs/main/NEW_GRAD_INTL.md",
-    "https://raw.githubusercontent.com/vanshb03/Summer2026-Internships/dev/README.md",
-]
-_OSS_RE = {
-    "gh": re.compile(r"(?:boards|job-boards)\.greenhouse\.io/(?:embed/job_board\?for=)?([a-z0-9][a-z0-9\-]{1,40})", re.I),
-    "gh_api": re.compile(r"boards-api\.greenhouse\.io/v1/boards/([a-z0-9][a-z0-9\-]{1,40})", re.I),
-    "lv": re.compile(r"jobs\.lever\.co/([a-z0-9][a-z0-9\-]{1,40})", re.I),
-    "as": re.compile(r"jobs\.ashbyhq\.com/([a-z0-9][a-z0-9\-]{1,40})", re.I),
-}
-
-JUNK = {"", "embed", "jobs", "careers", "job", "api", "v1", "o", "apply", "static", "assets", "board",
-    "boards", "posting", "postings", "search", "widget", "account", "accounts", "companies", "v3"}
-
 
 # ------------------------- low-level HTTP -------------------------
 def _get_text(url, timeout=20):
@@ -262,11 +238,6 @@ ATS_NAME = {"gh": "greenhouse", "lv": "lever", "as": "ashby", "sr": "smartrecrui
 ATS_SOURCE = {"gh": "greenhouse.io", "lv": "lever.co", "as": "ashbyhq.com", "sr": "smartrecruiters.com",
               "wk": "workable.com", "bz": "breezy.hr", "ke": "keka.com", "zr": "zohorecruit.com",
               "gt": "greythr.com", "zp": "zappyhire.com"}
-CC_HOSTS = {"gh": ["boards.greenhouse.io", "job-boards.greenhouse.io"], "lv": ["jobs.lever.co"],
-            "as": ["jobs.ashbyhq.com"], "sr": ["jobs.smartrecruiters.com"], "wk": ["apply.workable.com"]}
-# Subdomain-based ATS ({company}.host) — enumerated separately (see refresh_registry)
-CC_SUBDOMAIN_HOSTS = {"bz": "breezy.hr", "ke": "keka.com", "zr": "zohorecruit.com", "gt": "greythr.com",
-                      "zp": "zappyhire-multitenant-be-prod.zappyhire.com"}
 
 
 # ------------------------- helpers -------------------------
@@ -290,160 +261,9 @@ def _job_id(url):
     return hashlib.md5((url or "").encode("utf-8")).hexdigest()
 
 
-# ------------------------- Common Crawl enumeration -------------------------
-def _cc_latest():
-    d = _get_json("https://index.commoncrawl.org/collinfo.json", timeout=30)
-    return d[0].get("id") if isinstance(d, list) and d else None
-
-def _cc_slugs(base, host, cap):
-    # UNION of recency-filtered + all-time queries — maximizes distinct coverage
-    # (the `from` filter helps some hosts, zeros others; union gets the best of both).
-    out, seen = [], set()
-    for params in ({"from": "20250101"}, {}):
-        p = {"url": f"{host}/*", "output": "json", "fl": "url", "limit": "150000"}
-        p.update(params)
-        txt = _get_text(f"{base}?{urllib.parse.urlencode(p)}", timeout=150)
-        if not txt:
-            continue
-        for line in txt.splitlines():
-            try:
-                u = json.loads(line).get("url", "")
-            except Exception:
-                continue
-            seg = urllib.parse.urlparse(u).path.strip("/").split("/")[0].lower()
-            if seg and seg not in JUNK and seg not in seen and "." not in seg and "?" not in seg:
-                seen.add(seg); out.append(seg)
-                if len(out) >= cap:
-                    return out
-    return out
-
-def _cc_subdomains(base, host, cap):
-    """Enumerate distinct {sub}.host subdomains from Common Crawl (for subdomain-based
-    ATS like Breezy: {company}.breezy.hr)."""
-    import json as _json
-    q = urllib.parse.urlencode({"url": host, "matchType": "domain", "output": "json",
-                                "fl": "url", "limit": "120000", "from": "20250101"})
-    txt = _get_text(f"{base}?{q}", timeout=150)
-    out, seen = [], set()
-    sub_re = re.compile(rf"([a-z0-9][a-z0-9-]*)\.{re.escape(host)}$")
-    for line in (txt or "").splitlines():
-        try:
-            h = urllib.parse.urlparse(_json.loads(line).get("url", "")).netloc.lower()
-        except Exception:
-            continue
-        m = sub_re.match(h)
-        if m:
-            sub = m.group(1)
-            if sub not in ("www", "app", "api", "static", "cdn") and sub not in seen:
-                seen.add(sub); out.append(sub)
-                if len(out) >= cap:
-                    break
-    return out
-
-def _oss_seed_slugs():
-    """Regex ATS board slugs out of public job-list repos. Primary source for
-    Lever (Common Crawl can't index it) + supplements Greenhouse/Ashby."""
-    seeds = {"gh": set(), "lv": set(), "as": set()}
-    for url in OSS_SEED_URLS:
-        txt = _get_text(url, timeout=30)
-        if not txt:
-            continue
-        for s in _OSS_RE["gh"].findall(txt) + _OSS_RE["gh_api"].findall(txt):
-            if s.lower() not in JUNK:
-                seeds["gh"].add(s.lower())
-        for s in _OSS_RE["lv"].findall(txt):
-            if s.lower() not in JUNK:
-                seeds["lv"].add(s.lower())
-        for s in _OSS_RE["as"].findall(txt):
-            if s.lower() not in JUNK:
-                seeds["as"].add(s.lower())
-    return seeds
-
-
 # ------------------------- registry (ats_boards collection) -------------------------
 def _boards_col():
     return Database().db["ats_boards"]
 
-def refresh_registry(per_host_cap=None, max_workers=24):
-    """Enumerate board slugs (Common Crawl for GH/Ashby/SmartRec/Workable + OSS
-    repos for Lever), probe them, and upsert resolved boards (WITH company names,
-    India counts, and a recruiter-shell `is_blocked` flag) into `ats_boards`.
-    Expensive — meant to run on a slow cadence (see run_ats_registry_refresh)."""
-    cap = per_host_cap if per_host_cap is not None else getattr(Config, "ATS_ENUM_CAP", 2500)
-    candidates = {ats: set() for ats in FETCHERS}
-
-    # 1) Common Crawl (Lever is robots-blocked -> yields 0; that's why OSS below)
-    base = _cc_latest()
-    if base:
-        cc_base = f"https://index.commoncrawl.org/{base}-index"
-        logger.info("ATS registry: Common Crawl enumeration", extra={"service": "ATSIngester",
-                    "collection": base, "cap": cap})
-        for ats, hosts in CC_HOSTS.items():
-            for host in hosts:
-                for s in _cc_slugs(cc_base, host, cap):
-                    candidates[ats].add(s)
-        for ats, host in CC_SUBDOMAIN_HOSTS.items():   # Breezy etc. (subdomain-based)
-            for s in _cc_subdomains(cc_base, host, cap):
-                candidates[ats].add(s)
-    # 2) OSS job-list repos — the enumeration path for Lever + supplements GH/Ashby
-    oss = _oss_seed_slugs()
-    for ats in ("gh", "lv", "as"):
-        candidates[ats].update(oss.get(ats, set()))
-    logger.info("ATS registry: OSS seed", extra={"service": "ATSIngester",
-                "lever": len(oss.get("lv", [])), "gh": len(oss.get("gh", [])), "as": len(oss.get("as", []))})
-
-    tasks = [(ats, slug) for ats, slugs in candidates.items() for slug in slugs]
-    logger.info("ATS registry: probing candidates", extra={"service": "ATSIngester", "candidates": len(tasks)})
-
-    def probe(t):
-        ats, slug = t
-        try:
-            res = FETCHERS[ats](slug)
-        except Exception:
-            res = None
-        if not res:
-            return None
-        name, jobs = res
-        india = [j for j in jobs if is_india(j["location"])]
-        return {"_id": f"{ats}:{slug}", "ats": ATS_NAME[ats], "slug": slug, "company_name": name,
-                "board_url": _board_url(ats, slug), "total_count": len(jobs), "india_count": len(india),
-                "has_india": len(india) > 0, "is_blocked": _is_blocked(name), "is_active": True,
-                "last_checked_at": datetime.now(timezone.utc)}
-
-    with ThreadPoolExecutor(max_workers=max_workers) as ex:
-        # in_current_context: raw executor threads don't inherit contextvars -> preserve run_id
-        rows = [r for r in ex.map(in_current_context(probe), tasks) if r]
-
-    col = _boards_col()
-    from pymongo import UpdateOne
-    ops = [UpdateOne({"_id": r["_id"]},
-                     {"$set": {k: r[k] for k in r if k != "_id"},
-                      "$setOnInsert": {"added_at": datetime.now(timezone.utc)}}, upsert=True) for r in rows]
-    upserted = 0
-    if ops:
-        res = col.bulk_write(ops, ordered=False)
-        upserted = res.upserted_count
-    india_boards = sum(1 for r in rows if r["has_india"] and not r["is_blocked"])
-    logger.info("ATS registry refreshed", extra={
-        "event": "registry_refresh_complete", "service": "ATSIngester", "registry": "ats",
-        "outcome": "ok", "resolved": len(rows), "india_boards": india_boards, "new_boards": upserted})
-    return {"resolved": len(rows), "india_boards": india_boards, "new": upserted,
-            "blocked": sum(1 for r in rows if r["is_blocked"])}
-
-def _board_url(ats, slug):
-    return {"gh": f"https://boards.greenhouse.io/{slug}", "lv": f"https://jobs.lever.co/{slug}",
-            "as": f"https://jobs.ashbyhq.com/{slug}", "sr": f"https://jobs.smartrecruiters.com/{slug}",
-            "wk": f"https://apply.workable.com/{slug}", "bz": f"https://{slug}.breezy.hr",
-            "ke": f"https://{slug}.keka.com/careers", "zr": f"https://{slug}.zohorecruit.com/jobs/Careers",
-            "gt": f"https://{slug}.greythr.com/hire/jobs/",
-            "zp": f"https://recruitcareers.zappyhire.com/{slug}"}.get(ats, "")
-
-
-# ------------------------- scheduler entrypoint -------------------------
-def run_ats_registry_refresh():
-    """SLOW cadence (e.g., every 2 weeks): rebuild the company->ATS registry from
-    Common Crawl + OSS repos. Boards change slowly, so this is deliberately rare."""
-    if not getattr(Config, "ATS_INGESTER_ENABLED", False):
-        return
-    with run_context("ats_registry"):
-        refresh_registry()
+# Board discovery + probing moved out of the app: BigQuery seeds the Mongo catalog and
+# the SQLite polling engine (src/registry) scrapes + tiers. This module is fetch-only now.
