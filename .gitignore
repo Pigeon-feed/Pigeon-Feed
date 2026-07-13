@@ -7,3 +7,8 @@ __pycache__/
 .DS_Store
 .secrets.json
 .secrets.dev.json
+# local SQLite board registry (runtime data, created by bootstrap_from_mongo / the app)
+data/
+*.db
+*.db-wal
+*.db-shm

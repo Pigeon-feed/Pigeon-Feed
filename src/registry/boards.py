@@ -99,8 +99,16 @@ def _mongo_to_row(kind, d, now):
     we have), so its starting tier is right; first poll is spread across the tier window."""
     has_india = 1 if d.get("has_india") else 0
     last_checked = _epoch(d.get("last_checked_at"))
-    last_india = last_checked if has_india else None
-    tier = compute_tier(last_india, now)
+    if has_india:
+        last_india = last_checked
+        tier = compute_tier(last_india, now)
+    else:
+        # Mongo ALREADY checked this board and saw no India job -> don't put it in aggressive
+        # "new" probation (that's for never-checked BigQuery seeds). Seed it inactive-tier so the
+        # initial sweep prioritizes the boards that actually yield India jobs; the 14d inactive
+        # cadence still re-checks it in case it starts hiring in India between BigQuery refreshes.
+        last_india = None
+        tier = "inactive"
     row = {
         "id": d.get("_id"),
         "company_name": d.get("company_name"),

@@ -63,8 +63,8 @@ def test_bootstrap_maps_polling_state(reg):
     assert stripe["poll_tier"] == "active"            # India seen 3d ago
     assert stripe["source"] == "migrated"
     acme = dict(conn.execute("SELECT * FROM ats_boards WHERE id='lv:acme'").fetchone())
-    assert acme["last_india_seen"] is None            # no India -> new tier
-    assert acme["poll_tier"] == "new"
+    assert acme["last_india_seen"] is None            # no India in the catalog
+    assert acme["poll_tier"] == "inactive"            # Mongo saw no India -> slow re-check, not probation
 
 
 def test_bootstrap_empty_catalog_noop(reg):
