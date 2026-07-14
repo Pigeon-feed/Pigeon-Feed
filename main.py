@@ -107,8 +107,10 @@ async def main():
     executors = {"blocking_pool": ThreadPoolExecutor(max_workers=3)}
     scheduler = AsyncIOScheduler(executors=executors)
 
-    # --- RSS discovery (async) ---
-    scheduler.add_job(run_job_discoverer, trigger="interval", minutes=20, id="job_discoverer")
+    # --- RSS discovery (async). Gated by RSS_ENABLED so a structured-only run (e.g. ATS-only)
+    # skips the legacy Google-Alerts path. ---
+    if Config.RSS_ENABLED:
+        scheduler.add_job(run_job_discoverer, trigger="interval", minutes=20, id="job_discoverer")
 
     # --- Janitor: reset stuck jobs (expiry handled by the Mongo TTL index) ---
     scheduler.add_job(run_janitor, trigger="interval", hours=24, id="janitor_job",
@@ -144,20 +146,26 @@ async def main():
     scheduler.add_job(run_delivery, trigger="interval", minutes=15, id="delivery_job",
                       executor="blocking_pool")
 
+    _rss = "ON (20 min + enrichment loop)" if Config.RSS_ENABLED else "OFF (RSS_ENABLED=0)"
     print("=" * 60)
     print("PigeonFeed worker running (jobs-only).")
-    print("  - [async]      RSS discoverer     : every 20 min")
-    print("  - [foreground] RSS enrichment     : continuous loop")
-    print(f"  - [pool]       Structured sources : {[s.name for s in SOURCES if s.enabled] or 'none enabled'}")
-    print("  - [pool]       Embedding sweep    : every 3 min (local MiniLM -> Mongo BinData)")
-    print(f"  - [pool]       Delivery           : every 15 min ({'ON' if Config.DELIVERY_ENABLED else 'OFF'})")
+    print(f"  - RSS discovery      : {_rss}")
+    print(f"  - Structured sources : {[s.name for s in SOURCES if s.enabled] or 'none enabled'}")
+    print("  - Embedding sweep    : every 3 min (local MiniLM -> Mongo BinData)")
+    print(f"  - Delivery           : every 15 min ({'ON' if Config.DELIVERY_ENABLED else 'OFF'})")
     print("=" * 60)
 
     try:
-        logger.info("Initial RSS discoverer run", extra={"event_category": "initialization"})
-        await run_job_discoverer()
+        if Config.RSS_ENABLED:
+            logger.info("Initial RSS discoverer run", extra={"event_category": "initialization"})
+            await run_job_discoverer()
         scheduler.start()
-        await run_continuous_enrichment_loop()
+        if Config.RSS_ENABLED:
+            await run_continuous_enrichment_loop()   # foreground: enrichment + keep-alive
+        else:
+            logger.info("RSS disabled (RSS_ENABLED=0) -- structured sources only; process stays up "
+                        "for the scheduler", extra={"event_category": "initialization"})
+            await asyncio.Event().wait()             # keep the process alive for the scheduled jobs
     except (KeyboardInterrupt, SystemExit):
         logger.info("Shutdown signal received", extra={"event_category": "shutdown"})
         scheduler.shutdown()

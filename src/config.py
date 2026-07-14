@@ -156,6 +156,9 @@ class Config:
     # bot. Global kill switch (per-source delivery is gated by the *_DELIVER flags, applied
     # at ingest via the pipeline's `deliverable`). Default OFF. ---
     DELIVERY_ENABLED = os.getenv("DELIVERY_ENABLED", "0") == "1"
+    # RSS discovery (Google-Alerts -> pending -> enrichment). Default ON; set RSS_ENABLED=0 to run
+    # the STRUCTURED sources only (e.g. an ATS-only run) -- the 6 adapters cover the platforms.
+    RSS_ENABLED = os.getenv("RSS_ENABLED", "1") == "1"
     DELIVERY_MAX_PER_RUN = _int_env("DELIVERY_MAX_PER_RUN", 200)
     DELIVERY_PACE_SECONDS = _float_env("DELIVERY_PACE_SECONDS", 0.2)
     # Scheduled runs fetch SHALLOW (newest pages only) so hourly cycles catch new
