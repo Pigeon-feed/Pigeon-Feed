@@ -56,7 +56,7 @@ CATEGORY_RULES = [
         "software architect", "solution architect", "solutions engineer", "developer advocate",
         "application developer", "integration engineer", "automation engineer", "embedded", "firmware",
         "blockchain", "solidity", "web3", "golang", "rust developer", "python developer", "java developer",
-        ".net", "node.js", "react developer", "salesforce developer", "sap ", "erp ", "game developer",
+        " .net ", "node.js", "react developer", "salesforce developer", "sap ", "erp ", "game developer",
         "unity developer", "member of technical staff", " mts ", "platform developer"]),
 ]
 
@@ -100,6 +100,27 @@ def is_india(loc):
 _CAT_CACHE = {}
 CATEGORIES = [c for c, _ in CATEGORY_RULES]
 
+def _norm(text):
+    return re.sub(r"[^a-z0-9]", " ", (text or "").lower()).strip()
+
+def _norm_keyword(kw):
+    """Normalize a rule keyword like a title, but preserve any explicit leading/trailing
+    word-boundary space the rule encodes (e.g. ' qa ', 'sap ', ' .net ') -- _norm strips
+    it, so re-attach it. Keeps punctuation-embedded tokens (SAP-Developer, AI/ML) matchable
+    while short tokens (.net -> net) stay boundary-safe (not matching 'cabinet'/'magnet')."""
+    core = _norm(kw)
+    if kw.startswith(" "):
+        core = " " + core
+    if kw.endswith(" "):
+        core = core + " "
+    return core
+
+# Precompute normalized keywords once -- classify_category runs per job, so re-normalizing
+# ~100 keywords every call is wasteful. Drops any keyword with no alphanumerics (would norm
+# to "" and match everything).
+_CATEGORY_RULES_NORM = [(cat, [_norm_keyword(k) for k in kws if _norm(k)])
+                        for cat, kws in CATEGORY_RULES]
+
 def classify_category(title, extra="", source_scoped=False):
     """Bucket a job into one of the 8 tech categories, or None to DROP (non-tech).
     Robust to emerging/unknown roles: an unrecognized title with any tech signal is
@@ -109,16 +130,18 @@ def classify_category(title, extra="", source_scoped=False):
       source_scoped: True when the SOURCE already scoped to tech (e.g. Unstop's IT
                      category, JobSpy tech search) -> trust it, don't drop unknowns.
     """
-    t = " " + (title or "").lower() + " "
-    for cat, kws in CATEGORY_RULES:           # 1) specific tech bucket wins (checked first)
-        if any(k in t for k in kws):
+    # Normalize the title (punctuation -> space) so "SAP-Developer", "AI/ML Engineer",
+    # "ERP/CRM Specialist" match their space/boundary-encoded keywords.
+    title_norm = " " + " ".join(_norm(title).split()) + " "
+    for cat, kws in _CATEGORY_RULES_NORM:      # 1) specific tech bucket wins (checked first)
+        if any(k in title_norm for k in kws):
             return cat
-    blob = t + " " + (extra or "").lower()
-    if NON_TECH_RE.search(blob):              # 2) clearly non-tech -> drop
+    blob = title_norm + " ".join(_norm(extra).split())
+    if NON_TECH_RE.search(blob):               # 2) clearly non-tech -> drop
         return None
-    if BROAD_TECH_RE.search(blob) or source_scoped:  # 3) tech signal / tech-scoped source -> keep
+    if BROAD_TECH_RE.search(blob) or source_scoped:  # 3) tech signal / tech-scoped -> keep
         return "software engineering and development"
-    return _llm_category(title, extra)        # 4) truly ambiguous -> optional LLM (else None)
+    return _llm_category(title, extra)         # 4) truly ambiguous -> optional LLM (else None)
 
 
 def _llm_category(title, extra=""):

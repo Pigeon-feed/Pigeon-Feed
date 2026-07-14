@@ -88,3 +88,32 @@ class TestAuditRegressions:
     ])
     def test_manual_labour_dropped(self, title):
         assert classify_category(title) is None
+
+
+class TestPunctuationNormalization:
+    """Real-world titles use hyphens / slashes; keywords must still match. The classifier
+    normalizes punctuation to spaces so 'SAP-Developer' matches 'sap ', 'AI/ML' matches
+    'ai/ml', etc. (see _norm / _norm_keyword)."""
+
+    @pytest.mark.parametrize("title,expected", [
+        ("SAP-Developer", "software engineering and development"),
+        ("ERP/CRM Specialist", "software engineering and development"),
+        ("AI/ML Engineer", "data science and ai"),
+        ("UI/UX Designer", "ui/ux and product design"),
+        ("Full-Stack Developer", "software engineering and development"),
+        (".NET Developer", "software engineering and development"),
+        ("ASP.NET Engineer", "software engineering and development"),
+        ("Node.js Developer", "software engineering and development"),
+    ])
+    def test_punctuated_titles_match(self, title, expected):
+        assert classify_category(title) == expected
+
+    @pytest.mark.parametrize("title", [
+        # '.net' must stay word-boundary-safe: normalizing to bare 'net' would otherwise
+        # substring-match these non-tech words and mislabel them as software.
+        "Cabinet Maker",
+        "Magnet School Coordinator",
+        "Bayonet Technician",
+    ])
+    def test_dotnet_boundary_no_false_positive(self, title):
+        assert classify_category(title) is None
