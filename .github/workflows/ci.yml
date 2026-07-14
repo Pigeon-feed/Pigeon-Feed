@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "feat/**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      DEVELOPMENT_MODE: "1"          # skip OCI secret load; tests use mongomock, no real creds
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: requirements.txt covers every pyproject dependency
+        # requirements.txt is the uv-exported (pinned) set the Docker image installs; it must
+        # contain every top-level pyproject dep (this is the guard for the fastembed/
+        # prometheus-client omission that broke the image). Transitive extras are expected.
+        run: |
+          python - <<'PY'
+          import tomllib, re, sys
+          norm = lambda n: re.split(r'[<>=!~ ;]', n.strip())[0].lower().replace('_', '-')
+          pp = {norm(d) for d in tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']}
+          req = {norm(l) for l in open('requirements.txt') if l.strip() and not l.strip().startswith('#')}
+          missing = pp - req
+          if missing:
+              print("requirements.txt is MISSING pyproject deps:", sorted(missing))
+              print("regenerate: uv export --no-hashes --no-dev --no-emit-project --format requirements-txt -o requirements.txt")
+              sys.exit(1)
+          print(f"OK: all {len(pp)} pyproject deps present in requirements.txt")
+          PY
+
+      - name: Install (from the lockfile) + run tests
+        run: |
+          uv sync --frozen
+          uv run pytest -q -p no:cacheprovider

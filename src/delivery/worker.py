@@ -1,0 +1,90 @@
+"""Delivery worker — the SINGLE component that pushes processed jobs to the bot.
+
+Polls {status: processed, delivered: false} that are still FRESH (posted within
+MAX_DELIVER_AGE_HOURS), posts each once via BotClient, marks delivered, paced.
+Stale/unknown-date jobs are never delivered (the freshness filter excludes them; they
+are cleaned by the TTL later). Per-user cap + fingerprint dedup live on the BOT side
+(Stage H). Gated by DELIVERY_ENABLED (default OFF).
+"""
+import time
+from datetime import datetime, timezone, timedelta
+from typing import Dict, Optional
+
+from src.config import Config, logger, run_context
+from src.database.db import Database
+from src import metrics
+from src.delivery.bot_client import BotClient, job_payload
+
+
+def deliver_pending(db=None, client=None, max_deliver: Optional[int] = None,
+                    pace_seconds: Optional[float] = None, max_age_hours: Optional[float] = None,
+                    now: Optional[datetime] = None) -> Dict:
+    """Deliver fresh, processed, undelivered jobs. Returns {delivered, failed}."""
+    db = db or Database()
+    client = client or BotClient()
+    max_deliver = max_deliver if max_deliver is not None else getattr(Config, "DELIVERY_MAX_PER_RUN", 200)
+    pace_seconds = pace_seconds if pace_seconds is not None else getattr(Config, "DELIVERY_PACE_SECONDS", 0.2)
+    max_age_hours = max_age_hours if max_age_hours is not None else getattr(Config, "MAX_DELIVER_AGE_HOURS", 24)
+    now = now or datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=max_age_hours)
+
+    # Materialize the batch FIRST: we flip `delivered` inside the loop, and iterating a
+    # live cursor over the same field it filters on can skip/re-yield docs; the per-job
+    # pace sleep would also risk a server-side cursor timeout on a long run.
+    # Oldest-fresh first (sort +1): don't starve jobs that are about to age past cutoff.
+    # quality gate: suppress low_signal; $ne is fail-open on docs with no quality_tier. NOTE:
+    # the pipeline no longer PRODUCES low_signal/likely_ghost (ghost retired, framework §9.5) — so
+    # this gate now only filters LEGACY docs; per-user quality is the bot's source_bar.
+    t0 = time.perf_counter()
+    docs = list(db.jobs.find({"status": "processed", "delivered": {"$ne": True},
+                              "published_time": {"$gte": cutoff},
+                              "quality_tier": {"$ne": "low_signal"}})
+                .sort("published_time", 1).limit(max_deliver))
+    metrics.delivery_queue_depth.set(len(docs))   # fresh deliverable awaiting push (capped at max_deliver)
+
+    delivered, failed = 0, 0
+    for doc in docs:
+        try:
+            ok = client.post_job_alert(job_payload(doc))
+        except Exception:
+            # one wedged post must not abort the rest of the batch
+            logger.exception("Delivery post raised", extra={
+                "event": "delivery_post_failed", "service": "Delivery", "job_id": doc.get("_id")})
+            ok = False
+        if ok:
+            db.jobs.update_one({"_id": doc["_id"]}, {"$set": {"delivered": True}})
+            delivered += 1
+            metrics.jobs_delivered.labels("delivered").inc()
+            pt = doc.get("published_time")
+            if pt is not None:
+                if pt.tzinfo is None:
+                    pt = pt.replace(tzinfo=timezone.utc)
+                metrics.delivery_latency_seconds.observe(max(0.0, (now - pt).total_seconds()))
+        else:
+            failed += 1
+            metrics.jobs_delivered.labels("failed").inc()
+        if pace_seconds:
+            time.sleep(pace_seconds)
+
+    oldest_age_min = None
+    if docs and docs[0].get("published_time"):
+        pt = docs[0]["published_time"]
+        if pt.tzinfo is None:
+            pt = pt.replace(tzinfo=timezone.utc)
+        oldest_age_min = int((now - pt).total_seconds() / 60)
+
+    stats = {"considered": len(docs), "delivered": delivered, "failed": failed}
+    logger.info("Delivery run complete", extra={
+        "event": "delivery_run_complete", "service": "Delivery",
+        "outcome": "error" if (failed and not delivered) else "ok",
+        "considered": len(docs), "delivered": delivered, "failed": failed,
+        "oldest_age_min": oldest_age_min, "duration_ms": int((time.perf_counter() - t0) * 1000)})
+    return stats
+
+
+def run_delivery():
+    """Scheduled entrypoint. Gated by DELIVERY_ENABLED (default OFF)."""
+    if not getattr(Config, "DELIVERY_ENABLED", False):
+        return
+    with run_context("delivery"):
+        deliver_pending()

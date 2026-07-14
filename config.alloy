@@ -1,0 +1,138 @@
+// ============================================================================
+// Pigeon Feed — Grafana Alloy additions (Phase 3c)
+// ----------------------------------------------------------------------------
+// MERGE these blocks into the existing HOST config at /etc/alloy/config.alloy
+// (Alloy is native systemd, not containerized). Your existing system-metrics
+// scrape + `prometheus.remote_write.grafana_cloud` block STAY AS-IS — the metrics
+// block below reuses that receiver.
+//
+// PREREQS on the host Alloy service (systemd):
+//   * env vars LOKI_URL, LOKI_USER, LOKI_PASSWORD available to Alloy
+//     (add an EnvironmentFile=/etc/alloy/alloy.env to alloy.service, or Environment= lines).
+//   * the `alloy` user can read /var/run/docker.sock (add it to the `docker` group),
+//     OR use the journald variant at the bottom.
+//   * pin Alloy; avoid v1.14.0 (empty-lines regression). Cap memory: GOMEMLIMIT=300MiB.
+//
+// AFTER applying: retire the promtail service from feed/compose.yaml (already removed
+// in this branch) and `systemctl restart alloy`.
+// ============================================================================
+
+
+// ---------- METRICS: scrape feed /metrics -> your EXISTING remote_write ----------
+// FEED ONLY. The bot runs on Render (not this OCI host), so it can't be scraped here — it
+// ships its own telemetry to Grafana Cloud separately (see the note at the bottom).
+prometheus.scrape "pigeon_feed" {
+  targets         = [{ "__address__" = "127.0.0.1:9109", "job" = "feed", "instance" = "feed" }]
+  metrics_path    = "/metrics"
+  scrape_interval = "30s"
+  forward_to      = [prometheus.remote_write.grafana_cloud.receiver]   // <-- your existing block
+}
+
+
+// ---------- LOGS: feed's Docker containers -> Loki ----------
+// loki.source.docker reads container stdout via the Docker API, so it works whether the
+// daemon logging driver is json-file OR journald (this is why /var/lib/docker/containers/
+// *.log looked empty). Host-native Alloy touching the socket is fine (no container escape).
+// Only feed's containers run on this host, so only feed logs are shipped here.
+discovery.docker "containers" {
+  host = "unix:///var/run/docker.sock"
+}
+
+discovery.relabel "containers" {
+  targets = discovery.docker.containers.targets
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"          // -> indexed label `container` (pigeon_feed / bot / ...)
+  }
+}
+
+loki.source.docker "containers" {
+  host          = "unix:///var/run/docker.sock"
+  targets       = discovery.docker.containers.targets
+  relabel_rules = discovery.relabel.containers.rules
+  forward_to    = [loki.process.pigeon.receiver]
+}
+
+loki.process "pigeon" {
+  // Parse our JSON canonical events (Phase 3a).
+  stage.json {
+    expressions = {
+      level        = "level",
+      service_name = "service",
+      event        = "event",
+      source       = "source",
+      run_id       = "run_id",
+      job_id       = "job_id",
+      ts           = "timestamp",
+    }
+  }
+
+  // INDEXED labels — LOW cardinality, filtered on every query. `container` is already a
+  // stream label from the relabel above, so it isn't repeated here.
+  stage.labels {
+    values = {
+      level        = "",
+      service_name = "",
+      event        = "",   // the operation discriminator: source_run_complete, delivery_run_complete, ...
+      source       = "",   // bounded: ats/jobspy/niche/naukri/workday/wellfound
+    }
+  }
+
+  // High-cardinality but searchable -> structured metadata (Loki 3.0+, default on Grafana
+  // Cloud). NEVER index run_id/job_id — that would explode the stream count.
+  stage.structured_metadata {
+    values = {
+      run_id = "",
+      job_id = "",
+    }
+  }
+
+  // Use the app timestamp (identical Go layout to the retired promtail config).
+  stage.timestamp {
+    source           = "ts"
+    format           = "2006-01-02 15:04:05,000"
+    fallback_formats = ["RFC3339", "RFC3339Nano"]
+  }
+
+  forward_to = [loki.write.grafana_cloud_logs.receiver]
+}
+
+loki.write "grafana_cloud_logs" {
+  endpoint {
+    url       = sys.env("LOKI_URL")       // e.g. https://logs-prod-XXX.grafana.net/loki/api/v1/push
+    tenant_id = sys.env("LOKI_USER")
+    basic_auth {
+      username = sys.env("LOKI_USER")
+      password = sys.env("LOKI_PASSWORD")
+    }
+  }
+}
+
+
+// ============================================================================
+// JOURNALD ALTERNATIVE — use INSTEAD of the discovery.docker + loki.source.docker
+// blocks above IF `docker info --format '{{.LoggingDriver}}'` == "journald" AND you
+// prefer not to grant socket access. Keep the same loki.process.pigeon + loki.write.
+// ----------------------------------------------------------------------------
+// loki.source.journal "docker" {
+//   forward_to = [loki.process.pigeon.receiver]
+//   labels     = { job = "docker" }
+//   // Alloy reads the systemd journal directly; the JSON line is in __journal_message,
+//   // so add `stage.json { source = "..." }` if the message needs unwrapping first.
+// }
+// ============================================================================
+
+
+// ============================================================================
+// BOT (hosted on Render — NOT this host) — telemetry ships separately.
+// This host Alloy cannot see the bot. To get the bot into the same Grafana Cloud:
+//   * Logs (recommended): make the bot log structured JSON (like feed's Phase 3a) and add
+//     an app-side Loki push handler that POSTs to Grafana Cloud Loki (LOKI_URL + basic auth)
+//     — a single Render service can't easily run an Alloy sidecar, so app-side push is
+//     cleanest. Reuse the same labels (service_name/level/event) so the dashboards work.
+//   * Metrics: the bot already exposes /metrics; either push via a tiny remote_write from
+//     the Render container, or skip until needed. Grafana Cloud can't scrape an arbitrary
+//     Render URL without an agent.
+// Not built yet — flagged as an optional follow-up.
+// ============================================================================

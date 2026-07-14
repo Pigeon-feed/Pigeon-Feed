@@ -1,36 +1,29 @@
-import pytest
-from datetime import datetime, timezone
-from src.database.schemas import JobSchema
-from tests.fixtures.conftest import find_one_and_update, mock_db
-from unittest.mock import MagicMock
+"""Job locking logic against an in-memory (mongomock) Database — verifies the
+atomic claim: a pending job locks once, a second lock attempt returns None.
 
+Inserts via the raw collection (mongomock's bulk_write rejects pymongo's `sort`
+kwarg); the behaviour under test is lock_specific_job's find_one_and_update.
+"""
+from tests.conftest import make_job
 
 
 def test_job_locking_logic(mock_db):
-    # 1. Add a dummy job to our fake DB
-    job = JobSchema(
-        id="test_id_123",
-        title="Software Engineer",
-        job_url="https://test.com/job1",
-        source_url="https://rss.com/1",
-        source="test_source",
-        published_time=datetime.now(timezone.utc),
-        status="pending"
-    )
+    mock_db.jobs.insert_one(make_job(_id="test_id_123", status="pending").model_dump(by_alias=True))
 
-    mock_db.jobs.find_one_and_update = MagicMock(
-        side_effect=[
-            job.model_dump() | {"status": "processing"},
-            None
-        ]
-    )
-    mock_db.add_jobs([job])
+    # First lock succeeds: pending -> processing
+    locked = mock_db.lock_specific_job("test_id_123")
+    assert locked is not None
+    assert locked.status == "processing"
 
-    # 2. Try to lock the job
-    locked_job = mock_db.lock_specific_job("test_id_123")
-    assert locked_job is not None
-    assert locked_job.status == "processing"
+    # Second lock fails: no longer pending
+    second = mock_db.lock_specific_job("test_id_123")
+    assert second is None
 
-    # 3. Try to lock it again (should fail because status is no longer 'pending')
-    second_lock = mock_db.lock_specific_job("test_id_123")
-    assert second_lock is None
+
+def test_ttl_index_on_expireat_exists(mock_db):
+    # _create_indexes ran at Database init; the TTL index must be on expireAt
+    info = mock_db.jobs.index_information()
+    has_expireat = any(
+        any(field == "expireAt" for field, _dir in idx.get("key", []))
+        for idx in info.values())
+    assert has_expireat

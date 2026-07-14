@@ -1,0 +1,205 @@
+"""Board registry operations over SQLite: due-board reads, batched result writes,
+bootstrap-from-Mongo, and BigQuery seed upserts.
+
+The two tables (ats_boards / workday_boards) differ only in their identity columns;
+all polling logic is shared and parameterized by `kind` ("ats" | "workday").
+"""
+import time
+
+from src.config import logger
+from src.registry import db as rdb
+from src.registry.tiering import (apply_result, compute_tier, jitter,
+                                  spread_offset, tier_interval_seconds)
+
+_TABLES = {"ats": rdb.ATS_TABLE, "workday": rdb.WORKDAY_TABLE}
+# identity columns per kind (everything else is shared polling state)
+_IDENTITY = {"ats": ("ats", "slug", "company_name", "board_url"),
+             "workday": ("host", "tenant", "site", "company_name")}
+# shared polling/state columns (present on both tables)
+_POLL_COLS = ("total_count", "india_count", "has_india", "is_blocked", "is_active",
+              "last_india_seen", "last_checked_at", "last_status",
+              "consecutive_failures", "probation_checks", "poll_tier", "next_poll_at",
+              "added_at", "source")
+
+
+def _now():
+    return int(time.time())
+
+
+def _table(kind):
+    try:
+        return _TABLES[kind]
+    except KeyError:
+        raise ValueError(f"unknown registry kind: {kind!r}")
+
+
+def _all_cols(kind):
+    return ["id"] + list(_IDENTITY[kind]) + list(_POLL_COLS)
+
+
+# ---------------------------------------------------------------- reads
+def get_due_boards(kind, limit, now=None):
+    """Active boards whose next_poll_at has arrived, soonest-due first, capped at `limit`.
+    The cap is what bounds a run's wall-clock + memory."""
+    now = now if now is not None else _now()
+    table = _table(kind)
+    with rdb._lock:
+        cur = rdb.connect().execute(
+            f"SELECT * FROM {table} WHERE is_active=1 AND next_poll_at<=? "
+            f"ORDER BY next_poll_at ASC LIMIT ?", (now, int(limit)))
+        return [dict(r) for r in cur.fetchall()]
+
+
+def count_boards(kind):
+    with rdb._lock:
+        return rdb.connect().execute(f"SELECT COUNT(*) FROM {_table(kind)}").fetchone()[0]
+
+
+# ---------------------------------------------------------------- writes
+def record_board_results(kind, results, now=None):
+    """Apply tiering to each scrape outcome and write ALL updates in ONE transaction
+    (never per-thread writes -> no SQLite lock contention).
+
+    results: iterable of {"board": <row dict from get_due_boards>, "india_count": int,
+             "total": int, "ok": bool}. Returns the number of boards updated.
+    """
+    now = now if now is not None else _now()
+    table = _table(kind)
+    updates = []
+    for r in results:
+        board = r["board"]
+        upd = apply_result(board, india_count=r.get("india_count", 0),
+                           ok=r.get("ok", True), total=r.get("total", 0), now=now)
+        cols = list(upd.keys())
+        updates.append((", ".join(f"{c}=?" for c in cols),
+                        [upd[c] for c in cols] + [board["id"]]))
+    if not updates:
+        return 0
+    with rdb._lock:
+        conn = rdb.connect()
+        for set_clause, params in updates:
+            conn.execute(f"UPDATE {table} SET {set_clause} WHERE id=?", params)
+        conn.commit()
+    return len(updates)
+
+
+# ---------------------------------------------------------------- seeding
+def _epoch(dt):
+    if dt is None:
+        return None
+    try:
+        return int(dt.timestamp())
+    except Exception:
+        return None
+
+
+def _mongo_to_row(kind, d, now):
+    """Map a durable-catalog Mongo doc -> a SQLite row, initializing polling state.
+    last_india_seen is seeded from last_checked_at when the board had India (best signal
+    we have), so its starting tier is right; first poll is spread across the tier window."""
+    has_india = 1 if d.get("has_india") else 0
+    last_checked = _epoch(d.get("last_checked_at"))
+    if has_india:
+        last_india = last_checked
+        tier = compute_tier(last_india, now)
+    else:
+        # Mongo ALREADY checked this board and saw no India job -> don't put it in aggressive
+        # "new" probation (that's for never-checked BigQuery seeds). Seed it inactive-tier so the
+        # initial sweep prioritizes the boards that actually yield India jobs; the 14d inactive
+        # cadence still re-checks it in case it starts hiring in India between BigQuery refreshes.
+        last_india = None
+        tier = "inactive"
+    row = {
+        "id": d.get("_id"),
+        "company_name": d.get("company_name"),
+        "total_count": int(d.get("total_count") or d.get("total") or 0),
+        "india_count": int(d.get("india_count") or 0),
+        "has_india": has_india,
+        "is_blocked": 1 if d.get("is_blocked") else 0,
+        "is_active": 0 if d.get("is_active") is False else 1,
+        "last_india_seen": last_india,
+        "last_checked_at": last_checked,
+        "last_status": None,
+        "consecutive_failures": 0,
+        "probation_checks": 0,
+        "poll_tier": tier,
+        "next_poll_at": now + spread_offset(str(d.get("_id")), tier_interval_seconds(tier)),
+        "added_at": _epoch(d.get("added_at")) or now,
+        "source": "migrated",
+    }
+    if kind == "ats":
+        row.update(ats=d.get("ats"), slug=d.get("slug"), board_url=d.get("board_url"))
+    else:
+        row.update(host=d.get("host"), tenant=d.get("tenant"), site=d.get("site"))
+    return row
+
+
+def _insert_rows(kind, rows, *, replace=True):
+    if not rows:
+        return 0
+    cols = _all_cols(kind)
+    verb = "INSERT OR REPLACE" if replace else "INSERT OR IGNORE"
+    sql = (f"{verb} INTO {_table(kind)} ({', '.join(cols)}) "
+           f"VALUES ({', '.join('?' for _ in cols)})")
+    with rdb._lock:
+        conn = rdb.connect()
+        conn.executemany(sql, [[r.get(c) for c in cols] for r in rows])
+        conn.commit()
+    return len(rows)
+
+
+def bootstrap_from_mongo(kind, mongo_col, now=None):
+    """Seed SQLite from the durable Mongo catalog IF the table is empty (fresh box or
+    wiped volume). No-op once populated — so it never clobbers live polling state.
+    Returns rows inserted."""
+    if count_boards(kind) > 0:
+        return 0
+    now = now if now is not None else _now()
+    docs = list(mongo_col.find({}))
+    if not docs:
+        return 0
+    n = _insert_rows(kind, [_mongo_to_row(kind, d, now) for d in docs])
+    logger.info("Registry bootstrapped from Mongo catalog", extra={
+        "service": "Registry", "event_category": "initialization", "kind": kind, "boards": n})
+    return n
+
+
+def upsert_seed(kind, seed_rows, now=None):
+    """BigQuery import (finalized once the export format exists — see spec §14.3).
+    New id -> insert as `new` tier, due soon (spread). Existing id -> refresh identity,
+    PRESERVE polling state; reactivate a failure-deactivated board. Returns {new, updated}.
+    Each seed row must carry `id` (or identity fields) + optional company_name/has_india."""
+    now = now if now is not None else _now()
+    table = _table(kind)
+    new_rows, updated = [], 0
+    with rdb._lock:
+        conn = rdb.connect()
+        for s in seed_rows:
+            bid = s.get("id")
+            row = conn.execute(f"SELECT is_active FROM {table} WHERE id=?", (bid,)).fetchone()
+            if row is not None:
+                sets = {"source": "bigquery"}
+                for c in _IDENTITY[kind]:
+                    if s.get(c) is not None:
+                        sets[c] = s.get(c)
+                if row["is_active"] == 0:   # BigQuery re-seeing a dead board == aliveness signal
+                    sets.update(is_active=1, consecutive_failures=0,
+                                next_poll_at=now + jitter(bid, tier_interval_seconds("new")))
+                conn.execute(f"UPDATE {table} SET {', '.join(f'{c}=?' for c in sets)} WHERE id=?",
+                             list(sets.values()) + [bid])
+                updated += 1
+            else:
+                r = {"id": bid, "source": "bigquery", "added_at": now, "is_active": 1,
+                     "poll_tier": "new", "has_india": 1 if s.get("has_india") else 0,
+                     "next_poll_at": now + spread_offset(str(bid), tier_interval_seconds("new"))}
+                for c in _IDENTITY[kind]:
+                    r[c] = s.get(c)
+                new_rows.append(r)
+        if new_rows:
+            cols = _all_cols(kind)
+            conn.executemany(
+                f"INSERT OR IGNORE INTO {table} ({', '.join(cols)}) "
+                f"VALUES ({', '.join('?' for _ in cols)})",
+                [[r.get(c) for c in cols] for r in new_rows])
+        conn.commit()
+    return {"new": len(new_rows), "updated": updated}

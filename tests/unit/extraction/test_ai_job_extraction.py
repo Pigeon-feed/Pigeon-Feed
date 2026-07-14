@@ -1,340 +1,132 @@
+"""AI job extraction (RSS enrichment operation).
+
+Tests the real, Groq-only Extractor: a time-budget loop over the Groq key pool that
+returns parsed JSON on success and fires a critical admin alert when the pool is
+exhausted. (The former Gemini-fallback / get_next_client tests were stale — that
+interface no longer exists.)
+"""
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
-from src.extractors.ai_job_extraction import (
-    Extractor,
-    parse_duration_string,
-)
+import src.enrichment.extraction as aije
 
-# ==============================
-# GLOBAL SAFETY FIXTURES
-# ==============================
 
 @pytest.fixture(autouse=True)
-def test_environment_safety(mocker):
-    """
-    Keep tests deterministic:
-    - No sleep delays
-    - No infinite Groq loops
-    """
+def _no_real_sleep(mocker):
+    """Never actually sleep during tests."""
     mocker.patch("asyncio.sleep", new=AsyncMock())
 
-    mocker.patch(
-        "src.extractors.ai_job_extraction.groq_pool.key_states",
-        []
-    )
+
+# --------------------------------------------------------------------------- helpers
+
+class _FakeCompletion:
+    def __init__(self, content):
+        self.choices = [SimpleNamespace(message=SimpleNamespace(content=content))]
+        self.usage = SimpleNamespace(prompt_tokens=10, completion_tokens=5)
 
 
-# ==============================
-# UNIT TESTS: Helper Functions
-# ==============================
+class _FakeClient:
+    """Async Groq client stand-in: create() returns fixed content or raises `exc`."""
+    def __init__(self, content=None, exc=None):
+        self._content = content
+        self._exc = exc
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
 
-@pytest.mark.parametrize(
-    "input_str, expected",
-    [
-        ("5s", 5.0),
-        ("2m", 120.0),
-        ("1h", 3600.0),
-        ("1m30s", 90.0),
-        ("", 0.0),
-        (None, 0.0),
-        ("invalid", 0.0),
-    ],
-)
-def test_parse_duration_string(input_str, expected):
-    assert parse_duration_string(input_str) == expected
+    async def _create(self, **kwargs):
+        if self._exc:
+            raise self._exc
+        return _FakeCompletion(self._content)
 
 
-# ==============================
-# FIXTURES
-# ==============================
+class _FakeKey:
+    key_mask = "...test"
 
-@pytest.fixture
-def extractor():
-    return Extractor()
+    def __init__(self, client):
+        self.client = client
 
+    def set_cooldown(self, seconds):
+        pass
 
-@pytest.fixture
-def mock_groq_success_response():
-    message = MagicMock()
-    message.content = '{"company_name": "OpenAI", "job_title": "Engineer"}'
-
-    choice = MagicMock()
-    choice.message = message
-
-    response = MagicMock()
-    response.choices = [choice]
-
-    return response
+    def get_wait_time(self):
+        return 0.0
 
 
-@pytest.fixture
-def mock_gemini_success_response():
-    response = MagicMock()
-    response.text = '{"company_name": "Google", "job_title": "Developer"}'
-    return response
+class _OneShotPool:
+    """Hands out the key once, then (None, 0.0) so the extractor's budget loop exits
+    immediately after a single attempt (keeps tests fast — no 30s time-budget waits)."""
+    def __init__(self, key):
+        self._key = key
+        self._used = False
+
+    def get_best_available_key(self):
+        if self._used:
+            return (None, 0.0)
+        self._used = True
+        return (self._key, 0.0)
+
+    def handle_rate_limit(self, key_state, error):
+        self._used = True
 
 
-# ==============================
-# AI EXTRACTION FLOW TESTS
-# ==============================
+# --------------------------------------------------------------------- parse_duration_string
+
+@pytest.mark.parametrize("text,expected", [
+    ("", 0.0),
+    (None, 0.0),
+    ("invalid", 0.0),
+    ("5s", 5.0),
+    ("2m", 120.0),
+    ("1h", 3600.0),
+    ("1m30s", 90.0),
+    ("500ms", 0.5),   # 'ms' matched before 'm' (regression guard for the ordering fix)
+])
+def test_parse_duration_string(text, expected):
+    assert aije.parse_duration_string(text) == expected
+
+
+# --------------------------------------------------------------------------- extractor
 
 @pytest.mark.asyncio
-@pytest.mark.timeout(5)
-async def test_extract_success_with_groq(
-    extractor,
-    mocker,
-    mock_groq_success_response,
-):
-    """
-    Groq works → returns parsed JSON → Gemini NOT used
-    """
+async def test_extract_success_returns_parsed_json(mocker):
+    client = _FakeClient(content='{"company_name": "Acme", "location": "Remote", "tech_stack_must_have": ["python"]}')
+    mocker.patch.object(aije, "groq_pool", _OneShotPool(_FakeKey(client)))
+    mocker.patch.object(aije, "BotApiClient")
 
-    mock_key_state = MagicMock()
-    mock_key_state.is_available = True
-    mock_key_state.key_mask = "***1234"
-    mock_key_state.client.chat.completions.create = AsyncMock(
-        return_value=mock_groq_success_response
-    )
+    result = await aije.Extractor().extract_details_with_ai("some jd text", "job1")
 
-    mocker.patch(
-        "src.extractors.ai_job_extraction.groq_pool.get_next_client",
-        return_value=mock_key_state,
-    )
-
-    gemini_mock = mocker.patch(
-        "src.extractors.ai_job_extraction.get_gemini_client"
-    )
-
-    result = await extractor.extract_details_with_ai(
-        filtered_text="JD TEXT",
-        job_id="job-001",
-    )
-
-    assert result is not None
-    assert result["company_name"] == "OpenAI"
-    assert result["job_title"] == "Engineer"
-    gemini_mock.assert_not_called()
+    assert result["company_name"] == "Acme"
+    assert result["tech_stack_must_have"] == ["python"]
 
 
 @pytest.mark.asyncio
-async def test_groq_rate_limit_fallbacks_to_gemini(
-    extractor,
-    mocker,
-    mock_gemini_success_response,
-):
-    """
-    Groq rate limit → Gemini succeeds
-    """
+async def test_extract_strips_markdown_fences(mocker):
+    client = _FakeClient(content='```json\n{"company_name": "Beta"}\n```')
+    mocker.patch.object(aije, "groq_pool", _OneShotPool(_FakeKey(client)))
+    mocker.patch.object(aije, "BotApiClient")
 
-    mock_key_state = MagicMock()
-    mock_key_state.is_available = True
-    mock_key_state.key_mask = "***9999"
-    mock_key_state.client.chat.completions.create = AsyncMock(
-        side_effect=Exception("Rate limit exceeded")
-    )
+    result = await aije.Extractor().extract_details_with_ai("jd", "job2")
 
-    mocker.patch(
-        "src.extractors.ai_job_extraction.groq_pool.get_next_client",
-        return_value=mock_key_state,
-    )
-
-    mock_gemini_client = MagicMock()
-    mock_gemini_client.aio.models.generate_content = AsyncMock(
-        return_value=mock_gemini_success_response
-    )
-
-    mocker.patch(
-        "src.extractors.ai_job_extraction.get_gemini_client",
-        return_value=mock_gemini_client,
-    )
-
-    result = await extractor.extract_details_with_ai(
-        filtered_text="JD",
-        job_id="job-002",
-    )
-
-    assert result is not None
-    assert result["company_name"] == "Google"
-    assert result["job_title"] == "Developer"
+    assert result["company_name"] == "Beta"
 
 
 @pytest.mark.asyncio
-async def test_groq_unavailable_directly_uses_gemini(
-    extractor,
-    mocker,
-    mock_gemini_success_response,
-):
-    """
-    No Groq key available → Gemini used immediately
-    """
+async def test_extract_invalid_json_returns_none(mocker):
+    client = _FakeClient(content="not json at all")
+    mocker.patch.object(aije, "groq_pool", _OneShotPool(_FakeKey(client)))
+    mocker.patch.object(aije, "BotApiClient")
 
-    mocker.patch(
-        "src.extractors.ai_job_extraction.groq_pool.get_next_client",
-        return_value=None,
-    )
-
-    mock_gemini_client = MagicMock()
-    mock_gemini_client.aio.models.generate_content = AsyncMock(
-        return_value=mock_gemini_success_response
-    )
-
-    mocker.patch(
-        "src.extractors.ai_job_extraction.get_gemini_client",
-        return_value=mock_gemini_client,
-    )
-
-    result = await extractor.extract_details_with_ai(
-        filtered_text="JD",
-        job_id="job-003",
-    )
-
-    assert result is not None
-    assert result["company_name"] == "Google"
-
-
-@pytest.mark.asyncio
-async def test_all_ai_providers_fail_sends_alert(
-    extractor,
-    mocker,
-):
-    """
-    Groq fails + Gemini fails → critical alert sent
-    """
-
-    mocker.patch(
-        "src.extractors.ai_job_extraction.groq_pool.get_next_client",
-        return_value=None,
-    )
-
-    mocker.patch(
-        "src.extractors.ai_job_extraction.get_gemini_client",
-        return_value=None,
-    )
-
-    mock_bot = mocker.patch(
-        "src.extractors.ai_job_extraction.BotApiClient"
-    )
-
-    result = await extractor.extract_details_with_ai(
-        filtered_text="JD",
-        job_id="job-004",
-    )
+    result = await aije.Extractor().extract_details_with_ai("jd", "job3")
 
     assert result is None
-    mock_bot.return_value.send_api_critical_alert.assert_called_once()
 
 
 @pytest.mark.asyncio
-async def test_invalid_json_from_ai_is_handled_gracefully(
-    extractor,
-    mocker,
-):
-    """
-    AI returns invalid JSON → handled gracefully
-    """
+async def test_no_available_keys_sends_critical_alert(mocker):
+    mocker.patch.object(aije, "groq_pool", _OneShotPool(None))
+    bot = mocker.patch.object(aije, "BotApiClient")
 
-    message = MagicMock()
-    message.content = "NOT JSON"
-
-    choice = MagicMock()
-    choice.message = message
-
-    response = MagicMock()
-    response.choices = [choice]
-
-    mock_key_state = MagicMock()
-    mock_key_state.is_available = True
-    mock_key_state.client.chat.completions.create = AsyncMock(
-        return_value=response
-    )
-
-    mocker.patch(
-        "src.extractors.ai_job_extraction.groq_pool.get_next_client",
-        return_value=mock_key_state,
-    )
-
-    mocker.patch(
-        "src.extractors.ai_job_extraction.get_gemini_client",
-        return_value=None,
-    )
-
-    result = await extractor.extract_details_with_ai(
-        filtered_text="JD",
-        job_id="job-005",
-    )
+    result = await aije.Extractor().extract_details_with_ai("jd", "job4")
 
     assert result is None
-    
-@pytest.mark.asyncio
-@pytest.mark.timeout(5)
-async def test_extract_success_with_groq(
-    extractor,
-    mocker,
-    mock_groq_success_response,
-):
-    """
-    Groq works → returns parsed JSON → Gemini NOT used
-    """
-
-    # 🔑 Re-enable Groq loop ONLY for this test
-    mocker.patch(
-        "src.extractors.ai_job_extraction.groq_pool.key_states",
-        [MagicMock()]
-    )
-
-    mock_key_state = MagicMock()
-    mock_key_state.is_available = True
-    mock_key_state.key_mask = "***1234"
-    mock_key_state.client.chat.completions.create = AsyncMock(
-        return_value=mock_groq_success_response
-    )
-
-    mocker.patch(
-        "src.extractors.ai_job_extraction.groq_pool.get_next_client",
-        return_value=mock_key_state,
-    )
-
-    gemini_mock = mocker.patch(
-        "src.extractors.ai_job_extraction.get_gemini_client"
-    )
-
-    result = await extractor.extract_details_with_ai(
-        filtered_text="JD TEXT",
-        job_id="job-001",
-    )
-
-    assert result is not None
-    assert result["company_name"] == "OpenAI"
-    assert result["job_title"] == "Engineer"
-    gemini_mock.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_ai_extraction_triggers_critical_alert_on_total_failure():
-    extractor = Extractor()
-    job_id = "panic-test-123"
-
-    # 1. Mock Groq to return 0 keys (Key Exhaustion)
-    with patch("src.extractors.ai_job_extraction.groq_pool.get_next_client", return_value=None):
-        
-        # 2. Mock Gemini to raise an exception (Provider Down)
-        with patch("src.extractors.ai_job_extraction.get_gemini_client", side_effect=Exception("Gemini Offline")):
-            
-            # 3. Mock the BotApiClient to track if the alert was sent
-            with patch("src.extractors.ai_job_extraction.BotApiClient") as mock_bot_class:
-                mock_bot_instance = mock_bot_class.return_value
-                
-                # 4. Execute the extraction
-                result = await extractor.extract_details_with_ai("Sample JD", job_id)
-
-    # --- VERIFICATIONS ---
-    # Result must be None as both providers failed
-    assert result is None
-    
-    # Verify the Alert was triggered exactly once
-    mock_bot_instance.send_api_critical_alert.assert_called_once()
-    
-    # Verify the alert contains the correct title
-    args, kwargs = mock_bot_instance.send_api_critical_alert.call_args
-    assert kwargs['title'] == "ALL AI KEYS EXHAUSTED"
+    bot.return_value.send_api_critical_alert.assert_called_once()

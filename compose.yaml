@@ -2,34 +2,36 @@ services:
   server:
     container_name: pigeon_feed
     restart: always
+    # CI/CD: the OCI server PULLS this pre-built arm64 image (built by GitHub Actions) so it
+    # never builds on the 2GB box. `build:` stays for local dev (`docker compose build`).
+    image: ghcr.io/pigeon-feed/pigeon-feed:${IMAGE_TAG:-latest}
     build:
       context: .
     environment:
       - OCI_SECRET_ID
       - DEVELOPMENT_MODE
+      - METRICS_PORT
+      # Local SQLite board registry (ATS/Workday polling engine). Lives on the volume below
+      # so a redeploy doesn't wipe it (it re-bootstraps from the Mongo catalog if empty, but
+      # that loses live polling state). Default resolves onto /app/data (the mounted volume).
+      - REGISTRY_DB_PATH=${REGISTRY_DB_PATH:-/app/data/registry.db}
+    ports:
+      # Phase 3b: expose the Prometheus /metrics endpoint to the HOST only (127.0.0.1)
+      # so the host-native Grafana Alloy can scrape localhost:9109. Not publicly exposed.
+      - "127.0.0.1:9109:9109"
     volumes:
       - ./temp_files:/app/temp_files
+      - registry_data:/app/data     # persist the SQLite board registry across redeploys
     logging:
       driver: "json-file"
       options:
         max-size: "10m"
         max-file: "3"
-  
-  promtail:
-    image: grafana/promtail:2.9.3
-    container_name: log_shipper
-    restart: always
-    volumes:
-      # Mount the Docker log directory (Read Only)
-      - /var/lib/docker/containers:/var/lib/docker/containers:ro
-      # Mount the config file
-      - ./promtail-config.yaml:/etc/promtail/config.yml
-      - promtail_data:/var/lib/promtail
-    environment:
-      - LOKI_URL
-      - LOKI_USER
-      - LOKI_PASSWORD
-    command: -config.file=/etc/promtail/config.yml -config.expand-env=true
+
+  # Phase 3c: promtail RETIRED. Log shipping (and metrics scraping) is now handled by the
+  # host-native Grafana Alloy service (/etc/alloy/config.alloy) — see feed/config.alloy.
+  # Alloy reads container logs via the Docker API + scrapes 127.0.0.1:9109 (feed /metrics),
+  # so there is no log-shipper container here anymore.
 
 volumes:
-  promtail_data:
+  registry_data:   # named volume for the SQLite board registry (survives redeploys)

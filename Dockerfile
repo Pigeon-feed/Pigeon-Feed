@@ -2,12 +2,8 @@
 ARG PYTHON_VERSION=3.12.3
 FROM python:${PYTHON_VERSION}-slim as base
 
-# Install Tesseract-OCR, ffmpeg (for moviepy), AND the OpenGL library (for OpenCV)
-RUN apt-get update && apt-get install -y \
-    tesseract-ocr \
-    ffmpeg \
-    libgl1 \
-    && rm -rf /var/lib/apt/lists/*
+# feed is jobs-only: the OCR/video/OpenGL system libs (tesseract-ocr, ffmpeg, libgl1)
+# were only for the insta/twitter media pipeline, which now lives in ../pigeon-news-wip.
 
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
@@ -32,10 +28,19 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 COPY . .
 
-RUN mkdir -p /app/temp_files /app/cache && chown -R appuser:appuser /app
+# /app/data holds the SQLite board registry; chown so appuser can write it AND so a fresh
+# named volume mounted here inherits appuser ownership (Docker copies the dir's perms on first mount).
+RUN mkdir -p /app/temp_files /app/cache /app/data && chown -R appuser:appuser /app
 
 ENV HF_HOME /app/cache
+ENV METRICS_PORT 9109
 
 USER appuser
+
+# Liveness: the Prometheus /metrics endpoint (started early in main.py) proves the app is
+# up. Uses stdlib urllib (no curl in the slim image). start-period covers OCI secret load
+# + DB connect before the metrics server binds.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
+  CMD python -c "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.getenv('METRICS_PORT','9109')+'/metrics', timeout=3)" || exit 1
 
 CMD ["python", "main.py"]

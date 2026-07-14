@@ -1,251 +1,176 @@
 import asyncio
 import time
 import uuid
-from src.config import Config, logger
+from src.config import Config, logger, run_context
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.executors.pool import ThreadPoolExecutor
 
-# --- Import your existing services ---
-# from src.services.insta_discoverer import InstaDiscovererService
-# from src.services.worker import WorkerService as ContentWorkerService
-from src.services.worker import cleanup_stuck_jobs_and_temp_files
-# from src.summarizers.digester import DigesterService
-# from src.services.twitter_discoverer import TwitterDiscovererService
-from src.services.job_discoverer import JobDiscovererService
-from src.services.job_worker import JobWorkerService
-# --- Service Instances & Wrappers ---
+# --- Job backbone (feed is jobs-only; insta/twitter tech-news split to ../pigeon-news-wip) ---
+from src.maintenance import run_janitor
+from src.discovery.discoverer import JobDiscovererService     # RSS -> pending
+from src.enrichment.worker import EnrichmentWorker            # pending -> processed (no push)
+from src.orchestrator import SOURCES, run_source              # adapters -> pipeline -> processed
+from src.delivery.worker import run_delivery                  # processed -> bot (gated)
+from src.registry import boards as registry                   # SQLite board polling engine
 
-# try:
-#     twitter_discoverer = TwitterDiscovererService()
-# except Exception as e:
-#     logger.exception("Failed to initialize TwitterDiscovererService", extra={
-#         "service": "TwitterDiscovererService",
-#         "event_category": "initialization"
-#     })
-#     twitter_discoverer = None
 
-# Make the wrapper async
-# async def run_twitter_job():
-#     """Wrapper to run the async Twitter discoverer job."""
-#     if twitter_discoverer:
-#         start_time = time.time()
-#         try:
-#             logger.info("Twitter discoverer job started", extra={
-#                 "service": "TwitterDiscovererService",
-#                 "pipeline_stage": "discovery",
-#                 "event_category": "job_lifecycle"
-#             })
-#             await twitter_discoverer.run_once()
-#             duration_ms = (time.time() - start_time) * 1000
-#             logger.info("Twitter discoverer job completed", extra={
-#                 "service": "TwitterDiscovererService",
-#                 "pipeline_stage": "discovery",
-#                 "duration_ms": duration_ms,
-#                 "status": "success",
-#                 "event_category": "job_lifecycle"
-#             })
-#         except Exception as e:
-#             duration_ms = (time.time() - start_time) * 1000
-#             logger.exception("Twitter discoverer job failed", extra={
-#                 "service": "TwitterDiscovererService",
-#                 "pipeline_stage": "discovery",
-#                 "duration_ms": duration_ms,
-#                 "status": "failed",
-#                 "event_category": "job_lifecycle"
-#             })
-#     else:
-#         logger.error("Twitter discoverer not initialized", extra={
-#             "service": "TwitterDiscovererService",
-#             "event_category": "initialization",
-#             "status": "failed"
-#         })
-
+# --- RSS discoverer (produces pending jobs from Google-Alerts feeds) ---
 try:
     job_discoverer = JobDiscovererService()
-except Exception as e:
-    logger.exception("Failed to initialize JobDiscovererService", extra={
-        "service": "JobDiscovererService",
-        "event_category": "initialization"
-    })
+except Exception:
+    logger.exception("Failed to initialize JobDiscovererService",
+                     extra={"service": "JobDiscovererService", "event_category": "initialization"})
     job_discoverer = None
+
 
 async def run_job_discoverer():
     if job_discoverer:
-        batch_run_id = str(uuid.uuid4())[:8]
-        logger.info("Scheduled job discoverer started", extra={
-            "service": "JobDiscovererService",
-            "batch_run_id": batch_run_id
-        })
+        with run_context("rss_discovery") as rid:
+            try:
+                await job_discoverer.run_once(rid)
+            except Exception:
+                logger.exception("Scheduled job discoverer failed",
+                                 extra={"event": "rss_discovery_failed", "service": "JobDiscovererService"})
+
+
+def run_embed_sweep():
+    """Universal embedding (Phase 2 L0): drain embedding_status='pending' jobs into Mongo
+    BinData vectors, best-effort + off the ingest write path. Runs on the blocking pool."""
+    from src.database.db import Database
+    from src.pipeline.embed import embed_pending_jobs
+    with run_context("embed_sweep"):
+        db = Database()
+        t0 = time.perf_counter()
+        total, batches, errors = 0, 0, 0
+        for _ in range(20):  # up to ~1280 jobs per sweep, then wait for the next tick
+            res = embed_pending_jobs(db, batch_limit=64)
+            got = res.get("embedded", 0)
+            errors += 1 if res.get("error") else 0
+            total += got
+            batches += 1
+            if got < 64:
+                break
         try:
-            await job_discoverer.run_once(batch_run_id)
-        except Exception as e:
-            logger.exception("Scheduled job discoverer failed", extra={
-                "batch_run_id": batch_run_id
-            })
-        
-# --- Updated Job Worker: Continuous Loop ---
-async def run_continuous_worker_loop():
-    """
-    The Infinite Processor.
-    Runs continuously, pauses only when DB is empty.
-    Replaces the 'run_job_worker' scheduled task.
-    """
-    logger.info("Starting Continuous Worker Loop...", extra={"service": "JobWorkerService", "event_category": "initialization"})
-    worker_service = None
-    try:
-        worker_service = JobWorkerService()
-        while True:
-            processed_count = await worker_service.run_continuous_cycle()
-            if processed_count == 0:
-                logger.info("Queue empty. Sleeping for 120 seconds...", extra={"service": "JobWorkerService", "status": "idle"})
-                await asyncio.sleep(120)
-            else:
-                await asyncio.sleep(1)
-    except asyncio.CancelledError:
-        logger.info("Worker loop cancelled.")
-    except Exception as e:
-        logger.exception("Critical crash in Main Worker Loop", extra={"service": "JobWorkerService"})
-        await asyncio.sleep(10)
-    finally:
-        if worker_service:
-            pass
+            pending_remaining = db.jobs.count_documents({"embedding_status": "pending"})
+            from src.metrics import embedding_backlog
+            embedding_backlog.set(pending_remaining)
+        except Exception:
+            pending_remaining = None
+        if total or errors or pending_remaining:
+            logger.info("Embedding sweep complete", extra={
+                "event": "embedding_sweep_complete", "service": "Embedder",
+                "outcome": "error" if errors else "ok",
+                "embedded": total, "batches": batches, "errors": errors,
+                "pending_remaining": pending_remaining,
+                "duration_ms": int((time.perf_counter() - t0) * 1000)})
 
-# --- Main execution ---
+
+async def run_continuous_enrichment_loop():
+    """Continuous RSS-enrichment processor: pending -> Jina+Groq+embed -> processed.
+    Does NOT push (the delivery worker does). Pauses when the queue is empty."""
+    logger.info("Starting continuous enrichment loop...",
+                extra={"service": "EnrichmentWorker", "event_category": "initialization"})
+    # try INSIDE the loop: a single cycle (or worker-construction) failure must retry,
+    # not kill the loop. This is main's foreground task -- if it returns, the process
+    # exits and the scheduler (sources/delivery/discovery) dies with it.
+    worker = None
+    while True:
+        try:
+            if worker is None:
+                worker = EnrichmentWorker()
+            with run_context("enrichment"):
+                processed = await worker.run_continuous_cycle()
+            await asyncio.sleep(120 if processed == 0 else 1)
+        except asyncio.CancelledError:
+            logger.info("Enrichment loop cancelled.")
+            raise
+        except Exception:
+            logger.exception("Enrichment cycle failed; retrying in 30s",
+                             extra={"service": "EnrichmentWorker"})
+            worker = None  # rebuild next iteration in case the client/session is wedged
+            await asyncio.sleep(30)
+
+
 async def main():
-    
-    logger.info("Configuration validation started", extra={
-        "event_category": "initialization"
-    })
+    logger.info("Configuration validation started", extra={"event_category": "initialization"})
     Config.validate()
-    logger.info("Configuration validation successful", extra={
-        "event_category": "initialization",
-        "status": "success"
-    })
+    logger.info("Configuration validation successful",
+                extra={"event_category": "initialization", "status": "success"})
 
-    # 1. Instantiate (synchronous) services
-    # These are your blocking services
-    logger.info("Services initialization started", extra={
-        "event_category": "initialization"
-    })
-    # insta_discoverer = InstaDiscovererService()
-    # content_worker = ContentWorkerService()
-    # digester = DigesterService()
+    # Phase 3b: expose /metrics for the host-native Grafana Alloy to scrape (feed is a
+    # long-lived process, so an in-process pull endpoint is correct -- not pushgateway).
+    from src.metrics import start_metrics_server
+    metrics_port = getattr(Config, "METRICS_PORT", 9109)
+    if start_metrics_server(metrics_port):
+        logger.info("Metrics server started", extra={"event": "metrics_server_started", "port": metrics_port})
 
-    # 2. Initialize scheduler
-    executors = {
-        'blocking_pool': ThreadPoolExecutor(max_workers=3) 
-    }
+    executors = {"blocking_pool": ThreadPoolExecutor(max_workers=3)}
     scheduler = AsyncIOScheduler(executors=executors)
-    logger.info("Scheduler initialized", extra={
-        "event_category": "initialization",
-        "status": "success"
-    })
-    
 
-    # --- HIGH-PRIORITY ASYNC JOBS ---
-    scheduler.add_job(
-        run_job_discoverer,
-        trigger="interval", 
-        minutes=20, 
-        id="job_discoverer",
-    )
+    # --- RSS discovery (async). Gated by RSS_ENABLED so a structured-only run (e.g. ATS-only)
+    # skips the legacy Google-Alerts path. ---
+    if Config.RSS_ENABLED:
+        scheduler.add_job(run_job_discoverer, trigger="interval", minutes=20, id="job_discoverer")
 
-    # --- LOW-PRIORITY SYNC (BLOCKING) JOBS ---
-    scheduler.add_job(
-        cleanup_stuck_jobs_and_temp_files,
-        trigger="interval",
-        hours=24,
-        id="janitor_job",
-        executor='blocking_pool'  # <-- Run in thread pool
-    )
+    # --- Janitor: reset stuck jobs (expiry handled by the Mongo TTL index) ---
+    scheduler.add_job(run_janitor, trigger="interval", hours=24, id="janitor_job",
+                      executor="blocking_pool")
 
-    # scheduler.add_job(
-    #     run_twitter_job,
-    #     trigger="interval",
-    #     minutes=30,
-    #     id="twitter_discoverer_job",
-    # )
+    # --- Board registry: bootstrap the local SQLite polling engine from the durable Mongo
+    # catalog when empty (fresh box / wiped volume). No-op once populated -- never clobbers
+    # live polling state. Only for the registry-backed sources that are enabled. ---
+    from src.sources.ats import _boards_col
+    from src.sources.workday import _wd_col
+    if Config.ATS_INGESTER_ENABLED:
+        registry.bootstrap_from_mongo("ats", _boards_col())
+    if Config.WORKDAY_ENABLED:
+        registry.bootstrap_from_mongo("workday", _wd_col())
 
-    # scheduler.add_job(
-    #     insta_discoverer.run_once,
-    #     trigger="interval",
-    #     minutes=50,
-    #     id="insta_discoverer_job",
-    #     executor='blocking_pool'  # <-- Run in thread pool
-    # )
-    
-    # scheduler.add_job(
-    #     digester.run_daily_digest,
-    #     trigger="interval",
-    #     hours=8,
-    #     id="digester_job",
-    #     executor='blocking_pool'  # <-- Run in thread pool
-    # )
-    
-    # scheduler.add_job(
-    #     content_worker.run_once,
-    #     trigger="interval",
-    #     minutes=20,
-    #     id="worker_job",
-    #     executor='blocking_pool'  # <-- Run in thread pool
-    # )
+    # --- Structured sources: one scheduled job per ENABLED adapter, via the orchestrator.
+    # Each runs fetch -> pipeline -> processed, fully isolated (a broken source can't
+    # affect the others). All gated OFF by default (per-source *_ENABLED flags). ---
+    for spec in SOURCES:
+        if spec.enabled:
+            scheduler.add_job(run_source, trigger="interval", hours=spec.cadence_h,
+                              id=f"src_{spec.name}", args=[spec], executor="blocking_pool")
+            logger.info("Source scheduled", extra={"event_category": "initialization",
+                        "source": spec.name, "cadence_h": spec.cadence_h, "deliver": spec.deliver})
 
+    # --- Universal embedding sweep (Phase 2 L0): embed pending jobs into Mongo BinData
+    # (local fastembed), best-effort + off the ingest write path. ---
+    scheduler.add_job(run_embed_sweep, trigger="interval", minutes=3, id="embed_sweep_job",
+                      executor="blocking_pool")
 
-    print("=" * 50)
-    print("Worker Service is running.")
-    print("  - [Background] Job Discoverer: Every 20 mins")
-    print("  - [Foreground] Job Worker:     Continuous Loop (Prefetch & Pace)")
-    print("Press Ctrl+C to exit.")
-    print("=" * 50)
+    # --- Delivery: the single pusher. Polls processed+undelivered+fresh, posts to the
+    # bot, paced. Self-gates on DELIVERY_ENABLED (default OFF). ---
+    scheduler.add_job(run_delivery, trigger="interval", minutes=15, id="delivery_job",
+                      executor="blocking_pool")
 
-    # 4. Run initial jobs and start the main loop
+    _rss = "ON (20 min + enrichment loop)" if Config.RSS_ENABLED else "OFF (RSS_ENABLED=0)"
+    print("=" * 60)
+    print("PigeonFeed worker running (jobs-only).")
+    print(f"  - RSS discovery      : {_rss}")
+    print(f"  - Structured sources : {[s.name for s in SOURCES if s.enabled] or 'none enabled'}")
+    print("  - Embedding sweep    : every 3 min (local MiniLM -> Mongo BinData)")
+    print(f"  - Delivery           : every 15 min ({'ON' if Config.DELIVERY_ENABLED else 'OFF'})")
+    print("=" * 60)
+
     try:
-        logger.info("Initial sync jobs started", extra={
-            "event_category": "initialization"
-        })
-        # await asyncio.to_thread(insta_discoverer.run_once)
-        # await asyncio.to_thread(content_worker.run_once)
-        # await asyncio.to_thread(digester.run_daily_digest)
-        # logger.info("Initial sync jobs completed", extra={
-        #     "event_category": "initialization",
-        #     "status": "success"
-        # })
-        # logger.info("Initial Twitter discoverer job started", extra={
-        #     "service": "TwitterDiscovererService",
-        #     "event_category": "initialization"
-        # })
-        # await run_twitter_job()
-        logger.info("Initial Job discoverer job started", extra={
-            "service": "JobDiscovererService",
-            "event_category": "initialization"
-        })
-        await run_job_discoverer()
-
-        logger.info("All initial jobs completed, scheduler starting", extra={
-            "event_category": "initialization",
-            "status": "success"
-        })
-        
-        # Start the scheduler
+        if Config.RSS_ENABLED:
+            logger.info("Initial RSS discoverer run", extra={"event_category": "initialization"})
+            await run_job_discoverer()
         scheduler.start()
-        
-        # Start the continuous worker loop (blocks forever)
-        await run_continuous_worker_loop()
-
+        if Config.RSS_ENABLED:
+            await run_continuous_enrichment_loop()   # foreground: enrichment + keep-alive
+        else:
+            logger.info("RSS disabled (RSS_ENABLED=0) -- structured sources only; process stays up "
+                        "for the scheduler", extra={"event_category": "initialization"})
+            await asyncio.Event().wait()             # keep the process alive for the scheduled jobs
     except (KeyboardInterrupt, SystemExit):
-        logger.info("Shutdown signal received", extra={
-            "event_category": "shutdown"
-        })
-        # Shut down the scheduler gracefully
+        logger.info("Shutdown signal received", extra={"event_category": "shutdown"})
         scheduler.shutdown()
-        logger.info("Scheduler shut down completed", extra={
-            "event_category": "shutdown",
-            "status": "success"
-        })
-    except Exception as e:
-        logger.exception("Unhandled exception in main", extra={
-            "event_category": "error"
-        })
+    except Exception:
+        logger.exception("Unhandled exception in main", extra={"event_category": "error"})
         scheduler.shutdown()
 
 

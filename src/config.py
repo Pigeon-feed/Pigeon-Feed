@@ -60,22 +60,29 @@ def load_oci_secrets():
         
 load_oci_secrets()
 
+
+def _int_env(name, default):
+    """int(os.getenv(name, default)) crashes when the var is SET-BUT-EMPTY (getenv
+    returns '' not the default). Treat empty/blank/garbage as the default."""
+    raw = (os.getenv(name) or "").strip()
+    try:
+        return int(raw) if raw else int(default)
+    except (TypeError, ValueError):
+        return int(default)
+
+
+def _float_env(name, default):
+    raw = (os.getenv(name) or "").strip()
+    try:
+        return float(raw) if raw else float(default)
+    except (TypeError, ValueError):
+        return float(default)
+
+
 # A lock to ensure that the key index is updated atomically in a multi-threaded environment.
 key_lock = threading.Lock()
 
 class Config:
-    _usernames_str = os.getenv("INSTA_USERNAMES")
-    _passwords_str = os.getenv("INSTA_PASSWORDS")
-
-    INSTA_USERNAMES = (
-        [u.strip() for u in _usernames_str.split(",")] if _usernames_str else []
-    )
-    INSTA_PASSWORDS = (
-        [p.strip() for p in _passwords_str.split(",")] if _passwords_str else []
-    )
-
-    INSTA_ACCOUNTS = list(zip(INSTA_USERNAMES, INSTA_PASSWORDS))
-
     # --- UPDATED: GROQ KEYS SETUP ---
     _groq_keys_str = os.getenv("GROQ_API_KEYS" if os.getenv("DEVELOPMENT_MODE") != "1" else "GROQ_API_KEY_DEV")
     GROQ_API_KEYS = (
@@ -116,16 +123,100 @@ class Config:
     
     PIGEON_CLAW_API_URL = os.getenv("PIGEON_CLAW_API_URL_DEV") if os.getenv("DEVELOPMENT_MODE") == "1" else os.getenv("PIGEON_CLAW_API_URL")
     PIGEON_CLAW_API_KEY = os.getenv("PIGEON_CLAW_API_KEY_DEV") if os.getenv("DEVELOPMENT_MODE") == "1" else os.getenv("PIGEON_CLAW_API_KEY")
-    
+
+    # --- ATS Ingester (T2 direct-from-company-careers supply). Both default OFF. ---
+    ATS_INGESTER_ENABLED = os.getenv("ATS_INGESTER_ENABLED", "0") == "1"  # run the scheduled jobs at all
+    ATS_DELIVER = os.getenv("ATS_DELIVER", "0") == "1"                    # push ingested jobs to real users
+    # slugs enumerated per host from Common Crawl during registry refresh. Higher =
+    # more boards discovered = more India jobs, but slower/heavier. Tune on server.
+    ATS_ENUM_CAP = _int_env("ATS_ENUM_CAP", 2500)
+
+    # --- JobSpy Ingester (T1 volume: Indeed/Naukri/LinkedIn India). Default OFF. ---
+    JOBSPY_ENABLED = os.getenv("JOBSPY_ENABLED", "0") == "1"
+    JOBSPY_DELIVER = os.getenv("JOBSPY_DELIVER", "0") == "1"
+    # residential proxies ("user:pass@host:port", comma-separated) — REQUIRED to
+    # unlock Naukri (recaptcha) + LinkedIn (rate-limit). Indeed works without them.
+    _jobspy_proxies = os.getenv("JOBSPY_PROXIES")
+    JOBSPY_PROXIES = [p.strip() for p in _jobspy_proxies.split(",")] if _jobspy_proxies else None
+
+    # --- Niche India sources (Unstop / Cutshort / Internshala). Default OFF. ---
+    NICHE_ENABLED = os.getenv("NICHE_ENABLED", "0") == "1"
+    NICHE_DELIVER = os.getenv("NICHE_DELIVER", "0") == "1"
+
+    # --- Naukri browser fetcher (HEADED Chromium; needs xvfb on server). Default OFF. ---
+    NAUKRI_ENABLED = os.getenv("NAUKRI_ENABLED", "0") == "1"
+    NAUKRI_DELIVER = os.getenv("NAUKRI_DELIVER", "0") == "1"
+    NAUKRI_HEADLESS = os.getenv("NAUKRI_HEADLESS", "0") == "1"  # keep 0 — headless is Access-Denied
+
+    # --- Freshness: only NOTIFY users about jobs posted within this window (hours).
+    # Jobs older than this are still stored (dedup/corpus) but never pushed — so a
+    # deep board backfill of months-old jobs can't spam users. Founder chose 24h.
+    MAX_DELIVER_AGE_HOURS = _int_env("MAX_DELIVER_AGE_HOURS", 24)
+    # --- Delivery worker (Phase 1): the SINGLE component that pushes processed jobs to the
+    # bot. Global kill switch (per-source delivery is gated by the *_DELIVER flags, applied
+    # at ingest via the pipeline's `deliverable`). Default OFF. ---
+    DELIVERY_ENABLED = os.getenv("DELIVERY_ENABLED", "0") == "1"
+    # RSS discovery (Google-Alerts -> pending -> enrichment). Default ON; set RSS_ENABLED=0 to run
+    # the STRUCTURED sources only (e.g. an ATS-only run) -- the 6 adapters cover the platforms.
+    RSS_ENABLED = os.getenv("RSS_ENABLED", "1") == "1"
+    DELIVERY_MAX_PER_RUN = _int_env("DELIVERY_MAX_PER_RUN", 200)
+    DELIVERY_PACE_SECONDS = _float_env("DELIVERY_PACE_SECONDS", 0.2)
+    # Scheduled runs fetch SHALLOW (newest pages only) so hourly cycles catch new
+    # jobs cheaply; set FRESH_MODE=0 for a deep one-off backfill. JobSpy asks its
+    # boards only for jobs newer than JOBSPY_HOURS_OLD (its native recency filter).
+    FRESH_MODE = os.getenv("FRESH_MODE", "1") == "1"
+    JOBSPY_HOURS_OLD = _int_env("JOBSPY_HOURS_OLD", 48)
+    # Optional Groq LLM fallback for categorizing titles the rules can't place (novel
+    # roles). OFF by default (spares Groq quota shared with the RSS extractor); cached.
+    CATEGORY_LLM = os.getenv("CATEGORY_LLM", "0") == "1"
+
+    # --- Wellfound browser fetcher (startup jobs; HEADED + DataDome; needs xvfb). OFF. ---
+    WELLFOUND_ENABLED = os.getenv("WELLFOUND_ENABLED", "0") == "1"
+    WELLFOUND_DELIVER = os.getenv("WELLFOUND_DELIVER", "0") == "1"
+
+    # --- Workday ingester (MNC/GCC careers via wday/cxs JSON API). Default OFF. ---
+    WORKDAY_ENABLED = os.getenv("WORKDAY_ENABLED", "0") == "1"
+    WORKDAY_DELIVER = os.getenv("WORKDAY_DELIVER", "0") == "1"
+    WORKDAY_ENUM_CAP = _int_env("WORKDAY_ENUM_CAP", 1500)
+
+    # --- Repost / dedup ledger (seen_jobs): gap-aware repost memory that outlives the jobs TTL ---
+    # A key seen again within LEDGER_GAP_DAYS = a continuous repost -> dropped (already delivered).
+    # Seen again after a longer gap = a new hiring cycle -> re-delivered as fresh (not demoted).
+    LEDGER_GAP_DAYS = _int_env("LEDGER_GAP_DAYS", 21)
+    SEEN_TTL_DAYS = _int_env("SEEN_TTL_DAYS", 60)   # forget a key not seen for this long
+
+    # --- Phase 3: source circuit breaker (auto-disable a source that keeps failing) ---
+    CIRCUIT_FAIL_THRESHOLD = _int_env("CIRCUIT_FAIL_THRESHOLD", 3)    # consecutive failing runs -> open
+    CIRCUIT_COOLDOWN_MINUTES = _int_env("CIRCUIT_COOLDOWN_MINUTES", 60)  # how long the breaker stays open
+    METRICS_PORT = _int_env("METRICS_PORT", 9109)                    # Prometheus /metrics port (Alloy scrapes it)
+
+    # --- Board registry (local SQLite polling engine; Mongo is the durable catalog) ---
+    # The SQLite file holds the board catalog + live polling state (next_poll_at/tier/…).
+    # It's the hot read+write path for backoff polling, kept OFF the shared Atlas cluster.
+    # MUST live on a Docker volume in prod, else a redeploy wipes it (it re-bootstraps from
+    # the Mongo catalog when empty, so that's recoverable — but re-warms the schedule).
+    REGISTRY_DB_PATH = os.getenv("REGISTRY_DB_PATH", "data/registry.db")
+    # Per-run board caps: bound wall-clock + memory (we never fetch the whole 50k at once;
+    # the backoff schedule spreads the long tail across ticks).
+    ATS_MAX_BOARDS_PER_RUN = _int_env("ATS_MAX_BOARDS_PER_RUN", 800)
+    WORKDAY_MAX_BOARDS_PER_RUN = _int_env("WORKDAY_MAX_BOARDS_PER_RUN", 800)
+    # Concurrency for the per-board fetch (I/O-bound; thread stacks are tiny on the 2GB box).
+    ATS_FETCH_WORKERS = _int_env("ATS_FETCH_WORKERS", 32)
+    WORKDAY_FETCH_WORKERS = _int_env("WORKDAY_FETCH_WORKERS", 24)
+    # Backoff-polling tiers (India-recency). Poll intervals in HOURS; age thresholds in DAYS.
+    POLL_NEW_H = _float_env("POLL_NEW_H", 2)          # freshly-seeded board, probation
+    POLL_ACTIVE_H = _float_env("POLL_ACTIVE_H", 3)    # India job seen recently
+    POLL_COOLING_H = _float_env("POLL_COOLING_H", 24)
+    POLL_COLD_H = _float_env("POLL_COLD_H", 72)
+    POLL_INACTIVE_H = _float_env("POLL_INACTIVE_H", 336)  # 14d
+    POLL_COOLING_DAYS = _int_env("POLL_COOLING_DAYS", 14)   # active if India ≤ this
+    POLL_COLD_DAYS = _int_env("POLL_COLD_DAYS", 45)         # cooling up to this
+    POLL_INACTIVE_DAYS = _int_env("POLL_INACTIVE_DAYS", 90) # cold up to this, else inactive
+    POLL_PROBATION_CHECKS = _int_env("POLL_PROBATION_CHECKS", 3)  # new-board tries before demote
+    POLL_MAX_BOARD_FAILURES = _int_env("POLL_MAX_BOARD_FAILURES", 8)  # consecutive errors -> deactivate
+
     TEMP_DIR = "temp_files"
     LOG_LEVEL = logging.DEBUG if os.getenv("LOG_LEVEL") == "DEBUG" else logging.INFO
-
-    @staticmethod
-    def get_random_account():
-        """Returns a random (username, password) tuple from the list."""
-        if not Config.INSTA_ACCOUNTS:
-            return None, None
-        return random.choice(Config.INSTA_ACCOUNTS)
 
     # --- GEMINI KEY METHODS ---
     @staticmethod
@@ -204,24 +295,81 @@ class Config:
 
     @staticmethod
     def validate():
+        # jobs-only: news (insta / Gemini) requirements were removed with the news split.
         if not all(
             [
-                Config.INSTA_USERNAMES,
-                Config.INSTA_PASSWORDS,
-                Config.GEMINI_API_KEYS,
-                Config.GROQ_API_KEYS, # Added validation for Groq
+                Config.GROQ_API_KEYS,
                 Config.MONGO_URI,
                 Config.TELEGRAM_CHAT_ID,
                 Config.TELEGRAM_BOT_TOKEN,
             ]
         ):
             raise ValueError(
-                "Missing required env vars in .env (check GEMINI_API_KEYS and GROQ_API_KEYS)"
+                "Missing required env vars in .env (check GROQ_API_KEYS and MONGO_URI)"
             )
-        if len(Config.INSTA_USERNAMES) != len(Config.INSTA_PASSWORDS):
-            raise ValueError(
-                "The number of INSTA_USERNAMES and INSTA_PASSWORDS in .env must be the same."
-            )
+
+# --- RUN CORRELATION (Phase 3 observability) ---
+# run_id ties a whole scheduled run (orchestrator -> pipeline -> delivery, or one
+# enrichment/embed/discovery cycle) into a single filterable unit; job_kind names it.
+# A Filter injects them onto every record, so no call-site changes are needed.
+#
+# Thread-boundary note (important): contextvars propagate across `await`, and
+# `asyncio.to_thread` copies the context into its worker. But a RAW ThreadPoolExecutor
+# (`ex.submit`/`ex.map`, `loop.run_in_executor(None, ...)`) does NOT copy contextvars to
+# its workers. We stay correct two ways: (1) we enter `run_context(...)` INSIDE each
+# scheduled job function (which itself runs on the apscheduler pool thread), so the var
+# is set on the same thread that reads it; (2) for logging-relevant work dispatched to a
+# raw executor, wrap the callable with `in_current_context()` below.
+import contextvars
+import uuid as _uuid
+from contextlib import contextmanager
+
+run_id_var = contextvars.ContextVar("run_id", default="-")
+job_kind_var = contextvars.ContextVar("job_kind", default="-")
+
+
+def in_current_context(fn):
+    """Wrap `fn` so that when it runs in another (raw ThreadPoolExecutor) thread it
+    re-applies a snapshot of the CURRENT run_id/job_kind before calling. Parallel-safe
+    (each worker sets its own thread-local vars), unlike sharing one copy_context()."""
+    snap_run_id = run_id_var.get()
+    snap_kind = job_kind_var.get()
+
+    def _wrapped(*args, **kwargs):
+        t1 = run_id_var.set(snap_run_id)
+        t2 = job_kind_var.set(snap_kind)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            run_id_var.reset(t1)
+            job_kind_var.reset(t2)
+    return _wrapped
+
+
+class _ContextFilter(logging.Filter):
+    def filter(self, record):
+        record.run_id = run_id_var.get()
+        record.job_kind = job_kind_var.get()
+        return True
+
+
+def new_run_id() -> str:
+    return _uuid.uuid4().hex[:12]
+
+
+@contextmanager
+def run_context(job_kind: str, run_id: str = None):
+    """Bind a run_id + job_kind for the duration of a scheduled job. Every log emitted
+    inside (across await / thread-pool tasks) carries them."""
+    rid = run_id or new_run_id()
+    t_rid = run_id_var.set(rid)
+    t_kind = job_kind_var.set(job_kind)
+    try:
+        yield rid
+    finally:
+        run_id_var.reset(t_rid)
+        job_kind_var.reset(t_kind)
+
 
 # --- LOGGING CONFIGURATION (JSON for Grafana) ---
 
@@ -235,13 +383,15 @@ if root_logger.handlers:
 # 3. Create a StreamHandler (prints to Docker stdout)
 log_handler = logging.StreamHandler(sys.stdout)
 
-# 4. Define the JSON format
+# 4. Define the JSON format. run_id + job_kind come from the context Filter; `event`
+# (the canonical operation discriminator) + counts come from each call's extra={}.
 formatter = jsonlogger.JsonFormatter(
-    '%(asctime)s %(levelname)s %(message)s %(name)s %(filename)s %(lineno)d',
+    '%(asctime)s %(levelname)s %(message)s %(name)s %(filename)s %(lineno)d %(run_id)s %(job_kind)s',
     rename_fields={'asctime': 'timestamp', 'levelname': 'level'}
 )
 
 log_handler.setFormatter(formatter)
+log_handler.addFilter(_ContextFilter())
 
 # 5. Add handler and set level
 root_logger.addHandler(log_handler)

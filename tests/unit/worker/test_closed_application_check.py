@@ -19,7 +19,7 @@ import pytest
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
-from src.extractors.jina_filter import Filter
+from src.enrichment.text_filter import Filter
 from src.database.schemas import JobSchema
 
 
@@ -149,12 +149,11 @@ async def test_worker_marks_closed_and_stops_pipeline():
     """
     job = _make_linkedin_job("job-closed-001")
 
-    with patch("src.services.job_worker.Database") as MockDb, \
-         patch("src.services.job_worker.VectorStore"), \
-         patch("src.services.job_worker.Fetcher") as MockFetcher, \
-         patch("src.services.job_worker.Filter") as MockFilter, \
-         patch("src.services.job_worker.Extractor") as MockExtractor, \
-         patch("src.services.job_worker.GLOBAL_JINA_LIMITER") as MockLimiter, \
+    with patch("src.enrichment.service.Database") as MockDb, \
+         patch("src.enrichment.service.Fetcher") as MockFetcher, \
+         patch("src.enrichment.service.Filter") as MockFilter, \
+         patch("src.enrichment.service.Extractor") as MockExtractor, \
+         patch("src.enrichment.service.GLOBAL_JINA_LIMITER") as MockLimiter, \
          patch("aiohttp.ClientSession"):
 
         MockLimiter.wait_for_slot = AsyncMock()
@@ -166,7 +165,7 @@ async def test_worker_marks_closed_and_stops_pipeline():
         fetcher.get_jina_content = AsyncMock(return_value=CLOSED_REAL_LINKEDIN)
         mock_filter.is_application_closed.return_value = (True, "get notified when a new job is posted")
 
-        from src.services.job_worker import JobWorkerService
+        from src.enrichment.service import JobWorkerService
         service = JobWorkerService()
 
         await service.process_one_job(job, job_id="job-closed-001")
@@ -185,12 +184,11 @@ async def test_worker_continues_pipeline_for_open_job():
     """
     job = _make_linkedin_job("job-open-001")
 
-    with patch("src.services.job_worker.Database") as MockDb, \
-         patch("src.services.job_worker.VectorStore"), \
-         patch("src.services.job_worker.Fetcher") as MockFetcher, \
-         patch("src.services.job_worker.Filter") as MockFilter, \
-         patch("src.services.job_worker.Extractor") as MockExtractor, \
-         patch("src.services.job_worker.GLOBAL_JINA_LIMITER") as MockLimiter, \
+    with patch("src.enrichment.service.Database") as MockDb, \
+         patch("src.enrichment.service.Fetcher") as MockFetcher, \
+         patch("src.enrichment.service.Filter") as MockFilter, \
+         patch("src.enrichment.service.Extractor") as MockExtractor, \
+         patch("src.enrichment.service.GLOBAL_JINA_LIMITER") as MockLimiter, \
          patch("aiohttp.ClientSession"):
 
         MockLimiter.wait_for_slot = AsyncMock()
@@ -213,7 +211,7 @@ async def test_worker_continues_pipeline_for_open_job():
             "tech_stack_good_to_have": ["Go"],
         })
 
-        from src.services.job_worker import JobWorkerService
+        from src.enrichment.service import JobWorkerService
         service = JobWorkerService()
         service.send_job_alert_to_bot = AsyncMock()
 

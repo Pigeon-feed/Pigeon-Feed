@@ -1,5 +1,5 @@
 import pytest
-from src.extractors.jina_filter import Filter
+from src.enrichment.text_filter import Filter
 
 def test_jina_filter_removes_noise():
     f = Filter()
