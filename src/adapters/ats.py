@@ -27,7 +27,7 @@ class AtsAdapter:
         from src.config import Config, in_current_context
         from src.registry import boards as registry
         from src.sources.ats import FETCHERS, ATS_SOURCE
-        from src.pipeline.categorize import is_india
+        from src.pipeline.categorize import is_india, classify_category
 
         limit = self.max_boards or getattr(Config, "ATS_MAX_BOARDS_PER_RUN", 800)
         due = registry.get_due_boards("ats", limit=limit)
@@ -40,30 +40,56 @@ class AtsAdapter:
             fetcher = FETCHERS.get(code)
             if not fetcher:
                 return {"board": b, "raws": [], "india_count": 0, "total": 0, "ok": False}
+            old_etag = b.get("etag")
             try:
-                res = fetcher(b["slug"])
+                res = fetcher(b["slug"], etag=old_etag)
             except Exception:
                 return {"board": b, "raws": [], "india_count": 0, "total": 0, "ok": False}
             if not res:   # fetcher returns None when the board is gone / API shape is wrong
                 return {"board": b, "raws": [], "india_count": 0, "total": 0, "ok": False}
-            company, jobs = res
-            raws, seen = [], set()
+            company, jobs, new_etag = res
+
+            # ETag 304: fetcher returned empty list + same etag → no change
+            etag_changed = (new_etag != old_etag) if (old_etag and new_etag) else True
+
+            raws, seen, tech_count = [], set(), 0
+            newest_pub = None
             for j in jobs:
                 url = j.get("url")
                 title = (j.get("title") or "").strip()
                 loc = (j.get("location") or "").strip()
-                if not url or not title or url in seen or not is_india(loc):
+                if not url or not title or url in seen or not is_india(loc) or classify_category(title) is None:
                     continue
                 seen.add(url)
+                tech_count += 1
+
+                pub = j.get("published")
+                if pub:
+                    try:
+                        pub_epoch = int(pub.timestamp())
+                        if newest_pub is None or pub_epoch > newest_pub:
+                            newest_pub = pub_epoch
+                    except Exception:
+                        pass
+
                 raws.append(RawJob(
                     title=title, url=url,
                     company=company or b.get("company_name") or "",
                     location=loc or "India", job_type=j.get("job_type"),
-                    published=j.get("published"),   # real date or None (fetchers never fake now())
+                    published=pub,   # real date or None (fetchers never fake now())
                     source=ATS_SOURCE.get(code, code),
                     source_tag=b.get("board_url") or f"ats:{code}",
                 ))
-            return {"board": b, "raws": raws, "india_count": len(raws), "total": len(jobs), "ok": True}
+
+            # Tech-heavy heuristic: ≥30% of board's jobs are tech AND ≥5 tech jobs
+            total_jobs = len(jobs)
+            tech_heavy = (total_jobs >= 5 and tech_count >= 5
+                          and (tech_count / max(total_jobs, 1)) >= 0.30)
+
+            return {"board": b, "raws": raws, "india_count": len(raws), "total": total_jobs,
+                    "ok": True, "last_india_seen": newest_pub,
+                    "tech_heavy": tech_heavy, "etag_changed": etag_changed,
+                    "etag": new_etag}
 
         workers = getattr(Config, "ATS_FETCH_WORKERS", 32)
         with ThreadPoolExecutor(max_workers=workers) as ex:

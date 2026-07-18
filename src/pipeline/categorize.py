@@ -74,10 +74,11 @@ NON_TECH_RE = re.compile(
 
 # Any of these = a tech/IT signal; keep (default to software) even if not in a specific bucket.
 BROAD_TECH_RE = re.compile(
-    r"(engineer|developer|software|programmer|coding|technical|\bit\b|\bict\b|sysadmin|devops|\bsre\b|"
+    r"(engineer|developer|software|programmer|coding|\bcode\b|technical|\bit\b|\bict\b|sysadmin|devops|\bsre\b|"
     r"backend|back.end|frontend|front.end|full.?stack|\bapi\b|database|\bsql\b|\bqa\b|\bsdet\b|automation|"
     r"\bml\b|machine learning|\bai\b|data scien|data engineer|analytics|cloud|kubernetes|docker|cyber|"
-    r"infosec|security|platform|architect|blockchain|web3|firmware|embedded|salesforce|\bsap\b|\berp\b|\bux\b|\bui\b)",
+    r"infosec|security|platform|architect|blockchain|web3|firmware|embedded|salesforce|\bsap\b|\berp\b|\bux\b|\bui\b|"
+    r"orchestrat|\bagent\b|\bllm\b|\bmodel\b)",
     re.I)
 
 # word-bounded so "intern" doesn't match "internal"/"international", "entry" not "data entry", etc.

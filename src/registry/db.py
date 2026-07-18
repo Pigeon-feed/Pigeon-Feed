@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS ats_boards (
   consecutive_failures INTEGER DEFAULT 0,
   probation_checks     INTEGER DEFAULT 0,
   poll_tier     TEXT DEFAULT 'new',
+  etag          TEXT DEFAULT NULL,
   next_poll_at  INTEGER NOT NULL DEFAULT 0,
   added_at      INTEGER,
   source        TEXT
@@ -63,6 +64,7 @@ CREATE TABLE IF NOT EXISTS workday_boards (
   consecutive_failures INTEGER DEFAULT 0,
   probation_checks     INTEGER DEFAULT 0,
   poll_tier     TEXT DEFAULT 'new',
+  etag          TEXT DEFAULT NULL,
   next_poll_at  INTEGER NOT NULL DEFAULT 0,
   added_at      INTEGER,
   source        TEXT
@@ -97,9 +99,14 @@ def connect():
 
 
 def bootstrap_schema(conn=None):
-    """Create the tables + indexes (idempotent)."""
+    """Create the tables + indexes (idempotent) and migrate existing tables."""
     conn = conn or connect()
     conn.executescript(_ATS_DDL + _WORKDAY_DDL)
+    for table in (ATS_TABLE, WORKDAY_TABLE):
+        try:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN etag TEXT DEFAULT NULL")
+        except sqlite3.OperationalError:
+            pass  # column already exists
     conn.commit()
 
 

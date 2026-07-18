@@ -41,7 +41,7 @@ class WorkdayAdapter:
         from src.config import Config, in_current_context
         from src.registry import boards as registry
         from src.sources.workday import _fetch
-        from src.pipeline.categorize import is_india
+        from src.pipeline.categorize import is_india, classify_category
         from src.pipeline.ghost import parse_relative_date
 
         limit = self.max_boards or getattr(Config, "WORKDAY_MAX_BOARDS_PER_RUN", 800)
@@ -55,21 +55,40 @@ class WorkdayAdapter:
                                      pages=self.pages)
             except Exception:
                 return {"board": b, "raws": [], "india_count": 0, "total": 0, "ok": False}
-            raws, seen = [], set()
+            raws, seen, tech_count = [], set(), 0
+            newest_pub = None
             for j in jobs:
                 url = j.get("url")
                 title = (j.get("title") or "").strip()
                 loc = (j.get("location") or "").strip()
-                if not url or not title or url in seen or not is_india(loc):
+                if not url or not title or url in seen or not is_india(loc) or classify_category(title) is None:
                     continue
                 seen.add(url)
+                tech_count += 1
+
+                pub = parse_relative_date(j.get("posted"))
+                if pub:
+                    try:
+                        pub_epoch = int(pub.timestamp())
+                        if newest_pub is None or pub_epoch > newest_pub:
+                            newest_pub = pub_epoch
+                    except Exception:
+                        pass
+
                 raws.append(RawJob(
                     title=title, url=url, company=b.get("company_name", ""),
                     location=loc or "India", job_type="Full-time",
-                    published=parse_relative_date(j.get("posted")),
+                    published=pub,
                     source="myworkdayjobs.com", source_tag=b.get("host", "workday"),
                 ))
-            return {"board": b, "raws": raws, "india_count": len(raws), "total": total, "ok": True}
+
+            # Tech-heavy heuristic (same as ATS adapter)
+            tech_heavy = (total >= 5 and tech_count >= 5
+                          and (tech_count / max(total, 1)) >= 0.30)
+
+            return {"board": b, "raws": raws, "india_count": len(raws), "total": total,
+                    "ok": True, "last_india_seen": newest_pub,
+                    "tech_heavy": tech_heavy, "etag_changed": True, "etag": None}
 
         workers = getattr(Config, "WORKDAY_FETCH_WORKERS", 24)
         with ThreadPoolExecutor(max_workers=workers) as ex:
