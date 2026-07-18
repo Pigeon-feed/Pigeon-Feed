@@ -34,7 +34,9 @@ def _get_text(url, timeout=20):
     except Exception:
         return None
 
-def _get_json(url, timeout=20, retries=1):
+def _get_json(url, timeout=20, retries=1, etag=None):
+    """JSON fetch without ETag tracking. Returns parsed data or None.
+    For ETag-aware fetching, use _get_text_with_etag directly."""
     for attempt in range(retries + 1):
         t = _get_text(url, timeout)
         if t is not None:
@@ -45,6 +47,30 @@ def _get_json(url, timeout=20, retries=1):
         if attempt < retries:
             time.sleep(1.5 * (attempt + 1))  # transient error / rate-limit backoff
     return None
+
+def _get_text_with_etag(url, timeout=20, etag=None):
+    """Fetch JSON with optional ETag conditional request. Returns (data, new_etag) or
+    (None, None) on error. On 304, returns ({}, etag) to signal no change."""
+    try:
+        headers = {"User-Agent": UA}
+        if etag:
+            headers["If-None-Match"] = etag
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout, context=_CTX) as r:
+            new_etag = r.headers.get("ETag")
+            if r.status == 304:
+                return {}, etag
+            if r.status == 200:
+                body = r.read().decode("utf-8", "replace")
+                data = json.loads(body)
+                return data, new_etag
+            return None, None
+    except urllib.error.HTTPError as e:
+        if e.code == 304:
+            return {}, etag
+        return None, None
+    except Exception:
+        return None, None
 
 def _post_json(url, payload, headers, timeout=15):
     try:
@@ -61,9 +87,14 @@ def _post_json(url, payload, headers, timeout=15):
 
 
 # ------------------------- per-ATS fetchers -------------------------
-# each returns (company_name, [ {title, location, url, job_type} ]) or None if the board doesn't exist
-def fetch_greenhouse(slug):
-    d = _get_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=false")
+# each returns (company_name, [ {title, location, url, job_type} ], new_etag)
+# or None if the board doesn't exist
+def fetch_greenhouse(slug, etag=None):
+    d, new_etag = _get_text_with_etag(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=false", etag=etag)
+    if d is None:
+        return None
+    if not d:  # 304 Not Modified
+        return _slug_to_name(slug), [], new_etag
     if not isinstance(d, dict) or "jobs" not in d:
         return None
     meta = _get_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}")
@@ -71,28 +102,40 @@ def fetch_greenhouse(slug):
     jobs = [{"title": j.get("title", ""), "location": (j.get("location") or {}).get("name", "") or "",
              "url": j.get("absolute_url", ""), "job_type": None,
              "published": _epoch_or_iso(j.get("updated_at"))} for j in d["jobs"]]
-    return name, jobs
+    return name, jobs, new_etag
 
-def fetch_lever(slug):
-    d = _get_json(f"https://api.lever.co/v0/postings/{slug}?mode=json")
+def fetch_lever(slug, etag=None):
+    d, new_etag = _get_text_with_etag(f"https://api.lever.co/v0/postings/{slug}?mode=json", etag=etag)
+    if d is None:
+        return None
+    if not d:  # 304
+        return _slug_to_name(slug), [], new_etag
     if not isinstance(d, list):
         return None
     jobs = [{"title": j.get("text", ""), "location": (j.get("categories") or {}).get("location", "") or "",
              "url": j.get("hostedUrl", ""), "job_type": (j.get("categories") or {}).get("commitment"),
              "published": _epoch_or_iso(j.get("createdAt"))} for j in d]
-    return _slug_to_name(slug), jobs
+    return _slug_to_name(slug), jobs, new_etag
 
-def fetch_ashby(slug):
-    d = _get_json(f"https://api.ashbyhq.com/posting-api/job-board/{slug}?includeCompensation=false")
+def fetch_ashby(slug, etag=None):
+    d, new_etag = _get_text_with_etag(f"https://api.ashbyhq.com/posting-api/job-board/{slug}?includeCompensation=false", etag=etag)
+    if d is None:
+        return None
+    if not d:  # 304
+        return _slug_to_name(slug), [], new_etag
     if not isinstance(d, dict) or "jobs" not in d:
         return None
     jobs = [{"title": j.get("title", ""), "location": j.get("location", "") or "",
              "url": j.get("jobUrl") or j.get("applicationUrl") or "",
              "job_type": j.get("employmentType"), "published": _epoch_or_iso(j.get("publishedDate"))} for j in d["jobs"]]
-    return _slug_to_name(slug), jobs
+    return _slug_to_name(slug), jobs, new_etag
 
-def fetch_smartrecruiters(slug):
-    d = _get_json(f"https://api.smartrecruiters.com/v1/companies/{slug}/postings?limit=100")
+def fetch_smartrecruiters(slug, etag=None):
+    d, new_etag = _get_text_with_etag(f"https://api.smartrecruiters.com/v1/companies/{slug}/postings?limit=100", etag=etag)
+    if d is None:
+        return None
+    if not d:  # 304
+        return _slug_to_name(slug), [], new_etag
     if not isinstance(d, dict) or "content" not in d:
         return None
     jobs = []
@@ -103,9 +146,10 @@ def fetch_smartrecruiters(slug):
                      "url": f"https://jobs.smartrecruiters.com/{slug}/{j.get('id')}" if j.get("id") else "",
                      "job_type": (j.get("typeOfEmployment") or {}).get("label"),
                      "published": _epoch_or_iso(j.get("releasedDate"))})
-    return _slug_to_name(slug), jobs
+    return _slug_to_name(slug), jobs, new_etag
 
-def fetch_workable(slug):
+def fetch_workable(slug, etag=None):
+    # Workable API does not support ETag — always full fetch.
     d = _get_json(f"https://apply.workable.com/api/v1/widget/accounts/{slug}?details=true")
     if not isinstance(d, dict) or "jobs" not in d:
         return None
@@ -114,15 +158,19 @@ def fetch_workable(slug):
              "location": ", ".join(x for x in [j.get("city"), j.get("country")] if x),
              "url": j.get("url") or j.get("application_url") or "",
              "job_type": j.get("employment_type"), "published": _epoch_or_iso(j.get("published_on"))} for j in d["jobs"]]
-    return name, jobs
+    return name, jobs, None
 
 def _bz_part(v):
     if isinstance(v, dict):
         return str(v.get("name") or "")
     return str(v) if v else ""
 
-def fetch_breezy(slug):
-    d = _get_json(f"https://{slug}.breezy.hr/json")
+def fetch_breezy(slug, etag=None):
+    d, new_etag = _get_text_with_etag(f"https://{slug}.breezy.hr/json", etag=etag)
+    if d is None:
+        return None
+    if not d:  # 304
+        return _slug_to_name(slug), [], new_etag
     if not isinstance(d, list):
         return None
     jobs = []
@@ -138,13 +186,14 @@ def fetch_breezy(slug):
                      "url": j.get("url") or f"https://{slug}.breezy.hr/p/{j.get('_id', '')}",
                      "job_type": jt.get("name") if isinstance(jt, dict) else jt,
                      "published": _epoch_or_iso(j.get("published_date"))})
-    return _slug_to_name(slug), jobs
+    return _slug_to_name(slug), jobs, new_etag
 
 _KEKA_GUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
-def fetch_keka(slug):
+def fetch_keka(slug, etag=None):
     """Keka (Indian HRMS, small/mid India cos). 2-step: careers page has a portal
-    GUID -> the embedjobs API returns rich jobs (publishedOn ISO, jobLocations w/ country)."""
+    GUID -> the embedjobs API returns rich jobs (publishedOn ISO, jobLocations w/ country).
+    Keka API does not support ETag — always full fetch."""
     html = _get_text(f"https://{slug}.keka.com/careers/", timeout=15)
     if not html:
         return None
@@ -163,7 +212,7 @@ def fetch_keka(slug):
         jobs.append({"title": j.get("title", ""), "location": loc_str,
                      "url": f"https://{slug}.keka.com/careers/jobdetails/{j.get('id')}",
                      "job_type": j.get("jobType"), "published": _epoch_or_iso(j.get("publishedOn"))})
-    return _slug_to_name(slug), jobs
+    return _slug_to_name(slug), jobs, None
 
 def _post_json_body(url, payload, timeout=15):
     try:
@@ -182,8 +231,9 @@ def _zoho_date(v):
             pass
     return None
 
-def fetch_zoho(slug):
-    """Zoho Recruit (huge among Indian SMBs) — public career API, no auth."""
+def fetch_zoho(slug, etag=None):
+    """Zoho Recruit (huge among Indian SMBs) — public career API, no auth.
+    Zoho API does not support ETag — always full fetch."""
     d = _get_json(f"https://{slug}.zohorecruit.com/recruit/v2/public/Job_Openings"
                   f"?pagename=Careers&source=CareerSite&extra_fields=%5B%22Date_Opened%22%5D")
     raw = (d or {}).get("data") if isinstance(d, dict) else None
@@ -195,11 +245,12 @@ def fetch_zoho(slug):
         jobs.append({"title": j.get("Posting_Title") or j.get("Job_Opening_Name", ""), "location": loc,
                      "url": j.get("$url") or f"https://{slug}.zohorecruit.com/jobs/Careers",
                      "job_type": j.get("Job_Type"), "published": _zoho_date(j.get("Date_Opened"))})
-    return _slug_to_name(slug), jobs
+    return _slug_to_name(slug), jobs, None
 
-def fetch_greythr(slug):
+def fetch_greythr(slug, etag=None):
     """greytHR Recruit (Indian HRMS) — public POST career API. India-native, so no
-    location names (they're IDs) -> label India; the API's created_at is a real date."""
+    location names (they're IDs) -> label India; the API's created_at is a real date.
+    greytHR API does not support ETag — always full fetch."""
     d = _post_json_body(f"https://{slug}.greythr.com/hire/api/career/published_jobs/", {})
     raw = (d or {}).get("data") if isinstance(d, dict) else None
     if not raw:
@@ -207,10 +258,11 @@ def fetch_greythr(slug):
     jobs = [{"title": j.get("title", ""), "location": "India",
              "url": f"https://{slug}.greythr.com/hire/jobs/{j.get('slug') or j.get('id')}",
              "job_type": j.get("job_type"), "published": _epoch_or_iso(j.get("created_at"))} for j in raw]
-    return _slug_to_name(slug), jobs
+    return _slug_to_name(slug), jobs, None
 
-def fetch_zappyhire(slug):
-    """Zappyhire (small Ernakulam ATS, India). Public jobsearch API."""
+def fetch_zappyhire(slug, etag=None):
+    """Zappyhire (small Ernakulam ATS, India). Public jobsearch API.
+    Zappyhire API does not support ETag — always full fetch."""
     d = _get_json(f"https://{slug}.zappyhire-multitenant-be-prod.zappyhire.com/api/jobs/jobsearch/?page=1&page_size=50")
     hits = ((d or {}).get("results") or {}).get("hits") if isinstance(d, dict) else None
     if not hits:
@@ -228,7 +280,7 @@ def fetch_zappyhire(slug):
         jobs.append({"title": src.get("title", ""), "location": src.get("location") or "India",
                      "url": f"https://recruitcareers.zappyhire.com/{slug}?job={src.get('job')}",
                      "job_type": src.get("job_type"), "published": pub})
-    return _slug_to_name(slug), jobs
+    return _slug_to_name(slug), jobs, None
 
 FETCHERS = {"gh": fetch_greenhouse, "lv": fetch_lever, "as": fetch_ashby, "sr": fetch_smartrecruiters,
             "wk": fetch_workable, "bz": fetch_breezy, "ke": fetch_keka, "zr": fetch_zoho, "gt": fetch_greythr,

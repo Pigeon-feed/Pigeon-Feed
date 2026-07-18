@@ -18,8 +18,8 @@ _IDENTITY = {"ats": ("ats", "slug", "company_name", "board_url"),
 # shared polling/state columns (present on both tables)
 _POLL_COLS = ("total_count", "india_count", "has_india", "is_blocked", "is_active",
               "last_india_seen", "last_checked_at", "last_status",
-              "consecutive_failures", "probation_checks", "poll_tier", "next_poll_at",
-              "added_at", "source")
+              "consecutive_failures", "probation_checks", "poll_tier", "etag",
+              "next_poll_at", "added_at", "source")
 
 
 def _now():
@@ -61,7 +61,8 @@ def record_board_results(kind, results, now=None):
     (never per-thread writes -> no SQLite lock contention).
 
     results: iterable of {"board": <row dict from get_due_boards>, "india_count": int,
-             "total": int, "ok": bool}. Returns the number of boards updated.
+             "total": int, "ok": bool, "tech_heavy": bool, "etag_changed": bool,
+             "etag": str|None}. Returns the number of boards updated.
     """
     now = now if now is not None else _now()
     table = _table(kind)
@@ -69,7 +70,14 @@ def record_board_results(kind, results, now=None):
     for r in results:
         board = r["board"]
         upd = apply_result(board, india_count=r.get("india_count", 0),
-                           ok=r.get("ok", True), total=r.get("total", 0), now=now)
+                           ok=r.get("ok", True), total=r.get("total", 0), now=now,
+                           last_india_seen=r.get("last_india_seen"),
+                           tech_heavy=r.get("tech_heavy", False),
+                           etag_changed=r.get("etag_changed", True))
+        # Persist the new ETag (fetcher returns it; None for non-cacheable platforms)
+        new_etag = r.get("etag")
+        if new_etag is not None:
+            upd["etag"] = new_etag
         cols = list(upd.keys())
         updates.append((", ".join(f"{c}=?" for c in cols),
                         [upd[c] for c in cols] + [board["id"]]))

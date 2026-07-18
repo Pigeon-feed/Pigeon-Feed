@@ -1,14 +1,16 @@
-"""Pure backoff-polling logic for the board registry (no I/O, no DB).
+"""Hybrid Priority Scheduler (HPS) for the board registry (no I/O, no DB).
 
-Two independent axes (see spec §6/§14):
-  1. India-recency tier  -> normal cadence: new / active / cooling / cold / inactive,
-     keyed off how long ago the board last yielded an India job. Self-correcting:
-     any scrape that finds an India job snaps the board back to `active`.
-  2. Failure backoff     -> on a fetch ERROR (timeout/4xx/5xx), exponential backoff;
-     after POLL_MAX_BOARD_FAILURES in a row the board is deactivated (dead/renamed).
+HPS = 1 + velocity + hiring_window + tech_heavy, clamped 1-5.
+Four pace queues (not five tiers): fast=3h, medium=6h, slow=12h, floor=24h.
+Probation boards ("new") get a one-shot 3h check; HPS determines their real queue
+after the first scrape.
 
-Deterministic hash-based jitter (not `random`) keeps a 50k bulk insert from all coming
-due at once, while staying exactly reproducible in tests.
+Two independent axes:
+  1. HPS (dynamic)       -> normal cadence: fast / medium / slow / floor.
+  2. Failure backoff     -> exponential backoff on fetch errors; deactivate after
+     POLL_MAX_BOARD_FAILURES consecutive failures.
+
+Deterministic hash-based jitter keeps a 50k bulk insert from all coming due at once.
 """
 import hashlib
 
@@ -31,28 +33,60 @@ def _stable_hash(s):
     return int(hashlib.md5((s or "").encode("utf-8")).hexdigest()[:8], 16)
 
 
-def compute_tier(last_india_seen, now):
-    """India-recency tier from `last_india_seen` (epoch secs, or None/0 = never)."""
-    if not last_india_seen:
-        return "new"
-    age_days = (now - last_india_seen) / _DAY
-    if age_days <= _i("POLL_COOLING_DAYS", 14):
-        return "active"
-    if age_days <= _i("POLL_COLD_DAYS", 45):
-        return "cooling"
-    if age_days <= _i("POLL_INACTIVE_DAYS", 90):
-        return "cold"
-    return "inactive"
+# --- HPS signal helpers (called by adapters) ---
+
+def compute_job_velocity(india_tech_count):
+    """0 = empty / zero jobs, 1 = some, 2 = 10+."""
+    if india_tech_count >= 10:
+        return 2
+    if india_tech_count >= 1:
+        return 1
+    return 0
 
 
-def tier_interval_seconds(tier):
-    """Base poll interval (seconds) for a tier."""
-    hours = {
-        "new": _f("POLL_NEW_H", 2), "active": _f("POLL_ACTIVE_H", 3),
-        "cooling": _f("POLL_COOLING_H", 24), "cold": _f("POLL_COLD_H", 72),
-        "inactive": _f("POLL_INACTIVE_H", 336),
-    }.get(tier, _f("POLL_ACTIVE_H", 3))
-    return int(hours * 3600)
+def compute_hiring_window(last_india_seen, now):
+    """+2 if the board yielded an India job within the last 7 days."""
+    if last_india_seen and (now - last_india_seen) <= 7 * _DAY:
+        return 2
+    return 0
+
+
+def compute_hps(india_tech_count, last_india_seen, now, *, tech_heavy=False):
+    """Hiring Priority Score: 1 + velocity + hiring_window + tech_heavy, clamped 1-5."""
+    velocity = compute_job_velocity(india_tech_count)
+    window = compute_hiring_window(last_india_seen, now)
+    th = 1 if tech_heavy else 0
+    return max(1, min(5, 1 + velocity + window + th))
+
+
+# --- Queue mapping ---
+
+_HPS_TO_QUEUE = {
+    5: "fast", 4: "fast",
+    3: "medium",
+    2: "slow",
+    1: "floor",
+}
+
+# "new" = probation board; maps to floor (24h) but bootstrap seeds it with a 3h spread.
+# The adapter sets next_poll_at to now+3h for new boards via the spread offset.
+_QUEUE_INTERVALS = {
+    "fast": lambda: _f("POLL_FAST_H", 3),
+    "medium": lambda: _f("POLL_MEDIUM_H", 6),
+    "slow": lambda: _f("POLL_SLOW_H", 12),
+    "floor": lambda: _f("POLL_FLOOR_H", 24),
+    "new": lambda: _f("POLL_NEW_H", 3),
+}
+
+
+def hps_to_queue(hps):
+    return _HPS_TO_QUEUE.get(max(1, min(5, hps)), "floor")
+
+
+def queue_interval_seconds(queue):
+    """Base poll interval (seconds) for a pace queue."""
+    fn = _QUEUE_INTERVALS.get(queue, _QUEUE_INTERVALS["floor"])
+    return int(fn() * 3600)
 
 
 def jitter(board_id, base_seconds):
@@ -70,47 +104,102 @@ def spread_offset(board_id, window_seconds):
     return _stable_hash(board_id) % window
 
 
-def apply_result(board, *, india_count, ok, total=0, now):
+# --- Main result applier ---
+
+def apply_result(board, *, india_count, ok, total=0, now, last_india_seen=None,
+                 tech_heavy=False, etag_changed=True):
     """Given the current board row (dict) + a scrape outcome, return the dict of polling
-    columns to UPDATE. Pure — no DB, no clock. Handles both the recency and failure axes.
+    columns to UPDATE. Pure — no DB, no clock.
 
     board: the row from get_due_boards (needs id, last_india_seen, poll_tier,
-           consecutive_failures, probation_checks).
+           consecutive_failures, probation_checks, etag).
     india_count: jobs from this scrape that passed the India filter.
     ok: True if the fetch itself succeeded (even with 0 jobs); False on error.
     total: total jobs the board returned this scrape (for last_status ok-vs-empty).
+    tech_heavy: True if board meets the tech-heavy heuristic (≥30% tech AND ≥5 tech jobs).
+    etag_changed: False when ETag matched (304) — skip re-classification, keep tier,
+                  just advance next_poll_at.
     """
     bid = board.get("id", "")
 
+    # --- ETag 304: no change detected ---
+    if ok and not etag_changed:
+        queue = hps_to_queue(_hps_from_board(board, now))
+        next_q = queue_interval_seconds(queue)
+        return {
+            "consecutive_failures": 0, "is_active": 1, "last_checked_at": now,
+            "total_count": int(total or 0), "india_count": 0,
+            "has_india": 1 if board.get("has_india") else 0,
+            "last_status": "not_modified",
+            "next_poll_at": now + jitter(bid, next_q),
+        }
+
+    # --- Fetch error ---
     if not ok:
         failures = int(board.get("consecutive_failures") or 0) + 1
         is_active = 0 if failures >= _i("POLL_MAX_BOARD_FAILURES", 8) else 1
-        tier = board.get("poll_tier") or compute_tier(board.get("last_india_seen"), now)
-        backoff = min(tier_interval_seconds(tier) * (2 ** failures), _MAX_BACKOFF)
-        return {"consecutive_failures": failures, "is_active": is_active, "poll_tier": tier,
+        queue = hps_to_queue(_hps_from_board(board, now))
+        backoff = min(queue_interval_seconds(queue) * (2 ** failures), _MAX_BACKOFF)
+        return {"consecutive_failures": failures, "is_active": is_active,
                 "next_poll_at": now + jitter(bid, backoff),
                 "last_checked_at": now, "last_status": "error"}
 
+    # --- Fetch succeeded (full response, ETag changed or non-cacheable) ---
     updates = {
         "consecutive_failures": 0, "is_active": 1, "last_checked_at": now,
         "total_count": int(total or 0), "india_count": int(india_count or 0),
         "has_india": 1 if india_count > 0 else 0,
     }
+
     if india_count > 0:
-        # self-correcting: any India job snaps back to active + resets probation.
-        updates.update({"last_india_seen": now, "poll_tier": "active",
-                        "probation_checks": 0, "last_status": "ok"})
+        # Self-correcting: snap last_india_seen to the newest job's pub date (or now);
+        # compute HPS from the OLD last_india_seen (the hiring_window signal reflects
+        # prior activity, not this scrape).
+        prev_seen = board.get("last_india_seen")
+        seen_time = last_india_seen or now
+        updates["last_india_seen"] = seen_time
+        hps = compute_hps(india_count, prev_seen, now, tech_heavy=tech_heavy)
+        queue = hps_to_queue(hps)
+        updates["poll_tier"] = queue
+        updates["probation_checks"] = 0
+        updates["last_status"] = "ok"
     else:
+        # No India jobs this scrape.
         updates["last_status"] = "empty" if not total else "ok"
         if not board.get("last_india_seen"):
-            # never yielded India -> count down probation, then demote to inactive.
+            # Never yielded India -> count down probation, then demote to floor.
             checks = int(board.get("probation_checks") or 0) + 1
             updates["probation_checks"] = checks
-            updates["poll_tier"] = ("inactive" if checks >= _i("POLL_PROBATION_CHECKS", 3)
-                                    else "new")
+            if checks >= _i("POLL_PROBATION_CHECKS", 3):
+                updates["poll_tier"] = "floor"
+            else:
+                # Still in probation — check again in 3h.
+                updates["poll_tier"] = "new"
         else:
-            # had India before -> let the recency tier decay naturally.
-            updates["poll_tier"] = compute_tier(board.get("last_india_seen"), now)
+            # Had India before — compute HPS from stale data; it decays naturally.
+            hps = compute_hps(0, board.get("last_india_seen"), now, tech_heavy=tech_heavy)
+            queue = hps_to_queue(hps)
+            updates["poll_tier"] = queue
 
-    updates["next_poll_at"] = now + jitter(bid, tier_interval_seconds(updates["poll_tier"]))
+    next_q = queue_interval_seconds(updates["poll_tier"])
+    updates["next_poll_at"] = now + jitter(bid, next_q)
     return updates
+
+
+def _hps_from_board(board, now):
+    """Derive a board's current HPS from its stored state (for ETag-304 and error paths)."""
+    india_count = int(board.get("india_count") or 0)
+    last_seen = board.get("last_india_seen")
+    th = board.get("poll_tier") in ("fast",)  # approx: if already fast, assume tech_heavy
+    return compute_hps(india_count, last_seen, now, tech_heavy=th)
+
+
+# --- Backward-compat aliases for boards.py imports ---
+def compute_tier(_last_india_seen, _now):
+    """Deprecated: use compute_hps + hps_to_queue. Kept for bootstrap_from_mongo."""
+    return "new"
+
+
+def tier_interval_seconds(queue):
+    """Deprecated: use queue_interval_seconds. Kept for bootstrap_from_mongo."""
+    return queue_interval_seconds(queue)

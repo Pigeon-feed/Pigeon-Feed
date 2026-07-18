@@ -203,15 +203,12 @@ class Config:
     # Concurrency for the per-board fetch (I/O-bound; thread stacks are tiny on the 2GB box).
     ATS_FETCH_WORKERS = _int_env("ATS_FETCH_WORKERS", 32)
     WORKDAY_FETCH_WORKERS = _int_env("WORKDAY_FETCH_WORKERS", 24)
-    # Backoff-polling tiers (India-recency). Poll intervals in HOURS; age thresholds in DAYS.
-    POLL_NEW_H = _float_env("POLL_NEW_H", 2)          # freshly-seeded board, probation
-    POLL_ACTIVE_H = _float_env("POLL_ACTIVE_H", 3)    # India job seen recently
-    POLL_COOLING_H = _float_env("POLL_COOLING_H", 24)
-    POLL_COLD_H = _float_env("POLL_COLD_H", 72)
-    POLL_INACTIVE_H = _float_env("POLL_INACTIVE_H", 336)  # 14d
-    POLL_COOLING_DAYS = _int_env("POLL_COOLING_DAYS", 14)   # active if India ≤ this
-    POLL_COLD_DAYS = _int_env("POLL_COLD_DAYS", 45)         # cooling up to this
-    POLL_INACTIVE_DAYS = _int_env("POLL_INACTIVE_DAYS", 90) # cold up to this, else inactive
+    # Hybrid scheduler 4-pace intervals (hours).
+    POLL_FAST_H = _float_env("POLL_FAST_H", 3)       # HPS 4-5: fast-moving boards
+    POLL_MEDIUM_H = _float_env("POLL_MEDIUM_H", 6)    # HPS 3: moderate hiring signal
+    POLL_SLOW_H = _float_env("POLL_SLOW_H", 12)       # HPS 2: stale but not dead
+    POLL_FLOOR_H = _float_env("POLL_FLOOR_H", 24)     # HPS 1: floor cadence
+    POLL_NEW_H = _float_env("POLL_NEW_H", 3)           # probation boards
     POLL_PROBATION_CHECKS = _int_env("POLL_PROBATION_CHECKS", 3)  # new-board tries before demote
     POLL_MAX_BOARD_FAILURES = _int_env("POLL_MAX_BOARD_FAILURES", 8)  # consecutive errors -> deactivate
 
