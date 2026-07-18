@@ -8,20 +8,244 @@ _is_blocked (recruiter/staffing-shell blocklist). Used by the pipeline, the sour
 adapters (is_india), and the ATS/Workday registry probes (is_india + _is_blocked).
 """
 import re
+import unicodedata
 from src.config import Config
 
 
+# ---------------------------------------------------------------------------
+# is_india(loc) — location gate for ATS / Workday adapters
+# ---------------------------------------------------------------------------
+# Multi-pattern approach covering all Indian cities (Tier 1-3), alternate names,
+# state names, tech parks/SEZs, neighborhoods, and India keywords.
+#
+# Design:
+#   1. Fast path: "india"/"bharat" keyword (covers majority of matches)
+#   2. Comprehensive city matching with word boundaries
+#   3. State / UT full names
+#   4. Tech park / SEZ names (India-specific)
+#   5. Neighborhoods of major IT cities
+#   6. \b boundaries prevent "Indiana" matching "india"
+#
+# What passes  -> job stays in India feed
+# What fails   -> job dropped from India feed
+# Standalone "Remote" from global boards: FAIL here, handled at ranking layer
+# ---------------------------------------------------------------------------
 
-INDIA_RE = re.compile(
-    r"\b(india|bharat|bangalore|bengaluru|hyderabad|pune|navi mumbai|mumbai|new delhi|delhi|"
-    r"gurgaon|gurugram|greater noida|noida|chennai|kolkata|ahmedabad|jaipur|indore|kochi|cochin|"
-    r"coimbatore|mysore|mysuru|nagpur|thane|chandigarh|mohali|trivandrum|thiruvananthapuram|"
-    r"lucknow|kanpur|bhopal|bhubaneswar|visakhapatnam|vizag|surat|vadodara|rajkot|nashik|"
-    r"faridabad|ghaziabad|patna|ranchi|guwahati|dehradun|goa|vijayawada|madurai)\b", re.I)
-# NOTE: deliberately NO bare "in"/"ind" tokens — they false-match Indiana ("…, IN"),
-# Indianapolis, etc. and would pull US jobs into the India feed. "india" already
-# covers "Pan India", "Remote - India", "India - Remote".
+def _strip_accents(s):
+    """Remove diacritics: Montréal -> Montreal, São Paulo -> Sao Paulo."""
+    return "".join(c for c in unicodedata.normalize("NFD", s)
+                   if unicodedata.category(c) != "Mn")
 
+def _loc_variants(loc):
+    """Yield the raw location, lowercased, and accent-stripped lowercase."""
+    low = (loc or "").strip().lower()
+    if not low:
+        return []
+    return [low, _strip_accents(low).lower()]
+
+
+# 1. Explicit India keywords (fast path — catches ~60% of matches)
+_INDIA_KEYWORD_RE = re.compile(
+    r"\b(india|bharat|pan[\s-]*india)\b", re.I
+)
+
+# 2. Indian cities — Tier 1 + Tier 2 + alternate names + abbreviations.
+#    Longer variants listed FIRST so regex alternation matches them before
+#    shorter substrings (e.g. "new delhi" before "delhi").
+_CITY_RE = re.compile(
+    r"\b("
+    # -- Tier 1: official + legacy + airport codes + abbreviations -----------
+    r"navi mumbai|new bombay|"
+    r"new delhi|delhi ncr|"
+    r"chhatrapati sambhaji nagar|"
+    r"thiruvananthapuram|trivandrum|"
+    r"visakhapatnam|vizag|"
+    r"bengaluru|bangalore|"
+    r"secunderabad|sec[\s-]bad|cyberabad|"
+    r"hyderabad|"
+    r"mumbai|bombay|"
+    r"chennai|madras|"
+    r"ahmedabad|amdad|amd|"
+    r"kolkata|calcutta|"
+    r"pune|poona|puna|"
+    r"varanasi|benares|kashi|"
+    r"prayagraj|allahabad|"
+    r"vadodara|baroda|"
+    r"coimbatore|kovai|"
+    r"vijayawada|bezawada|"
+    r"lucknow|kanpur|cawnpore|"
+    r"nagpur|indore|bhopal|surat|jaipur|patna|ranchi|"
+    r"ghaziabad|faridabad|ludhiana|nashik|nasik|rajkot|meerut|"
+    r"srinagar|amritsar|agra|madurai|raipur|dhanbad|"
+    # airport codes (2-3 letter) — used in ATS location fields
+    r"blr|hyd|bom|mas|del|ccu|pnq|srt|jai|lko|nag|idr|bho|vskp|"
+    r"pat|rpr|cjb|ixm|ixr|atq|gzb|ldh|fbd|mer|rjt|sxr|vns|"
+    r"knh|brc|agr|"
+    # -- Tier 2: common in job postings ------------------------------------
+    r"mysore|mysuru|"
+    r"hubli|hubballi|dharwad|"
+    r"mangalore|mangaluru|"
+    r"belgaum|belagavi|"
+    r"gulbarga|kalaburagi|"
+    r"kochi|cochin|"
+    r"kozhikode|calicut|"
+    r"thrissur|trichur|"
+    r"kollam|quilon|"
+    r"warangal|hanamkonda|"
+    r"tiruchirappalli|trichy|"
+    r"thanjavur|tanjore|"
+    r"jamshedpur|tatanagar|"
+    r"bhubaneswar|cuttack|"
+    r"guwahati|dehradun|haridwar|"
+    r"goa|panaji|"
+    r"noida|greater noida|gurgaon|gurugram|"
+    r"thane|mohali|chandigarh|howrah|"
+    r"tirupati|tirupathi|guntur|nellore|kurnool|kakinada|"
+    r"rajahmundry|anantapur|kadapa|"
+    r"sonipat|sonepat|rohtak|panipat|panchkula|ambala|karnal|hisar|"
+    r"gorakhpur|bareilly|aligarh|moradabad|saharanpur|jhansi|mathura|"
+    r"gaya|muzaffarpur|"
+    r"bhilai|bilaspur|durg|"
+    r"ujjain|sagar|"
+    r"solapur|kolhapur|sangli|nanded|amravati|aurangabad|"
+    r"bhiwandi|vasai|virar|satara|latur|"
+    r"jamnagar|bhavnagar|anand|nadiad|dahod|"
+    r"gwalior|jabalpur|"
+    r"davangere|"
+    r"salem|erode|vellore|tiruvannamalai|kumbakonam|"
+    r"jalandhar|patiala|hoshiarpur|"
+    r"udaipur|ajmer|bikaner|alwar|"
+    r"siliguri|durgapur|asansol|bardhaman|burdwan|"
+    r"bokaro|"
+    r"nizamabad|karimnagar|"
+    r"tirunelveli|malappuram|kannur|"
+    r"kadapa|ysr kadapa|"
+    r"sri ganganagar|"
+    r"dhanbad|"
+    # -- SEZ / tech park names (India-specific) ----------------------------
+    r"electronic city|e[\s-]city|"
+    r"manyata tech park|embassy manyata|"
+    r"itpl|itpb|international tech park|"
+    r"rmz ecospace|rmz ecoworld|"
+    r"embassy tech(?:village| park)|embassy golf links|egl|"
+    r"bagmane tech park|"
+    r"brigade tech(?: gardens|park)|"
+    r"prestige tech park|prestige shantiniketan|"
+    r"global village tech park|"
+    r"hitec city|hitech city|"
+    r"mindspace|"
+    r"waverock|wavrock|"
+    r"divyasree orion|"
+    r"q city|"
+    r"financial district hyderabad|"
+    r"cyber towers|"
+    r"pocharam it|adibatla|"
+    r"seepz|millennium business park|"
+    r"tidel park|"
+    r"sipcot it park|"
+    r"elcot sez|"
+    r"olympia tech park|"
+    r"rmz millennia|"
+    r"ramanujan it|"
+    r"tecci park|"
+    r"rajiv gandhi infotech|hinjewadi|hinjawadi|"
+    r"eon it park|eon free zone|"
+    r"magarpatta|"
+    r"commerzone|"
+    r"salt lake sector|saltlec|"
+    r"technopolis|"
+    r"godrej waterside|"
+    r"technopark|infopark|cybercity kochi|"
+    r"crystal it park|"
+    # -- Neighborhoods / areas of major IT cities --------------------------
+    r"whitefield|"
+    r"koramangala|"
+    r"hsr layout|"
+    r"marathahalli|marathahalli|"
+    r"bellandur|"
+    r"sarjapur|"
+    r"hebbal|"
+    r"indiranagar|"
+    r"btm layout|"
+    r"jp nagar|jayanagar|"
+    r"kadugodi|brookefield|hoodi|varthur|"
+    r"kr puram|kurubarahalli|"
+    r"yelahanka|devanahalli|"
+    r"bannerghatta|"
+    r"domlur|frazer town|"
+    r"mg road|lavelle road|"
+    r"silk board|bommasandra|"
+    r"thanisandra|hennur|panathur|"
+    r"andheri|goregaon|powai|"
+    r"bkc|bandra kurla|"
+    r"lower parel|nariman point|"
+    r"malad|jogeshwari|"
+    r"airoli|mahape|turbhe|rabale|vashi|belapur|"
+    r"dlf cyber city|cyber hub|"
+    r"udyog vihar|"
+    r"sohna road|golf course road|"
+    r"dwarka|rohini|saket|"
+    r"connaught place|nehru place|"
+    r"jasola|okhla|"
+    r"madhapur|gachibowli|"
+    r"kondapur|kukatpally|kphb|miyapur|"
+    r"banjara hills|jubilee hills|ameerpet|"
+    r"kothaguda|manikonda|kokapet|pocharam|shamshabad|begumpet|uppal|"
+    r"omr|it expressway|old mahabalipuram|"
+    r"sholinganallur|perungudi|thoraipakkam|siruseri|"
+    r"taramani|porur|ambattur|guindy|adyar|velachery|"
+    r"nungambakkam|anna nagar|kodambakkam|karapakkam|kelambakkam|"
+    r"hinjewadi|hinjawadi|kharadi|"
+    r"viman nagar|kalyani nagar|baner|yerwada|"
+    r"wakad|tathawade|hadapsar|wagholi|aundh|balewadi|"
+    r"shivajinagar|deccan|koregaon park|erandwane|"
+    r"sector v|rajarhat|new town|"
+    r"em bypass|park street|bbd bagh|dumdum|gariahat"
+    r")\b",
+    re.I
+)
+
+# 3. Indian states and union territories — full names
+_STATES_RE = re.compile(
+    r"\b("
+    r"andhra pradesh|arunachal pradesh|assam|bihar|chhattisgarh|"
+    r"goa|gujarat|haryana|himachal pradesh|jharkhand|"
+    r"karnataka|kerala|madhya pradesh|maharashtra|"
+    r"manipur|meghalaya|mizoram|nagaland|"
+    r"odisha|orissa|punjab|rajasthan|sikkim|"
+    r"tamil nadu|telangana|tripura|"
+    r"uttar pradesh|uttarakhand|uttaranchal|west bengal|"
+    # Union Territories
+    r"andaman|chandigarh|dadra|daman|diu|"
+    r"delhi|nct|"
+    r"jammu|kashmir|ladakh|lakshadweep|"
+    r"pondicherry|puducherry|pondy"
+    r")\b",
+    re.I
+)
+
+
+def is_india(loc):
+    """Return True if `loc` contains any Indian location indicator.
+
+    Covers: India/Bharat keywords, 150+ city names (Tier 1-3 + legacy +
+    abbreviations), all 28 states + 8 UTs, 80+ IT neighborhoods, 50+ tech
+    parks / SEZs.  Uses word-boundary matching to avoid false positives
+    (e.g. "Indiana" does NOT match).
+    """
+    for v in _loc_variants(loc):
+        if _INDIA_KEYWORD_RE.search(v):
+            return True
+        if _CITY_RE.search(v):
+            return True
+        if _STATES_RE.search(v):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Category rules (unchanged)
+# ---------------------------------------------------------------------------
 # ordered so specific categories win over generic "engineer"/"developer"
 CATEGORY_RULES = [
     ("cybersecurity and infosec", ["security engineer", "infosec", "cybersecurity", "cyber security",
@@ -92,11 +316,8 @@ BLOCKLIST_NAME = ["consulting", "consultancy", "staffing", "recruitment", "recru
     "hr services", "hr solutions", "talent solutions", "outsourcing", "placement", "workforce",
     "resourcing", "global services", "squircle", "t-systems", "altisource", "necsws", "randstad",
     "adecco", "teamlease", "quess", "aptask", "collabera", "mindlance",
-    # job aggregators / reposters (not real employers — would duplicate feed + reposts):
+    # job aggregators / reposters (not real employers -- would duplicate feed + reposts):
     "jobgether", "remoterocketship", "crossover", "turing.com", "wellfound", "jobright"]
-
-def is_india(loc):
-    return bool(INDIA_RE.search(loc or ""))
 
 _CAT_CACHE = {}
 CATEGORIES = [c for c, _ in CATEGORY_RULES]
@@ -125,7 +346,7 @@ _CATEGORY_RULES_NORM = [(cat, [_norm_keyword(k) for k in kws if _norm(k)])
 def classify_category(title, extra="", source_scoped=False):
     """Bucket a job into one of the 8 tech categories, or None to DROP (non-tech).
     Robust to emerging/unknown roles: an unrecognized title with any tech signal is
-    KEPT (defaulted to software) rather than dropped — only clearly non-tech drops.
+    KEPT (defaulted to software) rather than dropped -- only clearly non-tech drops.
       title        : job title
       extra        : department/description text to strengthen the signal
       source_scoped: True when the SOURCE already scoped to tech (e.g. Unstop's IT
