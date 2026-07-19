@@ -31,37 +31,39 @@ class TestIndiaKeywords:
 # 2. TIER 1 CITIES — official + legacy + abbreviations
 # =========================================================================
 class TestTier1Cities:
+    # NOTE: bare 2-3 letter airport codes (BLR/HYD/DEL/AMD/MAS/PAT/MER/...) were dropped from
+    # the gate — as \b-bounded tokens they false-match non-India strings. Full city names only.
     @pytest.mark.parametrize("loc", [
-        "Mumbai", "Bombay", "BOM",
-        "Bengaluru", "Bangalore", "BLR",
-        "Hyderabad", "HYD", "Secunderabad", "Sec-bad", "Cyberabad",
-        "Chennai", "Madras", "MAS",
-        "Delhi", "New Delhi", "DEL",
-        "Ahmedabad", "Amdad", "AMD",
-        "Kolkata", "Calcutta", "CCU",
-        "Pune", "Poona", "Puna", "PNQ",
-        "Surat", "SRT",
-        "Jaipur", "JAI",
-        "Lucknow", "LKO",
-        "Kanpur", "Cawnpore", "KNH",
-        "Nagpur", "NAG",
-        "Indore", "IDR",
-        "Bhopal", "BHO",
-        "Visakhapatnam", "Vizag", "VSKP",
-        "Patna", "PAT",
-        "Vadodara", "Baroda", "BRC",
-        "Ghaziabad", "GZB",
-        "Ludhiana", "LDH",
-        "Agra", "AGR",
+        "Mumbai", "Bombay",
+        "Bengaluru", "Bangalore",
+        "Hyderabad", "Secunderabad", "Sec-bad", "Cyberabad",
+        "Chennai", "Madras",
+        "Delhi", "New Delhi",
+        "Ahmedabad",
+        "Kolkata", "Calcutta",
+        "Pune", "Poona", "Puna",
+        "Surat",
+        "Jaipur",
+        "Lucknow",
+        "Kanpur", "Cawnpore",
+        "Nagpur",
+        "Indore",
+        "Bhopal",
+        "Visakhapatnam", "Vizag",
+        "Patna",
+        "Vadodara", "Baroda",
+        "Ghaziabad",
+        "Ludhiana",
+        "Agra",
         "Nashik", "Nasik",
-        "Faridabad", "FBD",
-        "Meerut", "MER",
-        "Rajkot", "RJT",
-        "Varanasi", "Benares", "Kashi", "VNS",
-        "Srinagar", "SXR",
-        "Amritsar", "ATQ",
+        "Faridabad",
+        "Meerut",
+        "Rajkot",
+        "Varanasi", "Benares", "Kashi",
+        "Srinagar",
+        "Amritsar",
         "Prayagraj", "Allahabad",
-        "Ranchi", "Coimbatore", "Kovai", "CJB",
+        "Ranchi", "Coimbatore", "Kovai",
         "Vijayawada", "Bezawada",
         "Madurai", "Raipur", "Dhanbad",
         "Aurangabad", "Chhatrapati Sambhaji Nagar",
@@ -350,6 +352,17 @@ class TestFalsePositiveProtection:
     def test_non_indian_locations_fail(self, loc):
         assert is_india(loc) is False, f"Expected FAIL for '{loc}'"
 
+    @pytest.mark.parametrize("loc", [
+        # confirmed leaks from the old bare airport-code tokens (del/amd/mas/pat/mer):
+        "Del Mar, CA", "Del Rio, Texas", "Del Norte, CO", "Del Valle, TX",
+        "AMD",                          # chip company, not Ahmedabad (amd)
+        "Pat, France",                  # not Patna (pat)
+        "Boulogne-sur-Mer, France",     # would have hit bare 'mer'
+        "Mas, Catalonia",               # would have hit bare 'mas'
+    ])
+    def test_airport_code_tokens_not_false_positive(self, loc):
+        assert is_india(loc) is False, f"False positive for '{loc}'"
+
 
 # =========================================================================
 # 11. EMPTY / NULL / SPECIAL
@@ -432,4 +445,36 @@ class TestCompoundFormats:
         "New York, San Francisco, Seattle, Chicago, US-Remote",
     ])
     def test_non_india_compound_fails(self, loc):
+        assert is_india(loc) is False, f"Expected FAIL for '{loc}'"
+
+
+# =========================================================================
+# 10. GLOBAL REMOTE — jobs with no location barrier are India-eligible
+# =========================================================================
+class TestGlobalRemote:
+    @pytest.mark.parametrize("loc", [
+        "Global Remote",
+        "Remote - Anywhere",
+        "Remote, Anywhere",
+        "Remote, Worldwide",
+        "Remote, Global",
+        "Anywhere in the world",
+        "Anywhere in World",
+        "Fully Remote - Worldwide",
+        "Fully Remote, Global",
+        "Remote - No Location",
+        "Location: Anywhere",
+        "Location: Global",
+    ])
+    def test_global_remote_passes(self, loc):
+        assert is_india(loc) is True, f"Expected PASS for '{loc}'"
+
+    @pytest.mark.parametrize("loc", [
+        "US Remote",
+        "Remote - US",
+        "Remote, Europe",
+        "Remote - UK",
+        "EMEA Remote",
+    ])
+    def test_region_specific_remote_fails(self, loc):
         assert is_india(loc) is False, f"Expected FAIL for '{loc}'"

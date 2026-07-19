@@ -65,7 +65,7 @@ _CITY_RE = re.compile(
     r"hyderabad|"
     r"mumbai|bombay|"
     r"chennai|madras|"
-    r"ahmedabad|amdad|amd|"
+    r"ahmedabad|"
     r"kolkata|calcutta|"
     r"pune|poona|puna|"
     r"varanasi|benares|kashi|"
@@ -77,10 +77,10 @@ _CITY_RE = re.compile(
     r"nagpur|indore|bhopal|surat|jaipur|patna|ranchi|"
     r"ghaziabad|faridabad|ludhiana|nashik|nasik|rajkot|meerut|"
     r"srinagar|amritsar|agra|madurai|raipur|dhanbad|"
-    # airport codes (2-3 letter) — used in ATS location fields
-    r"blr|hyd|bom|mas|del|ccu|pnq|srt|jai|lko|nag|idr|bho|vskp|"
-    r"pat|rpr|cjb|ixm|ixr|atq|gzb|ldh|fbd|mer|rjt|sxr|vns|"
-    r"knh|brc|agr|"
+    # NOTE: bare 2-3 letter airport codes (blr/hyd/del/amd/mas/pat/mer/...) were removed —
+    # as \b-bounded tokens they false-match non-India strings ("Del Mar, CA", "Del Rio, TX",
+    # "AMD", "Pat, France", "Boulogne-sur-Mer"). ATS location fields use full city names, so
+    # the recall cost is ~nil; keeping this a HARD, precise gate (no US/foreign leakage).
     # -- Tier 2: common in job postings ------------------------------------
     r"mysore|mysuru|"
     r"hubli|hubballi|dharwad|"
@@ -225,15 +225,30 @@ _STATES_RE = re.compile(
 )
 
 
+# 4. Global-remote patterns — jobs with no location barrier are India-eligible
+_GLOBAL_REMOTE_RE = re.compile(
+    r"\b("
+    r"global\s*remote|remote\s*[-,]?\s*(?:anywhere|worldwide|global|earth)|"
+    r"anywhere\s*in\s*(?:the\s*)?world|"
+    r"fully\s*remote\s*[-,]?\s*(?:worldwide|global|anywhere)|"
+    r"remote\s*[-,]?\s*no\s*location|"
+    r"location\s*[-:]?\s*anywhere|"
+    r"location\s*[-:]?\s*global"
+    r")\b", re.I
+)
+
 def is_india(loc):
-    """Return True if `loc` contains any Indian location indicator.
+    """Return True if `loc` contains any Indian location indicator OR is a global-remote
+    listing (eligible for India feed since the company has no location barrier).
 
     Covers: India/Bharat keywords, 150+ city names (Tier 1-3 + legacy +
     abbreviations), all 28 states + 8 UTs, 80+ IT neighborhoods, 50+ tech
-    parks / SEZs.  Uses word-boundary matching to avoid false positives
-    (e.g. "Indiana" does NOT match).
+    parks / SEZs, and global-remote patterns ("Global Remote", "Remote, Anywhere", etc.).
+    Uses word-boundary matching to avoid false positives (e.g. "Indiana" does NOT match).
     """
     for v in _loc_variants(loc):
+        if _GLOBAL_REMOTE_RE.search(v):
+            return True
         if _INDIA_KEYWORD_RE.search(v):
             return True
         if _CITY_RE.search(v):
@@ -267,7 +282,7 @@ CATEGORY_RULES = [
         "test analyst", "performance test", "sqa"]),
     ("ui/ux and product design", ["ux ", "ui ", "ux/ui", "ui/ux", "product design", "ux designer",
         "ui designer", "user experience", "interaction design", "visual design", "product designer",
-        "ux researcher", "design engineer", "design system"]),
+        "ux researcher", "design system"]),
     ("product and project management", ["product manager", "program manager", "project manager",
         "product owner", "scrum master", "technical program", "associate product", "apm", "product analyst",
         "delivery manager", "agile coach", "technical product"]),
@@ -291,10 +306,14 @@ NON_TECH_RE = re.compile(
     r"\btax\b|legal|lawyer|paralegal|compliance|nurse|doctor|physician|pharmacist|teacher|tutor|faculty|"
     r"professor|lecturer|driver|delivery boy|warehouse|chef|cook|waiter|receptionist|front desk|telecaller|"
     r"call cent(er|re)|\bbpo\b|field sales|retail|cashier|housekeeping|security guard|security officer|"
-    r"watchman|bouncer|electrician|plumber|civil engineer|"
-    r"mechanical engineer|electrical engineer|chemical engineer|production engineer|site engineer|"
+    r"watchman|bouncer|electrician|plumber|"
+    r"civil engineer|mechanical engineer|electrical engineer|chemical engineer|production engineer|site engineer|"
+    r"mechatronics engineer|design engineer|aerospace engineer|automotive engineer|hardware engineer|"
+    r"structural engineer|industrial engineer|process engineer|plant engineer|thermal engineer|"
     r"sales engineer|service engineer|interior design|jewellery|real estate|insurance|"
-    r"relationship manager|branch manager|store manager|barista|beautician|counsell?or|dietitian)\b", re.I)
+    r"relationship manager|branch manager|store manager|barista|beautician|counsell?or|dietitian|"
+    r"success manager|customer success|technical success|client success|"
+    r"construction manager|construction engineer|construction project)\b", re.I)
 
 # Any of these = a tech/IT signal; keep (default to software) even if not in a specific bucket.
 BROAD_TECH_RE = re.compile(
@@ -308,7 +327,7 @@ BROAD_TECH_RE = re.compile(
 # word-bounded so "intern" doesn't match "internal"/"international", "entry" not "data entry", etc.
 _FRESHER_RE = re.compile(r"\b(intern(ship)?|graduate|new[\s-]?grad|entry[\s-]?level|junior|jr|fresher|"
                          r"campus|apprentice|trainee|early[\s-]?career|0-[12])\b", re.I)
-_SENIOR_RE = re.compile(r"\b(senior|sr|staff|principal|lead|head\s+of|director|vp|architect|manager)\b", re.I)
+_SENIOR_RE = re.compile(r"\b(senior|sr|staff|principal|lead(?!-)|head\s+of|director|vp)\b", re.I)
 
 # Recruiter/staffing shells to skip (company-name substrings). India ATS boards are
 # heavy with these; they pad pipelines and rarely lead to real hires (see RESEARCH.md).

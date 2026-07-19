@@ -1,0 +1,131 @@
+"""Tests for ATS experience extraction from job description text."""
+import pytest
+
+from src.pipeline.experience import extract_experience_from_jd, strip_html, smartrecruiters_exp
+
+
+class TestStripHtml:
+    def test_basic_tags(self):
+        assert strip_html("<p>Hello <b>world</b></p>") == "Hello world"
+
+    def test_entities(self):
+        assert strip_html("5 &amp; 10 years") == "5 & 10 years"
+        assert strip_html("&quot;Senior&quot; role") == '"Senior" role'
+
+    def test_nested(self):
+        assert strip_html("<div><ul><li>3+ years</li></ul></div>") == "3+ years"
+
+    def test_none_or_empty(self):
+        assert strip_html(None) == ""
+        assert strip_html("") == ""
+
+
+class TestExtractExperienceFromJd:
+    # ── Should extract correctly ───────────────────────────────────────────
+    @pytest.mark.parametrize("jd,expected", [
+        # Standard patterns
+        ("We require 3+ years of experience", "3+ years"),
+        ("Minimum 5 years of relevant experience", "5+ years"),
+        ("At least 2 years of experience in React", "2+ years"),
+        ("Experience of 8+ years in cloud", "8+ years"),
+        ("Must have 7+ years of experience", "7+ years"),
+        ("10+ years of experience preferred", "10+ years"),
+
+        # Range patterns
+        ("3-5 years of experience", "3-5 years"),
+        ("5 to 7 years of experience", "5-7 years"),
+        ("2 – 4 years of relevant experience", "2-4 years"),
+        ("Requires 4-6 years of software development", "4-6 years"),
+
+        # Context patterns
+        ("Looking for someone with at least 3 years", "3+ years"),
+        ("Over 5 years of experience in DevOps", "5+ years"),
+        ("With 6+ years of experience", "6+ years"),
+        ("Having 2+ years in Python", "2+ years"),
+
+        # In qualification sections
+        ("Qualifications: 5+ years of experience in data engineering", "5+ years"),
+        ("Requirements: 3-5 years of experience building microservices", "3-5 years"),
+
+        # Edge: reversed ranges
+        ("5-3 years of experience", "3-5 years"),
+
+        # Edge: multiple mentions — first match wins
+        ("2+ years experience. Preferred: 5+ years", "2+ years"),
+    ])
+    def test_extracts_correctly(self, jd, expected):
+        assert extract_experience_from_jd(jd) == expected
+
+    # ── HTML content (Greenhouse-style) ─────────────────────────────────────
+    def test_html_content(self):
+        html = "<p>We require <strong>3+ years</strong> of experience in Python</p>"
+        assert extract_experience_from_jd(html) == "3+ years"
+
+    def test_html_with_entities(self):
+        html = "Requirements:&lt;br&gt;5+ years of experience"
+        assert extract_experience_from_jd(html) == "5+ years"
+
+    # ── Should return None ──────────────────────────────────────────────────
+    @pytest.mark.parametrize("jd", [
+        "",                              # empty
+        None,                            # null
+        "No experience required",        # no numbers
+        "Join our team of passionate engineers!",  # no experience mention
+        "We are a Fortune 500 company",  # numbers but not years
+    ])
+    def test_returns_none(self, jd):
+        assert extract_experience_from_jd(jd) is None
+
+    # ── Numbers that are NOT years should be ignored ────────────────────────
+    def test_ignores_non_year_numbers(self):
+        jd = "We serve 500+ customers across 50 countries. Requires 3+ years experience."
+        assert extract_experience_from_jd(jd) == "3+ years"
+
+    # ── Real-world JD snippets ──────────────────────────────────────────────
+    def test_greenhouse_style(self):
+        jd = ("About Us We are building the future of fintech. "
+              "What you'll do Build scalable systems. "
+              "What you need 5+ years of experience with distributed systems. "
+              "Nice to have Experience with Kubernetes.")
+        assert extract_experience_from_jd(jd) == "5+ years"
+
+    def test_ashby_style(self):
+        jd = ("About Ramp Ramp is building smart infrastructure for finance. "
+              "About the Role We're looking for a Senior Engineer. "
+              "Qualifications 7+ years of experience in software engineering. "
+              "Experience building production systems.")
+        assert extract_experience_from_jd(jd) == "7+ years"
+
+    def test_workday_style(self):
+        jd = ("Job Description Senior Software Engineer "
+              "Minimum Qualifications 4-6 years of experience in software development. "
+              "Preferred Qualifications 8+ years of experience.")
+        assert extract_experience_from_jd(jd) == "4-6 years"
+
+
+class TestSmartrecruitersExp:
+    def test_entry_level(self):
+        assert smartrecruiters_exp("Entry Level") == "Entry-level"
+
+    def test_internship(self):
+        assert smartrecruiters_exp("Internship") == "Entry-level"
+
+    def test_associate(self):
+        assert smartrecruiters_exp("Associate") == "Entry-level"
+
+    def test_director(self):
+        assert smartrecruiters_exp("Director") == "Senior-level"
+
+    def test_mid_senior_with_jd(self):
+        jd = "We need 5+ years of experience in Python"
+        assert smartrecruiters_exp("Mid-Senior Level", jd) == "5+ years"
+
+    def test_mid_senior_without_jd(self):
+        assert smartrecruiters_exp("Mid-Senior Level") is None
+
+    def test_none_level_with_jd(self):
+        jd = "Required: 3-5 years of experience"
+        assert smartrecruiters_exp(None, jd) == "3-5 years"
+
+    def test_none_level_no_jd(self):
+        assert smartrecruiters_exp(None) is None
