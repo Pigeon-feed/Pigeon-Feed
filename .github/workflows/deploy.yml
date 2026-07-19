@@ -1,15 +1,19 @@
 name: Deploy feed -> OCI
 
-# MANUAL only (workflow_dispatch) — deploys are deliberate, per the cautious-deploy rule.
+# CD trigger = a push to `production` (advance it by fast-forwarding main into it). Also
+# runnable MANUALLY (workflow_dispatch) for a deliberate deploy/rollback of any ref.
 # Builds a linux/arm64 image (the OCI box is Ampere/ARM), pushes to GHCR, then SSHes into
 # the server to pull + recreate the container, gated on the /metrics healthcheck.
+# The `test` job gates build+deploy: a red tree never ships to OCI.
 on:
+  push:
+    branches: ["production"]
   workflow_dispatch:
     inputs:
       ref:
         description: "Branch or tag to build + deploy"
         required: true
-        default: "main"
+        default: "production"
 
 permissions:
   contents: read
@@ -19,14 +23,32 @@ env:
   IMAGE: ghcr.io/pigeon-feed/pigeon-feed
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      DEVELOPMENT_MODE: "1"          # skip OCI secret load; tests use mongomock, no real creds
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install (from the lockfile) + run tests
+        run: |
+          uv sync --frozen
+          uv run pytest -q -p no:cacheprovider
+
   build-push:
+    needs: test                       # never build/deploy a red tree
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.vars.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref || github.ref }}
 
       - id: vars
         run: echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
