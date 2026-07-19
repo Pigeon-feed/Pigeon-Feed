@@ -84,23 +84,27 @@ jobs:
           GHCR_USER: ${{ secrets.GHCR_USER }}
           GHCR_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
           DEPLOY_DIR: ${{ secrets.OCI_DEPLOY_DIR }}
+          OCI_SECRET_ID: ${{ secrets.OCI_SECRET_ID }}   # OCID pointer; the box reads Vault via instance principal
+          DEVELOPMENT_MODE: "0"                          # force prod config load (not the *_DEV vars)
         with:
           host: ${{ secrets.OCI_SSH_HOST }}
           username: ${{ secrets.OCI_SSH_USER }}
           key: ${{ secrets.OCI_SSH_KEY }}
           script_stop: true
-          envs: IMAGE_TAG,GHCR_USER,GHCR_TOKEN,DEPLOY_DIR
+          envs: IMAGE_TAG,GHCR_USER,GHCR_TOKEN,DEPLOY_DIR,OCI_SECRET_ID,DEVELOPMENT_MODE
           script: |
             set -e
             echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
             cd "$DEPLOY_DIR"
             git pull --ff-only 2>/dev/null || echo "note: git pull skipped (compose.yaml assumed current)"
             export IMAGE_TAG="$IMAGE_TAG"
+            export OCI_SECRET_ID="$OCI_SECRET_ID"       # -> compose passthrough -> load_oci_secrets()
+            export DEVELOPMENT_MODE="$DEVELOPMENT_MODE"
             docker compose pull
             docker compose up -d --remove-orphans
             docker image prune -f
             # health gate: the Dockerfile HEALTHCHECK reports via /metrics
-            for i in $(seq 1 15); do
+            for i in $(seq 1 30); do
               s=$(docker inspect --format '{{.State.Health.Status}}' pigeon_feed 2>/dev/null || echo starting)
               echo "health($i): $s"
               [ "$s" = "healthy" ] && echo "deploy OK ($IMAGE_TAG)" && exit 0
