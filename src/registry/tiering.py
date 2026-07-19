@@ -76,6 +76,10 @@ _QUEUE_INTERVALS = {
     "slow": lambda: _f("POLL_SLOW_H", 12),
     "floor": lambda: _f("POLL_FLOOR_H", 24),
     "new": lambda: _f("POLL_NEW_H", 3),
+    # 'dormant' = alive but yields no India jobs -> re-check rarely (default 7d) so tens of
+    # thousands of dead-for-India boards don't consume the daily poll budget. hps_to_queue
+    # never returns it; apply_result assigns it directly after repeated empty checks.
+    "dormant": lambda: _f("POLL_DORMANT_H", 168),
 }
 
 
@@ -164,22 +168,27 @@ def apply_result(board, *, india_count, ok, total=0, now, last_india_seen=None,
         updates["probation_checks"] = 0
         updates["last_status"] = "ok"
     else:
-        # No India jobs this scrape.
+        # No India jobs this scrape. Count consecutive empties; a board that stays empty and
+        # has no RECENT India goes 'dormant' (re-checked every POLL_DORMANT_H, default 7d) so
+        # dead-for-India boards stop consuming the daily poll budget. Any India job (the
+        # branch above) resets probation_checks and re-tiers it into a live queue.
         updates["last_status"] = "empty" if not total else "ok"
-        if not board.get("last_india_seen"):
-            # Never yielded India -> count down probation, then demote to floor.
-            checks = int(board.get("probation_checks") or 0) + 1
-            updates["probation_checks"] = checks
-            if checks >= _i("POLL_PROBATION_CHECKS", 3):
-                updates["poll_tier"] = "floor"
-            else:
-                # Still in probation — check again in 3h.
-                updates["poll_tier"] = "new"
+        checks = int(board.get("probation_checks") or 0) + 1
+        updates["probation_checks"] = checks
+        last_seen = board.get("last_india_seen")
+        if last_seen and (now - last_seen) <= 7 * _DAY:
+            # Yielded India within the hiring window -> keep it warm; HPS decays as it ages.
+            updates["poll_tier"] = hps_to_queue(compute_hps(0, last_seen, now, tech_heavy=tech_heavy))
+        elif checks >= _i("POLL_PROBATION_CHECKS", 3):
+            # Sustained empties (never-India probation exhausted, OR long gone cold) -> dormant.
+            updates["poll_tier"] = "dormant"
+        elif last_seen:
+            # Had India before but not recently -> let HPS decay it (floor-ish); don't re-probe
+            # as aggressively as a brand-new board.
+            updates["poll_tier"] = hps_to_queue(compute_hps(0, last_seen, now, tech_heavy=tech_heavy))
         else:
-            # Had India before — compute HPS from stale data; it decays naturally.
-            hps = compute_hps(0, board.get("last_india_seen"), now, tech_heavy=tech_heavy)
-            queue = hps_to_queue(hps)
-            updates["poll_tier"] = queue
+            # Never had India, still inside the initial probe window -> keep probing ('new').
+            updates["poll_tier"] = "new"
 
     next_q = queue_interval_seconds(updates["poll_tier"])
     updates["next_poll_at"] = now + jitter(bid, next_q)

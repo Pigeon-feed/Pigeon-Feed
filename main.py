@@ -65,6 +65,23 @@ def run_embed_sweep():
                 "duration_ms": int((time.perf_counter() - t0) * 1000)})
 
 
+def run_registry_reconcile():
+    """Auto-sync the SQLite polling engine from the durable Mongo catalog so a BigQuery
+    refresh (which updates Mongo externally) reaches the running server with NO manual step.
+    Cheap fingerprint-gated inside -> a near-free no-op when the catalog is unchanged."""
+    from src.sources.ats import _boards_col
+    from src.sources.workday import _wd_col
+    with run_context("registry_reconcile"):
+        try:
+            if Config.ATS_INGESTER_ENABLED:
+                registry.reconcile_from_mongo("ats", _boards_col())
+            if Config.WORKDAY_ENABLED:
+                registry.reconcile_from_mongo("workday", _wd_col())
+        except Exception:
+            logger.exception("Registry reconcile failed",
+                             extra={"event": "reconcile_failed", "service": "Registry"})
+
+
 async def run_continuous_enrichment_loop():
     """Continuous RSS-enrichment processor: pending -> Jina+Groq+embed -> processed.
     Does NOT push (the delivery worker does). Pauses when the queue is empty."""
@@ -125,6 +142,15 @@ async def main():
         registry.bootstrap_from_mongo("ats", _boards_col())
     if Config.WORKDAY_ENABLED:
         registry.bootstrap_from_mongo("workday", _wd_col())
+
+    # --- Registry reconcile: keep SQLite in sync with the Mongo catalog on an interval, so a
+    # BigQuery refresh (updates Mongo from a laptop) auto-propagates to the running server --
+    # adds new boards, retires dropped ones, never touches live polling state. No-op when the
+    # catalog fingerprint is unchanged, so it's cheap to run often. ---
+    if Config.ATS_INGESTER_ENABLED or Config.WORKDAY_ENABLED:
+        scheduler.add_job(run_registry_reconcile, trigger="interval",
+                          hours=getattr(Config, "REGISTRY_RECONCILE_H", 6),
+                          id="registry_reconcile", executor="blocking_pool")
 
     # --- Structured sources: one scheduled job per ENABLED adapter, via the orchestrator.
     # Each runs fetch -> pipeline -> processed, fully isolated (a broken source can't

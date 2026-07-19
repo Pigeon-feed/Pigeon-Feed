@@ -64,7 +64,7 @@ def test_bootstrap_maps_polling_state(reg):
     assert stripe["source"] == "migrated"
     acme = dict(conn.execute("SELECT * FROM ats_boards WHERE id='lv:acme'").fetchone())
     assert acme["last_india_seen"] is None            # no India in the catalog
-    assert acme["poll_tier"] == "inactive"            # Mongo saw no India -> slow re-check, not probation
+    assert acme["poll_tier"] == "dormant"             # Mongo saw no India -> rare re-check, not probation
 
 
 def test_bootstrap_empty_catalog_noop(reg):
@@ -135,6 +135,48 @@ def test_upsert_seed_reactivates_dead_board(reg):
     row = dict(rdb.connect().execute("SELECT * FROM ats_boards WHERE id='as:dead'").fetchone())
     assert row["is_active"] == 1
     assert row["consecutive_failures"] == 0
+
+
+# ---------------------------------------------------------------- reconcile (auto Mongo -> SQLite sync)
+def test_reconcile_noop_when_catalog_unchanged(reg):
+    col = _catalog([_ats_doc("gh:a"), _ats_doc("gh:b")])
+    boards.bootstrap_from_mongo("ats", col)            # sets the baseline fingerprint
+    res = boards.reconcile_from_mongo("ats", col)      # nothing changed -> cheap no-op
+    assert res["changed"] is False
+    assert res["added"] == 0 and res["retired"] == 0
+
+
+def test_reconcile_adds_new_boards_as_probation(reg):
+    col = _catalog([_ats_doc("gh:a")])
+    boards.bootstrap_from_mongo("ats", col)
+    col.insert_one(_ats_doc("lv:brandnew", has_india=False))   # BigQuery-style new discovery
+    res = boards.reconcile_from_mongo("ats", col)
+    assert res["changed"] is True and res["added"] == 1
+    assert boards.count_boards("ats") == 2
+    row = dict(rdb.connect().execute("SELECT * FROM ats_boards WHERE id='lv:brandnew'").fetchone())
+    assert row["poll_tier"] == "new"     # a freshly discovered board is probed, not dormant
+    assert row["is_active"] == 1
+
+
+def test_reconcile_retires_dropped_boards(reg):
+    col = _catalog([_ats_doc("gh:a"), _ats_doc("gh:b"), _ats_doc("gh:c")])
+    boards.bootstrap_from_mongo("ats", col)
+    col.delete_one({"_id": "gh:c"})       # company left the ATS -> gone from the catalog
+    res = boards.reconcile_from_mongo("ats", col)
+    assert res["changed"] is True and res["retired"] == 1
+    row = dict(rdb.connect().execute(
+        "SELECT is_active, last_status FROM ats_boards WHERE id='gh:c'").fetchone())
+    assert row["is_active"] == 0 and row["last_status"] == "retired"
+
+
+def test_reconcile_guards_against_truncated_catalog(reg):
+    col = _catalog([_ats_doc(f"gh:{i}") for i in range(10)])
+    boards.bootstrap_from_mongo("ats", col)
+    col.delete_many({"_id": {"$ne": "gh:0"}})   # a half-written import: only 1 of 10 remain
+    res = boards.reconcile_from_mongo("ats", col)
+    assert res["retired"] == 0                  # guard refuses to nuke the registry
+    active = rdb.connect().execute("SELECT COUNT(*) FROM ats_boards WHERE is_active=1").fetchone()[0]
+    assert active == 10
 
 
 # ---------------------------------------------------------------- misc
