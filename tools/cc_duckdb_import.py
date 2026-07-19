@@ -28,10 +28,12 @@ The rest (slug extraction, infra filtering, catalog upsert + version stamp) is i
 BigQuery/SecurityTrails path, so the server's registry reconcile syncs the results the same way.
 """
 import argparse
+import gzip
 import os
 import re
 import sys
 import time
+import urllib.request
 from datetime import datetime, timezone
 
 PLATFORMS = {
@@ -74,28 +76,38 @@ def extract_slug(host, cfg):
 def _connect_duckdb():
     import duckdb
     con = duckdb.connect()
-    con.execute("INSTALL httpfs; LOAD httpfs;")
-    con.execute("SET s3_region='us-east-1';")
-    # Common Crawl's bucket is public -> anonymous read. Recent DuckDB reads public buckets with
-    # no creds. If you hit an S3 auth error in Colab, uncomment the next line:
-    # con.execute("CREATE SECRET cc (TYPE s3, PROVIDER config, REGION 'us-east-1');")
+    con.execute("INSTALL httpfs; LOAD httpfs;")   # we read via https:// -> anonymous, no S3 LIST
     return con
 
 
-def query_cc(base_domain, crawl, con):
-    """Distinct hostnames under base_domain from the CC columnar index for one crawl."""
-    path = (f"s3://commoncrawl/cc-index/table/cc-main/warc/"
-            f"crawl={crawl}/subset=warc/*.parquet")
-    sql = (f"SELECT DISTINCT url_host_name FROM read_parquet('{path}') "
-           f"WHERE url_host_registered_domain = ?")
-    print(f"[cc] {base_domain}: scanning {crawl} index ...")
-    rows = con.execute(sql, [base_domain]).fetchall()
+def cc_index_files(crawl, subset="warc"):
+    """The columnar-index parquet file URLs for a crawl, from CC's published manifest. We use the
+    manifest instead of an S3 glob because the bucket FORBIDS anonymous LIST (403) -- but
+    anonymous GET of each file over https://data.commoncrawl.org works fine."""
+    manifest = f"https://data.commoncrawl.org/crawl-data/{crawl}/cc-index-table.paths.gz"
+    with urllib.request.urlopen(manifest, timeout=60) as r:
+        paths = gzip.decompress(r.read()).decode().splitlines()
+    base = "https://data.commoncrawl.org/"
+    files = [base + p.strip() for p in paths
+             if p.strip().endswith(".parquet") and f"subset={subset}" in p]
+    if not files:
+        raise RuntimeError(f"no index files in manifest for {crawl} (bad crawl id? check collinfo.json)")
+    return files
+
+
+def query_cc(base_domain, files, con):
+    """Distinct hostnames under base_domain. Reads the explicit file list (no glob -> no S3
+    LIST); DuckDB prunes to the row-groups whose url_host_registered_domain covers the domain."""
+    sql = ("SELECT DISTINCT url_host_name FROM read_parquet(?) "
+           "WHERE url_host_registered_domain = ?")
+    rows = con.execute(sql, [files, base_domain]).fetchall()
     return {r[0].strip().lower() for r in rows if r[0]}
 
 
-def discover(code, crawl, con):
+def discover(code, files, con):
     cfg = PLATFORMS[code]
-    subs = query_cc(cfg["base"], crawl, con)
+    print(f"[cc] {code}: scanning {len(files)} index files for {cfg['base']} ...")
+    subs = query_cc(cfg["base"], files, con)
     boards, seen = [], set()
     for host in subs:
         slug = extract_slug(host, cfg)
@@ -130,10 +142,12 @@ def run(crawl, mongo_uri=None, db_name="content_pipeline", platforms=None, execu
     execute=True, upserts them into Mongo + stamps the version."""
     codes = platforms or list(PLATFORMS)
     con = _connect_duckdb()
+    files = cc_index_files(crawl)
+    print(f"[cc] {crawl}: {len(files)} index files (via manifest, anonymous GET)")
     boards = []
     for code in codes:
         try:
-            boards.extend(discover(code, crawl, con))
+            boards.extend(discover(code, files, con))
         except Exception as e:
             print(f"[{code}] FAILED: {type(e).__name__}: {e}")
     if not boards:
