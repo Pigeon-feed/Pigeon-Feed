@@ -209,8 +209,17 @@ class Config:
     POLL_SLOW_H = _float_env("POLL_SLOW_H", 12)       # HPS 2: stale but not dead
     POLL_FLOOR_H = _float_env("POLL_FLOOR_H", 24)     # HPS 1: floor cadence
     POLL_NEW_H = _float_env("POLL_NEW_H", 3)           # probation boards
-    POLL_PROBATION_CHECKS = _int_env("POLL_PROBATION_CHECKS", 3)  # new-board tries before demote
+    POLL_DORMANT_H = _float_env("POLL_DORMANT_H", 168)  # 7d: alive but dead-for-India -> re-check rarely
+    POLL_PROBATION_CHECKS = _int_env("POLL_PROBATION_CHECKS", 3)  # empty-India checks before dormant
     POLL_MAX_BOARD_FAILURES = _int_env("POLL_MAX_BOARD_FAILURES", 8)  # consecutive errors -> deactivate
+
+    # --- Registry reconcile: auto-sync the SQLite polling engine from the Mongo catalog
+    # (BigQuery updates Mongo from your laptop; the server picks it up with NO manual step).
+    # Fingerprint-gated -> the heavy full diff runs only when the catalog actually changed.
+    # New boards are seeded as probation, their first poll spread over the seed window so a
+    # big BigQuery batch doesn't all come due at once; boards dropped from Mongo are retired.
+    REGISTRY_RECONCILE_H = _float_env("REGISTRY_RECONCILE_H", 6)
+    REGISTRY_SEED_SPREAD_H = _float_env("REGISTRY_SEED_SPREAD_H", 48)
 
     TEMP_DIR = "temp_files"
     LOG_LEVEL = logging.DEBUG if os.getenv("LOG_LEVEL") == "DEBUG" else logging.INFO

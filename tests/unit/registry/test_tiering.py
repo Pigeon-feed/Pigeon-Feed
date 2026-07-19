@@ -115,7 +115,7 @@ def test_india_found_medium_pace():
     assert u["has_india"] == 1
 
 
-def test_new_board_no_india_counts_down_then_demotes():
+def test_new_board_no_india_counts_down_then_dormant():
     board = {"id": "gh:new", "poll_tier": "new", "last_india_seen": None,
              "probation_checks": 0, "consecutive_failures": 0, "india_count": 0, "etag": None}
     u1 = T.apply_result(board, india_count=0, ok=True, total=5, now=NOW)
@@ -125,7 +125,20 @@ def test_new_board_no_india_counts_down_then_demotes():
     assert u2["probation_checks"] == 2 and u2["poll_tier"] == "new"
     board.update(u2)
     u3 = T.apply_result(board, india_count=0, ok=True, total=5, now=NOW)
-    assert u3["probation_checks"] == 3 and u3["poll_tier"] == "floor"
+    # probation exhausted with no India ever -> dormant (rare 7d re-check), not floor
+    assert u3["probation_checks"] == 3 and u3["poll_tier"] == "dormant"
+    # dormant cadence = POLL_DORMANT_H (default 7d), +-10%
+    assert NOW + int(168 * 3600 * 0.9) <= u3["next_poll_at"] <= NOW + int(168 * 3600 * 1.1)
+
+
+def test_dormant_board_reactivates_on_india():
+    # a dormant board that suddenly yields India snaps back into a live queue
+    board = {"id": "gh:dorm", "poll_tier": "dormant", "last_india_seen": None,
+             "probation_checks": 5, "consecutive_failures": 0, "india_count": 0, "etag": None}
+    u = T.apply_result(board, india_count=3, ok=True, total=6, now=NOW)
+    assert u["poll_tier"] in ("slow", "medium", "fast")   # HPS >= 2
+    assert u["probation_checks"] == 0
+    assert u["last_india_seen"] == NOW
 
 
 def test_established_board_no_india_decays():

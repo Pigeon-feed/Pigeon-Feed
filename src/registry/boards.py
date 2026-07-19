@@ -6,7 +6,7 @@ all polling logic is shared and parameterized by `kind` ("ats" | "workday").
 """
 import time
 
-from src.config import logger
+from src.config import Config, logger
 from src.registry import db as rdb
 from src.registry.tiering import (apply_result, compute_tier, jitter,
                                   spread_offset, tier_interval_seconds)
@@ -112,11 +112,11 @@ def _mongo_to_row(kind, d, now):
         tier = compute_tier(last_india, now)
     else:
         # Mongo ALREADY checked this board and saw no India job -> don't put it in aggressive
-        # "new" probation (that's for never-checked BigQuery seeds). Seed it inactive-tier so the
-        # initial sweep prioritizes the boards that actually yield India jobs; the 14d inactive
-        # cadence still re-checks it in case it starts hiring in India between BigQuery refreshes.
+        # "new" probation (that's for never-checked seeds). Seed it 'dormant' so the initial
+        # sweep prioritizes the boards that actually yield India jobs; the dormant cadence
+        # (POLL_DORMANT_H, default 7d) still re-checks it in case it starts hiring in India.
         last_india = None
-        tier = "inactive"
+        tier = "dormant"
     row = {
         "id": d.get("_id"),
         "company_name": d.get("company_name"),
@@ -167,9 +167,114 @@ def bootstrap_from_mongo(kind, mongo_col, now=None):
     if not docs:
         return 0
     n = _insert_rows(kind, [_mongo_to_row(kind, d, now) for d in docs])
+    _meta_set(_fp_key(kind), _catalog_fingerprint(mongo_col) or "")   # baseline so reconcile no-ops next
     logger.info("Registry bootstrapped from Mongo catalog", extra={
         "service": "Registry", "event_category": "initialization", "kind": kind, "boards": n})
     return n
+
+
+# ---------------------------------------------------------------- reconcile (auto Mongo -> SQLite sync)
+def _fp_key(kind):
+    return f"{kind}_catalog_fp"
+
+
+def _meta_get(key):
+    with rdb._lock:
+        row = rdb.connect().execute("SELECT value FROM registry_meta WHERE key=?", (key,)).fetchone()
+        return row[0] if row else None
+
+
+def _meta_set(key, value):
+    with rdb._lock:
+        conn = rdb.connect()
+        conn.execute("INSERT INTO registry_meta (key, value) VALUES (?, ?) "
+                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
+        conn.commit()
+
+
+def _catalog_fingerprint(mongo_col):
+    """A cheap change-signal for the Mongo catalog so reconcile can skip the heavy diff when
+    nothing changed. Prefers an explicit version the BigQuery importer stamps in a
+    `registry_meta` doc (precise + O(1)); falls back to the document count (catches bulk
+    add/remove). Returns None only if Mongo is unreachable."""
+    try:
+        meta = mongo_col.database["registry_meta"].find_one({"_id": f"{mongo_col.name}_version"})
+        if meta and meta.get("version") is not None:
+            return f"v:{meta['version']}"
+    except Exception:
+        pass
+    try:
+        return f"n:{mongo_col.estimated_document_count()}"
+    except Exception:
+        return None
+
+
+def _seed_spread_seconds():
+    return max(1, int(float(getattr(Config, "REGISTRY_SEED_SPREAD_H", 48)) * 3600))
+
+
+def _seed_new_boards(kind, docs, now):
+    """Insert brand-new catalog boards as 'new' probation, first poll spread across the seed
+    window so a large BigQuery batch trickles in (soft launch). INSERT OR IGNORE -> never
+    clobbers an existing board's live polling state."""
+    if not docs:
+        return 0
+    window = _seed_spread_seconds()
+    rows = []
+    for d in docs:
+        row = _mongo_to_row(kind, d, now)
+        row["poll_tier"] = "new"                       # a freshly discovered board must be probed
+        row["source"] = d.get("source") or "reconcile"
+        row["next_poll_at"] = now + spread_offset(str(d.get("_id")), window)
+        rows.append(row)
+    return _insert_rows(kind, rows, replace=False)
+
+
+def reconcile_from_mongo(kind, mongo_col, now=None):
+    """Auto-sync the SQLite polling engine with the durable Mongo catalog WITHOUT clobbering
+    polling state: ADD boards new in Mongo (probation, spread), RETIRE boards dropped from
+    Mongo (is_active=0), and LEAVE existing boards untouched. This is what lets a BigQuery
+    refresh (which updates Mongo from a laptop) reach the running server with no manual step.
+
+    Cheap-guarded: the heavy full-catalog diff runs ONLY when the catalog fingerprint changed
+    since the last reconcile, so a routine tick is a near-free no-op when Mongo is unchanged.
+    Retirement is skipped if the catalog looks truncated (guards a half-written import from
+    nuking the registry). Returns {changed, added, retired, ...}."""
+    now = now if now is not None else _now()
+    table = _table(kind)
+    fp = _catalog_fingerprint(mongo_col)
+    if fp is not None and fp == _meta_get(_fp_key(kind)):
+        return {"changed": False, "added": 0, "retired": 0}
+
+    docs = list(mongo_col.find({}))
+    mongo_ids = {d.get("_id") for d in docs}
+    with rdb._lock:
+        existing = {r[0] for r in rdb.connect().execute(f"SELECT id FROM {table}").fetchall()}
+    new_docs = [d for d in docs if d.get("_id") not in existing]
+    removed = existing - mongo_ids
+
+    added = _seed_new_boards(kind, new_docs, now)
+
+    retired = 0
+    if removed and len(mongo_ids) >= 0.5 * len(existing):   # sane catalog -> honor deletions
+        with rdb._lock:
+            conn = rdb.connect()
+            conn.executemany(
+                f"UPDATE {table} SET is_active=0, last_status='retired' WHERE id=?",
+                [(i,) for i in removed])
+            conn.commit()
+        retired = len(removed)
+    elif removed:
+        logger.warning("Reconcile skipped retirement (catalog looks truncated -- guarding)", extra={
+            "service": "Registry", "kind": kind, "would_retire": len(removed),
+            "mongo_count": len(mongo_ids), "sqlite_count": len(existing)})
+
+    if fp is not None:
+        _meta_set(_fp_key(kind), fp)
+    logger.info("Registry reconciled from Mongo", extra={
+        "service": "Registry", "event_category": "reconcile", "kind": kind,
+        "added": added, "retired": retired, "mongo_total": len(docs)})
+    return {"changed": True, "added": added, "retired": retired, "mongo_total": len(docs)}
 
 
 def upsert_seed(kind, seed_rows, now=None):

@@ -72,6 +72,15 @@ CREATE TABLE IF NOT EXISTS workday_boards (
 CREATE INDEX IF NOT EXISTS ix_wd_due ON workday_boards (is_active, next_poll_at);
 """
 
+# Small key/value store for registry housekeeping (e.g. the last-reconciled catalog
+# fingerprint, so reconcile can skip the heavy diff when Mongo is unchanged).
+_META_DDL = """
+CREATE TABLE IF NOT EXISTS registry_meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT
+);
+"""
+
 
 def _path():
     return getattr(Config, "REGISTRY_DB_PATH", "data/registry.db")
@@ -101,7 +110,7 @@ def connect():
 def bootstrap_schema(conn=None):
     """Create the tables + indexes (idempotent) and migrate existing tables."""
     conn = conn or connect()
-    conn.executescript(_ATS_DDL + _WORKDAY_DDL)
+    conn.executescript(_ATS_DDL + _WORKDAY_DDL + _META_DDL)
     for table in (ATS_TABLE, WORKDAY_TABLE):
         try:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN etag TEXT DEFAULT NULL")
