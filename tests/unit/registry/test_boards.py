@@ -60,7 +60,7 @@ def test_bootstrap_maps_polling_state(reg):
     stripe = dict(conn.execute("SELECT * FROM ats_boards WHERE id='gh:stripe'").fetchone())
     assert stripe["has_india"] == 1
     assert stripe["last_india_seen"] is not None      # seeded from last_checked_at
-    assert stripe["poll_tier"] == "active"            # India seen 3d ago
+    assert stripe["poll_tier"] == "new"               # bootstrap seeds probation; the first scrape sets the HPS queue
     assert stripe["source"] == "migrated"
     acme = dict(conn.execute("SELECT * FROM ats_boards WHERE id='lv:acme'").fetchone())
     assert acme["last_india_seen"] is None            # no India in the catalog
@@ -98,7 +98,7 @@ def test_record_results_updates_state(reg):
         "ats", [{"board": board, "india_count": 5, "total": 12, "ok": True}], now=future)
     assert written == 1
     row = dict(rdb.connect().execute("SELECT * FROM ats_boards WHERE id='gh:stripe'").fetchone())
-    assert row["poll_tier"] == "active"
+    assert row["poll_tier"] == "slow"                            # HPS 2 (velocity 1, no prior hiring window) -> slow
     assert row["last_india_seen"] == future
     assert row["india_count"] == 5
     assert row["next_poll_at"] > future                          # rescheduled forward

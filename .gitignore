@@ -12,3 +12,6 @@ data/
 *.db
 *.db-wal
 *.db-shm
+# throwaway output from manual dev/debug scripts (reports, captured build logs)
+tests/manual_tests/*.json
+tests/manual_tests/*.txt

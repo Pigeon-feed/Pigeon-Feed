@@ -24,7 +24,6 @@ class TestGuessExperience:
         ("Senior Associate", "Senior-level"),
         ("Staff Engineer", "Senior-level"),
         ("Principal Architect", "Senior-level"),
-        ("Engineering Manager", "Senior-level"),
     ])
     def test_bounded_matches(self, title, expected):
         assert guess_experience(title) == expected
@@ -33,10 +32,13 @@ class TestGuessExperience:
         "Internal Tools Engineer",     # "intern" inside "Internal" must NOT match
         "International Sales Lead-in",  # substring traps
         "Backend Engineer",
+        "Product Manager",             # bare "manager" must NOT trigger seniority
+        "Cloud Architect",             # bare "architect" must NOT trigger seniority
+        "Engineering Manager",         # bare "manager" must NOT trigger seniority
     ])
     def test_no_false_seniority(self, title):
         # bounded regex must not fire on embedded substrings -> falls through to None
-        assert guess_experience(title) != "Entry-level"
+        assert guess_experience(title) != "Senior-level"
 
     def test_years_extracted(self):
         assert guess_experience("Software Engineer (5+ years)") == "5+ years"

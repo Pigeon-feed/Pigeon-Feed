@@ -9,8 +9,11 @@ accessor the registry bootstrap reads. India-filter / ghost / dedup / write live
 pipeline.
 """
 import hashlib
+import time
+import random
 
 from src.database.db import Database
+from src.pipeline.experience import extract_experience_from_jd
 
 
 def _sess():
@@ -44,11 +47,63 @@ def _fetch(session, host, tenant, site, pages=3, search="India"):
             path = j.get("externalPath") or ""
             out.append({"title": j.get("title", ""), "location": j.get("locationsText") or "",
                         "url": f"https://{host}/{site}{path}" if path else "",
-                        "posted": j.get("postedOn") or j.get("postedOnDate")})
+                        "posted": j.get("postedOn") or j.get("postedOnDate"),
+                        "_externalPath": path})
         offset += 20
         if total is not None and offset >= total:
             break
     return out, (total or 0)
+
+
+def fetch_workday_jd(session, host, tenant, site, external_path, timeout=12):
+    """Fetch a single Workday job's detail page and extract experience from the JD.
+
+    Returns an experience string like "3-5 years" or None.
+    """
+    try:
+        # Listing externalPath is "/job/<path>"; the CXS detail endpoint already
+        # carries "/job", so strip a leading "/job" to avoid ".../job/job/..." (404).
+        ep = external_path
+        if ep.startswith("/job"):
+            ep = ep[len("/job"):]
+        elif ep.startswith("job/"):
+            ep = ep[len("job/"):]
+        url = f"https://{host}/wday/cxs/{tenant}/{site}/job{ep}"
+        r = session.get(url, timeout=timeout)
+        if r.status_code != 200:
+            return None
+        detail = r.json()
+        # Workday detail has jobPostingInfo.jobDescription (HTML)
+        info = detail.get("jobPostingInfo") or detail
+        jd = info.get("jobDescription") or info.get("description") or ""
+        if not jd:
+            return None
+        return extract_experience_from_jd(jd)
+    except Exception:
+        return None
+
+
+def fetch_workday_jds(session, host, tenant, site, jobs, jitter=(0.3, 1.0)):
+    """Enrich `jobs` in place with an 'experience' key parsed from each Workday JD.
+
+    Runs SERIALLY on the caller's thread, using the caller's own session — deliberately NOT a
+    nested thread pool. Three reasons:
+      1. curl_cffi sessions are not thread-safe; a nested pool would have to share this one
+         session across its worker threads (a data race — the original bug here).
+      2. Every one of these detail GETs hits the SAME Workday host, which throttles hard.
+         Serial + jitter is gentler than N-wide concurrency to a single host, and it's the
+         steady, spike-free pace the scheduler is designed around.
+      3. The caller already filtered to India + tech jobs, so this list is short.
+    Concurrency across DIFFERENT boards/hosts is provided by the outer per-board pool in
+    adapters/workday.py — that's where parallelism belongs (distinct hosts, own sessions).
+    """
+    paths = [(i, j.get("_externalPath", "")) for i, j in enumerate(jobs) if j.get("_externalPath")]
+    for k, (idx, path) in enumerate(paths):
+        exp = fetch_workday_jd(session, host, tenant, site, path)
+        if exp:
+            jobs[idx]["experience"] = exp
+        if k + 1 < len(paths):
+            time.sleep(random.uniform(*jitter))   # one JD at a time, same host
 
 
 # Tenant discovery + probing moved out of the app: BigQuery seeds the Mongo catalog and

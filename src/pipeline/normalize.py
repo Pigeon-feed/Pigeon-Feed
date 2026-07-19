@@ -69,7 +69,7 @@ _NULLISH = ("", "null", "none", "n/a", "na", "not specified", "not disclosed", "
 # plural-tolerant, but intern(?:ship|s)? still won't fire on "internal"/"international"
 _ENTRY_RE = re.compile(r"\b(freshers?|entry[\s-]*level|intern(?:ship|s)?|graduates?|"
                        r"trainees?|new[\s-]?grad|campus)\b", re.I)
-_SENIOR_RE = re.compile(r"\b(senior|lead|principal|staff|architect|manager|head|director)\b", re.I)
+_SENIOR_RE = re.compile(r"\b(senior|lead|principal|staff|head|director)\b", re.I)
 _RANGE_RE = re.compile(r"(\d+)\s*(?:-|to|–)\s*(\d+)\s*\+?\s*(?:yrs?|years?)?", re.I)
 _PLUS_RE = re.compile(r"(\d+)\s*\+\s*(?:yrs?|years?)?", re.I)
 _SINGLE_RE = re.compile(r"(\d+)\s*(?:yrs?|years?)", re.I)

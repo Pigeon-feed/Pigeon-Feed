@@ -57,6 +57,8 @@ class WorkdayAdapter:
                 return {"board": b, "raws": [], "india_count": 0, "total": 0, "ok": False}
             raws, seen, tech_count = [], set(), 0
             newest_pub = None
+            # Collect jobs that pass India+tech filter, with their external paths
+            passing = []
             for j in jobs:
                 url = j.get("url")
                 title = (j.get("title") or "").strip()
@@ -75,10 +77,22 @@ class WorkdayAdapter:
                     except Exception:
                         pass
 
+                passing.append({"title": title, "url": url, "loc": loc, "pub": pub,
+                                "_externalPath": j.get("_externalPath", "")})
+
+            # Fetch JDs for passing jobs (concurrent, batched with jitter)
+            if passing:
+                try:
+                    from src.sources.workday import fetch_workday_jds
+                    fetch_workday_jds(_thread_session(), b["host"], b["tenant"], b["site"], passing)
+                except Exception:
+                    pass
+
+            for p in passing:
                 raws.append(RawJob(
-                    title=title, url=url, company=b.get("company_name", ""),
-                    location=loc or "India", job_type="Full-time",
-                    published=pub,
+                    title=p["title"], url=p["url"], company=b.get("company_name", ""),
+                    location=p["loc"] or "India", job_type="Full-time",
+                    published=p["pub"], experience=p.get("experience"),
                     source="myworkdayjobs.com", source_tag=b.get("host", "workday"),
                 ))
 

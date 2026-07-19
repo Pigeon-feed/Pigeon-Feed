@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ["main", "feat/**"]
+    branches: ["**"]          # CI on every branch — development happens continuously
   pull_request:
   workflow_dispatch:
 

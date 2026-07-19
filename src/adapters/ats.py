@@ -77,6 +77,7 @@ class AtsAdapter:
                     company=company or b.get("company_name") or "",
                     location=loc or "India", job_type=j.get("job_type"),
                     published=pub,   # real date or None (fetchers never fake now())
+                    experience=j.get("experience"),
                     source=ATS_SOURCE.get(code, code),
                     source_tag=b.get("board_url") or f"ats:{code}",
                 ))

@@ -15,15 +15,18 @@ import re
 import ssl
 import json
 import time
+import random
 import hashlib
 import urllib.request
 import urllib.error
 from datetime import datetime, timezone
 
 from src.database.db import Database
+from src.pipeline.experience import extract_experience_from_jd, smartrecruiters_exp
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
 _CTX = ssl.create_default_context()
+
 
 # ------------------------- low-level HTTP -------------------------
 def _get_text(url, timeout=20):
@@ -90,7 +93,7 @@ def _post_json(url, payload, headers, timeout=15):
 # each returns (company_name, [ {title, location, url, job_type} ], new_etag)
 # or None if the board doesn't exist
 def fetch_greenhouse(slug, etag=None):
-    d, new_etag = _get_text_with_etag(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=false", etag=etag)
+    d, new_etag = _get_text_with_etag(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true", etag=etag)
     if d is None:
         return None
     if not d:  # 304 Not Modified
@@ -99,9 +102,13 @@ def fetch_greenhouse(slug, etag=None):
         return None
     meta = _get_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}")
     name = (meta or {}).get("name") or _slug_to_name(slug)
-    jobs = [{"title": j.get("title", ""), "location": (j.get("location") or {}).get("name", "") or "",
-             "url": j.get("absolute_url", ""), "job_type": None,
-             "published": _epoch_or_iso(j.get("updated_at"))} for j in d["jobs"]]
+    jobs = []
+    for j in d["jobs"]:
+        content = j.get("content") or ""
+        jobs.append({"title": j.get("title", ""), "location": (j.get("location") or {}).get("name", "") or "",
+                     "url": j.get("absolute_url", ""), "job_type": None,
+                     "published": _epoch_or_iso(j.get("updated_at")),
+                     "experience": extract_experience_from_jd(content)})
     return name, jobs, new_etag
 
 def fetch_lever(slug, etag=None):
@@ -112,9 +119,13 @@ def fetch_lever(slug, etag=None):
         return _slug_to_name(slug), [], new_etag
     if not isinstance(d, list):
         return None
-    jobs = [{"title": j.get("text", ""), "location": (j.get("categories") or {}).get("location", "") or "",
-             "url": j.get("hostedUrl", ""), "job_type": (j.get("categories") or {}).get("commitment"),
-             "published": _epoch_or_iso(j.get("createdAt"))} for j in d]
+    jobs = []
+    for j in d:
+        desc = j.get("descriptionPlain") or ""
+        jobs.append({"title": j.get("text", ""), "location": (j.get("categories") or {}).get("location", "") or "",
+                     "url": j.get("hostedUrl", ""), "job_type": (j.get("categories") or {}).get("commitment"),
+                     "published": _epoch_or_iso(j.get("createdAt")),
+                     "experience": extract_experience_from_jd(desc)})
     return _slug_to_name(slug), jobs, new_etag
 
 def fetch_ashby(slug, etag=None):
@@ -125,9 +136,13 @@ def fetch_ashby(slug, etag=None):
         return _slug_to_name(slug), [], new_etag
     if not isinstance(d, dict) or "jobs" not in d:
         return None
-    jobs = [{"title": j.get("title", ""), "location": j.get("location", "") or "",
-             "url": j.get("jobUrl") or j.get("applicationUrl") or "",
-             "job_type": j.get("employmentType"), "published": _epoch_or_iso(j.get("publishedDate"))} for j in d["jobs"]]
+    jobs = []
+    for j in d["jobs"]:
+        desc = j.get("descriptionPlain") or ""
+        jobs.append({"title": j.get("title", ""), "location": j.get("location", "") or "",
+                     "url": j.get("jobUrl") or j.get("applicationUrl") or "",
+                     "job_type": j.get("employmentType"), "published": _epoch_or_iso(j.get("publishedDate")),
+                     "experience": extract_experience_from_jd(desc)})
     return _slug_to_name(slug), jobs, new_etag
 
 def fetch_smartrecruiters(slug, etag=None):
@@ -138,14 +153,40 @@ def fetch_smartrecruiters(slug, etag=None):
         return _slug_to_name(slug), [], new_etag
     if not isinstance(d, dict) or "content" not in d:
         return None
+    # SmartRecruiters needs an extra per-posting detail GET to read the JD for experience.
+    # Only spend it on postings that would actually survive the pipeline (India + tech) AND
+    # whose structured experienceLevel didn't already resolve, and pace it (serial + jitter)
+    # so a single board can't hammer the API. This avoids the N+1 blowup (a detail GET for
+    # every posting incl. non-India/non-tech) and the IP-throttle risk that comes with it.
+    from src.pipeline.categorize import is_india, classify_category
     jobs = []
     for j in d["content"]:
         loc = j.get("location") or {}
         loc_str = ", ".join(x for x in [loc.get("city"), loc.get("region"), loc.get("country")] if x)
-        jobs.append({"title": j.get("name", ""), "location": loc_str,
+        title = j.get("name", "")
+        exp_level = (j.get("experienceLevel") or {}).get("label", "")
+        post_id = j.get("id")
+        jd_text = ""
+        # Fall back to the JD only when the structured level didn't resolve, and only for a
+        # posting that passes the India + tech gate the adapter will apply anyway.
+        if (post_id and smartrecruiters_exp(exp_level) is None
+                and is_india(loc_str) and classify_category(title) is not None):
+            try:
+                detail = _get_json(f"https://api.smartrecruiters.com/v1/companies/{slug}/postings/{post_id}")
+                sections = ((detail or {}).get("jobAd") or {}).get("sections") or {}
+                jd_text = sections.get("jobDescription", {}).get("text", "") or ""
+                qual = sections.get("qualifications", {}).get("text", "") or ""
+                if qual:
+                    jd_text = (jd_text + " " + qual).strip()
+            except Exception:
+                pass
+            time.sleep(random.uniform(0.2, 0.6))   # steady pace — one posting at a time
+        exp = smartrecruiters_exp(exp_level, jd_text)
+        jobs.append({"title": title, "location": loc_str,
                      "url": f"https://jobs.smartrecruiters.com/{slug}/{j.get('id')}" if j.get("id") else "",
                      "job_type": (j.get("typeOfEmployment") or {}).get("label"),
-                     "published": _epoch_or_iso(j.get("releasedDate"))})
+                     "published": _epoch_or_iso(j.get("releasedDate")),
+                     "experience": exp})
     return _slug_to_name(slug), jobs, new_etag
 
 def fetch_workable(slug, etag=None):
@@ -154,10 +195,14 @@ def fetch_workable(slug, etag=None):
     if not isinstance(d, dict) or "jobs" not in d:
         return None
     name = d.get("name") or _slug_to_name(slug)
-    jobs = [{"title": j.get("title", ""),
-             "location": ", ".join(x for x in [j.get("city"), j.get("country")] if x),
-             "url": j.get("url") or j.get("application_url") or "",
-             "job_type": j.get("employment_type"), "published": _epoch_or_iso(j.get("published_on"))} for j in d["jobs"]]
+    jobs = []
+    for j in d["jobs"]:
+        desc = j.get("description") or ""
+        jobs.append({"title": j.get("title", ""),
+                     "location": ", ".join(x for x in [j.get("city"), j.get("country")] if x),
+                     "url": j.get("url") or j.get("application_url") or "",
+                     "job_type": j.get("employment_type"), "published": _epoch_or_iso(j.get("published_on")),
+                     "experience": extract_experience_from_jd(desc)})
     return name, jobs, None
 
 def _bz_part(v):
@@ -182,10 +227,12 @@ def fetch_breezy(slug, etag=None):
         else:
             loc_str = str(loc)
         jt = j.get("type")
+        desc = j.get("description") or ""
         jobs.append({"title": j.get("name", ""), "location": loc_str,
                      "url": j.get("url") or f"https://{slug}.breezy.hr/p/{j.get('_id', '')}",
                      "job_type": jt.get("name") if isinstance(jt, dict) else jt,
-                     "published": _epoch_or_iso(j.get("published_date"))})
+                     "published": _epoch_or_iso(j.get("published_date")),
+                     "experience": extract_experience_from_jd(desc)})
     return _slug_to_name(slug), jobs, new_etag
 
 _KEKA_GUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")

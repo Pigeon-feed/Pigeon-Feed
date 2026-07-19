@@ -137,7 +137,7 @@ class TestAtsAdapter:
                       "url": "https://boards.greenhouse.io/acme/jobs/1",
                       "job_type": "Full-time", "published": datetime(2026, 6, 1, tzinfo=timezone.utc)}]
         mocker.patch.dict("src.sources.ats.FETCHERS",
-                          {"gh": lambda slug: ("Acme Corp", jobs_data)})
+                          {"gh": lambda slug, etag=None: ("Acme Corp", jobs_data, None)})
 
         jobs = AtsAdapter().fetch()
 
