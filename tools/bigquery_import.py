@@ -81,7 +81,8 @@ FROM ats_req r
 LEFT JOIN `httparchive.crawl.pages` p ON p.date = @crawl_date AND p.client = 'desktop' AND p.page = r.page
 WHERE r.ats IS NOT NULL AND r.slug IS NOT NULL AND LENGTH(r.slug) BETWEEN 2 AND 60
   AND LOWER(r.slug) NOT IN ('embed','api','v1','v0','job_board','job-boards','boards','www',
-                            'careers','jobs','widget','accounts','posting-api','assets','static')
+                            'careers','jobs','widget','accounts','posting-api','assets','static',
+                            'cdn-cgi','healthcheck','favicon.ico','robots.txt','sitemap.xml')
 GROUP BY r.ats, slug
 """
 
@@ -91,7 +92,7 @@ GROUP BY r.ats, slug
 SQL_WORKDAY = r"""
 WITH wd_req AS (
   SELECT
-    page,
+    page AS req_page,
     REGEXP_EXTRACT(url, r'^https?://([^/]+\.myworkdayjobs\.com)') AS host,
     REGEXP_EXTRACT(url, r'^https?://([^.]+)\.(?:wd[0-9]+\.)?myworkdayjobs\.com') AS tenant,
     REGEXP_EXTRACT(url, r'^https?://[^/]+/(?:[a-z]{2}-[A-Za-z]{2,4}/)?([^/?#]+)') AS site
@@ -99,9 +100,9 @@ WITH wd_req AS (
   WHERE date = @crawl_date AND client = 'desktop' AND url LIKE '%.myworkdayjobs.com/%'
 )
 SELECT LOWER(host) AS host, LOWER(tenant) AS tenant, site,
-       ANY_VALUE(page) AS example_page, MIN(p.rank) AS rank
+       ANY_VALUE(req_page) AS example_page, MIN(p.rank) AS rank
 FROM wd_req r
-LEFT JOIN `httparchive.crawl.pages` p ON p.date = @crawl_date AND p.client = 'desktop' AND p.page = r.page
+LEFT JOIN `httparchive.crawl.pages` p ON p.date = @crawl_date AND p.client = 'desktop' AND p.page = r.req_page
 WHERE host IS NOT NULL AND tenant IS NOT NULL AND site IS NOT NULL
   AND tenant NOT LIKE 'wd%'
   AND LOWER(site) NOT IN ('wday','js','css','images','img','assets','static','fonts',
@@ -126,13 +127,26 @@ def run_query(project, sql, crawl_date, max_gb, dry_run, label):
 
 
 def list_dates(project):
+    """Print the most recent available crawl partitions.
+
+    Uses INFORMATION_SCHEMA.PARTITIONS — a metadata-only query that costs $0 (0 bytes scanned).
+    """
     from google.cloud import bigquery
-    client = _client = bigquery.Client(project=project)
-    sql = ("SELECT DISTINCT date FROM `httparchive.crawl.requests` "
-           "WHERE date >= DATE_SUB(CURRENT_DATE(), INTERVAL 120 DAY) ORDER BY date DESC")
-    for row in client.query(sql, job_config=bigquery.QueryJobConfig(
-            maximum_bytes_billed=2 * 1024**3)).result():
-        print("  crawl date:", row["date"])
+    client = bigquery.Client(project=project)
+    sql = """
+        SELECT DISTINCT partition_id
+        FROM `httparchive.crawl.INFORMATION_SCHEMA.PARTITIONS`
+        WHERE table_name = 'requests'
+          AND partition_id != '__NULL__'
+          AND PARSE_DATE('%Y%m%d', partition_id) >= DATE_SUB(CURRENT_DATE(), INTERVAL 120 DAY)
+        ORDER BY partition_id DESC
+    """
+    # No maximum_bytes_billed needed — INFORMATION_SCHEMA queries are free (metadata only).
+    for row in client.query(sql).result():
+        # partition_id is YYYYMMDD; reformat to YYYY-MM-01 (the crawl.requests date column format)
+        pid = row["partition_id"]
+        formatted = f"{pid[:4]}-{pid[4:6]}-{pid[6:]}"
+        print("  crawl date:", formatted)
 
 
 def rows_to_ats_boards(rows):
@@ -186,7 +200,7 @@ def main():
     ap.add_argument("--crawl-date", help="crawl partition, e.g. 2026-06-01 (see --list-dates)")
     ap.add_argument("--list-dates", action="store_true", help="print recent crawl partitions and exit")
     ap.add_argument("--only", choices=["ats", "workday", "all"], default="all")
-    ap.add_argument("--max-gb", type=float, default=400.0, help="per-query maximum_bytes_billed cap (GB)")
+    ap.add_argument("--max-gb", type=float, default=500.0, help="per-query maximum_bytes_billed cap (GB)")
     ap.add_argument("--sample", type=int, default=0, metavar="N", help="run queries, print N rows, write NOTHING")
     ap.add_argument("--execute", action="store_true", help="run for real and UPSERT into Mongo")
     ap.add_argument("--mongo-uri", default=os.getenv("MONGO_URI"))
