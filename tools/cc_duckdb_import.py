@@ -53,7 +53,8 @@ _INFRA = {
     "gitlab", "jenkins", "ci", "grafana", "metrics", "monitor", "kibana", "elastic", "redis",
     "db", "database", "cache", "proxy", "gateway", "lb", "autodiscover", "cpanel", "whm",
     "webdisk", "ftp", "sftp", "ssh", "relay", "go", "w1", "w2", "w3", "explore", "academy",
-    "university", "community", "developers", "wiki",
+    "university", "community", "developers", "wiki", "hr", "signup", "signin", "trial", "book",
+    "get", "start", "getstarted", "pricing", "product", "products", "partners", "partner",
 }
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}$")
 
