@@ -1,0 +1,165 @@
+# Board registry & scheduler
+
+The feed polls tens of thousands of ATS/Workday boards. It does this without hammering the
+shared M0 Atlas cluster and without a thundering-herd of due boards, via a **two-store model**
+plus a **Hybrid Priority Scheduler (HPS)**.
+
+Files: [`src/registry/db.py`](../src/registry/db.py) (SQLite connection + schema),
+[`src/registry/boards.py`](../src/registry/boards.py) (operations: due reads, batched writes,
+bootstrap, reconcile), [`src/registry/tiering.py`](../src/registry/tiering.py) (the pure HPS
+logic).
+
+---
+
+## The two-store model
+
+| | Mongo catalog (`ats_boards` / `workday_boards`) | SQLite engine (`data/registry.db`) |
+|---|---|---|
+| Role | Durable **identity** + `has_india` signal | Hot **poll state** (`next_poll_at`, tier, failures, etag) |
+| Survives box wipe? | Yes | No (re-bootstraps from catalog) |
+| Written by | BigQuery / Common Crawl tools, from a laptop | The scheduler's board ticks only |
+| On the Atlas connection cap? | Yes (rarely touched) | **No** — off-cluster entirely |
+| Direction | Read-only *input* to the registry | Never writes back to Mongo |
+
+The durable catalog is the system of record for *which boards exist*; the SQLite file is the
+live engine for *when to poll each one*. The registry reads the catalog to bootstrap/reconcile
+and **never writes back** — discovery writes Mongo, the box's polling never does. This keeps
+thousands of `next_poll_at` updates per hour off the free-tier cluster.
+
+> The SQLite file **must live on a Docker volume** in prod (`registry_data:/app/data`). A
+> redeploy without it wipes the schedule; the box then re-bootstraps from the catalog (safe,
+> but re-warms the whole poll schedule). See [ci-cd-and-deploy](./ci-cd-and-deploy.md).
+
+**Concurrency model.** SQLite is single-writer, so a process-wide `RLock` serializes *all*
+registry access (reads included). This is contention-free because the registry is touched only
+by the scheduler's board ticks — `get_due_boards` before a fetch pool, `record_board_results`
+after. The fetch-pool threads do network I/O only, never touch the DB. Timestamps are Unix
+epoch seconds so the due query `WHERE is_active=1 AND next_poll_at <= :now` is a single indexed
+comparison (`ix_ats_due` / `ix_wd_due`).
+
+---
+
+## The Hybrid Priority Scheduler (HPS)
+
+`tiering.py` is pure — no I/O, no DB, no clock passed in. Two independent axes decide a board's
+next poll.
+
+### Axis 1 — HPS score → pace queue
+
+```
+HPS = 1 + velocity + hiring_window + tech_heavy   (clamped 1–5)
+```
+
+- **velocity** (`compute_job_velocity`): 0 if the board yielded no India-tech jobs, 1 for some,
+  2 for 10+.
+- **hiring_window** (`compute_hiring_window`): +2 if it yielded an India job within the last 7
+  days.
+- **tech_heavy**: +1 if the board is tech-heavy (≥30% tech *and* ≥5 tech jobs — computed by the
+  adapters).
+
+The score maps to **four pace queues** (not five tiers):
+
+| HPS | Queue | Cadence (default) |
+|---|---|---|
+| 5, 4 | `fast` | `POLL_FAST_H` = 3h |
+| 3 | `medium` | `POLL_MEDIUM_H` = 6h |
+| 2 | `slow` | `POLL_SLOW_H` = 12h |
+| 1 | `floor` | `POLL_FLOOR_H` = 24h |
+
+Plus two special queues that HPS never returns directly:
+
+- **`new`** — a probation board: gets a one-shot fast (`POLL_NEW_H` = 3h) check; HPS assigns its
+  real queue after the first scrape.
+- **`dormant`** — alive but yields no India jobs. Re-checked rarely (`POLL_DORMANT_H` = 7d) so
+  tens of thousands of dead-for-India boards don't consume the daily poll budget.
+
+### Axis 2 — failure backoff
+
+On a fetch error (`apply_result`, `ok=False`): increment `consecutive_failures`, set
+`next_poll_at` to an exponential backoff (`queue_interval × 2^failures`, capped at 14 days),
+and **deactivate** the board (`is_active=0`) once failures reach `POLL_MAX_BOARD_FAILURES`
+(default 8). A later success resets the streak.
+
+### The single `next_poll_at` epoch
+
+Both axes ultimately write **one field**: `next_poll_at`. The scheduler's only question is "who
+is due?" — a single indexed query. No priority queues in memory, no cross-tick state. The tier
+is stored for observability; the epoch is what's authoritative.
+
+### Anti-thundering-herd
+
+- **Deterministic ±10% jitter** (`jitter`), keyed on a stable md5 of the board id (Python's
+  built-in `hash()` is per-process randomized, so md5 is used for cross-process stability). Two
+  boards in the same queue don't come due at the exact same second.
+- **`spread_offset`** — on a bulk seed (bootstrap or a big BigQuery batch), each board's first
+  poll is offset by a deterministic value in `[0, window)` so 50k freshly-seeded boards trickle
+  in over the window rather than all at once.
+
+### The dormant self-prune
+
+When a scrape yields no India jobs (`apply_result`, empty branch): increment
+`probation_checks`. If the board had India recently (within 7d) it stays warm (HPS decays it).
+Otherwise, after `POLL_PROBATION_CHECKS` (default 3) sustained empties — or if it's a
+never-India probation board that's exhausted its window — it goes **`dormant`** (7-day
+re-check). A board that had India long ago but not recently is let decay toward floor rather
+than aggressively re-probed. Any India job at all resets `probation_checks` and re-tiers it
+into a live queue.
+
+---
+
+## Bootstrap & reconcile (event-driven sync)
+
+`main.py` wires two operations, both gated on the source being enabled:
+
+### Bootstrap (`bootstrap_from_mongo`)
+
+Runs at startup. **No-op if the table is already populated** — so it never clobbers live poll
+state; it only fills an empty registry (fresh box / wiped volume). Maps each catalog doc to a
+SQLite row: a board Mongo already knows has India is seeded into its right tier; a board Mongo
+checked and saw *no* India is seeded **`dormant`** (not aggressive `new` probation — that's for
+never-checked boards), so the first sweep prioritizes boards that actually yield India jobs. It
+stamps a baseline catalog fingerprint so the first reconcile no-ops.
+
+### Reconcile (`reconcile_from_mongo`)
+
+Runs on an interval (`REGISTRY_RECONCILE_H`, default 6h). This is what lets a **BigQuery/CC
+refresh** (which updates Mongo from a laptop) reach the running server with **no manual step**:
+
+- **Cheap fingerprint gate.** It first computes a catalog fingerprint — preferring the explicit
+  `registry_meta.<coll>_version` stamp the discovery tools write (precise, O(1)), falling back
+  to the document count. If the fingerprint is unchanged since the last reconcile, it returns
+  immediately. So the heavy full diff runs **only when the catalog actually changed**; a routine
+  tick is near-free.
+- **On change:** ADD boards new in Mongo (as `new` probation, first poll spread across
+  `REGISTRY_SEED_SPREAD_H` so a big batch doesn't all come due at once), RETIRE boards dropped
+  from Mongo (`is_active=0`), and LEAVE existing boards' polling state untouched.
+- **Truncation guard.** Retirement is skipped if the catalog looks truncated (< 50% of the
+  known board count) — a half-written import can't nuke the registry.
+
+> **A recurring full migration is explicitly rejected.** The sync is event-driven
+> (bootstrap-if-empty + fingerprint-gated reconcile), not a periodic "re-import everything."
+> There is also an `upsert_seed` path for direct BigQuery seed rows that preserves polling state
+> and reactivates a failure-deactivated board when discovery re-sees it (an aliveness signal).
+
+---
+
+## Design decisions & rationale
+
+- **Two stores because M0 is the constraint.** The hot poll loop would blow the free-tier Atlas
+  connection cap; SQLite absorbs it locally. Mongo keeps only durable identity, so a box wipe
+  loses nothing that can't be re-bootstrapped. The registry is ~25 MB — *not* the M0 strain (the
+  `jobs` embeddings × TTL are — see [data-model](./data-model.md)).
+- **One `next_poll_at`, one due-query.** Collapsing both scheduling axes into a single indexed
+  epoch keeps the scheduler dumb and cheap — no in-memory priority structures to get out of sync
+  ("strong seams, dumb fillings").
+- **HPS over a fixed backoff ladder.** The earlier 5-tier backoff was replaced by HPS's
+  3-live-queues + probation/dormant because it reacts to *observed India-hiring behavior* (did
+  this board actually post India-tech jobs recently?) rather than a static schedule. See
+  [decisions-log](./decisions-log.md).
+- **Discovery is recall-first; the registry prunes.** Discovery grabs every board with no geo/
+  rank hard-filter; the `is_india` job filter + the dormant tier retire the ones that never
+  yield India jobs. A useless board costs one 7-day re-check, not a per-cycle poll.
+- **Deterministic jitter + spread offsets.** A bulk seed of 50k boards must not create a
+  synchronized poll spike. md5-keyed determinism means the spread survives process restarts.
+- **Fingerprint-gated reconcile.** Diffing the whole catalog every 6h would be wasteful when it
+  changes ~quarterly. The version stamp makes the common case a no-op.

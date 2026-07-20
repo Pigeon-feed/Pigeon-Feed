@@ -1,0 +1,111 @@
+# PigeonFeed — agent & developer guide
+
+**Read this first.** This is the hub for the FEED service. Each topic below links to a focused
+page in [`docs/`](./docs/). Ground everything in the actual source — the `.plan/` specs contain
+*superseded* designs; the code is the truth.
+
+---
+
+## What the feed is
+
+A **jobs-ingestion pipeline**. It fetches job postings from company ATS platforms (Greenhouse,
+Lever, Ashby, SmartRecruiters, Workable, Breezy, plus India-native Keka/Zoho/greytHR/Zappyhire),
+**Workday**, and RSS/Google-Alerts feeds; **filters them to India-relevant tech jobs**; and hands
+the survivors to the **bot**, which does per-user matching and Telegram delivery.
+
+**Goal:** be the reliable, fresh, India-tech supply side — maximize *recall* of real jobs into a
+shared corpus, and deliver the fresh ones instantly. Precision (who sees what) is the bot's job.
+
+### Where it sits (two-service system)
+
+```
+FEED (OCI, 2GB ARM box)                         BOT (Render)
+  adapters → pipeline → jobs (Mongo) ──shared──► per-user matching, caps, dedup
+                          │                      Telegram delivery
+                          └── delivery worker ──HTTP POST /api/v1/job-alert──►
+```
+
+- The feed and bot share the **MongoDB `jobs`** collection and communicate over **HTTP**
+  (`POST {BOT_SERVICE_URL}/api/v1/job-alert`, bearer `WORKER_API_KEY`).
+- The **feed** runs on an **OCI 2 GB ARM** box; the **bot** runs on **Render**.
+- Feed **delivers**; bot **matches, caps, and dedups per user**.
+
+See [docs/architecture.md](./docs/architecture.md) for the full picture.
+
+---
+
+## Run / build / test
+
+- **Package manager:** `uv`. Install: `uv sync --frozen`. Python 3.12 (pinned `>=3.12,<3.13`).
+- **Tests:** `uv run pytest -q`. CI runs the same with `DEVELOPMENT_MODE=1` (mongomock, no creds).
+- **Run locally:** `DEVELOPMENT_MODE=1 ... ./.venv/Scripts/python.exe main.py` — see
+  [docs/dev-runbook.md](./docs/dev-runbook.md) for the full env and the two-service wiring.
+- **Manual one-shot test:** [`tests/manual_tests/dev_run_once.py`](./tests/manual_tests/dev_run_once.py)
+  bootstraps the registry, forces N India boards due, runs ATS + Workday once, embeds, and
+  delivers immediately (no 30-min scheduler wait).
+- **`DEVELOPMENT_MODE`:** `1` selects `*_DEV` creds and skips OCI Vault; prod (`0`) self-hydrates
+  from Vault via `OCI_SECRET_ID`.
+- **After changing code**, keep it grounded — read the source, not the specs.
+
+---
+
+## Guardrails an agent must NOT break
+
+These are load-bearing invariants. Violating one is a real incident, not a style nit.
+
+1. **Everything is flag-gated OFF by default.** Every source (`*_ENABLED`) and delivery
+   (`DELIVERY_ENABLED`, `*_DELIVER`) defaults off. A fresh boot fetches and delivers *nothing*
+   until flags are flipped. Don't change a default to on. ([configuration](./docs/configuration.md))
+2. **Fail-open on infra errors.** Health writes, admin alerts, embeddings, and the metrics server
+   are best-effort — an infra/observability failure must never break the pipeline run. Per-source
+   `try/except` isolation means one broken adapter can't affect the others.
+   ([architecture](./docs/architecture.md))
+3. **Word-bounded regex, never substring.** `is_india`, `classify_category`, intern/fresher
+   patterns are boundary-anchored. The `.net` / `intern` / airport-code (`blr`/`del`/`amd`) bug
+   family comes from substring matching — do not relax these.
+   ([pipeline-and-filtering](./docs/pipeline-and-filtering.md),
+   [sources-and-adapters](./docs/sources-and-adapters.md))
+4. **`RawJob`/`published_time` is real-datetime-or-`None`, never `now()`.** A faked date poisons
+   the freshness gate (old jobs would look new and get pushed). Each adapter normalizes its own
+   source's date; unknown → `None` (stored, never delivered). ([sources-and-adapters](./docs/sources-and-adapters.md))
+5. **Metrics label only bounded enums (the cardinality law).** `source`/`category`/
+   `experience_band`/`reason`/`status`/`stage` — **never** `job_id`/`url`/`company`/`user_id`.
+   Unbounded labels explode series/stream counts. ([observability](./docs/observability.md))
+6. **Single writer / single pusher.** Only the pipeline writes `jobs`; only the delivery worker
+   pushes to the bot; stages coordinate through `jobs.status`. Don't add a second write or push
+   path (the old in-fetcher push was removed for this reason). ([delivery](./docs/delivery.md))
+7. **Strong seams, dumb fillings.** Spend design budget on the **data model** (`RawJob`,
+   `JobSchema`), the **API contracts** (feed↔bot, registry↔catalog), and **module boundaries**
+   (fetch-only adapters, single-writer pipeline). Keep the per-source/per-stage internals simple.
+
+---
+
+## Map / table of contents
+
+| Page | What it covers |
+|---|---|
+| [architecture.md](./docs/architecture.md) | The 4-stage flow, scheduler, per-source isolation + circuit breaker, `run_context`/`run_id`, the RSS/enrichment path, two-service placement. |
+| [sources-and-adapters.md](./docs/sources-and-adapters.md) | The fetch-only `SourceAdapter` contract, `RawJob`, per-platform handling (ATS/Workday/JobSpy/Naukri/Niche/Wellfound), ETag/304, N+1 avoidance, the India gate, why tiered structured ingestion (not a browser/VLM agent). |
+| [pipeline-and-filtering.md](./docs/pipeline-and-filtering.md) | The single-writer gauntlet (normalize→classify→scam→dedup→write), scam-only hard drop, recall-corpus/precision-delivery, categorization, the gap-aware ledger. |
+| [registry-and-scheduler.md](./docs/registry-and-scheduler.md) | The two-store model (Mongo catalog vs local SQLite), the Hybrid Priority Scheduler, `next_poll_at`, failure backoff, dormant self-prune, bootstrap + fingerprint-gated reconcile. |
+| [board-discovery.md](./docs/board-discovery.md) | The two offline tools (BigQuery/HTTP-Archive + Common Crawl/DuckDB), no geo/rank hard-filter, retired approaches, the HTTP-Archive homepage-crawl ceiling. |
+| [delivery.md](./docs/delivery.md) | The single paced pusher, the feed↔bot contract + payload, freshness gate, instant-not-digest, the split anti-spam responsibility. |
+| [observability.md](./docs/observability.md) | Canonical wide events, metrics + the cardinality law, the `/metrics` pull server (Pushgateway rejected), host-native Grafana Alloy setup, split alerting. |
+| [ci-cd-and-deploy.md](./docs/ci-cd-and-deploy.md) | The production-branch model, the test→build(arm64→GHCR)→deploy(SSH, health-gated) chain, OCI Vault self-hydration + the secrets-injection fix, the requirements.txt drift-guard. |
+| [configuration.md](./docs/configuration.md) | Reference tables of every important env knob + default + meaning, grouped by area. |
+| [data-model.md](./docs/data-model.md) | Mongo collections (`jobs`/`seen_jobs`/`source_health`/catalog/`registry_meta`) + the SQLite registry tables; the M0-strain premise correction. |
+| [dev-runbook.md](./docs/dev-runbook.md) | Running the pipeline locally end-to-end, env flags, registry bootstrap, dev (720h) vs prod (24h) freshness, watching fetch→process→push. |
+| [decisions-log.md](./docs/decisions-log.md) | Chronological decisions with Active/Superseded status — the superseded designs are marked so no one revives them. |
+
+---
+
+## Repo landmarks
+
+- [`main.py`](./main.py) — the scheduler wiring (all jobs + gates).
+- [`src/orchestrator.py`](./src/orchestrator.py) — the `SOURCES` registry + isolated `run_source`.
+- [`src/pipeline/`](./src/pipeline/) — the single-writer ingest gauntlet.
+- [`src/registry/`](./src/registry/) — the SQLite polling engine + HPS.
+- [`src/delivery/`](./src/delivery/) — the single pusher + bot client.
+- [`src/config.py`](./src/config.py) — `Config`, OCI Vault load, logging, `run_context`.
+- [`src/database/`](./src/database/) — Mongo access + schemas.
+- [`tools/`](./tools/) — the offline board-discovery importers.

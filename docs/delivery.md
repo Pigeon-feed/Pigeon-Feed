@@ -1,0 +1,87 @@
+# Delivery & the feed↔bot contract
+
+Delivery is a **separate, paced worker** ([`src/delivery/worker.py`](../src/delivery/worker.py))
+that is the **only** component that pushes jobs to the bot. The old in-fetcher push (jobs
+posted the moment they were scraped) was removed — ingestion and delivery are now fully
+decoupled through `jobs.status`.
+
+Gated by `DELIVERY_ENABLED` (default OFF). Scheduled every 15 minutes.
+
+---
+
+## How it works (`deliver_pending`)
+
+1. **Query** `{status: "processed", delivered != True, published_time >= cutoff}` where
+   `cutoff = now - MAX_DELIVER_AGE_HOURS` (default 24h). A legacy `quality_tier != "low_signal"`
+   clause remains but only filters *legacy* docs — the pipeline no longer produces
+   `low_signal` (ghost retired).
+2. **Materialize the batch first** (`list(...)`), oldest-fresh-first (`sort published_time
+   +1`), capped at `DELIVERY_MAX_PER_RUN` (200). It materializes before flipping `delivered`
+   because iterating a live cursor over the same field it filters on can skip/re-yield docs,
+   and the per-job pace sleep would risk a server-side cursor timeout.
+3. **Post each job** once via `BotClient.post_job_alert`. On success, flip `delivered=True` and
+   record delivery latency (published→delivered). One wedged post is caught and counted
+   `failed` — it never aborts the rest of the batch.
+4. **Pace** `DELIVERY_PACE_SECONDS` (0.2s) between posts.
+5. Log the canonical `delivery_run_complete` event: `considered`, `delivered`, `failed`,
+   `oldest_age_min`, `duration_ms`.
+
+**Oldest-fresh-first** deliberately doesn't starve jobs about to age past the cutoff. **Stale
+or unknown-date jobs are never delivered** — the freshness filter excludes them (and
+`published_time = None` never satisfies `>= cutoff`); the TTL cleans them up later.
+
+---
+
+## The feed↔bot contract
+
+`BotClient` ([`src/delivery/bot_client.py`](../src/delivery/bot_client.py)) POSTs (via
+`curl_cffi`) to:
+
+```
+POST {BOT_SERVICE_URL}/api/v1/job-alert
+Authorization: Bearer {WORKER_API_KEY}
+User-Agent: PigeonFeed-Delivery/1.0
+```
+
+`job_payload(doc)` sends: `id`, `dedup_key` (the bot uses this for per-user fingerprint dedup),
+`title`, `job_url`, `company`, `category`, `location`, `job_type`, `experience_required`,
+`salary_range`, `job_summary`, `tech_stack_must_have[]`, `tech_stack_good_to_have[]`. A non-200
+or transport error returns `False` (the job stays undelivered and is retried next tick).
+
+`BOT_SERVICE_URL` / `WORKER_API_KEY` have dev and prod variants (`*_DEV` selected under
+`DEVELOPMENT_MODE=1`) — see [configuration](./configuration.md). The bot must share the same key.
+
+---
+
+## Where responsibility splits (anti-spam)
+
+Anti-spam is deliberately **split across the two services**:
+
+- **Feed side (this worker):** pushes each fresh, processed job **once**, paced, within the
+  freshness window. It does not know or care about individual users.
+- **Bot side:** owns **per-user matching** (category / experience / location / quality bar),
+  the **hourly cap** and per-user daily budget, and **fingerprint dedup** (via `dedup_key`), so
+  the same role isn't re-sent to a user.
+
+The feed **paces at the bot**, not per-user, because the bot owns the per-user volume decision.
+
+---
+
+## Design decisions & rationale
+
+- **A single pusher.** Two divergent push paths (`notifier/bot_api_client` +
+  `job_worker.send_job_alert_to_bot`) were consolidated into one `BotClient` behind one worker.
+  Ingestion never pushes anymore — the enrichment worker's `send_job_alert_to_bot` is an
+  explicit no-op. One pusher means one place to reason about rate, retries, and freshness.
+- **Instant sends, not a digest.** Jobs are pushed as soon as they're fresh and processed, not
+  batched into a daily digest — freshness is the product edge (an ATS req can close within
+  hours). The bot's per-user cap prevents the firehose from becoming spam.
+- **Materialize before mutate.** Flipping `delivered` while iterating the filtering cursor is a
+  correctness bug (skipped/re-yielded docs) and a timeout risk under pacing. The batch is
+  snapshotted first.
+- **Freshness gate lives at delivery, not ingest.** Old jobs are still *stored* (corpus, dedup)
+  but never *notified* — so a deep board backfill of months-old jobs can't spam users. The gate
+  is a delivery concern, keeping the corpus recall-maximal (see
+  [pipeline-and-filtering](./pipeline-and-filtering.md)).
+- **Fail-open per job.** A single failing post is logged and counted, never fatal to the batch —
+  infra errors must not stall the queue.
