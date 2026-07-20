@@ -103,11 +103,13 @@ jobs:
             docker compose pull
             docker compose up -d --remove-orphans
             docker image prune -f
-            # health gate: the Dockerfile HEALTHCHECK reports via /metrics
+            # health gate: probe the published /metrics endpoint directly (exactly what Grafana
+            # Alloy scrapes). `docker inspect`'s .State.Health.Status reads empty on this host, so
+            # trust the real HTTP endpoint instead of the container's Docker-health field.
             for i in $(seq 1 30); do
-              s=$(docker inspect --format '{{.State.Health.Status}}' pigeon_feed 2>/dev/null || echo starting)
-              echo "health($i): $s"
-              [ "$s" = "healthy" ] && echo "deploy OK ($IMAGE_TAG)" && exit 0
-              sleep 10
+              if curl -fsS -o /dev/null "http://127.0.0.1:9109/metrics"; then
+                echo "deploy OK ($IMAGE_TAG) — /metrics responding"; exit 0
+              fi
+              echo "health($i): /metrics not ready yet"; sleep 10
             done
-            echo "!! container never became healthy — logs:"; docker compose logs --tail=80 server; exit 1
+            echo "!! /metrics never responded after 5 min — logs:"; docker compose logs --tail=80 server; exit 1
