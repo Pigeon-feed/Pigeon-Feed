@@ -90,8 +90,13 @@ fetcher. Fetch is a `ThreadPoolExecutor(ATS_FETCH_WORKERS=32)`, one board per th
 `in_current_context` so raw pool threads keep the `run_id`; results are written back to the
 registry in **one batched transaction**.
 
-- **Dates:** `_epoch_or_iso` (epoch-ms or ISO) → real datetime or `None`; Zoho has its own
-  DD/MM-vs-MM/DD handling; Zappyhire reads an epoch-ms sort key. Fetchers **never fake `now()`**.
+- **Dates:** `_epoch_or_iso` (epoch-ms or ISO) → real datetime or `None`; Zappyhire reads an
+  epoch-ms sort key. Fetchers **never fake `now()`**. Zoho's `Date_Opened` is a bare `d/m/Y`
+  with no locale marker and the tenant locale genuinely varies, so `_zoho_date_order` scans the
+  whole board for one *unambiguous* date (a part >12 can only be the day) and lets it pin the
+  format for every row — falling back to DD/MM only if the board is entirely ambiguous. Guessing
+  per-row mis-dates by up to ~11 months whenever both parts are ≤12, and a fresh job read as
+  stale is dropped by the freshness gate — the same failure mode as the Ashby `publishedAt` bug.
 - **Greenhouse enabled-JD experience parse:** Greenhouse is fetched with `?content=true` and the
   JD HTML is run through `extract_experience_from_jd` (Lever/Ashby/Workable/Breezy do the same
   with their description fields).
@@ -101,8 +106,23 @@ registry in **one batched transaction**.
   no ETag support (always full fetch).
 - **SmartRecruiters N+1 avoidance:** a per-posting detail GET is spent **only** when the
   structured `experienceLevel` didn't resolve **and** the posting passes India **and** tech —
-  paced serially with jitter (`0.2–0.6s`). This avoids a detail GET for every posting (incl.
-  non-India/non-tech) and the IP-throttle that would follow.
+  paced serially with jitter (`0.2–0.6s`), and bounded by `ATS_SR_MAX_DETAIL_FETCHES=40` per
+  board. This avoids a detail GET for every posting (incl. non-India/non-tech) and the
+  IP-throttle that would follow.
+- **Per-board pagination (`ATS_MAX_PAGES_PER_BOARD=30`).** A fetcher must never return only the
+  API's first page. SmartRecruiters caps at 100/response and Zappyhire at 50; both now loop on
+  `offset`/`page` until a short page, no new ids, the declared total, or the cap — and log
+  `status=truncated` if the cap is what stopped them. This was a live 85% supply loss: 62 of 97
+  India SmartRecruiters boards were truncated, and paginating with the server-side
+  `&country=in` scope (`ATS_SR_COUNTRY`) took India+tech postings from **577 → 3,623 (6.3×)**.
+  Some boards were contributing *nothing* — `aecom2` went 0 → 102, because its first 100 global
+  postings happened to contain no India rows at all.
+- **URL uniqueness is load-bearing (`_uniq_url`).** Job `_id` is `md5(url)`, so a fallback URL
+  that is merely *board*-unique (a bare careers page, or a template with a missing id rendered
+  as the literal `"None"`) makes every posting on the board hash to the same `_id` — dedup keeps
+  one, `$setOnInsert` no-ops the rest, and the whole company collapses to a single job. Fetchers
+  return `""` when no per-job id exists; the adapter skips falsy URLs, so the cost is one
+  posting instead of one board.
 
 ### Workday ([`adapters/workday.py`](../src/adapters/workday.py) + [`sources/workday.py`](../src/sources/workday.py))
 

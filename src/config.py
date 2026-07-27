@@ -203,6 +203,18 @@ class Config:
     # Concurrency for the per-board fetch (I/O-bound; thread stacks are tiny on the 2GB box).
     ATS_FETCH_WORKERS = _int_env("ATS_FETCH_WORKERS", 32)
     WORKDAY_FETCH_WORKERS = _int_env("WORKDAY_FETCH_WORKERS", 24)
+    # Per-board posting pagination. Several ATS APIs cap a single response (SmartRecruiters
+    # 100/page, Zappyhire 50/page); without an offset loop a big board is silently truncated.
+    # These bound the loop so one huge board can't dominate a run.
+    ATS_MAX_PAGES_PER_BOARD = _int_env("ATS_MAX_PAGES_PER_BOARD", 30)
+    # SmartRecruiters server-side India scope. "in" makes the API return only India postings,
+    # so we page ~670 instead of ~5,700 on a big board. "" = fetch unscoped and let the
+    # adapter's is_india() filter it (complete, but far more requests).
+    ATS_SR_COUNTRY = os.getenv("ATS_SR_COUNTRY", "in")
+    # Cap the SmartRecruiters per-posting JD detail GET (the N+1). Pagination raised the
+    # India yield per board from ~3 to ~170, and each detail GET sleeps 0.2-0.6s serially.
+    # Postings past the budget keep their structured experienceLevel, just no JD fallback.
+    ATS_SR_MAX_DETAIL_FETCHES = _int_env("ATS_SR_MAX_DETAIL_FETCHES", 40)
     # Hybrid scheduler 4-pace intervals (hours).
     POLL_FAST_H = _float_env("POLL_FAST_H", 3)       # HPS 4-5: fast-moving boards
     POLL_MEDIUM_H = _float_env("POLL_MEDIUM_H", 6)    # HPS 3: moderate hiring signal

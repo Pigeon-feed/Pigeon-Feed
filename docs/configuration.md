@@ -69,6 +69,9 @@ See [registry-and-scheduler](./registry-and-scheduler.md) for the full model.
 | `WORKDAY_MAX_BOARDS_PER_RUN` | `800` | Same for Workday. |
 | `ATS_FETCH_WORKERS` | `32` | Thread pool for per-board fetch (I/O-bound). |
 | `WORKDAY_FETCH_WORKERS` | `24` | Same for Workday. |
+| `ATS_MAX_PAGES_PER_BOARD` | `30` | Per-board posting pagination cap. SmartRecruiters pages 100/response and Zappyhire 50; without an offset loop a big board is silently truncated. Hitting the cap logs a `status=truncated` warning — it is never silent. |
+| `ATS_SR_COUNTRY` | `in` | SmartRecruiters server-side geo scope (`&country=in`), so a big board pages ~670 postings instead of ~5,700. Set to `""` to fetch unscoped and let `is_india()` filter client-side (complete, incl. global-remote, but far more requests). |
+| `ATS_SR_MAX_DETAIL_FETCHES` | `40` | Per-board budget for the SmartRecruiters per-posting JD detail GET (the N+1, serial + 0.2–0.6 s jitter). Pagination raised India yield per board from ~3 to ~170, so this stops one board dominating a run. Over-budget postings keep their structured `experienceLevel`, just no JD fallback. |
 | `POLL_FAST_H` | `3` | HPS 4–5 queue cadence (hours). |
 | `POLL_MEDIUM_H` | `6` | HPS 3 queue. |
 | `POLL_SLOW_H` | `12` | HPS 2 queue. |
