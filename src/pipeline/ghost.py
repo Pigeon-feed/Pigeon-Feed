@@ -31,7 +31,17 @@ def parse_relative_date(text, now=None):
     t = str(text or "").strip().lower()
     if not t:
         return None
-    if "just now" in t or "few seconds" in t or "few minutes" in t or re.search(r"\bminute", t):
+    if "just now" in t or "few seconds" in t or "few minutes" in t:
+        return now
+    # "45 minutes ago" used to collapse to exactly now, discarding up to 59 minutes. Read the
+    # number when there is one; a bare "minutes ago" still means "essentially just now".
+    m = re.search(r"(\d+)\s*(?:minutes?|mins?)\b", t)
+    if m:
+        try:
+            return now - timedelta(minutes=int(m.group(1)))
+        except (OverflowError, ValueError):
+            return None
+    if re.search(r"\bminute", t):
         return now
     if "today" in t or "just posted" in t:
         return now

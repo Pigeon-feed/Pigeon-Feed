@@ -90,3 +90,28 @@ class TestHardReject:
 
     def test_clean_job_not_rejected(self):
         assert not hard_reject("Senior Software Engineer at Google")
+
+
+class TestMinutesArePreserved:
+    """Every "X minutes ago" used to collapse to exactly now, discarding up to 59 minutes."""
+
+    def test_45_minutes(self):
+        assert parse_relative_date("45 minutes ago", NOW) == NOW - timedelta(minutes=45)
+
+    def test_1_minute(self):
+        assert parse_relative_date("1 minute ago", NOW) == NOW - timedelta(minutes=1)
+
+    def test_abbreviated_min(self):
+        assert parse_relative_date("30 mins ago", NOW) == NOW - timedelta(minutes=30)
+
+    def test_bare_minutes_still_means_now(self):
+        assert parse_relative_date("a few minutes ago", NOW) == NOW
+        assert parse_relative_date("minutes ago", NOW) == NOW
+
+    def test_absurd_minutes_do_not_raise(self):
+        assert parse_relative_date("99999999999999 minutes ago", NOW) is None
+
+    def test_hours_and_days_unaffected(self):
+        assert parse_relative_date("5 hours ago", NOW) == NOW - timedelta(hours=5)
+        assert parse_relative_date("Posted 3 Days Ago", NOW) == NOW - timedelta(days=3)
+        assert parse_relative_date("an hour ago", NOW) == NOW - timedelta(hours=1)

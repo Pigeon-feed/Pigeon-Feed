@@ -82,12 +82,22 @@ def _float_env(name, default):
 # A lock to ensure that the key index is updated atomically in a multi-threaded environment.
 key_lock = threading.Lock()
 
+def _csv_keys(raw):
+    """Split a comma-separated key list, dropping blanks.
+
+    `[k.strip() for k in raw.split(",")]` kept every empty slot, so `GROQ_API_KEYS=" "`
+    became `[""]` and `"k1,,k2"` became `["k1", "", "k2"]`. Both are TRUTHY lists, so the
+    round-robin happily handed out an empty key and those calls 401'd -- silently, because
+    every LLM call site is fail-open (returns None on error). A trailing comma in the .env
+    was enough to poison one call in N.
+    """
+    return [k.strip() for k in (raw or "").split(",") if k.strip()]
+
+
 class Config:
     # --- UPDATED: GROQ KEYS SETUP ---
     _groq_keys_str = os.getenv("GROQ_API_KEYS" if os.getenv("DEVELOPMENT_MODE") != "1" else "GROQ_API_KEY_DEV")
-    GROQ_API_KEYS = (
-        [k.strip() for k in _groq_keys_str.split(",")] if _groq_keys_str else []
-    )
+    GROQ_API_KEYS = _csv_keys(_groq_keys_str)
     # Initialize the index for the current Groq API key.
     _current_groq_key_index = 0
 
@@ -95,9 +105,7 @@ class Config:
     GEMINI_API_KEY_DIGEST = os.getenv("GEMINI_API_KEY_DIGEST") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GEMINI_API_KEY_DEV")
     GEMINI_API_KEY_FINAL_SUMMARIZER = os.getenv("GEMINI_API_KEY_FINAL_SUMMARIZER") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GEMINI_API_KEY_DEV")
     _api_keys_str = os.getenv("GEMINI_API_KEYS") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GEMINI_API_KEY_DEV")
-    GEMINI_API_KEYS = (
-        [k.strip() for k in _api_keys_str.split(",")] if _api_keys_str else []
-    )
+    GEMINI_API_KEYS = _csv_keys(_api_keys_str)
 
     # Initialize the index for the current Gemini API key.
     _current_api_key_index = 0

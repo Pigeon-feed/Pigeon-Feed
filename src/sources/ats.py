@@ -272,7 +272,13 @@ def fetch_smartrecruiters(slug, etag=None):
                 if qual:
                     jd_text = (jd_text + " " + qual).strip()
             except Exception:
-                pass
+                # Not fatal -- the posting keeps its structured experienceLevel. But swallowing
+                # this silently meant a board-wide or API-wide detail outage looked identical to
+                # "no JD available", so experience quality could rot with zero signal.
+                logger.warning("smartrecruiters JD detail fetch failed", extra={
+                    "service": "AtsSource", "operation": "fetch_smartrecruiters_detail",
+                    "event_category": "source", "status": "error",
+                    "board_slug": slug[:80]}, exc_info=True)
             time.sleep(random.uniform(0.2, 0.6))   # steady pace — one posting at a time
         exp = smartrecruiters_exp(exp_level, jd_text)
         jobs.append({"title": title, "location": loc_str,
@@ -482,13 +488,13 @@ def fetch_zappyhire(slug, etag=None):
             if jid is not None:
                 seen_ids.add(jid)
             new_on_page += 1
+            # Route through _epoch_or_iso rather than a blind /1000: it normalizes by
+            # MAGNITUDE, so if this sort key ever arrives in seconds instead of millis the
+            # date doesn't silently land in 1970 and get dropped by the freshness gate.
+            # (Live data is currently millis; this keeps it consistent with every other
+            # fetcher, all of which already go through the same helper.)
             sort = h.get("sort") or []
-            pub = None
-            if sort and isinstance(sort[0], (int, float)):
-                try:
-                    pub = datetime.fromtimestamp(sort[0] / 1000, tz=timezone.utc)
-                except Exception:
-                    pub = None
+            pub = _epoch_or_iso(sort[0]) if sort and isinstance(sort[0], (int, float)) else None
             jobs.append({"title": src.get("title", ""), "location": src.get("location") or "India",
                          "url": _uniq_url(None, jid,
                                           lambda i: f"https://recruitcareers.zappyhire.com/{slug}?job={i}"),

@@ -122,7 +122,15 @@ class WorkdayAdapter:
                     from src.sources.workday import fetch_workday_jds
                     fetch_workday_jds(_thread_session(), b["host"], b["tenant"], b["site"], passing)
                 except Exception:
-                    pass
+                    # Per-JD failures are already absorbed inside fetch_workday_jd, so reaching
+                    # here means something systemic (session/import/host-wide). Jobs still ship
+                    # without experience -- but silently dropping it for EVERY posting on the
+                    # board, with no log line, made that outage invisible.
+                    logger.warning("workday JD enrichment failed for the whole board", extra={
+                        "service": "WorkdayAdapter", "operation": "fetch_jds",
+                        "event_category": "source", "status": "error",
+                        "board_host": b.get("host", ""), "board_tenant": b.get("tenant", ""),
+                        "jobs_without_experience": len(passing)}, exc_info=True)
 
             for p in passing:
                 raws.append(RawJob(
