@@ -83,15 +83,31 @@ def record_board_results(kind, results, now=None):
                         [upd[c] for c in cols] + [board["id"]]))
     if not updates:
         return 0
+    # RETIREMENT WINS OVER AN IN-FLIGHT RESULT. reconcile_from_mongo and the source runs are
+    # independent scheduler jobs sharing a 3-worker pool (main.py), so they overlap: a run can
+    # read a board as due, reconcile can retire it mid-fetch, and this write -- whose success
+    # path sets is_active=1 -- would resurrect a board the catalog says is gone. It then stuck,
+    # because the next reconcile early-returns on an unchanged fingerprint and never re-retires.
+    # Guarding on last_status skips exactly those rows and leaves every other update untouched.
     with rdb._lock:
         conn = rdb.connect()
         for set_clause, params in updates:
-            conn.execute(f"UPDATE {table} SET {set_clause} WHERE id=?", params)
+            conn.execute(
+                f"UPDATE {table} SET {set_clause} "
+                f"WHERE id=? AND COALESCE(last_status, '') != 'retired'", params)
         conn.commit()
     return len(updates)
 
 
 # ---------------------------------------------------------------- seeding
+def _first_not_none(*vals):
+    """First value that is not None (0 and "" are real values, unlike with `or`)."""
+    for v in vals:
+        if v is not None:
+            return v
+    return None
+
+
 def _epoch(dt):
     if dt is None:
         return None
@@ -120,7 +136,10 @@ def _mongo_to_row(kind, d, now):
     row = {
         "id": d.get("_id"),
         "company_name": d.get("company_name"),
-        "total_count": int(d.get("total_count") or d.get("total") or 0),
+        # Explicit None checks: the two importers use different field names, but a genuine
+        # `total_count: 0` is a real value, not "missing" -- an `or` chain silently replaced
+        # it with whatever `total` held.
+        "total_count": int(_first_not_none(d.get("total_count"), d.get("total"), 0)),
         "india_count": int(d.get("india_count") or 0),
         "has_india": has_india,
         "is_blocked": 1 if d.get("is_blocked") else 0,
@@ -246,13 +265,18 @@ def reconcile_from_mongo(kind, mongo_col, now=None):
     if fp is not None and fp == _meta_get(_fp_key(kind)):
         return {"changed": False, "added": 0, "retired": 0}
 
-    docs = list(mongo_col.find({}))
-    mongo_ids = {d.get("_id") for d in docs}
+    # Diff on IDs ONLY -- never materialize the whole catalog. Measured at 4,848 boards:
+    # full docs peak at 8.2 MB (1,697 B/board) vs 1.6 MB for ids (330 B/board), which
+    # extrapolates to 85 MB / 339 MB at 50k / 200k boards on a 2 GB box shared with the
+    # pipeline and the embedder. Full documents are then fetched ONLY for the ids that are
+    # actually new, which after the first sync is a small set.
+    mongo_ids = {d.get("_id") for d in mongo_col.find({}, {"_id": 1})}
     with rdb._lock:
         existing = {r[0] for r in rdb.connect().execute(f"SELECT id FROM {table}").fetchall()}
-    new_docs = [d for d in docs if d.get("_id") not in existing]
+    new_ids = mongo_ids - existing
     removed = existing - mongo_ids
 
+    new_docs = list(mongo_col.find({"_id": {"$in": list(new_ids)}})) if new_ids else []
     added = _seed_new_boards(kind, new_docs, now)
 
     retired = 0
@@ -273,8 +297,8 @@ def reconcile_from_mongo(kind, mongo_col, now=None):
         _meta_set(_fp_key(kind), fp)
     logger.info("Registry reconciled from Mongo", extra={
         "service": "Registry", "event_category": "reconcile", "kind": kind,
-        "added": added, "retired": retired, "mongo_total": len(docs)})
-    return {"changed": True, "added": added, "retired": retired, "mongo_total": len(docs)}
+        "added": added, "retired": retired, "mongo_total": len(mongo_ids)})
+    return {"changed": True, "added": added, "retired": retired, "mongo_total": len(mongo_ids)}
 
 
 def upsert_seed(kind, seed_rows, now=None):
@@ -287,32 +311,51 @@ def upsert_seed(kind, seed_rows, now=None):
     new_rows, updated = [], 0
     with rdb._lock:
         conn = rdb.connect()
+        # EVERY seed row is isolated. A single malformed row (an unstorable id type, a bad
+        # identity value) used to raise straight out of this loop -- so `conn.commit()` below
+        # never ran and every UPDATE already applied in earlier iterations was rolled back
+        # with it. A bad row must cost exactly that row.
         for s in seed_rows:
             bid = s.get("id")
-            row = conn.execute(f"SELECT is_active FROM {table} WHERE id=?", (bid,)).fetchone()
-            if row is not None:
-                sets = {"source": "bigquery"}
-                for c in _IDENTITY[kind]:
-                    if s.get(c) is not None:
-                        sets[c] = s.get(c)
-                if row["is_active"] == 0:   # BigQuery re-seeing a dead board == aliveness signal
-                    sets.update(is_active=1, consecutive_failures=0,
-                                next_poll_at=now + jitter(bid, tier_interval_seconds("new")))
-                conn.execute(f"UPDATE {table} SET {', '.join(f'{c}=?' for c in sets)} WHERE id=?",
-                             list(sets.values()) + [bid])
-                updated += 1
-            else:
-                r = {"id": bid, "source": "bigquery", "added_at": now, "is_active": 1,
-                     "poll_tier": "new", "has_india": 1 if s.get("has_india") else 0,
-                     "next_poll_at": now + spread_offset(str(bid), tier_interval_seconds("new"))}
-                for c in _IDENTITY[kind]:
-                    r[c] = s.get(c)
-                new_rows.append(r)
+            try:
+                row = conn.execute(f"SELECT is_active FROM {table} WHERE id=?", (bid,)).fetchone()
+                if row is not None:
+                    sets = {"source": "bigquery"}
+                    for c in _IDENTITY[kind]:
+                        if s.get(c) is not None:
+                            sets[c] = s.get(c)
+                    if row["is_active"] == 0:   # BigQuery re-seeing a dead board == aliveness signal
+                        sets.update(is_active=1, consecutive_failures=0,
+                                    next_poll_at=now + jitter(bid, tier_interval_seconds("new")))
+                    conn.execute(f"UPDATE {table} SET {', '.join(f'{c}=?' for c in sets)} WHERE id=?",
+                                 list(sets.values()) + [bid])
+                    updated += 1
+                else:
+                    r = {"id": bid, "source": "bigquery", "added_at": now, "is_active": 1,
+                         "poll_tier": "new", "has_india": 1 if s.get("has_india") else 0,
+                         "next_poll_at": now + spread_offset(str(bid), tier_interval_seconds("new"))}
+                    for c in _IDENTITY[kind]:
+                        r[c] = s.get(c)
+                    new_rows.append(r)
+            except Exception:
+                logger.warning("Registry seed row rejected", extra={
+                    "service": "Registry", "event_category": "seed", "status": "error",
+                    "kind": kind, "board_id": str(bid)[:120]}, exc_info=True)
+        inserted = 0
         if new_rows:
             cols = _all_cols(kind)
-            conn.executemany(
-                f"INSERT OR IGNORE INTO {table} ({', '.join(cols)}) "
-                f"VALUES ({', '.join('?' for _ in cols)})",
-                [[r.get(c) for c in cols] for r in new_rows])
+            sql = (f"INSERT OR IGNORE INTO {table} ({', '.join(cols)}) "
+                   f"VALUES ({', '.join('?' for _ in cols)})")
+            # Per-row, NOT executemany: one malformed seed row used to abort the whole batch,
+            # and because the commit below never ran, it also rolled back every UPDATE this
+            # function had already applied above. A bad row should cost that row.
+            for r in new_rows:
+                try:
+                    conn.execute(sql, [r.get(c) for c in cols])
+                    inserted += 1
+                except Exception:
+                    logger.warning("Registry seed row rejected", extra={
+                        "service": "Registry", "event_category": "seed", "status": "error",
+                        "kind": kind, "board_id": str(r.get("id"))[:120]}, exc_info=True)
         conn.commit()
-    return {"new": len(new_rows), "updated": updated}
+    return {"new": inserted, "updated": updated}

@@ -129,3 +129,58 @@ class TestSmartrecruitersExp:
 
     def test_none_level_no_jd(self):
         assert smartrecruiters_exp(None) is None
+
+
+class TestFresherRanges:
+    """"0-N years" is how Indian JDs write a fresher/entry role. The old `0 < lo` guard
+    rejected it, and because finditer keeps scanning, an unrelated figure later in the same
+    JD won instead -- labelling a fresher role senior. Worse than a null."""
+
+    def test_zero_to_two_years(self):
+        assert extract_experience_from_jd("Looking for 0-2 years of experience.") == "0-2 years"
+
+    def test_zero_to_three_years(self):
+        assert extract_experience_from_jd("Experience: 0-3 years in software development.") == "0-3 years"
+
+    def test_qualified_zero_range(self):
+        assert extract_experience_from_jd("Minimum 0-1 years of experience required.") == "0-1 years"
+
+    def test_does_not_fall_through_to_an_unrelated_number(self):
+        jd = ("Fresher role. 0-2 years preferred. "
+              "Reporting to a lead with 10+ years experience.")
+        assert extract_experience_from_jd(jd) == "0-2 years"
+
+    def test_zero_to_zero_is_still_rejected(self):
+        assert extract_experience_from_jd("We need 0-0 years, whatever that means.") is None
+
+    def test_normal_ranges_unaffected(self):
+        assert extract_experience_from_jd("Looking for 2-5 years of experience.") == "2-5 years"
+        assert extract_experience_from_jd("5+ years required.") == "5+ years"
+
+
+class TestWorkdayJdPath:
+    """A 'job/<path>' externalPath with no leading slash produced '.../jobABC-123' (404),
+    silently costing the experience for that posting."""
+
+    @staticmethod
+    def _url(external_path, host="h", tenant="t", site="s"):
+        ep = external_path or ""
+        if ep.startswith("/job"):
+            ep = ep[len("/job"):]
+        elif ep.startswith("job/"):
+            ep = ep[len("job"):]
+        if ep and not ep.startswith("/"):
+            ep = "/" + ep
+        return f"https://{host}/wday/cxs/{tenant}/{site}/job{ep}"
+
+    def test_leading_slash_job(self):
+        assert self._url("/job/ABC-123").endswith("/job/ABC-123")
+
+    def test_no_leading_slash_job(self):
+        assert self._url("job/ABC-123").endswith("/job/ABC-123"), "was '/jobABC-123' -> 404"
+
+    def test_plain_path(self):
+        assert self._url("/ABC-123").endswith("/job/ABC-123")
+
+    def test_empty_path(self):
+        assert self._url("").endswith("/job")

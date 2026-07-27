@@ -96,11 +96,16 @@ def fetch_workday_jd(session, host, tenant, site, external_path, timeout=12):
     try:
         # Listing externalPath is "/job/<path>"; the CXS detail endpoint already
         # carries "/job", so strip a leading "/job" to avoid ".../job/job/..." (404).
-        ep = external_path
+        # The no-leading-slash variant ("job/<path>") must keep a separator after the strip
+        # -- it used to produce ".../job" + "ABC-123" = ".../jobABC-123", a guaranteed 404
+        # that silently cost the experience for that posting.
+        ep = external_path or ""
         if ep.startswith("/job"):
             ep = ep[len("/job"):]
         elif ep.startswith("job/"):
-            ep = ep[len("job/"):]
+            ep = ep[len("job"):]        # keep the "/" so the join stays ".../job/<path>"
+        if ep and not ep.startswith("/"):
+            ep = "/" + ep
         url = f"https://{host}/wday/cxs/{tenant}/{site}/job{ep}"
         r = session.get(url, timeout=timeout)
         if r.status_code != 200:
