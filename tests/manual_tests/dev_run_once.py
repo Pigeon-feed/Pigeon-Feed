@@ -102,12 +102,32 @@ _TABLE = {"ats": "ats_boards", "workday": "workday_boards"}
 
 
 def _bot_alive(url, timeout=5):
+    """Confirm the thing answering is OUR bot, not just *something* serving /health.
+
+    A plain 200 on /health is not proof of identity. An unrelated FastAPI app (a different
+    project bound to the same port) answered /health with 200 while every job-alert POST
+    came back 404 -- the harness reported 'bot is alive OK' and then failed 10/10 deliveries.
+    So also require the job-alert route to exist in the OpenAPI schema.
+    """
+    import json
     import urllib.request
+    base = url.rstrip("/")
     try:
-        with urllib.request.urlopen(f"{url.rstrip('/')}/health", timeout=timeout) as r:
-            return getattr(r, "status", r.getcode()) == 200
+        with urllib.request.urlopen(f"{base}/health", timeout=timeout) as r:
+            if getattr(r, "status", r.getcode()) != 200:
+                return False
     except Exception:
         return False
+    try:
+        with urllib.request.urlopen(f"{base}/openapi.json", timeout=timeout) as r:
+            paths = json.loads(r.read().decode("utf-8", "replace")).get("paths") or {}
+        if "/api/v1/job-alert" not in paths:
+            print(f"[preflight] something IS serving {base} but it is NOT the pigeon bot -- "
+                  f"/api/v1/job-alert is missing from its {len(paths)} routes.")
+            return False
+    except Exception:
+        pass      # no schema exposed -> fall back to the /health result rather than blocking
+    return True
 
 
 def _force_due_registry(name, n, kinds=None):
@@ -127,15 +147,31 @@ def _force_due_registry(name, n, kinds=None):
         return 0
     now = int(time.time())
     conn.execute(f"UPDATE {table} SET next_poll_at=? WHERE is_active=1", (now + 30 * 86400,))
-    ids = []
+
+    def _pick(n, like=None):
+        """Proven-India boards first, then top up with NEVER-CHECKED ones.
+
+        has_india only becomes 1 after a run finds an India job, and a freshly imported
+        board is inserted with has_india=False -- so a has_india=1-only filter silently
+        skips every board you just imported, which is exactly the set you want to test.
+        (Prod is unaffected: get_due_boards filters on is_active + next_poll_at only.)
+        """
+        args = ([like] if like else [])
+        clause = "AND id LIKE ?" if like else ""
+        got = [r[0] for r in conn.execute(
+            f"SELECT id FROM {table} WHERE has_india=1 AND is_active=1 {clause} LIMIT ?",
+            (*args, n)).fetchall()]
+        if len(got) < n:
+            got += [r[0] for r in conn.execute(
+                f"SELECT id FROM {table} WHERE has_india=0 AND is_active=1 "
+                f"AND last_checked_at IS NULL {clause} LIMIT ?",
+                (*args, n - len(got))).fetchall()]
+        return got
+
     if kinds:   # ATS: N per platform kind so every fetcher (incl. Keka) is exercised
-        for k in kinds:
-            ids += [r[0] for r in conn.execute(
-                f"SELECT id FROM {table} WHERE has_india=1 AND is_active=1 AND id LIKE ? LIMIT ?",
-                (f"{k}:%", n)).fetchall()]
+        ids = [i for k in kinds for i in _pick(n, f"{k}:%")]
     else:
-        ids = [r[0] for r in conn.execute(
-            f"SELECT id FROM {table} WHERE has_india=1 AND is_active=1 LIMIT ?", (n,)).fetchall()]
+        ids = _pick(n)
     conn.executemany(f"UPDATE {table} SET next_poll_at=?, etag=NULL WHERE id=?",
                      [(now - 1, i) for i in ids])
     conn.commit()

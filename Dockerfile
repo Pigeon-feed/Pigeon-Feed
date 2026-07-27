@@ -32,7 +32,19 @@ COPY . .
 # named volume mounted here inherits appuser ownership (Docker copies the dir's perms on first mount).
 RUN mkdir -p /app/temp_files /app/cache /app/data && chown -R appuser:appuser /app
 
+# Embedding model cache. fastembed reads FASTEMBED_CACHE_PATH (see fastembed/common/utils.py)
+# -- HF_HOME alone does NOT redirect it, so the 90 MB MiniLM ONNX model was landing in the
+# container's ephemeral temp dir and being re-downloaded on every container replacement.
+# Kept alongside HF_HOME because huggingface_hub still reads that one.
 ENV HF_HOME /app/cache
+ENV FASTEMBED_CACHE_PATH /app/cache
+# huggingface_hub probes for symlink support by writing to the cache dir, but sets its
+# "symlinks work" flag BEFORE the probe finishes. With fastembed's parallel 5-file download
+# another thread reads that flag mid-probe and calls os.symlink for real. Observed locally:
+# model.onnx/config.json/tokenizer.json linked fine while tokenizer_config.json and
+# special_tokens_map.json downloaded as blobs and were never linked, so every load failed with
+# "Could not find tokenizer_config.json". This short-circuits the probe (copy, never symlink).
+ENV HF_HUB_DISABLE_SYMLINKS 1
 ENV METRICS_PORT 9109
 
 USER appuser
