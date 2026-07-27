@@ -38,7 +38,7 @@ class WorkdayAdapter:
         self.pages = pages
 
     def fetch(self) -> List[RawJob]:
-        from src.config import Config, in_current_context
+        from src.config import Config, in_current_context, logger
         from src.registry import boards as registry
         from src.sources.workday import _fetch
         from src.pipeline.categorize import is_india, classify_category
@@ -50,6 +50,22 @@ class WorkdayAdapter:
             return []
 
         def _fetch_board(b):
+            # WHOLE body guarded, not just the network call. `list(ex.map(...))` below
+            # re-raises the first worker exception, which would discard EVERY board's jobs
+            # AND skip record_board_results() -- losing the entire run's polling state
+            # (next_poll_at / backoff / tier) over one malformed posting. Fail-open per
+            # board is guardrail #2; a board that throws is just an unhealthy board.
+            try:
+                return _fetch_board_inner(b)
+            except Exception:
+                logger.warning("workday board fetch failed", extra={
+                    "service": "WorkdayAdapter", "operation": "fetch_board",
+                    "event_category": "source", "status": "error",
+                    "board_host": b.get("host", ""), "board_tenant": b.get("tenant", "")},
+                    exc_info=True)
+                return {"board": b, "raws": [], "india_count": 0, "total": 0, "ok": False}
+
+        def _fetch_board_inner(b):
             try:
                 jobs, total = _fetch(_thread_session(), b["host"], b["tenant"], b["site"],
                                      pages=self.pages)

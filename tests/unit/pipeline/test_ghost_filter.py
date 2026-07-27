@@ -42,6 +42,38 @@ class TestParseRelativeDate:
         # Never guesses now() for unparseable input (would break the freshness gate)
         assert parse_relative_date("sometime recently", NOW) is None
 
+    # --- singular hour: used to fall into the "a few hours" bucket and get aged 3h ---
+    def test_an_hour_ago_is_one_hour(self):
+        assert parse_relative_date("an hour ago", NOW) == NOW - timedelta(hours=1)
+
+    def test_about_an_hour_ago_is_one_hour(self):
+        assert parse_relative_date("about an hour ago", NOW) == NOW - timedelta(hours=1)
+
+    def test_a_few_hours_still_three(self):
+        assert parse_relative_date("a few hours ago", NOW) == NOW - timedelta(hours=3)
+
+    def test_bare_hours_ago_still_three(self):
+        # no digit to read -> the deliberate 3h "recent" guess stays
+        assert parse_relative_date("hours ago", NOW) == NOW - timedelta(hours=3)
+
+    # --- TOTAL BY CONTRACT: an absurd count must never raise. It used to throw
+    # OverflowError out of timedelta, and because adapters/workday.py calls this inside a
+    # ThreadPoolExecutor whose list(ex.map(...)) re-raises, ONE such string discarded every
+    # board's jobs and skipped record_board_results() for the whole run.
+    def test_absurd_days_returns_none_not_overflow(self):
+        assert parse_relative_date("Posted 999999999 Days Ago", NOW) is None
+
+    def test_absurd_years_returns_none_not_overflow(self):
+        assert parse_relative_date("Posted 99999999999999 Years Ago", NOW) is None
+
+    def test_absurd_months_returns_none_not_overflow(self):
+        assert parse_relative_date("Posted 3000000 Months Ago", NOW) is None
+
+    def test_never_raises_on_hostile_input(self):
+        for bad in ["", "   ", None, "\x00\x01", "a" * 5000, "🙂", 12345,
+                    "9" * 400 + " days ago", "0 days ago", "Posted -5 Days Ago"]:
+            parse_relative_date(bad, NOW)   # must not raise
+
 
 class TestHardReject:
     def test_registration_fee(self):
