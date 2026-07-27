@@ -88,7 +88,9 @@ class TestTotalSurvivesPagination:
         jobs, _t = _fetch(s, pages=5)
         assert len(jobs) == 25
 
-    def test_non_200_returns_what_it_has(self):
+    def test_non_200_signals_unreachable(self):
+        # was: returned ([], 0), which the adapter could not tell apart from a live board
+        # with zero India postings -> it recorded ok=True and let probation park the board.
         s = FakeSession(total=100, status=500)
-        jobs, total = _fetch(s, pages=3)
-        assert jobs == [] and total == 0
+        with pytest.raises(workday.BoardUnreachable):
+            _fetch(s, pages=3)

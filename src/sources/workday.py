@@ -16,6 +16,17 @@ from src.database.db import Database
 from src.pipeline.experience import extract_experience_from_jd
 
 
+class BoardUnreachable(RuntimeError):
+    """Not one page of a board could be fetched (DNS/TLS/timeout/non-200 on the first call).
+
+    Raised instead of returning ([], 0), which the adapter could not tell apart from a live
+    board with zero India postings -- so it recorded `ok=True, india_count=0`, left
+    consecutive_failures at 0, and ticked probation_checks until the board was demoted to the
+    7-day dormant cadence. An unreachable board must back off and be retried, never be parked.
+    The adapter's per-board guard turns this into the correct `ok: False` verdict.
+    """
+
+
 def _sess():
     from curl_cffi import requests as creq
     return creq.Session(impersonate="chrome124")
@@ -28,7 +39,13 @@ def _wd_col():
 
 
 def _fetch(session, host, tenant, site, pages=3, search="India"):
+    """Page a board's India-matching postings. Returns (jobs, total).
+
+    Raises BoardUnreachable if NOT ONE page came back — that is a health signal the caller
+    cannot reconstruct from an empty list. A later page failing is fine: we keep what we got.
+    """
     out, offset, total = [], 0, None
+    reached = False
     for _ in range(pages):
         try:
             r = session.post(f"https://{host}/wday/cxs/{tenant}/{site}/jobs",
@@ -39,6 +56,7 @@ def _fetch(session, host, tenant, site, pages=3, search="India"):
             d = r.json()
         except Exception:
             break
+        reached = True          # a page arrived and parsed -> the board is alive
         jp = d.get("jobPostings") or []
         # Workday returns the real `total` on the FIRST page ONLY -- every later page sends
         # total=0 (verified: amat offset=0 -> 183, offset=20 -> 0, offset=40 -> 0). Assigning
@@ -54,6 +72,9 @@ def _fetch(session, host, tenant, site, pages=3, search="India"):
         if not jp:
             break
         for j in jp:
+            if not isinstance(j, dict):
+                continue      # a null/garbage element used to AttributeError out of the whole
+                              # board, recording a healthy board as a failed fetch
             path = j.get("externalPath") or ""
             out.append({"title": j.get("title", ""), "location": j.get("locationsText") or "",
                         "url": f"https://{host}/{site}{path}" if path else "",
@@ -62,6 +83,8 @@ def _fetch(session, host, tenant, site, pages=3, search="India"):
         offset += 20
         if total and offset >= total:   # `total` falsy = unknown, NOT "zero results left"
             break
+    if not reached:
+        raise BoardUnreachable(f"{host}/{tenant}/{site}: no page could be fetched")
     return out, (total or 0)
 
 

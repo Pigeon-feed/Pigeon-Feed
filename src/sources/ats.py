@@ -116,6 +116,18 @@ def _uniq_url(primary, ident, build):
 # ------------------------- per-ATS fetchers -------------------------
 # each returns (company_name, [ {title, location, url, job_type} ], new_etag)
 # or None if the board doesn't exist
+#
+# RETURNING None IS A HEALTH VERDICT, NOT "no jobs". The adapter maps None to `ok: False`,
+# which registry.apply_result treats as a FETCH ERROR: consecutive_failures += 1, exponential
+# backoff, and `is_active=0` (board permanently deactivated) on the 8th one. An alive company
+# that simply has no openings right now must therefore return `(name, [], etag)` -- that path
+# records last_status='empty', keeps failures at 0, and lets the probation/dormant cadence park
+# the board instead of killing it. Most small Indian firms are empty most of the time, so
+# conflating the two silently prunes the healthy long tail of the catalog.
+#
+# The rule every fetcher below follows: the HTTP layer (`_get_json`/`_get_text`/`_post_json_body`)
+# returns None only on transport/parse failure -- that is the ONLY thing that may become None
+# here. A response that arrived and parsed means the board is alive, however few jobs it holds.
 def fetch_greenhouse(slug, etag=None):
     d, new_etag = _get_text_with_etag(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true", etag=etag)
     if d is None:
@@ -330,11 +342,13 @@ def fetch_keka(slug, etag=None):
     if not m:
         return None
     d = _get_json(f"https://{slug}.keka.com/careers/api/embedjobs/default/active/{m.group(0)}")
+    if d is None:
+        return None            # transport/parse failure -> genuinely unhealthy
     raw = d if isinstance(d, list) else ((d or {}).get("data") or (d or {}).get("jobs") or [])
-    if not raw:
-        return None
     jobs = []
     for j in raw:
+        if not isinstance(j, dict):
+            continue
         locs = [x for x in (j.get("jobLocations") or []) if isinstance(x, dict)]
         loc_str = ", ".join(filter(None, [locs[0].get("city"), locs[0].get("state"),
                                           locs[0].get("countryName")])) if locs else ""
@@ -372,6 +386,8 @@ def _zoho_date_order(rows):
     back to the DD/MM-first India default.
     """
     for r in rows:
+        if not isinstance(r, dict):
+            continue
         m = _ZOHO_DMY.match(str(r.get("Date_Opened") or ""))
         if not m:
             continue
@@ -400,12 +416,14 @@ def fetch_zoho(slug, etag=None):
     yields a real per-job permalink."""
     d = _get_json(f"https://{slug}.zohorecruit.com/recruit/v2/public/Job_Openings"
                   f"?pagename=Careers&source=CareerSite&extra_fields=%5B%22Date_Opened%22%5D")
-    raw = (d or {}).get("data") if isinstance(d, dict) else None
-    if not raw:
-        return None
+    if d is None:
+        return None            # transport/parse failure -> genuinely unhealthy
+    raw = ((d.get("data") if isinstance(d, dict) else None) or [])
     order = _zoho_date_order(raw)
     jobs = []
     for j in raw:
+        if not isinstance(j, dict):
+            continue
         loc = ", ".join(filter(None, [j.get("City"), j.get("State"), j.get("Country")]))
         jobs.append({"title": j.get("Posting_Title") or j.get("Job_Opening_Name", ""), "location": loc,
                      "url": _uniq_url(j.get("$url"), j.get("id"),
@@ -419,9 +437,10 @@ def fetch_greythr(slug, etag=None):
     location names (they're IDs) -> label India; the API's created_at is a real date.
     greytHR API does not support ETag — always full fetch."""
     d = _post_json_body(f"https://{slug}.greythr.com/hire/api/career/published_jobs/", {})
-    raw = (d or {}).get("data") if isinstance(d, dict) else None
-    if not raw:
-        return None
+    if d is None:
+        return None            # transport/parse failure -> genuinely unhealthy
+    raw = [j for j in ((d.get("data") if isinstance(d, dict) else None) or [])
+           if isinstance(j, dict)]
     jobs = [{"title": j.get("title", ""), "location": "India",
              "url": _uniq_url(None, j.get("slug") or j.get("id"),
                               lambda i: f"https://{slug}.greythr.com/hire/jobs/{i}"),
@@ -441,15 +460,21 @@ def fetch_zappyhire(slug, etag=None):
     from src.config import Config
     page_size = 50
     max_pages = max(1, getattr(Config, "ATS_MAX_PAGES_PER_BOARD", 30))
-    jobs, seen_ids, truncated = [], set(), False
+    jobs, seen_ids, truncated, reached = [], set(), False, False
     for page in range(1, max_pages + 1):
         d = _get_json(f"https://{slug}.zappyhire-multitenant-be-prod.zappyhire.com"
                       f"/api/jobs/jobsearch/?page={page}&page_size={page_size}")
+        if page == 1:
+            if d is None:
+                return None        # transport/parse failure on page 1 -> genuinely unhealthy
+            reached = True         # the board answered; zero hits just means zero openings
         hits = ((d or {}).get("results") or {}).get("hits") if isinstance(d, dict) else None
         if not hits:
             break
         new_on_page = 0
         for h in hits:
+            if not isinstance(h, dict):
+                continue
             src = h.get("_source") or {}
             jid = src.get("job")
             if jid is not None and jid in seen_ids:
@@ -478,7 +503,7 @@ def fetch_zappyhire(slug, etag=None):
                               "event_category": "source", "status": "truncated",
                               "board_slug": slug[:80], "fetched": len(jobs),
                               "max_pages": max_pages})
-    if not jobs:
+    if not reached:
         return None
     return _slug_to_name(slug), jobs, None
 
