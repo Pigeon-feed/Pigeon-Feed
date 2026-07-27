@@ -105,6 +105,32 @@ def normalize_experience(raw_exp, title: str = "") -> str:
     return guess_experience(title) or s[:40]
 
 
+# ---------------- employment type ----------------
+_JOBTYPE_INTERN_RE = re.compile(r"\bintern(?:ship|s)?\b", re.I)
+
+
+def normalize_job_type(raw_type, title: str = "") -> str:
+    """Clean an employment-type value to a display-safe STRING.
+
+    Several ATS APIs (notably Keka's `jobType`, and some other Indian HRMS boards) return
+    the employment type as a NUMERIC enum code, not text. Blindly stringifying it would
+    surface a meaningless "2" to users AND -- before the pipeline guarded it -- a raw int
+    here failed JobSchema's strict `str` validation and aborted the whole source run. So:
+      - an "intern" in the title always wins (keeps the old to_schema behaviour);
+      - a real text value is kept (trimmed);
+      - anything else (numeric code, None, blank) falls back to the "Full-time" default.
+    job_type is a cosmetic display field, so the default is the safe, honest choice; if a
+    per-board code table is ever needed (e.g. Keka 1/2/3 -> Full/Part/Intern) map it here.
+    """
+    if title and _JOBTYPE_INTERN_RE.search(title):
+        return "Internship"
+    if isinstance(raw_type, str):
+        s = raw_type.strip()
+        if s:
+            return s[:40]
+    return "Full-time"
+
+
 def experience_band(exp_str) -> str:
     """Bucket a (normalized) experience string into a BOUNDED band — for metric labels +
     per-experience log counts. One of: entry / junior / mid / senior / unknown."""

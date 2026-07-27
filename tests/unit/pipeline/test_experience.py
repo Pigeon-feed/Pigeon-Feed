@@ -12,7 +12,8 @@ import pytest
 
 from src.pipeline.categorize import guess_experience
 from src.pipeline.ghost import parse_relative_date
-from src.pipeline.pipeline import _INTERN_RE
+# intern-detection moved into normalize.normalize_job_type (was pipeline._INTERN_RE)
+from src.pipeline.normalize import _JOBTYPE_INTERN_RE as _INTERN_RE
 
 
 class TestGuessExperience:

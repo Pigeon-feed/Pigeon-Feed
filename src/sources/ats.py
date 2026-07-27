@@ -129,6 +129,11 @@ def fetch_lever(slug, etag=None):
     return _slug_to_name(slug), jobs, new_etag
 
 def fetch_ashby(slug, etag=None):
+    """Ashby public job-board API. NOTE: the posted date is `publishedAt` -- there is no
+    `publishedDate` key in the response. Reading the wrong name silently gave EVERY Ashby
+    job published=None, which the delivery freshness gate ($gte skips nulls) then dropped,
+    so the whole platform was ingested but never deliverable. `publishedDate` is kept as a
+    fallback only in case the API ever adds it."""
     d, new_etag = _get_text_with_etag(f"https://api.ashbyhq.com/posting-api/job-board/{slug}?includeCompensation=false", etag=etag)
     if d is None:
         return None
@@ -141,7 +146,8 @@ def fetch_ashby(slug, etag=None):
         desc = j.get("descriptionPlain") or ""
         jobs.append({"title": j.get("title", ""), "location": j.get("location", "") or "",
                      "url": j.get("jobUrl") or j.get("applicationUrl") or "",
-                     "job_type": j.get("employmentType"), "published": _epoch_or_iso(j.get("publishedDate")),
+                     "job_type": j.get("employmentType"),
+                     "published": _epoch_or_iso(j.get("publishedAt") or j.get("publishedDate")),
                      "experience": extract_experience_from_jd(desc)})
     return _slug_to_name(slug), jobs, new_etag
 
@@ -344,14 +350,19 @@ def _slug_to_name(slug):
     return re.sub(r"[-_]+", " ", slug).strip().title()
 
 def _epoch_or_iso(v):
-    """Parse a real posted date from epoch-ms OR an ISO string. Returns None if
-    unparseable (caller decides fallback) — NEVER silently stamp now() here, or
-    the freshness gate + ghost-age signal break."""
+    """Parse a real posted date from an epoch OR an ISO string. Returns None if unparseable
+    (caller decides fallback) — NEVER silently stamp now() here, or the freshness gate +
+    ghost-age signal break. Epoch may arrive as SECONDS (10-digit) or MILLIS (13-digit); a
+    blind /1000 stamped a seconds value at ~1970, which the 24h freshness gate then silently
+    dropped — so normalize by magnitude instead."""
     if not v:
         return None
     try:
         if isinstance(v, (int, float)) or str(v).isdigit():
-            return datetime.fromtimestamp(int(v) / 1000, tz=timezone.utc)
+            n = float(v)
+            if n >= 1e12:            # epoch millis -> seconds; a genuine seconds value stays as-is
+                n /= 1000.0
+            return datetime.fromtimestamp(n, tz=timezone.utc)
         return datetime.fromisoformat(str(v).replace("Z", "+00:00")).astimezone(timezone.utc)
     except Exception:
         return None

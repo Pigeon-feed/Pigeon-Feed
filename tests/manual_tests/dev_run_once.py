@@ -1,139 +1,275 @@
-"""One-shot ATS + Workday dev run (no 30-min scheduler wait).
+"""Fast-tracked END-TO-END dev harness (one shot, no scheduler wait).
 
-Populates the local SQLite registry from the dev Mongo catalog, forces N India boards due,
-runs the ATS + Workday sources ONCE (fetch due boards -> pipeline -> jobs), then delivers
-fresh processed jobs to the bot. Throwaway dev helper (not part of the app).
+Runs the SELECTED source(s) through the REAL production path -- fetch -> pipeline
+(normalize / classify / scam / malformed-guard / dedup / write) -> embed -> deliver -> the
+LIVE bot (which matches your subscribed user and sends to Telegram). Flip the RUN toggles
+below (or pass sources on the CLI) to run only the source you're working on.
 
-Run FROM the feed/ dir (so `src` imports), e.g.:
+Why this exists: running the whole app normally makes you wait on the 30-min source tick,
+the 3-min embed sweep and the 15-min delivery loop. This harness forces everything to run
+ONCE, immediately, so you can watch the full chain end to end while testing a source/fix.
 
-  DEVELOPMENT_MODE=1 ATS_INGESTER_ENABLED=1 WORKDAY_ENABLED=1 DELIVERY_ENABLED=1 \
-  ATS_DELIVER=1 WORKDAY_DELIVER=1 BOT_SERVICE_URL=http://localhost:8000 \
-  WORKER_API_KEY=<dev key> \
-  ./.venv/Scripts/python.exe tests/manual_tests/dev_ats_once.py [N_BOARDS]
+Prereqs
+-------
+* Feed dev env: DEVELOPMENT_MODE=1 -> dev Mongo (cluster0.hwcwqtq / content_pipeline),
+  which the bot's dev env ALSO points at (so the shared `jobs` collection lines up).
+* The BOT must already be running SEPARATELY in dev mode (it receives deliveries + sends
+  Telegram). In a second terminal:
+      cd ../bot && DEVELOPMENT_MODE=1 ./.venv/Scripts/python.exe main.py
+  The harness pings {BOT_SERVICE_URL}/health first and ABORTS if the bot isn't up.
+* You are subscribed to the dev Telegram bot with categories + experience chosen.
 
-N_BOARDS defaults to 25 per source. Set DELIVERY_ENABLED=0 to test ingest only (no bot).
+Run FROM the feed/ dir (so `src` imports and data/registry.db resolve):
+    ./.venv/Scripts/python.exe tests/manual_tests/dev_run_once.py [sources] [boards]
+  e.g.  dev_run_once.py                 # use the RUN dict below
+        dev_run_once.py ats             # ATS only
+        dev_run_once.py ats,workday 40  # ATS + Workday, 40 boards per kind/source
 """
 import os
 import sys
 import time
 
-os.environ.setdefault("DEVELOPMENT_MODE", "1")
-os.environ.setdefault("WORKDAY_ENABLED", "1")
-os.environ.setdefault("WORKDAY_DELIVER", "1")
-os.environ.setdefault("ATS_DELIVER", "1")
+# ============================== CONFIG (flip these) ==============================
+# Which sources to run this session. Only ATS is production-ready today. The others are
+# WORK-IN-PROGRESS (jobspy = Indeed/LinkedIn/Naukri scraping; naukri/wellfound = headed
+# Chromium; niche = Unstop/Cutshort/Internshala) and their adapters still need the
+# per-item crash guard applied (see docs/known-issues.md "Resilience") -- leave them False
+# until each is finished. When you build one, flip it True and run it (optionally with ats).
+RUN = {
+    "ats":       True,
+    "workday":   False,
+    "jobspy":    False,   # WIP - not finished / not hardened
+    "niche":     False,   # WIP - not finished / not hardened
+    "naukri":    False,   # WIP - headed browser, not finished
+    "wellfound": False,   # WIP - headed browser, not finished
+}
+BOARDS_PER_SOURCE   = 25     # registry sources: India boards to force-due (ATS = N per kind)
+EMBED               = True   # run the embedding sweep after ingest
+DELIVER             = True   # deliver to the LIVE bot (needs the bot running -- pre-checked)
+DELIVER_LIMIT       = 10     # cap deliveries so your Telegram gets a handful, not a flood
+DEV_FRESHNESS_HOURS = 720    # widen the 24h delivery gate for dev (30d) so older-dated jobs still send
+RESET_DELIVERED     = True   # re-mark fresh processed jobs undelivered so re-runs re-deliver
+# ATS: force N boards for EACH of these platform kinds, so every fetcher is exercised --
+# incl. Keka ('ke'), the source behind the job_type=2 bug. Set to None to force N TOTAL.
+ATS_KINDS = ["gh", "lv", "wk", "as", "sr", "bz", "zr", "ke", "gt", "zp"]
+# ================================================================================
 
-# Allow running from manual_tests folder by appending parent directory
+# --- CLI override: dev_run_once.py <sources csv> <boards> (both optional) ---
+_args = list(sys.argv[1:])
+if _args and not _args[0].isdigit():
+    picked = {s.strip() for s in _args[0].split(",") if s.strip()}
+    unknown = picked - set(RUN)
+    if unknown:
+        print(f"Unknown source(s): {sorted(unknown)}. Valid: {sorted(RUN)}")
+        sys.exit(1)
+    RUN = {k: (k in picked) for k in RUN}
+    _args = _args[1:]
+if _args and _args[0].isdigit():
+    BOARDS_PER_SOURCE = int(_args[0])
+
+SELECTED = [k for k, v in RUN.items() if v]
+if not SELECTED:
+    print("No sources selected. Set one True in RUN, or pass e.g. `ats` on the CLI.")
+    sys.exit(1)
+
+# --- env MUST be set BEFORE importing Config (Config reads env at import time) ---
+os.environ.setdefault("DEVELOPMENT_MODE", "1")
+os.environ["DELIVERY_ENABLED"] = "1" if DELIVER else "0"
+os.environ["MAX_DELIVER_AGE_HOURS"] = str(DEV_FRESHNESS_HOURS)
+_ENABLE_FLAG = {"ats": "ATS_INGESTER_ENABLED", "workday": "WORKDAY_ENABLED",
+                "jobspy": "JOBSPY_ENABLED", "niche": "NICHE_ENABLED",
+                "naukri": "NAUKRI_ENABLED", "wellfound": "WELLFOUND_ENABLED"}
+_DELIVER_FLAG = {"ats": "ATS_DELIVER", "workday": "WORKDAY_DELIVER",
+                 "jobspy": "JOBSPY_DELIVER", "niche": "NICHE_DELIVER",
+                 "naukri": "NAUKRI_DELIVER", "wellfound": "WELLFOUND_DELIVER"}
+for _name in SELECTED:
+    os.environ[_ENABLE_FLAG[_name]] = "1"     # enable the source
+    os.environ[_DELIVER_FLAG[_name]] = "1"    # mark its jobs deliverable (pipeline `deliverable`)
+
+# Allow running from the manual_tests folder (append the feed/ root for `src` imports).
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+from datetime import datetime, timezone, timedelta
 from src.config import Config
 from src.database.db import Database
 from src.registry import boards as registry, db as rdb
-from src.sources.ats import _boards_col
-from src.sources.workday import _wd_col
 from src.orchestrator import run_source, SOURCES_BY_NAME
 from src.delivery.worker import deliver_pending
-
-N = int(sys.argv[1]) if len(sys.argv) > 1 else 25
-
-db = Database()
-
-# --- ATS boards ---
-new_ats = registry.bootstrap_from_mongo("ats", _boards_col())
-india_ats = rdb.connect().execute("SELECT COUNT(*) FROM ats_boards WHERE has_india=1").fetchone()[0]
-print(f"[registry] ATS: bootstrapped {new_ats} new; "
-      f"total={registry.count_boards('ats')}, has_india={india_ats}")
-
-# Force exactly N India boards per ATS kind due now (push all others out for a quick demo).
-# Enable all cataloged ATS kinds so the user sees Greenhouse + Lever + Workable + Ashby +
-# SmartRecruiters (Breezy/Zoho/Keka are supported in code but have no seeded boards yet).
-ATS_KINDS = ["gh", "lv", "wk", "as", "sr"]
-now = int(time.time())
-conn = rdb.connect()
-conn.execute("UPDATE ats_boards SET next_poll_at=? WHERE is_active=1", (now + 30 * 86400,))
-ids_ats = []
-for kind in ATS_KINDS:
-    kind_ids = [r[0] for r in conn.execute(
-        "SELECT id FROM ats_boards WHERE has_india=1 AND is_active=1 AND id LIKE ? "
-        "LIMIT ?", (f"{kind}:%", N)).fetchall()]
-    ids_ats.extend(kind_ids)
-# Clear ETag too, else a prior session's 304 cache makes the re-fetch return empty and
-# the run ingests 0 (the prod behaviour is correct; the dev harness wants fresh data).
-conn.executemany("UPDATE ats_boards SET next_poll_at=?, etag=NULL WHERE id=?", [(now - 1, i) for i in ids_ats])
-conn.commit()
-print(f"[demo] forced {len(ids_ats)} ATS India boards due now across kinds {ATS_KINDS}")
-
-# --- Workday boards ---
-new_wd = registry.bootstrap_from_mongo("workday", _wd_col())
-india_wd = rdb.connect().execute("SELECT COUNT(*) FROM workday_boards WHERE has_india=1").fetchone()[0]
-total_wd = registry.count_boards("workday")
-print(f"[registry] Workday: bootstrapped {new_wd} new; "
-      f"total={total_wd}, has_india={india_wd}")
-
-if total_wd > 0:
-    # Force N Workday boards due now
-    conn.execute("UPDATE workday_boards SET next_poll_at=? WHERE is_active=1", (now + 30 * 86400,))
-    ids_wd = [r[0] for r in conn.execute(
-        "SELECT id FROM workday_boards WHERE has_india=1 AND is_active=1 LIMIT ?", (N,)).fetchall()]
-    conn.executemany("UPDATE workday_boards SET next_poll_at=?, etag=NULL WHERE id=?", [(now - 1, i) for i in ids_wd])
-    conn.commit()
-    print(f"[demo] forced {len(ids_wd)} Workday India boards due now")
-else:
-    print("[demo] no Workday boards in registry -- skipping Workday run")
-
-# --- Run ATS ---
-print(f"\n{'='*60}")
-print(f"[ingest] running ATS source once (ATS_DELIVER={Config.ATS_DELIVER}) ...")
-print(f"{'='*60}")
-t0 = time.time()
-ats_stats = run_source(SOURCES_BY_NAME["ats"], db=db)
-ats_ms = int((time.time() - t0) * 1000)
-print(f"[ingest] ATS stats ({ats_ms}ms): {ats_stats}")
-
-# --- Run Workday ---
-if total_wd > 0:
-    print(f"\n{'='*60}")
-    print(f"[ingest] running Workday source once (WORKDAY_DELIVER={Config.WORKDAY_DELIVER}) ...")
-    print(f"{'='*60}")
-    t0 = time.time()
-    wd_stats = run_source(SOURCES_BY_NAME["workday"], db=db)
-    wd_ms = int((time.time() - t0) * 1000)
-    print(f"[ingest] Workday stats ({wd_ms}ms): {wd_stats}")
-else:
-    wd_stats = None
-    print("[ingest] Workday skipped (no boards)")
-
-# --- Experience summary ---
-print(f"\n{'='*60}")
-print("[experience] checking experience extraction in processed jobs ...")
-print(f"{'='*60}")
-conn2 = rdb.connect()
-jobs_coll = db.db["jobs"]
-pipeline = [
-    {"$match": {"status": "processed"}},
-    {"$group": {
-        "_id": "$experience_required",
-        "count": {"$sum": 1},
-        "samples": {"$push": {"title": "$title", "company": "$company"}},
-    }},
-    {"$sort": {"count": -1}},
-]
-for bucket in jobs_coll.aggregate(pipeline):
-    exp = bucket["_id"] or "(none)"
-    count = bucket["count"]
-    samples = bucket["samples"][:2]
-    sample_str = ", ".join(f"{s['title']} @ {s['company']}" for s in samples)
-    sample_str = sample_str.encode("cp1252", "replace").decode("cp1252")
-    print(f"  {exp:20s}  {count:4d} jobs  e.g. {sample_str}")
-
-# --- Embed ---
 from src.pipeline.embed import embed_pending_jobs
-print(f"\n[embed] {embed_pending_jobs(db, batch_limit=256)}")
 
-# --- Deliver ---
-if Config.DELIVERY_ENABLED:
-    max_age = float(os.getenv("MAX_DELIVER_AGE_HOURS", str(Config.MAX_DELIVER_AGE_HOURS)))
-    res = deliver_pending(db=db, max_age_hours=max_age)
-    print(f"[delivery] {res}  -> {Config.BOT_SERVICE_URL or 'BOT_SERVICE_URL NOT SET'} "
-          f"(freshness window {max_age}h)")
-else:
-    print("[delivery] skipped (DELIVERY_ENABLED != 1) -- jobs are in the `jobs` collection")
+REGISTRY_SOURCES = {"ats", "workday"}     # the rest fetch directly (no board registry)
+_TABLE = {"ats": "ats_boards", "workday": "workday_boards"}
+
+
+def _bot_alive(url, timeout=5):
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"{url.rstrip('/')}/health", timeout=timeout) as r:
+            return getattr(r, "status", r.getcode()) == 200
+    except Exception:
+        return False
+
+
+def _force_due_registry(name, n, kinds=None):
+    """Bootstrap the registry from Mongo, then force N India boards `due now` (clear etags),
+    bypassing the 3-24h backoff so this run fetches them immediately. Returns forced count."""
+    from src.sources.ats import _boards_col
+    from src.sources.workday import _wd_col
+    table = _TABLE[name]
+    col = _boards_col() if name == "ats" else _wd_col()
+    new = registry.bootstrap_from_mongo(name, col)
+    conn = rdb.connect()
+    india = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE has_india=1").fetchone()[0]
+    total = registry.count_boards(name)
+    print(f"[registry] {name}: bootstrapped {new} new; total={total}, has_india={india}")
+    if total == 0:
+        print(f"[registry] {name}: catalog empty -- skipping (seed it via BigQuery import first)")
+        return 0
+    now = int(time.time())
+    conn.execute(f"UPDATE {table} SET next_poll_at=? WHERE is_active=1", (now + 30 * 86400,))
+    ids = []
+    if kinds:   # ATS: N per platform kind so every fetcher (incl. Keka) is exercised
+        for k in kinds:
+            ids += [r[0] for r in conn.execute(
+                f"SELECT id FROM {table} WHERE has_india=1 AND is_active=1 AND id LIKE ? LIMIT ?",
+                (f"{k}:%", n)).fetchall()]
+    else:
+        ids = [r[0] for r in conn.execute(
+            f"SELECT id FROM {table} WHERE has_india=1 AND is_active=1 LIMIT ?", (n,)).fetchall()]
+    conn.executemany(f"UPDATE {table} SET next_poll_at=?, etag=NULL WHERE id=?",
+                     [(now - 1, i) for i in ids])
+    conn.commit()
+    print(f"[registry] {name}: forced {len(ids)} India board(s) due now"
+          + (f" across kinds {kinds}" if kinds else ""))
+    return len(ids)
+
+
+def main():
+    print("=" * 64)
+    print(f"DEV E2E harness | sources={SELECTED} | boards/kind={BOARDS_PER_SOURCE} | "
+          f"embed={EMBED} deliver={DELIVER}")
+    print("=" * 64)
+
+    db = Database()
+
+    # A prior dev failure could have OPENED a source's circuit breaker in dev Mongo; clear it
+    # for the selected sources so `run_source` doesn't skip this run as 'in cooldown'.
+    db.source_health.update_many(
+        {"_id": {"$in": SELECTED}},
+        {"$set": {"disabled_until": None, "consecutive_failures": 0}})
+
+    # --- Pre-flight: the bot must be alive (it's run separately) ---
+    if DELIVER:
+        url = Config.BOT_SERVICE_URL
+        if not url:
+            print("[preflight] BOT_SERVICE_URL is not set -- cannot deliver. "
+                  "Set it (dev -> http://localhost:8000) or set DELIVER=False.")
+            sys.exit(1)
+        print(f"[preflight] checking bot at {url}/health ...")
+        if not _bot_alive(url):
+            print("\n[preflight] BOT IS NOT ALIVE at " + url + ".")
+            print("  Start it in a second terminal, then re-run this script:")
+            print("    cd ../bot && DEVELOPMENT_MODE=1 ./.venv/Scripts/python.exe main.py")
+            sys.exit(1)
+        print("[preflight] bot is alive OK")
+
+    # --- Run each selected source ONCE through the real pipeline ---
+    funnel = {"fetched": 0, "candidates": 0, "deduped": 0, "written": 0,
+              "nontech": 0, "scam": 0, "malformed": 0}
+    per_category, per_experience = {}, {}
+
+    for name in SELECTED:
+        if name in REGISTRY_SOURCES:
+            forced = _force_due_registry(name, BOARDS_PER_SOURCE,
+                                         kinds=ATS_KINDS if name == "ats" else None)
+            if forced == 0:
+                continue
+        else:
+            print(f"[note] {name}: direct (non-registry) source, WIP -- running once as-is")
+
+        print(f"\n{'=' * 64}\n[run] {name} once ...\n{'=' * 64}")
+        t0 = time.time()
+        stats = run_source(SOURCES_BY_NAME[name], db=db)
+        ms = int((time.time() - t0) * 1000)
+        if not stats:
+            print(f"[run] {name}: FAILED or skipped ({ms}ms) -- see the source_run_failed log above")
+            continue
+
+        d = stats.get("dropped") or {}
+        funnel["fetched"] += stats.get("fetched", 0) or 0
+        funnel["candidates"] += stats.get("candidates", 0) or 0
+        funnel["deduped"] += stats.get("deduped", 0) or 0
+        funnel["written"] += stats.get("written", 0) or 0
+        funnel["nontech"] += d.get("nontech", 0) or 0
+        funnel["scam"] += d.get("scam", 0) or 0
+        funnel["malformed"] += d.get("malformed", 0) or 0
+        for c, k in (stats.get("per_category") or {}).items():
+            per_category[c] = per_category.get(c, 0) + k
+        for e, k in (stats.get("per_experience") or {}).items():
+            per_experience[e] = per_experience.get(e, 0) + k
+        print(f"[run] {name} done ({ms}ms): fetched={stats.get('fetched')} "
+              f"written={stats.get('written')} dropped={d}")
+
+    # --- Embed (so the bot's cosine match has vectors) ---
+    embedded = 0
+    if EMBED:
+        res = embed_pending_jobs(db, batch_limit=256)
+        embedded = res.get("embedded", 0)
+        print(f"\n[embed] embedded {embedded} pending job(s) -> Mongo BinData"
+              + ("  (error -- see log)" if res.get("error") else ""))
+
+    # --- Deliver to the live bot ---
+    delivered = failed = considered = null_pub = old_pub = 0
+    if DELIVER:
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(hours=DEV_FRESHNESS_HOURS)
+        if RESET_DELIVERED:
+            r = db.jobs.update_many(
+                {"status": "processed", "delivered": True, "published_time": {"$gte": cutoff}},
+                {"$set": {"delivered": False}})
+            print(f"[deliver] reset delivered=False on {r.modified_count} fresh job(s) for re-run")
+        # freshness diagnostics: jobs that CAN'T be delivered by design (the gate we found)
+        null_pub = db.jobs.count_documents(
+            {"status": "processed", "delivered": {"$ne": True}, "published_time": None})
+        old_pub = db.jobs.count_documents(
+            {"status": "processed", "delivered": {"$ne": True}, "published_time": {"$lt": cutoff}})
+        res = deliver_pending(db=db, max_deliver=DELIVER_LIMIT,
+                              max_age_hours=DEV_FRESHNESS_HOURS, now=now)
+        considered = res.get("considered", 0)
+        delivered = res.get("delivered", 0)
+        failed = res.get("failed", 0)
+        print(f"[deliver] considered={considered} delivered={delivered} failed={failed} "
+              f"-> {Config.BOT_SERVICE_URL}  (freshness {DEV_FRESHNESS_HOURS}h, cap {DELIVER_LIMIT})")
+        if null_pub or old_pub:
+            print(f"[deliver] held back by design: {null_pub} with no posting date, "
+                  f"{old_pub} older than {DEV_FRESHNESS_HOURS}h")
+
+    # --- Funnel summary (feed side) ---
+    print(f"\n{'#' * 64}")
+    print("# END-TO-END FUNNEL (feed side)")
+    print(f"{'#' * 64}")
+    print(f"  sources run       : {', '.join(SELECTED)}")
+    print(f"  fetched (raw)     : {funnel['fetched']}")
+    print(f"  cleaned/parsed    : {funnel['candidates']}   (dropped: "
+          f"nontech={funnel['nontech']}, scam={funnel['scam']}, malformed={funnel['malformed']})")
+    print(f"  deduped (repost)  : {funnel['deduped']}")
+    print(f"  written to Mongo  : {funnel['written']}")
+    print(f"  embedded          : {embedded}")
+    if DELIVER:
+        print(f"  delivered to bot  : {delivered}   (considered {considered}, failed {failed})")
+    if per_category:
+        print("  per category      :")
+        for c, k in sorted(per_category.items(), key=lambda x: -x[1]):
+            print(f"      {k:4d}  {c}")
+    if per_experience:
+        print("  per experience    : " + ", ".join(
+            f"{e}={k}" for e, k in sorted(per_experience.items(), key=lambda x: -x[1])))
+    if DELIVER:
+        print("\n  -> Now check your Telegram. The BOT applies its own filtering next: it")
+        print("     matches your categories + experience, applies the hourly cap + fingerprint")
+        print("     dedup, and sends what fits. Watch the bot's logs to see match/skip counts")
+        print("     (that is how many of the delivered jobs actually reach your feed).")
+
+
+if __name__ == "__main__":
+    main()

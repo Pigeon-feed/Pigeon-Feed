@@ -74,6 +74,11 @@ class Database:
         # field and the `expireAt` TTL index land in Stage G / Stage I; this index is
         # prepared here so the delivery worker's poll is covered from day one.
         self.jobs.create_index([("status", ASCENDING), ("delivered", ASCENDING)])
+        # Embedding sweep polls {embedding_status: "pending"} (find + count) every 3 min. A
+        # PARTIAL index on ONLY the pending docs stays tiny (the backlog drains to ~0) and turns
+        # what were full-collection scans into an index seek as the jobs collection grows.
+        self.jobs.create_index([("embedding_status", ASCENDING)],
+                               partialFilterExpression={"embedding_status": "pending"})
         # Native TTL: delete each job when now > expireAt (retention lives on the doc).
         # Replaces the clear_expired_jobs janitor cron.
         self.jobs.create_index([("expireAt", ASCENDING)], expireAfterSeconds=0)

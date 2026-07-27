@@ -129,3 +129,25 @@ def test_within_batch_url_dedup():
     stats = pipeline.ingest([_raw(url="https://x/dup"), _raw(url="https://x/dup")],
                             source_scoped=False, db=db, now=NOW)
     assert stats["candidates"] == 1
+
+
+def test_numeric_job_type_is_coerced_not_fatal():
+    # A source (e.g. Keka's numeric jobType enum) that returns job_type as an int must be
+    # coerced to a safe display string, NOT crash JobSchema's strict str validation.
+    db = _FakeDB()
+    stats = pipeline.ingest([_raw(job_type=2)], source_scoped=False, db=db, now=NOW)
+    assert stats["written"] == 1
+    assert db.added[0].job_type == "Full-time"        # numeric code -> safe default
+
+
+def test_one_malformed_job_is_skipped_not_batch_fatal():
+    # The regression guard: one bad record must be skipped + counted as 'malformed', and the
+    # rest of the batch must still be written (previously a single bad job aborted the whole
+    # source run and eventually tripped its circuit breaker).
+    db = _FakeDB()
+    bad = _raw(url="https://x/bad", published="not-a-real-date")   # unparseable -> JobSchema raises
+    good = _raw(url="https://x/good")
+    stats = pipeline.ingest([bad, good], source_scoped=False, db=db, now=NOW)
+    assert stats["dropped"]["malformed"] == 1
+    assert stats["written"] == 1
+    assert db.added[0].job_url == "https://x/good"

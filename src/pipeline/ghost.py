@@ -20,7 +20,7 @@ def parse_relative_date(text, now=None):
     datetime, so the freshness gate works for sources that don't give ISO dates.
     Returns None if unparseable (caller decides). NEVER returns now() as a guess."""
     now = now or datetime.now(timezone.utc)
-    t = (text or "").strip().lower()
+    t = str(text or "").strip().lower()
     if not t:
         return None
     if "just now" in t or "few seconds" in t or "few minutes" in t or re.search(r"\bminute", t):

@@ -12,7 +12,6 @@ India-native sources must not be filtered (their "Remote" == India-remote).
 Scam (hard_reject) is the ONLY hard drop; ghost heuristics were retired (framework §9.5) and
 repost/age-laundering is now the gap-aware seen_jobs ledger (db.dedup_and_ledger).
 """
-import re
 import hashlib
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional
@@ -23,10 +22,8 @@ from src.database.schemas import JobSchema
 from src.pipeline.categorize import classify_category
 from src.pipeline.ghost import hard_reject, dedup_key
 from src.pipeline.quality import quality_tier as compute_quality_tier
-from src.pipeline.normalize import normalize_location, normalize_experience, experience_band
-
-
-_INTERN_RE = re.compile(r"\bintern(ship)?\b", re.I)   # word-bounded: not "internal"/"international"
+from src.pipeline.normalize import (normalize_location, normalize_experience,
+                                    experience_band, normalize_job_type)
 
 
 def _job_id(url: str) -> str:
@@ -47,7 +44,7 @@ def to_schema(raw, category: str, *, status: str, expire_at: datetime,
         title=title[:200],
         company=(raw.company or "")[:120],
         location=loc[:120],
-        job_type=("Internship" if _INTERN_RE.search(title) else (raw.job_type or "Full-time")),
+        job_type=normalize_job_type(raw.job_type, title),
         job_url=raw.url,
         source_url=raw.source_tag or raw.source,
         source=raw.source,
@@ -82,26 +79,42 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
     delivered_flag = not deliverable
 
     schemas, seen = [], set()
-    dropped = {"nontech": 0, "scam": 0}
+    dropped = {"nontech": 0, "scam": 0, "malformed": 0}
+    malformed_logged = 0
 
     for r in raws:
-        url = (getattr(r, "url", "") or "").strip()
-        title = (getattr(r, "title", "") or "").strip()
-        if not url or not title or url in seen:
+        try:
+            url = (getattr(r, "url", "") or "").strip()
+            title = (getattr(r, "title", "") or "").strip()
+            if not url or not title or url in seen:
+                continue
+            category = classify_category(title, extra=r.extra, source_scoped=source_scoped)
+            if not category:
+                dropped["nontech"] += 1
+                continue
+            if hard_reject(f"{title} {r.extra} {r.company}"):
+                dropped["scam"] += 1
+                continue
+            # scam is the ONLY hard drop now (ghost heuristics retired). quality_tier is a
+            # source-trust label; repost/age-laundering is the gap-aware ledger (dedup_and_ledger).
+            q_tier = compute_quality_tier(getattr(r, "source", ""))
+            schema = to_schema(r, category, status=status, expire_at=expire_at,
+                               now=now, delivered=delivered_flag, quality=q_tier)
+        except Exception as e:
+            # A single malformed job (e.g. a source returning a non-string field like Keka's
+            # numeric jobType) must NEVER abort the whole batch -- one bad record used to kill
+            # an entire source run and eventually trip its circuit breaker. Skip it, count it,
+            # and NAME it (url + source) so the offending board is findable in the logs.
+            dropped["malformed"] += 1
+            if malformed_logged < 5:
+                logger.warning("Skipped malformed job", extra={
+                    "event": "job_malformed", "service": "Pipeline",
+                    "url": str(getattr(r, "url", "?"))[:200], "source": str(getattr(r, "source", "?")),
+                    "error_type": type(e).__name__, "error": str(e)[:200]})
+                malformed_logged += 1
             continue
-        category = classify_category(title, extra=r.extra, source_scoped=source_scoped)
-        if not category:
-            dropped["nontech"] += 1
-            continue
-        if hard_reject(f"{title} {r.extra} {r.company}"):
-            dropped["scam"] += 1
-            continue
-        # scam is the ONLY hard drop now (ghost heuristics retired). quality_tier is a
-        # source-trust label; repost/age-laundering is the gap-aware ledger (dedup_and_ledger).
-        q_tier = compute_quality_tier(getattr(r, "source", ""))
         seen.add(url)
-        schemas.append(to_schema(r, category, status=status, expire_at=expire_at,
-                                 now=now, delivered=delivered_flag, quality=q_tier))
+        schemas.append(schema)
 
     candidates = len(schemas)
     # gap-aware ledger dedup: collapse within-batch (prefer ATS), drop a key seen RECENTLY
@@ -133,6 +146,7 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
         "fetched": len(raws), "candidates": candidates, "unique": candidates,
         "deduped": deduped, "written": written, "reposts": reposts,
         "dropped_nontech": dropped["nontech"], "dropped_scam": dropped["scam"],
+        "dropped_malformed": dropped["malformed"],
         "per_category": per_category,
         "per_experience": per_experience, "status": status,
     })

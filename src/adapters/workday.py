@@ -61,8 +61,8 @@ class WorkdayAdapter:
             passing = []
             for j in jobs:
                 url = j.get("url")
-                title = (j.get("title") or "").strip()
-                loc = (j.get("location") or "").strip()
+                title = str(j.get("title") or "").strip()
+                loc = str(j.get("location") or "").strip()
                 if not url or not title or url in seen or not is_india(loc) or classify_category(title) is None:
                     continue
                 seen.add(url)
