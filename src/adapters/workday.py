@@ -49,6 +49,26 @@ class WorkdayAdapter:
         if not due:
             return []
 
+        # Collapse case-variant rows for the SAME tenant. The catalog carries both
+        # `amat/external` and `amat/External` (49 of 176 boards, ~28%), and the wday/cxs API
+        # is case-insensitive -- both return an identical `total`, so they are one board.
+        # They are NOT free duplicates: the site path is interpolated into every job URL
+        # (`https://{host}/{site}{path}`), so the two variants emit DIFFERENT urls for the
+        # same posting, which slips past url-identity dedup and only gets caught later by the
+        # fuzzy dedup_key. Fetch each tenant once and share the outcome across its rows.
+        groups = {}
+        for b in due:
+            key = ((b.get("host") or "").lower(), (b.get("tenant") or "").lower(),
+                   (b.get("site") or "").lower())
+            groups.setdefault(key, []).append(b)
+        reps = [g[0] for g in groups.values()]
+        if len(reps) < len(due):
+            logger.info("workday: collapsed case-variant board rows", extra={
+                "service": "WorkdayAdapter", "operation": "dedupe_boards",
+                "event_category": "source", "status": "ok",
+                "due_rows": len(due), "unique_tenants": len(reps),
+                "fetches_saved": len(due) - len(reps)})
+
         def _fetch_board(b):
             # WHOLE body guarded, not just the network call. `list(ex.map(...))` below
             # re-raises the first worker exception, which would discard EVERY board's jobs
@@ -122,7 +142,18 @@ class WorkdayAdapter:
 
         workers = getattr(Config, "WORKDAY_FETCH_WORKERS", 24)
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            results = list(ex.map(in_current_context(_fetch_board), due))
+            rep_results = list(ex.map(in_current_context(_fetch_board), reps))
+
+        # Every row still needs its polling state recorded, or the ones we skipped would stay
+        # permanently due. Share the representative's outcome (counts/tier signals) but hand
+        # the jobs over ONCE -- re-emitting raws under the other row would just recreate the
+        # differing-url duplicates this collapse exists to prevent.
+        results = []
+        for rep, res in zip(reps, rep_results):
+            key = ((rep.get("host") or "").lower(), (rep.get("tenant") or "").lower(),
+                   (rep.get("site") or "").lower())
+            for b in groups[key]:
+                results.append(res if b is rep else {**res, "board": b, "raws": []})
 
         out, seen = [], set()
         for r in results:

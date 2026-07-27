@@ -40,7 +40,17 @@ def _fetch(session, host, tenant, site, pages=3, search="India"):
         except Exception:
             break
         jp = d.get("jobPostings") or []
-        total = d.get("total")
+        # Workday returns the real `total` on the FIRST page ONLY -- every later page sends
+        # total=0 (verified: amat offset=0 -> 183, offset=20 -> 0, offset=40 -> 0). Assigning
+        # it every iteration therefore clobbered the real count with 0, which then (a) made
+        # the early-exit below fire at `offset >= 0` so the loop always stopped after 2 pages
+        # regardless of `pages`, silently dropping ~32% of the requested depth, and (b) got
+        # persisted as total_count=0, which makes the registry's tech_heavy signal
+        # (total >= 5 and tech/total >= 0.30) impossible to satisfy -- so every multi-page
+        # board scored 1 HPS point low and was polled less often than it earned.
+        t = d.get("total")
+        if total is None and t:
+            total = t
         if not jp:
             break
         for j in jp:
@@ -50,7 +60,7 @@ def _fetch(session, host, tenant, site, pages=3, search="India"):
                         "posted": j.get("postedOn") or j.get("postedOnDate"),
                         "_externalPath": path})
         offset += 20
-        if total is not None and offset >= total:
+        if total and offset >= total:   # `total` falsy = unknown, NOT "zero results left"
             break
     return out, (total or 0)
 
