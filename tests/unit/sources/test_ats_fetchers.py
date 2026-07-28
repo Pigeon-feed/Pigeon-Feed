@@ -268,3 +268,41 @@ class TestNeverFakesNow:
         stub_http({"ashbyhq.com": {"jobs": [{"title": "Engineer", "jobUrl": "https://x/1"}]}})
         _n, jobs, _e = ats.fetch_ashby("acme")
         assert jobs[0]["published"] is None
+
+
+class TestZappyhireNullSortSentinel:
+    """The backend is Elasticsearch, which emits Long.MIN_VALUE for a document with NO
+    value for the sort field (73 of 810 postings on one live board). That means "no date",
+    not "epoch -292 million years"."""
+
+    def _hits(self, sorts):
+        return {"results": {"hits": [{"_source": {"title": "Engineer", "job": i},
+                                      "sort": s} for i, s in enumerate(sorts)]}}
+
+    def test_min_value_sentinel_is_no_date(self, monkeypatch):
+        monkeypatch.setattr(ats, "_get_json",
+                            lambda *a, **k: self._hits([[-9223372036854775808]]))
+        _n, jobs, _e = ats.fetch_zappyhire("acme")
+        assert jobs[0]["published"] is None, "sentinel must not become a fake date"
+
+    def test_real_millis_still_parse(self, monkeypatch):
+        monkeypatch.setattr(ats, "_get_json", lambda *a, **k: self._hits([[1_750_000_000_000]]))
+        _n, jobs, _e = ats.fetch_zappyhire("acme")
+        assert jobs[0]["published"] is not None
+        assert jobs[0]["published"].year == 2025
+
+    def test_seconds_valued_epoch_is_normalized_not_1970(self, monkeypatch):
+        monkeypatch.setattr(ats, "_get_json", lambda *a, **k: self._hits([[1_750_000_000]]))
+        _n, jobs, _e = ats.fetch_zappyhire("acme")
+        assert jobs[0]["published"].year == 2025, "blind /1000 would have given 1970"
+
+    def test_missing_sort_is_no_date(self, monkeypatch):
+        monkeypatch.setattr(ats, "_get_json", lambda *a, **k: self._hits([[]]))
+        _n, jobs, _e = ats.fetch_zappyhire("acme")
+        assert jobs[0]["published"] is None
+
+    def test_mixed_board_keeps_the_datable_ones(self, monkeypatch):
+        monkeypatch.setattr(ats, "_get_json", lambda *a, **k: self._hits(
+            [[1_750_000_000_000], [-9223372036854775808], [1_760_000_000_000]]))
+        _n, jobs, _e = ats.fetch_zappyhire("acme")
+        assert [j["published"] is not None for j in jobs] == [True, False, True]

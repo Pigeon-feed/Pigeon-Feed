@@ -453,6 +453,11 @@ def fetch_greythr(slug, etag=None):
              "job_type": j.get("job_type"), "published": _epoch_or_iso(j.get("created_at"))} for j in raw]
     return _slug_to_name(slug), jobs, None
 
+# Elasticsearch sorts documents missing the sort field to Long.MIN_VALUE; it means
+# "no value", not "epoch -292 million years".
+_ES_NULL_SORT = -(2 ** 63) + 1
+
+
 def fetch_zappyhire(slug, etag=None):
     """Zappyhire (small Ernakulam ATS, India). Public jobsearch API.
     Zappyhire API does not support ETag — always full fetch.
@@ -493,8 +498,13 @@ def fetch_zappyhire(slug, etag=None):
             # date doesn't silently land in 1970 and get dropped by the freshness gate.
             # (Live data is currently millis; this keeps it consistent with every other
             # fetcher, all of which already go through the same helper.)
+            # The backend is Elasticsearch, which emits Long.MIN_VALUE as the sort value for
+            # a document that has NO value for the sort field -- 73 of 810 postings on one
+            # live board. Rejecting it explicitly beats relying on the epoch conversion to
+            # throw: same answer (published=None, never a faked date), stated on purpose.
             sort = h.get("sort") or []
-            pub = _epoch_or_iso(sort[0]) if sort and isinstance(sort[0], (int, float)) else None
+            raw_sort = sort[0] if sort and isinstance(sort[0], (int, float)) else None
+            pub = _epoch_or_iso(raw_sort) if raw_sort is not None and raw_sort > _ES_NULL_SORT else None
             jobs.append({"title": src.get("title", ""), "location": src.get("location") or "India",
                          "url": _uniq_url(None, jid,
                                           lambda i: f"https://recruitcareers.zappyhire.com/{slug}?job={i}"),
