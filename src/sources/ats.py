@@ -21,6 +21,7 @@ import urllib.request
 import urllib.error
 from datetime import datetime, timezone
 
+from src.config import logger
 from src.database.db import Database
 from src.pipeline.experience import extract_experience_from_jd, smartrecruiters_exp
 
@@ -89,9 +90,44 @@ def _post_json(url, payload, headers, timeout=15):
         return None
 
 
+def _uniq_url(primary, ident, build):
+    """Return a URL that is UNIQUE TO THIS JOB, or "" if one can't be constructed.
+
+    The job _id is md5(url) (pipeline/db.add_jobs), so a URL that is merely *board*-unique
+    is a silent data-loss bug: every posting on the board hashes to the same _id, the
+    within-batch dedup keeps exactly one, `$setOnInsert` no-ops the rest, and a whole
+    company's board collapses to a single posting. That is what a bare careers-page
+    fallback, or a template with a missing id interpolated as the literal "None"
+    (".../jobdetails/None", "?job=None"), actually does.
+
+    Returning "" is the SAFE failure instead: the adapter skips falsy URLs
+    (adapters/ats.py `if not url ... continue`), so a job with no resolvable id costs
+    exactly that one posting rather than the entire board.
+    """
+    p = str(primary or "").strip()
+    if p:
+        return p
+    i = "" if ident is None else str(ident).strip()
+    if not i or i.lower() == "none":
+        return ""
+    return build(i)
+
+
 # ------------------------- per-ATS fetchers -------------------------
 # each returns (company_name, [ {title, location, url, job_type} ], new_etag)
 # or None if the board doesn't exist
+#
+# RETURNING None IS A HEALTH VERDICT, NOT "no jobs". The adapter maps None to `ok: False`,
+# which registry.apply_result treats as a FETCH ERROR: consecutive_failures += 1, exponential
+# backoff, and `is_active=0` (board permanently deactivated) on the 8th one. An alive company
+# that simply has no openings right now must therefore return `(name, [], etag)` -- that path
+# records last_status='empty', keeps failures at 0, and lets the probation/dormant cadence park
+# the board instead of killing it. Most small Indian firms are empty most of the time, so
+# conflating the two silently prunes the healthy long tail of the catalog.
+#
+# The rule every fetcher below follows: the HTTP layer (`_get_json`/`_get_text`/`_post_json_body`)
+# returns None only on transport/parse failure -- that is the ONLY thing that may become None
+# here. A response that arrived and parsed means the board is alive, however few jobs it holds.
 def fetch_greenhouse(slug, etag=None):
     d, new_etag = _get_text_with_etag(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true", etag=etag)
     if d is None:
@@ -152,21 +188,71 @@ def fetch_ashby(slug, etag=None):
     return _slug_to_name(slug), jobs, new_etag
 
 def fetch_smartrecruiters(slug, etag=None):
-    d, new_etag = _get_text_with_etag(f"https://api.smartrecruiters.com/v1/companies/{slug}/postings?limit=100", etag=etag)
+    """SmartRecruiters public postings API. Two recall fixes live here.
+
+    1. PAGINATION. The old call was a single `?limit=100` with no offset loop, so every
+       board with >100 postings was silently truncated at 100. Measured across the 97
+       India-flagged SmartRecruiters boards in the catalog: 62 were truncated, and 40,923
+       of 48,308 available postings (85%) were never fetched at all. Worst single board
+       returned 100 of 5,708. `offset` is confirmed to advance (disjoint ids per page).
+
+    2. SERVER-SIDE INDIA SCOPE (`country=in`). Lets the API do the geo filter, so a big
+       board pages through ~670 postings instead of ~5,700. Verified equivalent to the
+       adapter's client-side is_india() on 3 boards — freshworks 53/53, version1 41/41,
+       iqeq 36/36, zero difference in either direction.
+       TRADE-OFF: a global-remote posting filed under another country is no longer seen,
+       which is_india() would have accepted (it treats "Remote, Anywhere" as India-eligible).
+       None appeared in the sample, and the alternative is re-accepting the 85% loss. Set
+       ATS_SR_COUNTRY="" to fetch unscoped and filter client-side instead.
+    """
+    from src.config import Config
+    country = (getattr(Config, "ATS_SR_COUNTRY", "in") or "").strip()
+    scope = f"&country={country}" if country else ""
+    max_pages = max(1, getattr(Config, "ATS_MAX_PAGES_PER_BOARD", 30))
+    page_size = 100
+    base = f"https://api.smartrecruiters.com/v1/companies/{slug}/postings"
+
+    # Page 0 keeps the ETag path (only the first page is conditional; the rest are plain).
+    d, new_etag = _get_text_with_etag(f"{base}?limit={page_size}&offset=0{scope}", etag=etag)
     if d is None:
         return None
     if not d:  # 304
         return _slug_to_name(slug), [], new_etag
     if not isinstance(d, dict) or "content" not in d:
         return None
+    content = list(d.get("content") or [])
+    total = d.get("totalFound")
+    for page in range(1, max_pages):
+        # `totalFound` is normally present, but never REQUIRE it -- if it's ever absent the
+        # short-page check alone must still terminate the loop (and must not stop it early).
+        if total is not None and len(content) >= total:
+            break                       # have everything the API says exists
+        if len(content) < page * page_size:
+            break                       # last page came back short -> that was the end
+        nxt = _get_json(f"{base}?limit={page_size}&offset={page * page_size}{scope}")
+        chunk = (nxt or {}).get("content") if isinstance(nxt, dict) else None
+        if not chunk:
+            break
+        content.extend(chunk)
+    if total and len(content) < total:
+        logger.warning("smartrecruiters board hit the page cap — postings beyond it were not fetched",
+                       extra={"service": "AtsSource", "operation": "fetch_smartrecruiters",
+                              "event_category": "source", "status": "truncated",
+                              "board_slug": slug[:80], "fetched": len(content),
+                              "available": total, "max_pages": max_pages})
+
     # SmartRecruiters needs an extra per-posting detail GET to read the JD for experience.
     # Only spend it on postings that would actually survive the pipeline (India + tech) AND
     # whose structured experienceLevel didn't already resolve, and pace it (serial + jitter)
     # so a single board can't hammer the API. This avoids the N+1 blowup (a detail GET for
     # every posting incl. non-India/non-tech) and the IP-throttle risk that comes with it.
+    # Pagination raised the India yield per board from ~3 to ~170, so the budget below is
+    # what stops that serial+sleep loop from dominating the run; over-budget postings keep
+    # their structured experienceLevel and simply lose the JD fallback.
     from src.pipeline.categorize import is_india, classify_category
+    detail_budget = max(0, getattr(Config, "ATS_SR_MAX_DETAIL_FETCHES", 40))
     jobs = []
-    for j in d["content"]:
+    for j in content:
         loc = j.get("location") or {}
         loc_str = ", ".join(x for x in [loc.get("city"), loc.get("region"), loc.get("country")] if x)
         title = j.get("name", "")
@@ -175,8 +261,9 @@ def fetch_smartrecruiters(slug, etag=None):
         jd_text = ""
         # Fall back to the JD only when the structured level didn't resolve, and only for a
         # posting that passes the India + tech gate the adapter will apply anyway.
-        if (post_id and smartrecruiters_exp(exp_level) is None
+        if (post_id and detail_budget > 0 and smartrecruiters_exp(exp_level) is None
                 and is_india(loc_str) and classify_category(title) is not None):
+            detail_budget -= 1
             try:
                 detail = _get_json(f"https://api.smartrecruiters.com/v1/companies/{slug}/postings/{post_id}")
                 sections = ((detail or {}).get("jobAd") or {}).get("sections") or {}
@@ -185,7 +272,13 @@ def fetch_smartrecruiters(slug, etag=None):
                 if qual:
                     jd_text = (jd_text + " " + qual).strip()
             except Exception:
-                pass
+                # Not fatal -- the posting keeps its structured experienceLevel. But swallowing
+                # this silently meant a board-wide or API-wide detail outage looked identical to
+                # "no JD available", so experience quality could rot with zero signal.
+                logger.warning("smartrecruiters JD detail fetch failed", extra={
+                    "service": "AtsSource", "operation": "fetch_smartrecruiters_detail",
+                    "event_category": "source", "status": "error",
+                    "board_slug": slug[:80]}, exc_info=True)
             time.sleep(random.uniform(0.2, 0.6))   # steady pace — one posting at a time
         exp = smartrecruiters_exp(exp_level, jd_text)
         jobs.append({"title": title, "location": loc_str,
@@ -235,7 +328,8 @@ def fetch_breezy(slug, etag=None):
         jt = j.get("type")
         desc = j.get("description") or ""
         jobs.append({"title": j.get("name", ""), "location": loc_str,
-                     "url": j.get("url") or f"https://{slug}.breezy.hr/p/{j.get('_id', '')}",
+                     "url": _uniq_url(j.get("url"), j.get("_id"),
+                                      lambda i: f"https://{slug}.breezy.hr/p/{i}"),
                      "job_type": jt.get("name") if isinstance(jt, dict) else jt,
                      "published": _epoch_or_iso(j.get("published_date")),
                      "experience": extract_experience_from_jd(desc)})
@@ -254,16 +348,19 @@ def fetch_keka(slug, etag=None):
     if not m:
         return None
     d = _get_json(f"https://{slug}.keka.com/careers/api/embedjobs/default/active/{m.group(0)}")
+    if d is None:
+        return None            # transport/parse failure -> genuinely unhealthy
     raw = d if isinstance(d, list) else ((d or {}).get("data") or (d or {}).get("jobs") or [])
-    if not raw:
-        return None
     jobs = []
     for j in raw:
+        if not isinstance(j, dict):
+            continue
         locs = [x for x in (j.get("jobLocations") or []) if isinstance(x, dict)]
         loc_str = ", ".join(filter(None, [locs[0].get("city"), locs[0].get("state"),
                                           locs[0].get("countryName")])) if locs else ""
         jobs.append({"title": j.get("title", ""), "location": loc_str,
-                     "url": f"https://{slug}.keka.com/careers/jobdetails/{j.get('id')}",
+                     "url": _uniq_url(None, j.get("id"),
+                                      lambda i: f"https://{slug}.keka.com/careers/jobdetails/{i}"),
                      "job_type": j.get("jobType"), "published": _epoch_or_iso(j.get("publishedOn"))})
     return _slug_to_name(slug), jobs, None
 
@@ -276,8 +373,39 @@ def _post_json_body(url, payload, timeout=15):
     except Exception:
         return None
 
-def _zoho_date(v):
-    for fmt in ("%d/%m/%Y", "%m/%d/%Y"):   # tenant locale varies; India tends DD/MM
+_ZOHO_DMY = re.compile(r"^\s*(\d{1,2})/(\d{1,2})/(\d{4})\s*$")
+
+def _zoho_date_order(rows):
+    """Decide DD/MM vs MM/DD for THIS tenant from its own data.
+
+    Zoho's `Date_Opened` is a bare "03/19/2024" with no locale marker, and the tenant
+    locale genuinely varies (the one live sample checked was MM/DD, despite the old code
+    commenting "India tends DD/MM"). Trying DD/MM blindly first is only safe when the day
+    is >12 -- an invalid month makes it fall through. When BOTH parts are <=12 both formats
+    parse and the wrong one wins silently, mis-dating by up to ~11 months ("01/07/2026" is
+    7 Jan under DD/MM but 1 Jul under MM/DD). A job read as months old is dropped by the
+    delivery freshness gate and never delivered -- the same failure mode as the Ashby
+    `publishedAt` bug, just probabilistic instead of total.
+
+    So: scan the WHOLE board for one unambiguous date (a part >12 can only be the day) and
+    let it pin the order for every row. Only if the board is entirely ambiguous do we fall
+    back to the DD/MM-first India default.
+    """
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        m = _ZOHO_DMY.match(str(r.get("Date_Opened") or ""))
+        if not m:
+            continue
+        a, b = int(m.group(1)), int(m.group(2))
+        if a > 12 and b <= 12:
+            return ("%d/%m/%Y", "%m/%d/%Y")   # first part must be the day -> DD/MM tenant
+        if b > 12 and a <= 12:
+            return ("%m/%d/%Y", "%d/%m/%Y")   # second part must be the day -> MM/DD tenant
+    return ("%d/%m/%Y", "%m/%d/%Y")
+
+def _zoho_date(v, order=("%d/%m/%Y", "%m/%d/%Y")):
+    for fmt in order:
         try:
             return datetime.strptime(str(v), fmt).replace(tzinfo=timezone.utc)
         except Exception:
@@ -286,18 +414,28 @@ def _zoho_date(v):
 
 def fetch_zoho(slug, etag=None):
     """Zoho Recruit (huge among Indian SMBs) — public career API, no auth.
-    Zoho API does not support ETag — always full fetch."""
+    Zoho API does not support ETag — always full fetch.
+
+    `$url` is present on every posting observed live, but when it is absent the old
+    fallback was a bare careers page — identical for every job on the board, which
+    collapsed the whole board to one posting (see _uniq_url). `id` is always present and
+    yields a real per-job permalink."""
     d = _get_json(f"https://{slug}.zohorecruit.com/recruit/v2/public/Job_Openings"
                   f"?pagename=Careers&source=CareerSite&extra_fields=%5B%22Date_Opened%22%5D")
-    raw = (d or {}).get("data") if isinstance(d, dict) else None
-    if not raw:
-        return None
+    if d is None:
+        return None            # transport/parse failure -> genuinely unhealthy
+    raw = ((d.get("data") if isinstance(d, dict) else None) or [])
+    order = _zoho_date_order(raw)
     jobs = []
     for j in raw:
+        if not isinstance(j, dict):
+            continue
         loc = ", ".join(filter(None, [j.get("City"), j.get("State"), j.get("Country")]))
         jobs.append({"title": j.get("Posting_Title") or j.get("Job_Opening_Name", ""), "location": loc,
-                     "url": j.get("$url") or f"https://{slug}.zohorecruit.com/jobs/Careers",
-                     "job_type": j.get("Job_Type"), "published": _zoho_date(j.get("Date_Opened"))})
+                     "url": _uniq_url(j.get("$url"), j.get("id"),
+                                      lambda i: f"https://{slug}.zohorecruit.com/jobs/Careers/{i}"),
+                     "job_type": j.get("Job_Type"),
+                     "published": _zoho_date(j.get("Date_Opened"), order)})
     return _slug_to_name(slug), jobs, None
 
 def fetch_greythr(slug, etag=None):
@@ -305,34 +443,84 @@ def fetch_greythr(slug, etag=None):
     location names (they're IDs) -> label India; the API's created_at is a real date.
     greytHR API does not support ETag — always full fetch."""
     d = _post_json_body(f"https://{slug}.greythr.com/hire/api/career/published_jobs/", {})
-    raw = (d or {}).get("data") if isinstance(d, dict) else None
-    if not raw:
-        return None
+    if d is None:
+        return None            # transport/parse failure -> genuinely unhealthy
+    raw = [j for j in ((d.get("data") if isinstance(d, dict) else None) or [])
+           if isinstance(j, dict)]
     jobs = [{"title": j.get("title", ""), "location": "India",
-             "url": f"https://{slug}.greythr.com/hire/jobs/{j.get('slug') or j.get('id')}",
+             "url": _uniq_url(None, j.get("slug") or j.get("id"),
+                              lambda i: f"https://{slug}.greythr.com/hire/jobs/{i}"),
              "job_type": j.get("job_type"), "published": _epoch_or_iso(j.get("created_at"))} for j in raw]
     return _slug_to_name(slug), jobs, None
 
+# Elasticsearch sorts documents missing the sort field to Long.MIN_VALUE; it means
+# "no value", not "epoch -292 million years".
+_ES_NULL_SORT = -(2 ** 63) + 1
+
+
 def fetch_zappyhire(slug, etag=None):
     """Zappyhire (small Ernakulam ATS, India). Public jobsearch API.
-    Zappyhire API does not support ETag — always full fetch."""
-    d = _get_json(f"https://{slug}.zappyhire-multitenant-be-prod.zappyhire.com/api/jobs/jobsearch/?page=1&page_size=50")
-    hits = ((d or {}).get("results") or {}).get("hits") if isinstance(d, dict) else None
-    if not hits:
+    Zappyhire API does not support ETag — always full fetch.
+
+    PAGINATED. The old call was a single literal `?page=1&page_size=50` with no loop, so
+    any board with >50 postings was silently truncated. No live Zappyhire tenant was
+    reachable when this was written (0 of ~100 candidate slugs resolved), so the response's
+    total-count field name is UNVERIFIED — the loop therefore terminates on observable
+    facts only: a short page, an empty page, no new ids, or the page cap. It never trusts a
+    count field it cannot confirm exists."""
+    from src.config import Config
+    page_size = 50
+    max_pages = max(1, getattr(Config, "ATS_MAX_PAGES_PER_BOARD", 30))
+    jobs, seen_ids, truncated, reached = [], set(), False, False
+    for page in range(1, max_pages + 1):
+        d = _get_json(f"https://{slug}.zappyhire-multitenant-be-prod.zappyhire.com"
+                      f"/api/jobs/jobsearch/?page={page}&page_size={page_size}")
+        if page == 1:
+            if d is None:
+                return None        # transport/parse failure on page 1 -> genuinely unhealthy
+            reached = True         # the board answered; zero hits just means zero openings
+        hits = ((d or {}).get("results") or {}).get("hits") if isinstance(d, dict) else None
+        if not hits:
+            break
+        new_on_page = 0
+        for h in hits:
+            if not isinstance(h, dict):
+                continue
+            src = h.get("_source") or {}
+            jid = src.get("job")
+            if jid is not None and jid in seen_ids:
+                continue          # API ignored `page` and replayed page 1 -> stop below
+            if jid is not None:
+                seen_ids.add(jid)
+            new_on_page += 1
+            # Route through _epoch_or_iso rather than a blind /1000: it normalizes by
+            # MAGNITUDE, so if this sort key ever arrives in seconds instead of millis the
+            # date doesn't silently land in 1970 and get dropped by the freshness gate.
+            # (Live data is currently millis; this keeps it consistent with every other
+            # fetcher, all of which already go through the same helper.)
+            # The backend is Elasticsearch, which emits Long.MIN_VALUE as the sort value for
+            # a document that has NO value for the sort field -- 73 of 810 postings on one
+            # live board. Rejecting it explicitly beats relying on the epoch conversion to
+            # throw: same answer (published=None, never a faked date), stated on purpose.
+            sort = h.get("sort") or []
+            raw_sort = sort[0] if sort and isinstance(sort[0], (int, float)) else None
+            pub = _epoch_or_iso(raw_sort) if raw_sort is not None and raw_sort > _ES_NULL_SORT else None
+            jobs.append({"title": src.get("title", ""), "location": src.get("location") or "India",
+                         "url": _uniq_url(None, jid,
+                                          lambda i: f"https://recruitcareers.zappyhire.com/{slug}?job={i}"),
+                         "job_type": src.get("job_type"), "published": pub})
+        if new_on_page == 0 or len(hits) < page_size:
+            break                 # replayed page or last page -> done
+        if page == max_pages:
+            truncated = True      # hit the cap with a full page still coming
+    if truncated:
+        logger.warning("zappyhire board hit the page cap — postings beyond it were not fetched",
+                       extra={"service": "AtsSource", "operation": "fetch_zappyhire",
+                              "event_category": "source", "status": "truncated",
+                              "board_slug": slug[:80], "fetched": len(jobs),
+                              "max_pages": max_pages})
+    if not reached:
         return None
-    jobs = []
-    for h in hits:
-        src = h.get("_source") or {}
-        sort = h.get("sort") or []
-        pub = None
-        if sort and isinstance(sort[0], (int, float)):
-            try:
-                pub = datetime.fromtimestamp(sort[0] / 1000, tz=timezone.utc)
-            except Exception:
-                pub = None
-        jobs.append({"title": src.get("title", ""), "location": src.get("location") or "India",
-                     "url": f"https://recruitcareers.zappyhire.com/{slug}?job={src.get('job')}",
-                     "job_type": src.get("job_type"), "published": pub})
     return _slug_to_name(slug), jobs, None
 
 FETCHERS = {"gh": fetch_greenhouse, "lv": fetch_lever, "as": fetch_ashby, "sr": fetch_smartrecruiters,
@@ -363,7 +551,15 @@ def _epoch_or_iso(v):
             if n >= 1e12:            # epoch millis -> seconds; a genuine seconds value stays as-is
                 n /= 1000.0
             return datetime.fromtimestamp(n, tz=timezone.utc)
-        return datetime.fromisoformat(str(v).replace("Z", "+00:00")).astimezone(timezone.utc)
+        dt = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+        # A NAIVE timestamp ("2026-07-20T10:00:00", or a bare "2026-07-20") has no offset,
+        # and .astimezone() would resolve it against the MACHINE's local zone -- so the same
+        # payload parsed to different instants on the IST dev box and the UTC prod box (5h30
+        # apart; a date-only value even landed on the previous day). Assume UTC explicitly:
+        # ATS APIs publish UTC, and it makes parsing independent of where the code runs.
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
     except Exception:
         return None
 

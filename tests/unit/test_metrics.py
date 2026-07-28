@@ -49,3 +49,28 @@ def test_delivery_latency_buckets_cover_24h():
     metrics.delivery_latency_seconds.observe(23 * 3600)
     assert (_v("feed_delivery_latency_seconds_bucket", {"le": "86400.0"}) or 0) == b24 + 1
     assert (_v("feed_delivery_latency_seconds_bucket", {"le": "21600.0"}) or 0) == b6
+
+
+class TestCsvKeyParsing:
+    """A blank entry in a comma-separated key list is TRUTHY once wrapped in a list, so the
+    round-robin handed out an empty key and those calls 401'd silently (every LLM call site
+    is fail-open). A trailing comma in .env was enough to poison one call in N."""
+
+    def test_whitespace_only_yields_no_keys(self):
+        from src.config import _csv_keys
+        assert _csv_keys(" ") == []
+        assert _csv_keys(" , ") == []
+
+    def test_empty_slot_is_dropped(self):
+        from src.config import _csv_keys
+        assert _csv_keys("k1,,k2") == ["k1", "k2"]
+        assert _csv_keys("k1,k2,") == ["k1", "k2"]
+
+    def test_normal_lists_unaffected(self):
+        from src.config import _csv_keys
+        assert _csv_keys("k1, k2") == ["k1", "k2"]
+        assert _csv_keys("solo") == ["solo"]
+
+    def test_none_and_empty(self):
+        from src.config import _csv_keys
+        assert _csv_keys(None) == [] and _csv_keys("") == []

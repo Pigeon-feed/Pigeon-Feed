@@ -6,22 +6,32 @@ experience requirements from the JD content that their APIs already return.
 Regex-based: catches "3+ years", "5-8 years of experience", "minimum 3 years",
 "at least 5 years", "2 to 4 years", "7 – 10 years", etc.  No LLM needed.
 """
+import html as _htmllib
 import re
 
 
-# HTML entity map for decoding Greenhouse/Ashby/Breezy content
-_HTML_ENTITIES = {"&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"',
-                  "&#39;": "'", "&nbsp;": " ", "&rsquo;": "'", "&lsquo;": "'",
-                  "&rdquo;": '"', "&ldquo;": '"', "&mdash;": "-", "&ndash;": "-"}
+# Unicode dashes/spaces decode to real characters once entities are unescaped, so fold them
+# to plain ASCII -- the range regex matches on "-" and on ordinary spaces.
+_PUNCT_FOLD = {ord(c): "-" for c in "‐‑‒–—―−"}
+_PUNCT_FOLD.update({ord(c): " " for c in "   "})
 
 
 def strip_html(html):
-    """Strip HTML tags and decode entities to plain text."""
+    """Strip HTML tags and decode entities to plain text.
+
+    Uses the stdlib decoder rather than a hand-written entity map. The old map held 12
+    NAMED entities and no numeric ones, so the common numeric spellings of the very
+    characters this module's regexes depend on survived undecoded and killed the match:
+    "3 &#8211; 5 years" (en-dash, decimal), "&#x2013;" (hex), "&#45;" (hyphen) and
+    "&#43;" (plus) all yielded None where the named "&ndash;" form parsed fine.
+    html.unescape covers every named, decimal and hex entity, so the map cannot fall behind
+    whatever an ATS emits. En/em dashes are then folded to "-" because the range regex
+    matches on "-" and the literal dash characters.
+    """
     if not html:
         return ""
-    s = html
-    for ent, ch in _HTML_ENTITIES.items():
-        s = s.replace(ent, ch)
+    s = _htmllib.unescape(html)
+    s = s.translate(_PUNCT_FOLD)
     s = re.sub(r"<[^>]+>", " ", s)
     s = re.sub(r"\s+", " ", s).strip()
     return s
@@ -69,13 +79,19 @@ def extract_experience_from_jd(jd_text):
     if not text:
         return None
 
+    # NOTE on the range guards: `lo` may be ZERO. "0-2 years" / "0-3 years" is the standard
+    # way Indian JDs write a fresher/entry role, and the old `0 < lo` rejected exactly that.
+    # It did not merely lose the value -- finditer keeps scanning, so an unrelated figure
+    # later in the same JD won instead: "Fresher role. 0-2 years preferred. Reporting to a
+    # lead with 10+ years experience." returned '10+ years', labelling a fresher role senior.
+    # `hi` must still be > 0 (a "0-0 years" range is meaningless).
     for m in _EXP_RE.finditer(text):
         g = m.groups()
         if g[0] and g[1]:          # alt 1: qualified range "at least 3-5 years"
             lo, hi = int(g[0]), int(g[1])
             if lo > hi:
                 lo, hi = hi, lo
-            if 0 < lo <= 30 and 0 < hi <= 40:
+            if 0 <= lo <= 30 and 0 < hi <= 40:
                 return f"{lo}-{hi} years"
         elif g[2]:                  # alt 2: qualified plus "minimum 5+ years"
             n = int(g[2])
@@ -85,11 +101,11 @@ def extract_experience_from_jd(jd_text):
             n = int(g[3])
             if 0 < n <= 30:
                 return f"{n}+ years"
-        elif g[4] and g[5]:        # alt 4: bare range "3-5 years"
+        elif g[4] and g[5]:        # alt 4: bare range "3-5 years" (and "0-2 years")
             lo, hi = int(g[4]), int(g[5])
             if lo > hi:
                 lo, hi = hi, lo
-            if 0 < lo <= 30 and 0 < hi <= 40:
+            if 0 <= lo <= 30 and 0 < hi <= 40:
                 return f"{lo}-{hi} years"
         elif g[6]:                  # alt 5: bare plus "5+ years"
             n = int(g[6])

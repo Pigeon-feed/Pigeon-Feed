@@ -24,17 +24,36 @@ class AtsAdapter:
         self.max_boards = max_boards
 
     def fetch(self) -> List[RawJob]:
-        from src.config import Config, in_current_context
+        from src.config import Config, in_current_context, logger
         from src.registry import boards as registry
         from src.sources.ats import FETCHERS, ATS_SOURCE
         from src.pipeline.categorize import is_india, classify_category
 
-        limit = self.max_boards or getattr(Config, "ATS_MAX_BOARDS_PER_RUN", 800)
+        # `is not None`, not `or`: max_boards=0 means "fetch no boards" but fell through to
+        # the full 800 -- the opposite of what the caller asked for.
+        limit = (self.max_boards if self.max_boards is not None
+                 else getattr(Config, "ATS_MAX_BOARDS_PER_RUN", 800))
         due = registry.get_due_boards("ats", limit=limit)
         if not due:
             return []
 
         def _fetch_board(b):
+            # WHOLE body guarded, not just the fetcher call. `list(ex.map(...))` below
+            # re-raises the first worker exception, which would discard EVERY board's jobs
+            # AND skip record_board_results() -- losing the entire run's polling state over
+            # one malformed posting. Fail-open per board is guardrail #2. This matters more
+            # as the catalog grows across platforms: a new ATS returning an unexpected shape
+            # must cost one board, never the run.
+            try:
+                return _fetch_board_inner(b)
+            except Exception:
+                logger.warning("ats board fetch failed", extra={
+                    "service": "AtsAdapter", "operation": "fetch_board",
+                    "event_category": "source", "status": "error",
+                    "board_id": str(b.get("id", ""))[:120]}, exc_info=True)
+                return {"board": b, "raws": [], "india_count": 0, "total": 0, "ok": False}
+
+        def _fetch_board_inner(b):
             # id is canonical "{code}:{slug}" (e.g. "gh:stripe") -> code selects the fetcher
             code = (b.get("id") or "").split(":", 1)[0]
             fetcher = FETCHERS.get(code)

@@ -196,10 +196,20 @@ def apply_result(board, *, india_count, ok, total=0, now, last_india_seen=None,
 
 
 def _hps_from_board(board, now):
-    """Derive a board's current HPS from its stored state (for ETag-304 and error paths)."""
+    """Derive a board's current HPS from its stored state (for ETag-304 and error paths).
+
+    tech_heavy is RECOMPUTED from the persisted counts using the same formula the adapters
+    apply on a full fetch, instead of the old `poll_tier == "fast"` guess. That guess was
+    circular -- the tier is itself derived from the HPS it was feeding -- and it mattered:
+    tech_heavy flips the resulting queue in 26 of 36 (india_count, age) state combinations,
+    so a genuinely tech-heavy board that had decayed to `medium` lost the bonus on every 304
+    and kept decaying. india_count and total_count are already stored, so no schema change
+    and no guessing is needed.
+    """
     india_count = int(board.get("india_count") or 0)
+    total = int(board.get("total_count") or 0)
     last_seen = board.get("last_india_seen")
-    th = board.get("poll_tier") in ("fast",)  # approx: if already fast, assume tech_heavy
+    th = total >= 5 and india_count >= 5 and (india_count / max(total, 1)) >= 0.30
     return compute_hps(india_count, last_seen, now, tech_heavy=th)
 
 

@@ -18,23 +18,50 @@ from datetime import datetime, timezone, timedelta
 def parse_relative_date(text, now=None):
     """Parse platform 'posted X ago' / 'Posted 3 Days Ago' strings into a real UTC
     datetime, so the freshness gate works for sources that don't give ISO dates.
-    Returns None if unparseable (caller decides). NEVER returns now() as a guess."""
+    Returns None if unparseable (caller decides). NEVER returns now() as a guess.
+
+    TOTAL BY CONTRACT: this must never raise. Callers (adapters/workday.py,
+    adapters/naukri.py, sources/niche.py) invoke it inside per-job loops that are NOT
+    individually guarded, and in Workday's case inside a ThreadPoolExecutor whose
+    `list(ex.map(...))` re-raises -- so one throw there discards EVERY board's jobs AND
+    skips record_board_results(), losing the whole run's polling state. An absurd count
+    ("Posted 999999999 Days Ago") used to raise OverflowError out of timedelta; it is now
+    treated as unparseable (None), which is what the caller already handles."""
     now = now or datetime.now(timezone.utc)
     t = str(text or "").strip().lower()
     if not t:
         return None
-    if "just now" in t or "few seconds" in t or "few minutes" in t or re.search(r"\bminute", t):
+    if "just now" in t or "few seconds" in t or "few minutes" in t:
+        return now
+    # "45 minutes ago" used to collapse to exactly now, discarding up to 59 minutes. Read the
+    # number when there is one; a bare "minutes ago" still means "essentially just now".
+    m = re.search(r"(\d+)\s*(?:minutes?|mins?)\b", t)
+    if m:
+        try:
+            return now - timedelta(minutes=int(m.group(1)))
+        except (OverflowError, ValueError):
+            return None
+    if re.search(r"\bminute", t):
         return now
     if "today" in t or "just posted" in t:
         return now
     if "yesterday" in t:
         return now - timedelta(days=1)
-    if re.search(r"\b(an?|few)\s+hours?\b", t) or (re.search(r"\bhours?\s+ago\b", t) and not re.search(r"\d", t)):
+    # Singular "an hour ago" is ONE hour -- it used to fall into the "few hours" bucket and
+    # get aged by 3h. Checked before the "few" branch; "a few hours" can't match "a hour".
+    if re.search(r"\ban?\s+hour\b", t):
+        return now - timedelta(hours=1)
+    if re.search(r"\bfew\s+hours?\b", t) or (re.search(r"\bhours?\s+ago\b", t) and not re.search(r"\d", t)):
         return now - timedelta(hours=3)    # "a few hours ago" -> recent
     m = re.search(r"(\d+)\s*\+?\s*(hour|day|week|month|year)", t)
     if m:
         n, unit = int(m.group(1)), m.group(2)
-        return now - timedelta(hours=n) if unit == "hour" else now - timedelta(days=n * {"day": 1, "week": 7, "month": 30, "year": 365}[unit])
+        try:
+            if unit == "hour":
+                return now - timedelta(hours=n)
+            return now - timedelta(days=n * {"day": 1, "week": 7, "month": 30, "year": 365}[unit])
+        except (OverflowError, ValueError, KeyError):
+            return None   # nonsense magnitude -> unknown date, same as an unparseable string
     return None
 
 # ---------------- 1. hard-reject rail (scam by definition) ----------------
@@ -56,10 +83,20 @@ def hard_reject(text):
 
 # ---------------- 2. fuzzy dedup ----------------
 _REQID_RE  = re.compile(r"[\(\[]?\b(?:req|requisition|job|id|ref|jr|r|posting)[\s#:_\-]*\d{2,}[\)\]]?", re.I)
+# Applied to the TITLE only (dedup_key keys location separately), so it must not contain
+# tokens that are ordinary English words. The two-letter state codes it used to carry
+# -- in|ka|mh|ts|ap|tn|dl|hr|up|wb -- were written for LOCATION matching and never reach a
+# location here, but they did strip real words out of titles and FALSE-MERGE distinct roles:
+#   "Manager, Supply Chain UP"  ==  "Manager, Supply Chain"
+#   "Scale Up Engineer"         ==  "Scale Engineer"
+#   "Engineer In Test"          ==  "Engineer Test"
+# A false merge means the second posting is dropped as a repost, i.e. silent recall loss.
+# Full city/state NAMES stay -- "Engineer - Bangalore" should still collapse onto "Engineer",
+# because the city is carried by the location component of the key.
 _CITY_RE   = re.compile(
     r"\b(bangalore|bengaluru|hyderabad|pune|mumbai|navi\s*mumbai|new\s*delhi|delhi|gurgaon|gurugram|"
     r"noida|chennai|kolkata|ahmedabad|jaipur|indore|kochi|coimbatore|remote|onsite|on[\s-]*site|"
-    r"hybrid|india|in|ka|mh|ts|ap|tn|dl|hr|up|wb)\b", re.I)
+    r"hybrid|india)\b", re.I)
 _SENIOR_RE = re.compile(r"\b(senior|sr|junior|jr|lead|staff|principal|associate|iii|ii|iv|l[1-6]|"
                         r"i{1,3})\b", re.I)
 _YEARS_RE  = re.compile(r"\b\d+\s*\+?\s*(?:-\s*\d+\s*)?years?\b", re.I)

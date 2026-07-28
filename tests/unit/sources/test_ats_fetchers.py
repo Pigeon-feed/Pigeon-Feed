@@ -1,0 +1,308 @@
+"""Unit coverage for the per-ATS fetchers in src.sources.ats.
+
+There was NO tests/unit/sources/ before this file — all ten fetchers were untested, which
+is how the Ashby `publishedDate`/`publishedAt` bug (every Ashby job undeliverable) and the
+issues below shipped unnoticed. These tests pin the two failure modes that are silent in
+production, because neither raises and neither shows up in a job count you'd eyeball:
+
+  1. URL COLLAPSE — a fallback URL that is board-unique instead of job-unique. job _id is
+     md5(url), so every posting hashes to the same _id, within-batch dedup keeps one, and a
+     whole company's board becomes a single posting.
+  2. TRUNCATION — a single fixed-size page with no offset/page loop, so a large board is
+     cut off at the page size with no error.
+
+Every fetcher is driven through a stubbed HTTP layer; no network is touched.
+"""
+import pytest
+from datetime import datetime, timezone
+
+from src.sources import ats
+
+
+# --------------------------------------------------------------- helpers
+@pytest.fixture
+def stub_http(monkeypatch):
+    """Route the module's HTTP helpers at a dict of {url_substring: payload}."""
+    calls = []
+
+    def make(routes):
+        def _get_json(url, timeout=20, retries=1, etag=None):
+            calls.append(url)
+            for frag, payload in routes.items():
+                if frag in url:
+                    return payload() if callable(payload) else payload
+            return None
+
+        def _get_text_with_etag(url, timeout=20, etag=None):
+            calls.append(url)
+            for frag, payload in routes.items():
+                if frag in url:
+                    return (payload() if callable(payload) else payload), None
+            return None, None
+
+        def _post_json_body(url, payload_body, timeout=15):
+            calls.append(url)
+            for frag, payload in routes.items():
+                if frag in url:
+                    return payload() if callable(payload) else payload
+            return None
+
+        monkeypatch.setattr(ats, "_get_json", _get_json)
+        monkeypatch.setattr(ats, "_get_text_with_etag", _get_text_with_etag)
+        monkeypatch.setattr(ats, "_post_json_body", _post_json_body)
+        monkeypatch.setattr(ats, "_get_text", lambda url, timeout=20: routes.get("__html__"))
+        return calls
+
+    return make
+
+
+def urls_of(result):
+    assert result is not None, "fetcher returned None"
+    _name, jobs, _etag = result
+    return [j["url"] for j in jobs]
+
+
+# --------------------------------------------------------------- _uniq_url
+class TestUniqUrl:
+    def test_prefers_the_real_url(self):
+        assert ats._uniq_url("https://x.com/job/1", "9", lambda i: f"built/{i}") == "https://x.com/job/1"
+
+    def test_builds_from_id_when_primary_missing(self):
+        assert ats._uniq_url(None, "9", lambda i: f"built/{i}") == "built/9"
+
+    def test_empty_when_no_id(self):
+        # "" is the SAFE failure: the adapter skips falsy urls, costing one posting.
+        assert ats._uniq_url(None, None, lambda i: f"built/{i}") == ""
+        assert ats._uniq_url("", "", lambda i: f"built/{i}") == ""
+
+    def test_literal_none_id_is_not_a_url(self):
+        # f-string interpolation of a missing key yields the string "None" -> board-constant
+        assert ats._uniq_url(None, "None", lambda i: f"built/{i}") == ""
+        assert ats._uniq_url(None, None, lambda i: f"built/{i}") == ""
+
+
+# --------------------------------------------------------------- URL collapse
+class TestBoardCollapse:
+    """A board whose postings lack ids must lose those postings, never the whole board."""
+
+    def test_zoho_missing_url_uses_per_job_id(self, stub_http):
+        stub_http({"zohorecruit.com": {"data": [
+            {"Posting_Title": "Backend Engineer", "City": "Pune", "id": "111", "Date_Opened": "01/07/2026"},
+            {"Posting_Title": "Frontend Engineer", "City": "Pune", "id": "222", "Date_Opened": "01/07/2026"},
+        ]}})
+        got = urls_of(ats.fetch_zoho("acme"))
+        assert len(set(got)) == 2, f"board collapsed to one url: {got}"
+        assert all("111" in u or "222" in u for u in got)
+
+    def test_zoho_no_url_and_no_id_drops_only_that_job(self, stub_http):
+        stub_http({"zohorecruit.com": {"data": [
+            {"Posting_Title": "A", "City": "Pune", "id": "111"},
+            {"Posting_Title": "B", "City": "Pune"},          # no $url, no id
+        ]}})
+        got = urls_of(ats.fetch_zoho("acme"))
+        assert got[0] and "111" in got[0]
+        assert got[1] == "", "must be falsy so the adapter skips just this posting"
+
+    def test_keka_missing_id_does_not_collapse(self, stub_http):
+        stub_http({
+            "__html__": "portal 12345678-1234-1234-1234-123456789abc here",
+            "embedjobs": [{"title": "A", "id": "1"}, {"title": "B"}, {"title": "C", "id": "3"}],
+        })
+        got = urls_of(ats.fetch_keka("acme"))
+        assert got[1] == "", "missing id previously produced '.../jobdetails/None'"
+        assert len({u for u in got if u}) == 2
+
+    def test_greythr_missing_id_does_not_collapse(self, stub_http):
+        stub_http({"greythr.com": {"data": [
+            {"title": "A", "slug": "a-1"}, {"title": "B"}, {"title": "C", "id": "c-3"}]}})
+        got = urls_of(ats.fetch_greythr("acme"))
+        assert got[1] == ""
+        assert len({u for u in got if u}) == 2
+
+    def test_breezy_missing_id_does_not_collapse(self, stub_http):
+        stub_http({"breezy.hr": [
+            {"name": "A", "_id": "1"}, {"name": "B"}, {"name": "C", "url": "https://x/c"}]})
+        got = urls_of(ats.fetch_breezy("acme"))
+        assert got[1] == "", "missing _id previously produced the board-constant '.../p/'"
+        assert len({u for u in got if u}) == 2
+
+
+# --------------------------------------------------------------- Zoho dates
+class TestZohoDateOrder:
+    """Date_Opened is a bare d/m/Y with no locale marker. Guessing wrong mis-dates by up to
+    ~11 months, and a fresh job read as stale is dropped by the delivery freshness gate."""
+
+    def test_unambiguous_ddmm_board_pins_ddmm(self):
+        rows = [{"Date_Opened": "19/03/2024"}, {"Date_Opened": "01/07/2026"}]
+        order = ats._zoho_date_order(rows)
+        assert ats._zoho_date("01/07/2026", order) == datetime(2026, 7, 1, tzinfo=timezone.utc)
+
+    def test_unambiguous_mmdd_board_pins_mmdd(self):
+        # the one live sample observed: '03/19/2024' -> March 19, so this tenant is MM/DD
+        rows = [{"Date_Opened": "03/19/2024"}, {"Date_Opened": "01/07/2026"}]
+        order = ats._zoho_date_order(rows)
+        assert ats._zoho_date("01/07/2026", order) == datetime(2026, 1, 7, tzinfo=timezone.utc)
+
+    def test_wholly_ambiguous_board_falls_back_to_india_ddmm(self):
+        order = ats._zoho_date_order([{"Date_Opened": "01/07/2026"}])
+        assert ats._zoho_date("01/07/2026", order) == datetime(2026, 7, 1, tzinfo=timezone.utc)
+
+    def test_one_unambiguous_row_pins_the_whole_board(self, stub_http):
+        stub_http({"zohorecruit.com": {"data": [
+            {"Posting_Title": "A", "id": "1", "Date_Opened": "03/19/2024"},   # only MM/DD works
+            {"Posting_Title": "B", "id": "2", "Date_Opened": "02/05/2026"},   # ambiguous
+        ]}})
+        _n, jobs, _e = ats.fetch_zoho("acme")
+        assert jobs[1]["published"] == datetime(2026, 2, 5, tzinfo=timezone.utc)
+
+    def test_unparseable_date_is_none_never_now(self):
+        assert ats._zoho_date("not-a-date") is None
+        assert ats._zoho_date(None) is None
+
+
+# --------------------------------------------------------------- pagination
+class TestSmartRecruitersPagination:
+    """limit=100 with no offset loop truncated 62 of 97 India boards (85% of postings)."""
+
+    def _paged(self, total, page_size=100):
+        def route(url):
+            off = int(url.split("offset=")[1].split("&")[0])
+            return {"totalFound": total, "offset": off,
+                    "content": [{"id": f"p{off + i}", "name": "Engineer",
+                                 "location": {"city": "Pune", "country": "in"}}
+                                for i in range(min(page_size, max(0, total - off)))]}
+        return route
+
+    @pytest.fixture(autouse=True)
+    def _no_detail_gets(self, monkeypatch):
+        monkeypatch.setattr(ats, "smartrecruiters_exp", lambda *a, **k: "3+ years")
+
+    def test_fetches_past_the_first_page(self, monkeypatch):
+        route = self._paged(250)
+        monkeypatch.setattr(ats, "_get_text_with_etag",
+                            lambda url, timeout=20, etag=None: (route(url), None))
+        monkeypatch.setattr(ats, "_get_json", lambda url, **k: route(url))
+        _n, jobs, _e = ats.fetch_smartrecruiters("acme")
+        assert len(jobs) == 250, "board was truncated"
+        assert len({j["url"] for j in jobs}) == 250
+
+    def test_stops_at_the_page_cap_and_warns(self, monkeypatch, caplog):
+        route = self._paged(100_000)
+        monkeypatch.setattr(ats, "_get_text_with_etag",
+                            lambda url, timeout=20, etag=None: (route(url), None))
+        monkeypatch.setattr(ats, "_get_json", lambda url, **k: route(url))
+        from src.config import Config
+        monkeypatch.setattr(Config, "ATS_MAX_PAGES_PER_BOARD", 3, raising=False)
+        _n, jobs, _e = ats.fetch_smartrecruiters("acme")
+        assert len(jobs) == 300, "cap not honoured -- one board could dominate a run"
+        assert any("page cap" in r.message for r in caplog.records), "cap must not be silent"
+
+    def test_terminates_without_totalfound(self, monkeypatch):
+        # totalFound absent must NOT stop after page 1 and must NOT loop forever
+        def route(url):
+            off = int(url.split("offset=")[1].split("&")[0])
+            n = min(100, max(0, 150 - off))
+            return {"offset": off, "content": [{"id": f"p{off + i}", "name": "Engineer",
+                                                "location": {"city": "Pune"}} for i in range(n)]}
+        monkeypatch.setattr(ats, "_get_text_with_etag",
+                            lambda url, timeout=20, etag=None: (route(url), None))
+        monkeypatch.setattr(ats, "_get_json", lambda url, **k: route(url))
+        _n, jobs, _e = ats.fetch_smartrecruiters("acme")
+        assert len(jobs) == 150
+
+    def test_304_still_short_circuits(self, monkeypatch):
+        monkeypatch.setattr(ats, "_get_text_with_etag",
+                            lambda url, timeout=20, etag=None: ({}, "etag-1"))
+        name, jobs, etag = ats.fetch_smartrecruiters("acme", etag="etag-1")
+        assert jobs == [] and etag == "etag-1"
+
+
+class TestZappyhirePagination:
+    def _hits(self, ids):
+        return {"results": {"hits": [{"_source": {"title": "Engineer", "job": i},
+                                      "sort": [1_750_000_000_000]} for i in ids]}}
+
+    def test_pages_past_fifty(self, monkeypatch):
+        def route(url, **k):
+            page = int(url.split("page=")[1].split("&")[0])
+            start = (page - 1) * 50
+            ids = list(range(start, min(start + 50, 120)))
+            return self._hits(ids) if ids else {"results": {"hits": []}}
+        monkeypatch.setattr(ats, "_get_json", route)
+        _n, jobs, _e = ats.fetch_zappyhire("acme")
+        assert len(jobs) == 120, "hard-capped at the first page"
+        assert len({j["url"] for j in jobs}) == 120
+
+    def test_stops_when_api_ignores_page_param(self, monkeypatch):
+        # A backend that replays page 1 forever must not spin to the page cap.
+        monkeypatch.setattr(ats, "_get_json", lambda url, **k: self._hits(range(50)))
+        _n, jobs, _e = ats.fetch_zappyhire("acme")
+        assert len(jobs) == 50, "duplicate ids should have terminated the loop"
+
+    def test_short_page_ends_the_loop(self, monkeypatch):
+        seen = []
+
+        def route(url, **k):
+            seen.append(url)
+            return self._hits(range(10))
+        monkeypatch.setattr(ats, "_get_json", route)
+        _n, jobs, _e = ats.fetch_zappyhire("acme")
+        assert len(jobs) == 10 and len(seen) == 1
+
+    def test_dead_board_still_returns_none(self, monkeypatch):
+        monkeypatch.setattr(ats, "_get_json", lambda url, **k: None)
+        assert ats.fetch_zappyhire("acme") is None
+
+
+# --------------------------------------------------------------- date contract
+class TestNeverFakesNow:
+    """Guardrail #4: published is a real datetime or None -- never now()."""
+
+    def test_ashby_reads_publishedat(self, stub_http):
+        stub_http({"ashbyhq.com": {"jobs": [
+            {"title": "Engineer", "jobUrl": "https://x/1", "publishedAt": "2026-07-01T00:00:00Z"}]}})
+        _n, jobs, _e = ats.fetch_ashby("acme")
+        assert jobs[0]["published"] == datetime(2026, 7, 1, tzinfo=timezone.utc)
+
+    def test_missing_date_is_none_not_now(self, stub_http):
+        stub_http({"ashbyhq.com": {"jobs": [{"title": "Engineer", "jobUrl": "https://x/1"}]}})
+        _n, jobs, _e = ats.fetch_ashby("acme")
+        assert jobs[0]["published"] is None
+
+
+class TestZappyhireNullSortSentinel:
+    """The backend is Elasticsearch, which emits Long.MIN_VALUE for a document with NO
+    value for the sort field (73 of 810 postings on one live board). That means "no date",
+    not "epoch -292 million years"."""
+
+    def _hits(self, sorts):
+        return {"results": {"hits": [{"_source": {"title": "Engineer", "job": i},
+                                      "sort": s} for i, s in enumerate(sorts)]}}
+
+    def test_min_value_sentinel_is_no_date(self, monkeypatch):
+        monkeypatch.setattr(ats, "_get_json",
+                            lambda *a, **k: self._hits([[-9223372036854775808]]))
+        _n, jobs, _e = ats.fetch_zappyhire("acme")
+        assert jobs[0]["published"] is None, "sentinel must not become a fake date"
+
+    def test_real_millis_still_parse(self, monkeypatch):
+        monkeypatch.setattr(ats, "_get_json", lambda *a, **k: self._hits([[1_750_000_000_000]]))
+        _n, jobs, _e = ats.fetch_zappyhire("acme")
+        assert jobs[0]["published"] is not None
+        assert jobs[0]["published"].year == 2025
+
+    def test_seconds_valued_epoch_is_normalized_not_1970(self, monkeypatch):
+        monkeypatch.setattr(ats, "_get_json", lambda *a, **k: self._hits([[1_750_000_000]]))
+        _n, jobs, _e = ats.fetch_zappyhire("acme")
+        assert jobs[0]["published"].year == 2025, "blind /1000 would have given 1970"
+
+    def test_missing_sort_is_no_date(self, monkeypatch):
+        monkeypatch.setattr(ats, "_get_json", lambda *a, **k: self._hits([[]]))
+        _n, jobs, _e = ats.fetch_zappyhire("acme")
+        assert jobs[0]["published"] is None
+
+    def test_mixed_board_keeps_the_datable_ones(self, monkeypatch):
+        monkeypatch.setattr(ats, "_get_json", lambda *a, **k: self._hits(
+            [[1_750_000_000_000], [-9223372036854775808], [1_760_000_000_000]]))
+        _n, jobs, _e = ats.fetch_zappyhire("acme")
+        assert [j["published"] is not None for j in jobs] == [True, False, True]

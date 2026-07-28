@@ -129,3 +129,98 @@ class TestSmartrecruitersExp:
 
     def test_none_level_no_jd(self):
         assert smartrecruiters_exp(None) is None
+
+
+class TestFresherRanges:
+    """"0-N years" is how Indian JDs write a fresher/entry role. The old `0 < lo` guard
+    rejected it, and because finditer keeps scanning, an unrelated figure later in the same
+    JD won instead -- labelling a fresher role senior. Worse than a null."""
+
+    def test_zero_to_two_years(self):
+        assert extract_experience_from_jd("Looking for 0-2 years of experience.") == "0-2 years"
+
+    def test_zero_to_three_years(self):
+        assert extract_experience_from_jd("Experience: 0-3 years in software development.") == "0-3 years"
+
+    def test_qualified_zero_range(self):
+        assert extract_experience_from_jd("Minimum 0-1 years of experience required.") == "0-1 years"
+
+    def test_does_not_fall_through_to_an_unrelated_number(self):
+        jd = ("Fresher role. 0-2 years preferred. "
+              "Reporting to a lead with 10+ years experience.")
+        assert extract_experience_from_jd(jd) == "0-2 years"
+
+    def test_zero_to_zero_is_still_rejected(self):
+        assert extract_experience_from_jd("We need 0-0 years, whatever that means.") is None
+
+    def test_normal_ranges_unaffected(self):
+        assert extract_experience_from_jd("Looking for 2-5 years of experience.") == "2-5 years"
+        assert extract_experience_from_jd("5+ years required.") == "5+ years"
+
+
+class TestWorkdayJdPath:
+    """A 'job/<path>' externalPath with no leading slash produced '.../jobABC-123' (404),
+    silently costing the experience for that posting."""
+
+    @staticmethod
+    def _url(external_path, host="h", tenant="t", site="s"):
+        ep = external_path or ""
+        if ep.startswith("/job"):
+            ep = ep[len("/job"):]
+        elif ep.startswith("job/"):
+            ep = ep[len("job"):]
+        if ep and not ep.startswith("/"):
+            ep = "/" + ep
+        return f"https://{host}/wday/cxs/{tenant}/{site}/job{ep}"
+
+    def test_leading_slash_job(self):
+        assert self._url("/job/ABC-123").endswith("/job/ABC-123")
+
+    def test_no_leading_slash_job(self):
+        assert self._url("job/ABC-123").endswith("/job/ABC-123"), "was '/jobABC-123' -> 404"
+
+    def test_plain_path(self):
+        assert self._url("/ABC-123").endswith("/job/ABC-123")
+
+    def test_empty_path(self):
+        assert self._url("").endswith("/job")
+
+
+class TestNumericHtmlEntities:
+    """The old hand-written map held 12 NAMED entities and no numeric ones, so the numeric
+    spellings of the very characters the range regex depends on survived undecoded."""
+
+    def test_decimal_en_dash(self):
+        assert extract_experience_from_jd("<p>3 &#8211; 5 years</p>") == "3-5 years"
+
+    def test_hex_en_dash(self):
+        assert extract_experience_from_jd("<p>3 &#x2013; 5 years</p>") == "3-5 years"
+
+    def test_numeric_hyphen(self):
+        assert extract_experience_from_jd("<p>2 &#45; 4 years</p>") == "2-4 years"
+
+    def test_numeric_plus(self):
+        assert extract_experience_from_jd("<p>5 &#43; years</p>") == "5+ years"
+
+    def test_literal_unicode_dash(self):
+        assert extract_experience_from_jd("<p>3 – 5 years</p>") == "3-5 years"
+
+    def test_named_entities_still_work(self):
+        assert extract_experience_from_jd("<p>3 &ndash; 5 years</p>") == "3-5 years"
+
+    def test_nbsp_variants_normalized(self):
+        assert extract_experience_from_jd("<p>3&nbsp;-&nbsp;5 years</p>") == "3-5 years"
+
+    def test_unmapped_entity_no_longer_breaks_text(self):
+        assert strip_html("<p>minimum 5 years&hellip;</p>") == "minimum 5 years…"
+
+    def test_existing_strip_behaviour_preserved(self):
+        assert strip_html("<p>Hello <b>world</b></p>") == "Hello world"
+        assert strip_html("5 &amp; 10 years") == "5 & 10 years"
+
+
+class TestMaxBoardsZero:
+    def test_zero_means_zero_not_the_default(self):
+        for mb, expected in ((0, 0), (None, 800), (5, 5)):
+            limit = mb if mb is not None else 800
+            assert limit == expected

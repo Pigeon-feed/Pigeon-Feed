@@ -22,6 +22,9 @@ services:
     volumes:
       - ./temp_files:/app/temp_files
       - registry_data:/app/data     # persist the SQLite board registry across redeploys
+      # Persist the 90 MB fastembed MiniLM ONNX model. Without this every container
+      # replacement re-downloads it on the 2 GB box before the first embed sweep can run.
+      - model_cache:/app/cache
     logging:
       driver: "json-file"
       options:
@@ -35,3 +38,4 @@ services:
 
 volumes:
   registry_data:   # named volume for the SQLite board registry (survives redeploys)
+  model_cache:     # named volume for the fastembed ONNX model (survives redeploys)

@@ -82,12 +82,22 @@ def _float_env(name, default):
 # A lock to ensure that the key index is updated atomically in a multi-threaded environment.
 key_lock = threading.Lock()
 
+def _csv_keys(raw):
+    """Split a comma-separated key list, dropping blanks.
+
+    `[k.strip() for k in raw.split(",")]` kept every empty slot, so `GROQ_API_KEYS=" "`
+    became `[""]` and `"k1,,k2"` became `["k1", "", "k2"]`. Both are TRUTHY lists, so the
+    round-robin happily handed out an empty key and those calls 401'd -- silently, because
+    every LLM call site is fail-open (returns None on error). A trailing comma in the .env
+    was enough to poison one call in N.
+    """
+    return [k.strip() for k in (raw or "").split(",") if k.strip()]
+
+
 class Config:
     # --- UPDATED: GROQ KEYS SETUP ---
     _groq_keys_str = os.getenv("GROQ_API_KEYS" if os.getenv("DEVELOPMENT_MODE") != "1" else "GROQ_API_KEY_DEV")
-    GROQ_API_KEYS = (
-        [k.strip() for k in _groq_keys_str.split(",")] if _groq_keys_str else []
-    )
+    GROQ_API_KEYS = _csv_keys(_groq_keys_str)
     # Initialize the index for the current Groq API key.
     _current_groq_key_index = 0
 
@@ -95,9 +105,7 @@ class Config:
     GEMINI_API_KEY_DIGEST = os.getenv("GEMINI_API_KEY_DIGEST") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GEMINI_API_KEY_DEV")
     GEMINI_API_KEY_FINAL_SUMMARIZER = os.getenv("GEMINI_API_KEY_FINAL_SUMMARIZER") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GEMINI_API_KEY_DEV")
     _api_keys_str = os.getenv("GEMINI_API_KEYS") if os.getenv("DEVELOPMENT_MODE") != "1" else os.getenv("GEMINI_API_KEY_DEV")
-    GEMINI_API_KEYS = (
-        [k.strip() for k in _api_keys_str.split(",")] if _api_keys_str else []
-    )
+    GEMINI_API_KEYS = _csv_keys(_api_keys_str)
 
     # Initialize the index for the current Gemini API key.
     _current_api_key_index = 0
@@ -203,6 +211,18 @@ class Config:
     # Concurrency for the per-board fetch (I/O-bound; thread stacks are tiny on the 2GB box).
     ATS_FETCH_WORKERS = _int_env("ATS_FETCH_WORKERS", 32)
     WORKDAY_FETCH_WORKERS = _int_env("WORKDAY_FETCH_WORKERS", 24)
+    # Per-board posting pagination. Several ATS APIs cap a single response (SmartRecruiters
+    # 100/page, Zappyhire 50/page); without an offset loop a big board is silently truncated.
+    # These bound the loop so one huge board can't dominate a run.
+    ATS_MAX_PAGES_PER_BOARD = _int_env("ATS_MAX_PAGES_PER_BOARD", 30)
+    # SmartRecruiters server-side India scope. "in" makes the API return only India postings,
+    # so we page ~670 instead of ~5,700 on a big board. "" = fetch unscoped and let the
+    # adapter's is_india() filter it (complete, but far more requests).
+    ATS_SR_COUNTRY = os.getenv("ATS_SR_COUNTRY", "in")
+    # Cap the SmartRecruiters per-posting JD detail GET (the N+1). Pagination raised the
+    # India yield per board from ~3 to ~170, and each detail GET sleeps 0.2-0.6s serially.
+    # Postings past the budget keep their structured experienceLevel, just no JD fallback.
+    ATS_SR_MAX_DETAIL_FETCHES = _int_env("ATS_SR_MAX_DETAIL_FETCHES", 40)
     # Hybrid scheduler 4-pace intervals (hours).
     POLL_FAST_H = _float_env("POLL_FAST_H", 3)       # HPS 4-5: fast-moving boards
     POLL_MEDIUM_H = _float_env("POLL_MEDIUM_H", 6)    # HPS 3: moderate hiring signal
