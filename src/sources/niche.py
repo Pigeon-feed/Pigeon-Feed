@@ -28,7 +28,10 @@ def _pub(v):
     if not v:
         return None                        # unknown -> freshness gate stays conservative
     try:
-        return datetime.fromisoformat(str(v).replace("Z", "+00:00")).astimezone(timezone.utc)
+        dt = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+        if dt.tzinfo is None:      # naive -> assume UTC, not the machine's local zone
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
     except Exception:
         pass
     return parse_relative_date(str(v))     # "posted 3 days ago" etc.; None if unparseable

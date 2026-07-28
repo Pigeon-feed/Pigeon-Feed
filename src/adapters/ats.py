@@ -29,7 +29,10 @@ class AtsAdapter:
         from src.sources.ats import FETCHERS, ATS_SOURCE
         from src.pipeline.categorize import is_india, classify_category
 
-        limit = self.max_boards or getattr(Config, "ATS_MAX_BOARDS_PER_RUN", 800)
+        # `is not None`, not `or`: max_boards=0 means "fetch no boards" but fell through to
+        # the full 800 -- the opposite of what the caller asked for.
+        limit = (self.max_boards if self.max_boards is not None
+                 else getattr(Config, "ATS_MAX_BOARDS_PER_RUN", 800))
         due = registry.get_due_boards("ats", limit=limit)
         if not due:
             return []

@@ -150,3 +150,33 @@ class TestReconcileDiffStillCorrect:
         boards.bootstrap_from_mongo("ats", col)
         boards.reconcile_from_mongo("ats", col)
         assert boards.reconcile_from_mongo("ats", col)["changed"] is False
+
+
+class TestTechHeavyIsRecomputedNotGuessed:
+    """_hps_from_board used `poll_tier == "fast"` as a stand-in for tech_heavy, which is
+    circular (the tier is derived from the HPS it feeds). tech_heavy flips the resulting
+    queue in 26 of 36 (india_count, age) state combinations, so a genuinely tech-heavy board
+    that had decayed to `medium` lost the bonus on every 304 and kept decaying."""
+
+    def _hps(self, india, total, tier, age_days=1):
+        import time
+        from src.registry.tiering import _hps_from_board
+        now = int(time.time())
+        return _hps_from_board({"india_count": india, "total_count": total,
+                                "poll_tier": tier, "last_india_seen": now - age_days * 86400}, now)
+
+    def test_tech_heavy_board_not_penalised_for_its_current_tier(self):
+        # 10 India of 20 total = 50% tech-heavy; the stored tier must not change the answer
+        assert self._hps(10, 20, "medium") == self._hps(10, 20, "fast")
+
+    def test_thin_board_does_not_get_a_free_bonus_from_being_fast(self):
+        # 1 India of 100 = not tech-heavy, even though it currently sits in `fast`
+        assert self._hps(1, 100, "fast") == self._hps(1, 100, "slow")
+
+    def test_ratio_threshold_respected(self):
+        heavy = self._hps(10, 20, "slow")     # 50% -> tech_heavy
+        thin = self._hps(10, 200, "slow")     # 5%  -> not
+        assert heavy >= thin
+
+    def test_missing_counts_do_not_raise(self):
+        assert self._hps(0, 0, "new") >= 1

@@ -221,3 +221,34 @@ class TestWorkdayUnreachableIsDistinct:
 
         jobs, _t = wd._fetch(S(), "h", "t", "s", pages=1)
         assert len(jobs) == 2
+
+
+class TestNaiveIsoIsUtc:
+    """A naive timestamp has no offset, and .astimezone() would resolve it against the
+    MACHINE's local zone -- so the same payload parsed to different instants on the IST dev
+    box and the UTC prod box (5h30 apart; a date-only value landed on the previous day)."""
+
+    def test_naive_datetime_is_utc(self):
+        from datetime import datetime, timezone
+        from src.sources.ats import _epoch_or_iso
+        assert _epoch_or_iso("2026-07-20T10:00:00") == datetime(2026, 7, 20, 10, 0, tzinfo=timezone.utc)
+
+    def test_date_only_is_utc_midnight(self):
+        from datetime import datetime, timezone
+        from src.sources.ats import _epoch_or_iso
+        assert _epoch_or_iso("2026-07-20") == datetime(2026, 7, 20, 0, 0, tzinfo=timezone.utc)
+
+    def test_naive_matches_explicit_z(self):
+        from src.sources.ats import _epoch_or_iso
+        assert _epoch_or_iso("2026-07-20T10:00:00") == _epoch_or_iso("2026-07-20T10:00:00Z")
+
+    def test_explicit_offset_is_honoured(self):
+        from datetime import datetime, timezone
+        from src.sources.ats import _epoch_or_iso
+        assert _epoch_or_iso("2026-07-20T10:00:00+05:30") == datetime(2026, 7, 20, 4, 30, tzinfo=timezone.utc)
+
+    def test_epoch_paths_unaffected(self):
+        from datetime import datetime, timezone
+        from src.sources.ats import _epoch_or_iso
+        assert _epoch_or_iso(1_750_000_000_000) == _epoch_or_iso(1_750_000_000)
+        assert _epoch_or_iso(None) is None and _epoch_or_iso("nonsense") is None

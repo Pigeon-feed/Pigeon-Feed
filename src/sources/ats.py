@@ -541,7 +541,15 @@ def _epoch_or_iso(v):
             if n >= 1e12:            # epoch millis -> seconds; a genuine seconds value stays as-is
                 n /= 1000.0
             return datetime.fromtimestamp(n, tz=timezone.utc)
-        return datetime.fromisoformat(str(v).replace("Z", "+00:00")).astimezone(timezone.utc)
+        dt = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+        # A NAIVE timestamp ("2026-07-20T10:00:00", or a bare "2026-07-20") has no offset,
+        # and .astimezone() would resolve it against the MACHINE's local zone -- so the same
+        # payload parsed to different instants on the IST dev box and the UTC prod box (5h30
+        # apart; a date-only value even landed on the previous day). Assume UTC explicitly:
+        # ATS APIs publish UTC, and it makes parsing independent of where the code runs.
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
     except Exception:
         return None
 

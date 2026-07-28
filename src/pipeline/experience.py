@@ -6,22 +6,32 @@ experience requirements from the JD content that their APIs already return.
 Regex-based: catches "3+ years", "5-8 years of experience", "minimum 3 years",
 "at least 5 years", "2 to 4 years", "7 – 10 years", etc.  No LLM needed.
 """
+import html as _htmllib
 import re
 
 
-# HTML entity map for decoding Greenhouse/Ashby/Breezy content
-_HTML_ENTITIES = {"&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"',
-                  "&#39;": "'", "&nbsp;": " ", "&rsquo;": "'", "&lsquo;": "'",
-                  "&rdquo;": '"', "&ldquo;": '"', "&mdash;": "-", "&ndash;": "-"}
+# Unicode dashes/spaces decode to real characters once entities are unescaped, so fold them
+# to plain ASCII -- the range regex matches on "-" and on ordinary spaces.
+_PUNCT_FOLD = {ord(c): "-" for c in "‐‑‒–—―−"}
+_PUNCT_FOLD.update({ord(c): " " for c in "   "})
 
 
 def strip_html(html):
-    """Strip HTML tags and decode entities to plain text."""
+    """Strip HTML tags and decode entities to plain text.
+
+    Uses the stdlib decoder rather than a hand-written entity map. The old map held 12
+    NAMED entities and no numeric ones, so the common numeric spellings of the very
+    characters this module's regexes depend on survived undecoded and killed the match:
+    "3 &#8211; 5 years" (en-dash, decimal), "&#x2013;" (hex), "&#45;" (hyphen) and
+    "&#43;" (plus) all yielded None where the named "&ndash;" form parsed fine.
+    html.unescape covers every named, decimal and hex entity, so the map cannot fall behind
+    whatever an ATS emits. En/em dashes are then folded to "-" because the range regex
+    matches on "-" and the literal dash characters.
+    """
     if not html:
         return ""
-    s = html
-    for ent, ch in _HTML_ENTITIES.items():
-        s = s.replace(ent, ch)
+    s = _htmllib.unescape(html)
+    s = s.translate(_PUNCT_FOLD)
     s = re.sub(r"<[^>]+>", " ", s)
     s = re.sub(r"\s+", " ", s).strip()
     return s

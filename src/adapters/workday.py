@@ -44,7 +44,9 @@ class WorkdayAdapter:
         from src.pipeline.categorize import is_india, classify_category
         from src.pipeline.ghost import parse_relative_date
 
-        limit = self.max_boards or getattr(Config, "WORKDAY_MAX_BOARDS_PER_RUN", 800)
+        # `is not None`, not `or`: max_boards=0 means "fetch no boards", not "use the default".
+        limit = (self.max_boards if self.max_boards is not None
+                 else getattr(Config, "WORKDAY_MAX_BOARDS_PER_RUN", 800))
         due = registry.get_due_boards("workday", limit=limit)
         if not due:
             return []

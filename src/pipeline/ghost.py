@@ -83,10 +83,20 @@ def hard_reject(text):
 
 # ---------------- 2. fuzzy dedup ----------------
 _REQID_RE  = re.compile(r"[\(\[]?\b(?:req|requisition|job|id|ref|jr|r|posting)[\s#:_\-]*\d{2,}[\)\]]?", re.I)
+# Applied to the TITLE only (dedup_key keys location separately), so it must not contain
+# tokens that are ordinary English words. The two-letter state codes it used to carry
+# -- in|ka|mh|ts|ap|tn|dl|hr|up|wb -- were written for LOCATION matching and never reach a
+# location here, but they did strip real words out of titles and FALSE-MERGE distinct roles:
+#   "Manager, Supply Chain UP"  ==  "Manager, Supply Chain"
+#   "Scale Up Engineer"         ==  "Scale Engineer"
+#   "Engineer In Test"          ==  "Engineer Test"
+# A false merge means the second posting is dropped as a repost, i.e. silent recall loss.
+# Full city/state NAMES stay -- "Engineer - Bangalore" should still collapse onto "Engineer",
+# because the city is carried by the location component of the key.
 _CITY_RE   = re.compile(
     r"\b(bangalore|bengaluru|hyderabad|pune|mumbai|navi\s*mumbai|new\s*delhi|delhi|gurgaon|gurugram|"
     r"noida|chennai|kolkata|ahmedabad|jaipur|indore|kochi|coimbatore|remote|onsite|on[\s-]*site|"
-    r"hybrid|india|in|ka|mh|ts|ap|tn|dl|hr|up|wb)\b", re.I)
+    r"hybrid|india)\b", re.I)
 _SENIOR_RE = re.compile(r"\b(senior|sr|junior|jr|lead|staff|principal|associate|iii|ii|iv|l[1-6]|"
                         r"i{1,3})\b", re.I)
 _YEARS_RE  = re.compile(r"\b\d+\s*\+?\s*(?:-\s*\d+\s*)?years?\b", re.I)

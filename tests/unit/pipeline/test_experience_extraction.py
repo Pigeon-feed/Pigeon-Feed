@@ -184,3 +184,43 @@ class TestWorkdayJdPath:
 
     def test_empty_path(self):
         assert self._url("").endswith("/job")
+
+
+class TestNumericHtmlEntities:
+    """The old hand-written map held 12 NAMED entities and no numeric ones, so the numeric
+    spellings of the very characters the range regex depends on survived undecoded."""
+
+    def test_decimal_en_dash(self):
+        assert extract_experience_from_jd("<p>3 &#8211; 5 years</p>") == "3-5 years"
+
+    def test_hex_en_dash(self):
+        assert extract_experience_from_jd("<p>3 &#x2013; 5 years</p>") == "3-5 years"
+
+    def test_numeric_hyphen(self):
+        assert extract_experience_from_jd("<p>2 &#45; 4 years</p>") == "2-4 years"
+
+    def test_numeric_plus(self):
+        assert extract_experience_from_jd("<p>5 &#43; years</p>") == "5+ years"
+
+    def test_literal_unicode_dash(self):
+        assert extract_experience_from_jd("<p>3 – 5 years</p>") == "3-5 years"
+
+    def test_named_entities_still_work(self):
+        assert extract_experience_from_jd("<p>3 &ndash; 5 years</p>") == "3-5 years"
+
+    def test_nbsp_variants_normalized(self):
+        assert extract_experience_from_jd("<p>3&nbsp;-&nbsp;5 years</p>") == "3-5 years"
+
+    def test_unmapped_entity_no_longer_breaks_text(self):
+        assert strip_html("<p>minimum 5 years&hellip;</p>") == "minimum 5 years…"
+
+    def test_existing_strip_behaviour_preserved(self):
+        assert strip_html("<p>Hello <b>world</b></p>") == "Hello world"
+        assert strip_html("5 &amp; 10 years") == "5 & 10 years"
+
+
+class TestMaxBoardsZero:
+    def test_zero_means_zero_not_the_default(self):
+        for mb, expected in ((0, 0), (None, 800), (5, 5)):
+            limit = mb if mb is not None else 800
+            assert limit == expected

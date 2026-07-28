@@ -5,7 +5,7 @@ hard drop; repost/age-laundering is the gap-aware seen_jobs ledger.)
 """
 from datetime import datetime, timezone, timedelta
 
-from src.pipeline.ghost import parse_relative_date, hard_reject
+from src.pipeline.ghost import parse_relative_date, hard_reject, dedup_key
 
 NOW = datetime(2026, 7, 1, tzinfo=timezone.utc)
 
@@ -115,3 +115,40 @@ class TestMinutesArePreserved:
         assert parse_relative_date("5 hours ago", NOW) == NOW - timedelta(hours=5)
         assert parse_relative_date("Posted 3 Days Ago", NOW) == NOW - timedelta(days=3)
         assert parse_relative_date("an hour ago", NOW) == NOW - timedelta(hours=1)
+
+
+class TestDedupKeyDoesNotEatRealWords:
+    """_CITY_RE is applied to the TITLE only. Two-letter state codes (in/ap/up/hr/ts/...)
+    are ordinary English words there, and stripping them FALSE-MERGED distinct roles --
+    the second posting then gets dropped as a repost, i.e. silent recall loss."""
+
+    def test_up_is_not_stripped(self):
+        assert dedup_key("Manager, Supply Chain UP", "acme") != dedup_key("Manager, Supply Chain", "acme")
+
+    def test_scale_up_is_not_scale(self):
+        assert dedup_key("Scale Up Engineer", "acme") != dedup_key("Scale Engineer", "acme")
+
+    def test_in_is_not_stripped(self):
+        assert dedup_key("Engineer In Test", "acme") != dedup_key("Engineer Test", "acme")
+
+    def test_hr_is_not_stripped(self):
+        assert dedup_key("HR Systems Analyst", "acme") != dedup_key("Systems Analyst", "acme")
+
+    def test_ap_is_not_stripped(self):
+        assert dedup_key("AP Clerk Analyst", "acme") != dedup_key("Clerk Analyst", "acme")
+
+    # ...while real city names must STILL collapse (location is a separate key component)
+    def test_city_name_still_collapses(self):
+        assert dedup_key("Backend Engineer Bangalore", "acme") == dedup_key("Backend Engineer", "acme")
+
+    def test_india_still_collapses(self):
+        assert dedup_key("Backend Engineer India", "acme") == dedup_key("Backend Engineer", "acme")
+
+    def test_remote_still_collapses(self):
+        assert dedup_key("Backend Engineer (Remote)", "acme") == dedup_key("Backend Engineer", "acme")
+
+    def test_seniority_and_reqid_still_collapse(self):
+        assert dedup_key("Senior Backend Engineer REQ-1234", "acme") == dedup_key("Backend Engineer", "acme")
+
+    def test_different_locations_stay_separate(self):
+        assert dedup_key("Engineer", "acme", "bangalore") != dedup_key("Engineer", "acme", "hyderabad")
