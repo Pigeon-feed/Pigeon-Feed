@@ -150,6 +150,28 @@ class Config:
     # --- Niche India sources (Unstop / Cutshort / Internshala). Default OFF. ---
     NICHE_ENABLED = os.getenv("NICHE_ENABLED", "0") == "1"
     NICHE_DELIVER = os.getenv("NICHE_DELIVER", "0") == "1"
+    # None of the three listings is recency-sorted and none accepts a sort parameter (verified
+    # against the live APIs), so a shallow read CANNOT see new postings however often it runs --
+    # a job can sit on a page we never reach. Both corpora are small (~1.8k each), so the fetchers
+    # walk the whole listing and let the seen_jobs ledger absorb the repeats. These caps are
+    # safety rails against an unbounded loop, not a tuning knob for coverage.
+    # Unstop reports `last_page` (observed 34 for jobs, 26 for internships) and the fetcher stops
+    # there, so this rail is never normally reached.
+    NICHE_UNSTOP_MAX_PAGES = _int_env("NICHE_UNSTOP_MAX_PAGES", 40)
+    # Internshala reports no page count, so the rail is what actually bounds the walk. Five of the
+    # six tech categories end by page 15; `it-jobs` is a broad bucket that runs past 120 pages
+    # (4,800+ postings). Sampling it by depth showed jobs posted in the last 24h spread evenly to
+    # ~page 80 (p1:5, p40:5, p80:4 of 40) and then drying up (p120:0) -- there IS no recency order
+    # to exploit, so depth is the only way to reach a new posting, but the far tail is dead weight.
+    # 100 covers every category in full plus the fresh-bearing part of it-jobs. `niche_truncated`
+    # is logged whenever this rail is what stopped a walk, so a wrong value is visible, not silent.
+    NICHE_INTERNSHALA_MAX_PAGES = _int_env("NICHE_INTERNSHALA_MAX_PAGES", 100)
+    # Cutshort's LISTING payload carries no date at all; the date lives on each job's own page as
+    # JSON-LD `datePosted`. Without it every Cutshort job is undeliverable (the freshness gate is
+    # `published_time >= cutoff`, which never matches null). Detail GETs are bounded per run and
+    # paced, and the window rotates so successive runs sweep the corpus instead of re-dating the
+    # same head every time. Same N+1-avoidance shape as ATS_SR_MAX_DETAIL_FETCHES.
+    NICHE_CUTSHORT_DETAIL_BUDGET = _int_env("NICHE_CUTSHORT_DETAIL_BUDGET", 80)
 
     # --- Naukri browser fetcher (HEADED Chromium; needs xvfb on server). Default OFF. ---
     NAUKRI_ENABLED = os.getenv("NAUKRI_ENABLED", "0") == "1"
@@ -192,6 +214,18 @@ class Config:
     # Seen again after a longer gap = a new hiring cycle -> re-delivered as fresh (not demoted).
     LEDGER_GAP_DAYS = _int_env("LEDGER_GAP_DAYS", 21)
     SEEN_TTL_DAYS = _int_env("SEEN_TTL_DAYS", 60)   # forget a key not seen for this long
+
+    # --- Scheduler misfire tolerance for the per-source interval jobs ---
+    # APScheduler's default misfire_grace_time is 1 SECOND: a run that can't start within a second
+    # of its slot (the blocking pool is capped at 3 workers and shared with ats/workday/delivery/
+    # embed) is SKIPPED outright, not deferred. That is harmless for the registry-backed sources --
+    # their tick is only a "who is due?" pump and `next_poll_at` in SQLite is the durable schedule,
+    # so due boards simply get picked up by the next tick. It is NOT harmless for the sources with
+    # no per-item poll state (niche/jobspy/naukri/wellfound), where the tick IS the fetch and a
+    # skipped tick silently loses that whole window with no catch-up. Expressed as a multiple of
+    # the source's own cadence, so "we may start up to one full cycle late, but we do not skip".
+    # coalesce=True (APScheduler's default, set explicitly) collapses a backlog into ONE run.
+    SOURCE_MISFIRE_GRACE_CYCLES = _float_env("SOURCE_MISFIRE_GRACE_CYCLES", 1.0)
 
     # --- Phase 3: source circuit breaker (auto-disable a source that keeps failing) ---
     CIRCUIT_FAIL_THRESHOLD = _int_env("CIRCUIT_FAIL_THRESHOLD", 3)    # consecutive failing runs -> open

@@ -30,22 +30,24 @@ import sys
 import time
 
 # ============================== CONFIG (flip these) ==============================
-# Which sources to run this session. Only ATS is production-ready today. The others are
-# WORK-IN-PROGRESS (jobspy = Indeed/LinkedIn/Naukri scraping; naukri/wellfound = headed
-# Chromium; niche = Unstop/Cutshort/Internshala) and their adapters still need the
-# per-item crash guard applied (see docs/known-issues.md "Resilience") -- leave them False
-# until each is finished. When you build one, flip it True and run it (optionally with ats).
+# Which sources to run this session. ATS, Workday and Niche are hardened (per-item crash
+# guard + empty-vs-unreachable health verdicts). The rest are WORK-IN-PROGRESS (jobspy =
+# Indeed/LinkedIn scraping; naukri/wellfound = headed Chromium) and still need the same
+# treatment -- leave them False until each is finished.
+# NOTE: a full niche run walks both corpora to exhaustion and takes ~4 min.
 RUN = {
     "ats":       True,
     "workday":   False,
     "jobspy":    False,   # WIP - not finished / not hardened
-    "niche":     False,   # WIP - not finished / not hardened
+    "niche":     False,   # hardened; see docs/niche-adapter.md
     "naukri":    False,   # WIP - headed browser, not finished
     "wellfound": False,   # WIP - headed browser, not finished
 }
 BOARDS_PER_SOURCE   = 25     # registry sources: India boards to force-due (ATS = N per kind)
 EMBED               = True   # run the embedding sweep after ingest
-DELIVER             = True   # deliver to the LIVE bot (needs the bot running -- pre-checked)
+# deliver to the LIVE bot (needs the bot running -- pre-checked). Set DEV_NO_DELIVER=1 to
+# validate the ingest half (fetch -> pipeline -> write -> embed) without starting the bot.
+DELIVER             = os.getenv("DEV_NO_DELIVER", "0") != "1"
 DELIVER_LIMIT       = 10     # cap deliveries so your Telegram gets a handful, not a flood
 DEV_FRESHNESS_HOURS = 720    # widen the 24h delivery gate for dev (30d) so older-dated jobs still send
 RESET_DELIVERED     = True   # re-mark fresh processed jobs undelivered so re-runs re-deliver
