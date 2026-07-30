@@ -1,0 +1,418 @@
+"""Candidate-slug prober -> Mongo board catalog.
+
+WHY THIS EXISTS
+Common Crawl can only report boards it happened to crawl. Two large classes are invisible to it:
+  * Lever  -- `jobs.lever.co/robots.txt` has `User-agent: CCBot / Disallow: /`, so CC holds ZERO
+    Lever URLs and always will.
+  * Embedded boards -- Stripe's Greenhouse board is iframed on stripe.com, so there is no
+    crawlable `boards.greenhouse.io/stripe` page. But `boards-api.greenhouse.io/v1/boards/stripe`
+    serves it fine: the embed token and the standalone slug are the SAME string.
+So we invert the problem: generate candidate slugs, then ask each ATS directly.
+
+SCOPE -- exactly the 11 platforms with working adapters. Nothing else is probed; adding a
+platform here without a fetcher in src/sources/ats.py would fill the catalog with boards the
+feed cannot read.
+    gh greenhouse | lv lever | as ashby | sr smartrecruiters | wk workable | bz breezy
+    ke keka | zr zoho | gt greythr | zp zappyhire | wd workday
+
+VALIDATION IS THE WHOLE BALLGAME
+A status-code-only validator poisons the catalog. Measured 2026-07-28:
+  * SmartRecruiters answers 200 with {"totalFound":0} for a company that does not exist.
+  * Keka serves a 200 careers shell for ANY subdomain; only the portal GUID proves a tenant.
+  * Zoho needs exact query params or a REAL board 400s (false negative).
+Every predicate below was pinned against known-real AND known-fake slugs before shipping; the
+results are in .plan/LOG.md. A phantom board is worse than a missing one -- it burns a poll slot
+forever and never returns a job -- so every predicate fails CLOSED: anything ambiguous, any
+transport error, any non-conforming body is NOT a board.
+
+USAGE (dry-run is the default; nothing is written without --execute)
+  # cheapest first pass: probe slugs we already know against the platforms they're NOT known on
+  python tools/ats_prober.py --from-catalog --platform lv,bz,ke,zr,gt,zp --target prod
+  # from a candidate file (one slug or domain per line; domains are normalised)
+  python tools/ats_prober.py --candidates domains.txt --platform all --target prod --execute
+
+Resumable: every (platform, slug) verdict is checkpointed to SQLite, so a killed run resumes
+without re-probing. Safe to stop and restart at any point.
+"""
+import argparse
+import asyncio
+import os
+import re
+import sqlite3
+import sys
+import time
+from datetime import datetime, timezone
+
+KEKA_GUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+UA = "Mozilla/5.0 (compatible; pigeon-discovery/1.0; +job-board-catalog)"
+
+# board_url templates match tools/cc_duckdb_import.py so _id/board_url stay consistent
+BOARD_URL = {
+    "gh": "https://boards.greenhouse.io/{slug}",
+    "lv": "https://jobs.lever.co/{slug}",
+    "as": "https://jobs.ashbyhq.com/{slug}",
+    "sr": "https://careers.smartrecruiters.com/{slug}",
+    "wk": "https://apply.workable.com/{slug}",
+    "bz": "https://{slug}.breezy.hr",
+    "ke": "https://{slug}.keka.com/careers/",
+    "zr": "https://{slug}.zohorecruit.com/jobs/Careers",
+    "gt": "https://{slug}.greythr.com/hire/jobs",
+    "zp": "https://recruitcareers.zappyhire.com/{slug}",
+}
+ATS_CODES = list(BOARD_URL) + ["wd"]
+
+
+def _load_repo_env():
+    """Best-effort load of feed/.env so tools work without manual exports."""
+    env_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
+    if not os.path.exists(env_path):
+        return
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(env_path)
+        return
+    except Exception:
+        pass
+
+    for raw_line in open(env_path, encoding="utf-8").read().splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        os.environ.setdefault(key, value)
+
+
+# Workday identity is (host, tenant, site), not a slug. A fake tenant answers 422 and a real
+# tenant with a wrong site answers 404 -- so one probe rules out a tenant entirely (cheap),
+# and only surviving tenants pay for the site sweep.
+WD_NUMBERS = ["wd1", "wd3", "wd5", "wd2", "wd103", "wd101"]
+WD_SITES = ["External", "Careers", "External_Careers", "careers", "external",
+            "ExternalCareers", "Professional", "Search", "jobs", "External_Career_Site"]
+
+
+# --------------------------- per-platform predicates ---------------------------
+# Each returns True ONLY on positive proof of a live board. Fail closed everywhere else.
+
+async def _text(sess, url, method="GET", json_body=None, timeout=25):
+    """Returns (status, text). status 0 = transport failure. 429 is surfaced so the caller backs off."""
+    try:
+        async with sess.request(method, url, json=json_body,
+                                timeout=__import__("aiohttp").ClientTimeout(total=timeout)) as r:
+            return r.status, await r.text(errors="replace")
+    except Exception:
+        return 0, ""
+
+
+async def check(sess, code, slug):
+    if code == "gh":
+        s, _ = await _text(sess, f"https://boards-api.greenhouse.io/v1/boards/{slug}")
+        return s == 200, s
+    if code == "lv":
+        s, _ = await _text(sess, f"https://api.lever.co/v0/postings/{slug}?mode=json&limit=1")
+        return s == 200, s
+    if code == "as":
+        s, _ = await _text(sess, f"https://api.ashbyhq.com/posting-api/job-board/{slug}")
+        return s == 200, s
+    if code == "wk":
+        s, _ = await _text(sess, f"https://apply.workable.com/api/v1/widget/accounts/{slug}?details=true")
+        return s == 200, s
+    if code == "sr":
+        # 200 even for a non-existent company -> the BODY decides. totalFound==0 is rejected,
+        # which also (deliberately) drops real boards with zero open roles: a board we cannot
+        # prove is a board we do not insert.
+        s, t = await _text(sess, f"https://api.smartrecruiters.com/v1/companies/{slug}/postings?limit=1")
+        if s != 200:
+            return False, s
+        try:
+            import json as _j
+            return _j.loads(t).get("totalFound", 0) > 0, s
+        except Exception:
+            return False, s
+    if code == "bz":
+        s, t = await _text(sess, f"https://{slug}.breezy.hr/json")
+        return s == 200 and t.lstrip().startswith("["), s
+    if code == "ke":
+        # ANY subdomain returns a 200 shell; only the portal GUID proves a real tenant.
+        s, t = await _text(sess, f"https://{slug}.keka.com/careers/")
+        return s == 200 and bool(KEKA_GUID.search(t)), s
+    if code == "zr":
+        s, t = await _text(
+            sess, f"https://{slug}.zohorecruit.com/recruit/v2/public/Job_Openings"
+                  f"?pagename=Careers&source=CareerSite&extra_fields=%5B%22Date_Opened%22%5D")
+        return s == 200 and '"data"' in t, s          # fake tenants answer 403 ORG_NOT_FOUND
+    if code == "gt":
+        # greytHR is slow and flaky: fake -> 503 upstream error, real-but-down -> 500.
+        # Both are rejected (false negatives are safe; phantom boards are not).
+        s, t = await _text(sess, f"https://{slug}.greythr.com/hire/api/career/published_jobs/",
+                           method="POST", json_body={}, timeout=35)
+        return s == 200 and '"data"' in t, s
+    if code == "zp":
+        s, _ = await _text(sess, f"https://{slug}.zappyhire-multitenant-be-prod.zappyhire.com"
+                                 f"/api/jobs/jobsearch/?page=1&page_size=1")
+        return s == 200, s
+    raise ValueError(code)
+
+
+async def check_workday(sess, tenant):
+    """Returns a list of (host, tenant, site) boards for this tenant (usually 0 or 1-3).
+
+    Probe order matters for cost: one (wd, site) pair tells us whether the tenant exists at all
+    (422 = no such tenant), so a dead candidate costs len(WD_NUMBERS) requests worst case
+    instead of len(WD_NUMBERS) * len(WD_SITES).
+    """
+    found = []
+    for wd in WD_NUMBERS:
+        host = f"{tenant}.{wd}.myworkdayjobs.com"
+        s, _ = await _text(sess, f"https://{host}/wday/cxs/{tenant}/{WD_SITES[0]}/jobs",
+                           method="POST", json_body={"limit": 1, "offset": 0, "searchText": ""})
+        if s == 422 or s == 0:
+            continue                       # tenant absent on this wd cluster
+        if s == 200:
+            found.append((host, tenant, WD_SITES[0]))
+        if s in (200, 404):                # tenant EXISTS here -> the site sweep is worth paying for
+            for site in WD_SITES[1:]:
+                s2, _ = await _text(sess, f"https://{host}/wday/cxs/{tenant}/{site}/jobs",
+                                    method="POST",
+                                    json_body={"limit": 1, "offset": 0, "searchText": ""})
+                if s2 == 200:
+                    found.append((host, tenant, site))
+            break                          # a tenant lives on exactly one cluster
+    return found
+
+
+# --------------------------- candidates ---------------------------
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,62}$")
+_STOP = {"www", "jobs", "careers", "career", "job", "apply", "hire", "hiring", "work",
+         "about", "home", "index", "app", "api", "mail", "blog", "shop", "store", "help",
+         "support", "docs", "portal", "login", "team", "people", "talent"}
+_PUBLIC_SUFFIX_HINT = ("co.uk", "com.au", "co.in", "co.jp", "com.br", "co.za", "com.sg")
+
+
+def slug_variants(raw):
+    """domain or name -> plausible ATS slugs. Conservative on purpose: every extra variant
+    multiplies request volume across 11 platforms."""
+    s = (raw or "").strip().lower()
+    if not s:
+        return []
+    s = re.sub(r"^https?://", "", s).split("/")[0].split("?")[0]
+    s = re.sub(r"^www\.", "", s)
+    if "." in s:                                     # looks like a domain -> take the label
+        parts = s.split(".")
+        if len(parts) > 2 and ".".join(parts[-2:]) in _PUBLIC_SUFFIX_HINT:
+            base = parts[-3]
+        else:
+            base = parts[0] if len(parts) == 2 else parts[-2]
+    else:
+        base = s
+    base = re.sub(r"[^a-z0-9-]+", "-", base).strip("-")
+    if not base or base in _STOP or len(base) < 2:
+        return []
+    out = [base]
+    if "-" in base:
+        out.append(base.replace("-", ""))
+    return [v for v in dict.fromkeys(out) if _SLUG_RE.match(v)]
+
+
+def catalog_candidates(db, platforms):
+    """Cross-platform transfer: a company on Greenhouse is a strong candidate on Lever/Breezy/etc.
+    Costs nothing to generate and directly targets our weakest platforms."""
+    known = {}
+    for d in db.ats_boards.find({}, {"ats": 1, "slug": 1}):
+        known.setdefault(d.get("slug"), set()).add(d.get("ats"))
+    return {p: sorted(s for s, on in known.items() if s and p not in on) for p in platforms}
+
+
+# --------------------------- checkpoint ---------------------------
+class Checkpoint:
+    def __init__(self, path):
+        self.cx = sqlite3.connect(path)
+        self.cx.execute("CREATE TABLE IF NOT EXISTS probed "
+                        "(platform TEXT, slug TEXT, ok INT, status INT, ts INT, "
+                        "PRIMARY KEY (platform, slug))")
+        self.cx.commit()
+
+    def done(self, platform):
+        return {r[0] for r in self.cx.execute("SELECT slug FROM probed WHERE platform=?", (platform,))}
+
+    def record(self, rows):
+        self.cx.executemany("INSERT OR REPLACE INTO probed VALUES (?,?,?,?,?)", rows)
+        self.cx.commit()
+
+    def hits(self, platform):
+        return [r[0] for r in self.cx.execute(
+            "SELECT slug FROM probed WHERE platform=? AND ok=1", (platform,))]
+
+
+# --------------------------- runner ---------------------------
+async def probe_platform(code, slugs, ckpt, concurrency, delay, log_every=500):
+    import aiohttp
+    sem = asyncio.Semaphore(concurrency)
+    hits, batch, done, t0 = [], [], 0, time.time()
+    throttled = {"n": 0}
+
+    conn = aiohttp.TCPConnector(limit=concurrency, ttl_dns_cache=300)
+    async with aiohttp.ClientSession(connector=conn, headers={"User-Agent": UA}) as sess:
+        async def one(slug):
+            nonlocal done
+            async with sem:
+                if delay:
+                    await asyncio.sleep(delay)
+                if code == "wd":
+                    boards = await check_workday(sess, slug)
+                    ok, status = bool(boards), 200 if boards else 0
+                    if boards:
+                        hits.extend(boards)
+                else:
+                    ok, status = await check(sess, code, slug)
+                    if ok:
+                        hits.append(slug)
+                if status == 429:                      # back off; never hammer through a limit
+                    throttled["n"] += 1
+                    await asyncio.sleep(min(60, 2 ** min(throttled["n"], 6)))
+                batch.append((code, slug, 1 if ok else 0, status or 0, int(time.time())))
+                done += 1
+                if len(batch) >= 200:
+                    ckpt.record(batch[:])
+                    batch.clear()
+                if done % log_every == 0:
+                    rate = done / max(1e-6, time.time() - t0)
+                    print(f"  [{code}] {done}/{len(slugs)}  hits={len(hits)}  "
+                          f"{rate:.1f} req/s  429s={throttled['n']}", flush=True)
+
+        await asyncio.gather(*(one(s) for s in slugs))
+    if batch:
+        ckpt.record(batch)
+    return hits
+
+
+def upsert(db, code, items, source="prober"):
+    from pymongo import UpdateOne
+    now = datetime.now(timezone.utc)
+    if code == "wd":
+        ops = [UpdateOne({"_id": f"{t}/{site}"},
+                         {"$set": {"host": h, "tenant": t, "site": site,
+                                   "company_name": str(t).title(), "source": source,
+                                   "updated_at": now},
+                          "$setOnInsert": {"has_india": False, "is_active": True,
+                                           "added_at": now, "total_count": 0, "india_count": 0}},
+                         upsert=True) for (h, t, site) in items]
+        coll, meta = "workday_boards", "workday_boards_version"
+    else:
+        ops = [UpdateOne({"_id": f"{code}:{s}"},
+                         {"$set": {"ats": code, "slug": s,
+                                   "board_url": BOARD_URL[code].format(slug=s),
+                                   "source": source, "updated_at": now},
+                          "$setOnInsert": {"has_india": False, "is_active": True,
+                                           "added_at": now, "total_count": 0, "india_count": 0}},
+                         upsert=True) for s in items]
+        coll, meta = "ats_boards", "ats_boards_version"
+    if not ops:
+        return {"upserted_new": 0, "matched_existing": 0, "total": 0}
+    res = db[coll].bulk_write(ops, ordered=False)
+    db["registry_meta"].update_one({"_id": meta},
+        {"$set": {"version": int(time.time()), "updated_at": now}}, upsert=True)
+    return {"upserted_new": res.upserted_count, "matched_existing": res.matched_count,
+            "total": len(ops)}
+
+
+def main():
+    _load_repo_env()
+    ap = argparse.ArgumentParser(description="Probe candidate slugs against the 11 supported ATS")
+    ap.add_argument("--platform", default="all",
+                    help=f"comma-separated codes or 'all' ({','.join(ATS_CODES)})")
+    ap.add_argument("--candidates", help="file with one slug/domain per line")
+    ap.add_argument("--from-catalog", action="store_true",
+                    help="cross-platform transfer: probe known slugs on platforms they lack")
+    ap.add_argument("--limit", type=int, default=0, help="cap candidates per platform")
+    ap.add_argument("--concurrency", type=int, default=12)
+    ap.add_argument("--delay", type=float, default=0.0, help="per-request delay (politeness)")
+    ap.add_argument("--checkpoint", default="data/prober.db")
+    ap.add_argument("--target", choices=["dev", "prod"])
+    ap.add_argument("--mongo-uri")
+    ap.add_argument("--db-name", default=os.getenv("DB_NAME", "content_pipeline"))
+    ap.add_argument("--execute", action="store_true")
+    args = ap.parse_args()
+
+    codes = ATS_CODES if args.platform == "all" else [c.strip() for c in args.platform.split(",")]
+    bad = [c for c in codes if c not in ATS_CODES]
+    if bad:
+        sys.exit(f"ERROR: unsupported platform(s) {bad}. Supported: {','.join(ATS_CODES)}")
+
+    uri = args.mongo_uri
+    if (args.execute or args.from_catalog) and not uri:
+        if not args.target:
+            sys.exit("ERROR: --target dev|prod required (or an explicit --mongo-uri).")
+        uri = os.getenv("MONGO_URI_DEV") if args.target == "dev" else os.getenv("MONGO_URI")
+        if not uri:
+            sys.exit(f"ERROR: env var for --target {args.target} not set.")
+        print(f"[prober] target = {args.target.upper()}")
+
+    db = None
+    if uri:
+        from pymongo import MongoClient
+        db = MongoClient(uri)[args.db_name]
+
+    pools = {}
+    if args.from_catalog:
+        pools = catalog_candidates(db, codes)
+    if args.candidates:
+        # Two accepted shapes:
+        #   *.json  -> {"lv": ["slug", ...], ...} as emitted by tools/wayback_import.py --out.
+        #              Candidates stay SCOPED to their platform (a Keka tenant is not a Lever
+        #              candidate), which is both correct and far cheaper than cross-probing.
+        #   *.txt   -> one slug/domain per line, applied to every requested platform.
+        text = open(args.candidates, encoding="utf-8").read().strip()
+        as_json = None
+        if args.candidates.lower().endswith(".json") or text.startswith("{"):
+            try:
+                loaded = __import__("json").loads(text)
+                if isinstance(loaded, dict):
+                    as_json = loaded
+            except Exception:
+                as_json = None
+        if as_json is not None:
+            unknown = [k for k in as_json if k not in ATS_CODES]
+            if unknown:
+                print(f"[prober] ignoring unknown platform keys in json: {unknown}")
+            for c in codes:
+                got = [s for s in (as_json.get(c) or []) if _SLUG_RE.match(str(s))]
+                pools[c] = sorted(set(pools.get(c, [])) | set(got))
+                print(f"[prober] {c}: {len(as_json.get(c) or [])} in json -> {len(got)} usable")
+        else:
+            raw = [l.strip() for l in text.splitlines() if l.strip()]
+            variants = sorted({v for r in raw for v in slug_variants(r)})
+            print(f"[prober] {len(raw)} input lines -> {len(variants)} candidate slugs")
+            for c in codes:
+                pools[c] = sorted(set(pools.get(c, [])) | set(variants))
+    if not pools:
+        sys.exit("ERROR: pass --from-catalog and/or --candidates.")
+
+    os.makedirs(os.path.dirname(args.checkpoint) or ".", exist_ok=True)
+    ckpt = Checkpoint(args.checkpoint)
+
+    for code in codes:
+        pool = pools.get(code, [])
+        already = ckpt.done(code)
+        todo = [s for s in pool if s not in already]
+        if args.limit:
+            todo = todo[: args.limit]
+        print(f"\n[{code}] pool={len(pool)} already-probed={len(already)} to-probe={len(todo)}")
+        if todo:
+            hits = asyncio.run(probe_platform(code, todo, ckpt, args.concurrency, args.delay))
+        else:
+            hits = []
+        confirmed = ckpt.hits(code) if code != "wd" else hits
+        print(f"[{code}] new hits this run: {len(hits)} | confirmed total: {len(confirmed)}")
+        if args.execute and db is not None and confirmed:
+            print(f"[{code}] upsert:", upsert(db, code, confirmed))
+        elif not args.execute:
+            for h in hits[:10]:
+                print("   ", h)
+
+    print("\nDone." if args.execute else "\n(dry-run: nothing written -- pass --execute)")
+
+
+if __name__ == "__main__":
+    main()
