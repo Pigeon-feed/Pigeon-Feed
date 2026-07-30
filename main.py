@@ -82,6 +82,70 @@ def run_registry_reconcile():
                              extra={"event": "reconcile_failed", "service": "Registry"})
 
 
+def run_capacity_check():
+    """Warn (admin-only) before Atlas M0 runs out of room -- on a PROJECTION, not on today's disk.
+
+    Every job written carries a 10-day TTL (schemas.py `_RETENTION_DAYS`), so the collection
+    reaches a steady state of `retention_days x daily_ingest` rather than growing forever. That
+    makes the ingest RATE the real limit: at the measured ~1.12 KB/job on disk, 512 MB is about
+    456k jobs, i.e. ~40k/day. Alerting on current usage would fire only after writes had already
+    begun failing, so we alert when the PROJECTED steady state crosses the threshold.
+
+    Runs on the blocking pool; never raises (a monitoring failure must not stop ingestion).
+    """
+    if not getattr(Config, "CAPACITY_ALERT_ENABLED", True):
+        return
+    from datetime import datetime, timedelta, timezone as _tz
+    with run_context("capacity_check"):
+        try:
+            from src.database.db import Database
+            from src.database.schemas import _RETENTION_DAYS
+            db = Database()
+            stats = db.db.command("dbstats")
+            mb = 1024 * 1024
+            used_mb = (stats.get("storageSize", 0) + stats.get("indexSize", 0)) / mb
+            limit_mb = float(getattr(Config, "CAPACITY_LIMIT_MB", 512))
+
+            since = datetime.now(_tz.utc) - timedelta(days=1)
+            ingest_24h = db.jobs.count_documents({"added_at": {"$gte": since}})
+            n_jobs = db.jobs.count_documents({})
+            # Per-job cost measured from THIS deployment, not a constant -- index and document
+            # shape drift over time, and a hardcoded 1.12 KB would silently go stale.
+            jobs_mb = 0.0
+            try:
+                js = db.db.command("collstats", "jobs")
+                jobs_mb = (js.get("storageSize", 0) + js.get("totalIndexSize", 0)) / mb
+            except Exception:
+                pass
+            kb_per_job = (jobs_mb * 1024 / n_jobs) if n_jobs else 1.12
+            other_mb = max(0.0, used_mb - jobs_mb)
+            projected_mb = other_mb + (ingest_24h * _RETENTION_DAYS * kb_per_job / 1024)
+            pct_now = 100 * used_mb / limit_mb
+            pct_proj = 100 * projected_mb / limit_mb
+
+            logger.info("Capacity check", extra={
+                "event": "capacity_check", "service": "Capacity", "event_category": "maintenance",
+                "used_mb": round(used_mb, 1), "pct_now": round(pct_now, 1),
+                "ingest_24h": ingest_24h, "kb_per_job": round(kb_per_job, 2),
+                "projected_mb": round(projected_mb, 1), "pct_projected": round(pct_proj, 1),
+                "retention_days": _RETENTION_DAYS})
+
+            rate_limit = getattr(Config, "CAPACITY_ALERT_JOBS_PER_DAY", 30000)
+            pct_limit = getattr(Config, "CAPACITY_ALERT_PROJECTED_PCT", 75)
+            reason = None
+            if pct_proj >= pct_limit:
+                reason = f"projected {pct_proj:.0f}% of {limit_mb:.0f} MB"
+            elif ingest_24h >= rate_limit:
+                reason = f"ingest {ingest_24h:,}/day over {rate_limit:,}"
+            if reason:
+                from src.notifier.admin_alerts import try_admin_alert
+                try_admin_alert(lambda c: c.send_capacity_alert(
+                    reason, ingest_24h, used_mb, pct_now, projected_mb, _RETENTION_DAYS))
+        except Exception:
+            logger.exception("Capacity check failed",
+                             extra={"event": "capacity_check_failed", "service": "Capacity"})
+
+
 async def run_continuous_enrichment_loop():
     """Continuous RSS-enrichment processor: pending -> Jina+Groq+embed -> processed.
     Does NOT push (the delivery worker does). Pauses when the queue is empty."""
@@ -133,6 +197,12 @@ async def main():
     scheduler.add_job(run_janitor, trigger="interval", hours=24, id="janitor_job",
                       executor="blocking_pool")
 
+    # --- Atlas M0 capacity watch: admin-only alert on the PROJECTED steady state. ---
+    if getattr(Config, "CAPACITY_ALERT_ENABLED", True):
+        scheduler.add_job(run_capacity_check, trigger="interval",
+                          hours=getattr(Config, "CAPACITY_CHECK_H", 24),
+                          id="capacity_check", executor="blocking_pool")
+
     # --- Board registry: bootstrap the local SQLite polling engine from the durable Mongo
     # catalog when empty (fresh box / wiped volume). No-op once populated -- never clobbers
     # live polling state. Only for the registry-backed sources that are enabled. ---
@@ -151,6 +221,18 @@ async def main():
         scheduler.add_job(run_registry_reconcile, trigger="interval",
                           hours=getattr(Config, "REGISTRY_RECONCILE_H", 6),
                           id="registry_reconcile", executor="blocking_pool")
+
+        # Publish registry state (poll_tier / has_india / last_status counts) to Prometheus.
+        # This is the ONLY way to see those numbers: they are computed into local SQLite and
+        # never written back to Mongo, so `has_india` in Atlas is 0 for every board forever.
+        # Reads local SQLite only -- no Atlas round-trip, no M0 storage cost. 5 min because it
+        # is a snapshot of slow-moving state, not an event stream.
+        def _registry_gauges():
+            from src.metrics import refresh_registry_gauges
+            refresh_registry_gauges()
+
+        scheduler.add_job(_registry_gauges, trigger="interval", minutes=5,
+                          id="registry_gauges", executor="blocking_pool")
 
     # --- Structured sources: one scheduled job per ENABLED adapter, via the orchestrator.
     # Each runs fetch -> pipeline -> processed, fully isolated (a broken source can't

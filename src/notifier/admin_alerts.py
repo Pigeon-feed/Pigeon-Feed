@@ -87,6 +87,27 @@ class BotApiClient:
         return self.send_admin_alert(message)
 
 
+    def send_capacity_alert(self, reason: str, ingest_24h: int, used_mb: float,
+                            pct: float, projected_mb: float, retention_days: int) -> bool:
+        """Atlas M0 capacity warning. Admin-only (same `admin-alert` endpoint as every other
+        alert here) -- capacity is an operator concern, never a user-facing broadcast.
+
+        Fired on a *projection*, not on current usage: jobs carry a TTL, so the steady state is
+        `retention_days x daily_ingest`. Waiting for the disk to actually fill would mean
+        alerting after writes have already started failing.
+        """
+        message = (
+            f"<b>⚠️ STORAGE: {reason} ⚠️</b>\n\n"
+            f"Ingest (24h): <b>{ingest_24h:,}</b> jobs\n"
+            f"Now: <b>{used_mb:.0f} MB</b> ({pct:.0f}% of 512 MB)\n"
+            f"Projected steady state: <b>{projected_mb:.0f} MB</b> "
+            f"at {retention_days}d retention\n\n"
+            f"<b>ACTION:</b> lower retention (RETENTION_DAYS), prune untracked docs, "
+            f"or move off M0."
+        )
+        return self.send_admin_alert(message)
+
+
 def try_admin_alert(send) -> bool:
     """Best-effort wrapper: build a BotApiClient + call `send(client)`; never raises
     (an alert failure must not break the pipeline run that triggered it)."""

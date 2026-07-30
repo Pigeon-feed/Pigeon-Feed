@@ -241,6 +241,24 @@ class Config:
     REGISTRY_RECONCILE_H = _float_env("REGISTRY_RECONCILE_H", 6)
     REGISTRY_SEED_SPREAD_H = _float_env("REGISTRY_SEED_SPREAD_H", 48)
 
+    # --- Atlas M0 capacity watch (admin-only alert; see src/notifier/admin_alerts.py) ---
+    # Every job written carries a 10-day TTL, so the DB does NOT grow without bound: steady
+    # state is `retention_days x daily_ingest`. The binding limit is therefore the INGEST RATE,
+    # not today's disk number -- hence the alert fires on a projection.
+    #
+    # Measured 2026-07-30 on the real collection AFTER purging pre-TTL docs:
+    #   avgObjSize 2,331 B, of which the 384-dim float32 `embedding` is 1,538 B -- 66% of the
+    #   document. Embeddings are effectively random bytes, so unlike the text fields they do NOT
+    #   compress; budget ~2.6 KB/job on disk including index.
+    #     512 MB / 2.6 KB ~= 197k jobs -> ~19.7k jobs/day at 10-day retention.
+    # An earlier estimate of 1.12 KB/job (=> ~40k/day) was WRONG: it averaged in 22,643 legacy
+    # docs that predate embeddings. 15k/day leaves ~25% headroom below the real ceiling.
+    CAPACITY_ALERT_ENABLED = os.getenv("CAPACITY_ALERT_ENABLED", "1") == "1"
+    CAPACITY_LIMIT_MB = _float_env("CAPACITY_LIMIT_MB", 512)         # Atlas M0 free tier
+    CAPACITY_ALERT_JOBS_PER_DAY = _int_env("CAPACITY_ALERT_JOBS_PER_DAY", 15000)
+    CAPACITY_ALERT_PROJECTED_PCT = _float_env("CAPACITY_ALERT_PROJECTED_PCT", 75)
+    CAPACITY_CHECK_H = _float_env("CAPACITY_CHECK_H", 24)            # once a day is plenty
+
     TEMP_DIR = "temp_files"
     LOG_LEVEL = logging.DEBUG if os.getenv("LOG_LEVEL") == "DEBUG" else logging.INFO
 
