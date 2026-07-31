@@ -116,8 +116,34 @@ async def check(sess, code, slug):
         s, _ = await _text(sess, f"https://api.ashbyhq.com/posting-api/job-board/{slug}")
         return s == 200, s
     if code == "wk":
-        s, _ = await _text(sess, f"https://apply.workable.com/api/v1/widget/accounts/{slug}?details=true")
-        return s == 200, s
+        # STATUS IS NOT ENOUGH -- same trap as SmartRecruiters, found the hard way.
+        # Measured 2026-07-31: a status-only check returned 200 for 649 of 1,800 arbitrary slugs
+        # (36%), including `0101`, `01net`, `02`, `06yahoo`, `037hddmovie` -- Tranco domains, not
+        # companies. My original validation used only three long obviously-fake slugs, which DID
+        # 404; short plausible strings do not. Require a JSON object that actually describes an
+        # account, and reject the HTML error/challenge page a throttled edge serves with a 200.
+        s, t = await _text(sess, f"https://apply.workable.com/api/v1/widget/accounts/{slug}?details=true")
+        if s != 200:
+            return False, s
+        try:
+            import json as _j
+            d = _j.loads(t)
+        except Exception:
+            return False, s                      # HTML (error/challenge page) -> not a board
+        if not isinstance(d, dict):
+            return False, s
+        # Requiring name + a jobs ARRAY is still not enough. Workable is full of abandoned trial
+        # accounts on short slugs, and they answer 200 with a perfectly well-formed body:
+        #     /accounts/0101 -> {"name": "porcupine colors", "description": ..., "jobs": []}
+        #     /accounts/02   -> {"name": "Aventurine",      "description": ..., "jobs": []}
+        # (those auto-generated names are Workable's placeholders for unused signups). A truly
+        # unknown slug DOES 404, so the account exists -- it just has nothing to offer.
+        # The only field that separates a hiring board from a dead trial is a NON-EMPTY jobs
+        # array. Same rule, and the same deliberate trade-off, as SmartRecruiters' totalFound>0:
+        # a real board with no current openings is rejected, because we cannot prove it is one.
+        jobs = d.get("jobs")
+        has_name = bool((d.get("name") or d.get("title") or "").strip())
+        return (has_name and isinstance(jobs, list) and len(jobs) > 0), s
     if code == "sr":
         # 200 even for a non-existent company -> the BODY decides. totalFound==0 is rejected,
         # which also (deliberately) drops real boards with zero open roles: a board we cannot
@@ -250,13 +276,26 @@ async def probe_platform(code, slugs, ckpt, concurrency, delay, log_every=500):
     import aiohttp
     sem = asyncio.Semaphore(concurrency)
     hits, batch, done, t0 = [], [], 0, time.time()
-    throttled = {"n": 0}
+    # `streak` drives the backoff and the circuit breaker; `n` is the run total for the log line.
+    throttled = {"n": 0, "streak": 0, "aborted": False}
+    ABORT_STREAK = 150      # sustained 429s mean the host has cut us off; grinding on is useless
 
     conn = aiohttp.TCPConnector(limit=concurrency, ttl_dns_cache=300)
     async with aiohttp.ClientSession(connector=conn, headers={"User-Agent": UA}) as sess:
         async def one(slug):
             nonlocal done
             async with sem:
+                if throttled["aborted"]:
+                    return
+                if throttled["streak"] >= ABORT_STREAK:
+                    if not throttled["aborted"]:
+                        throttled["aborted"] = True
+                        print(f"  [{code}] ABORTED after {throttled['streak']} consecutive "
+                              f"no-answer responses (429 / connection failure) -- the host has cut "
+                              f"us off. Nothing was recorded for those slugs, so a later rerun "
+                              f"resumes cleanly. Wait a few hours before retrying {code}.",
+                              flush=True)
+                    return
                 if delay:
                     await asyncio.sleep(delay)
                 if code == "wd":
@@ -268,9 +307,25 @@ async def probe_platform(code, slugs, ckpt, concurrency, delay, log_every=500):
                     ok, status = await check(sess, code, slug)
                     if ok:
                         hits.append(slug)
-                if status == 429:                      # back off; never hammer through a limit
+                # NO-VERDICT STATUSES. Neither of these says anything about the board:
+                #   429 -> the host is throttling us
+                #   0   -> the request never got an answer (connection refused/reset/timeout)
+                # Recording either as ok=0 checkpoints a LIVE board as dead forever, because
+                # reruns skip already-probed slugs. Both have now bitten us for real:
+                #   2026-07-31  Workable   ->    905 false negatives from 429s
+                #   2026-08-01  Greenhouse -> 152,219 false negatives from status 0, and because
+                #               a refused connection returns instantly the run "sped up" to
+                #               500 req/s and reported 0 hits, which looks like a clean result.
+                # Leave the slug unrecorded so the next run retries it.
+                if status in (429, 0):
                     throttled["n"] += 1
-                    await asyncio.sleep(min(60, 2 ** min(throttled["n"], 6)))
+                    throttled["streak"] += 1
+                    # Backoff only helps a throttle; a refused connection needs a pause too, or
+                    # we spin through the whole candidate list in minutes doing nothing.
+                    await asyncio.sleep(min(60, 2 ** min(throttled["streak"], 6)))
+                    done += 1
+                    return
+                throttled["streak"] = 0
                 batch.append((code, slug, 1 if ok else 0, status or 0, int(time.time())))
                 done += 1
                 if len(batch) >= 200:
