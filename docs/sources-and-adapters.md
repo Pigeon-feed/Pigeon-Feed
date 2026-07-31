@@ -73,7 +73,7 @@ neighborhoods/tech-parks, and global-remote patterns.
 | Workday | `workday` | curl_cffi JSON (`wday/cxs`) | False | yes (job-level) |
 | JobSpy (Indeed/LinkedIn) | `jobspy` | `jobspy` library (DataFrame) | True | no (India-native) |
 | Naukri | `naukri` | headed stealth browser | True | no |
-| Niche (Unstop/Cutshort/Internshala) | `niche` | curl_cffi JSON/HTML | True | no |
+| Niche (Unstop/Cutshort/Internshala) | `niche` | curl_cffi JSON/HTML | False (per-job `extra`) | no |
 | Wellfound | `wellfound` | headed stealth browser | True | no |
 
 All six declare `needs_enrichment = False` — they run the **structured full gauntlet**. (The
@@ -156,11 +156,28 @@ DOM scraping, no captcha solver) and dates via the "Posted N Days Ago" footer; W
 `/role/l/{role}/india` SEO pages, walks the `__NEXT_DATA__` Apollo state, and dates from the
 `liveStartAt` epoch. Both are OFF by default.
 
-### Niche ([`adapters/niche.py`](../src/adapters/niche.py))
+### Niche ([`adapters/niche.py`](../src/adapters/niche.py) + [`sources/niche.py`](../src/sources/niche.py))
 
 Unstop (public JSON), Cutshort (Next.js `__NEXT_DATA__` blob), Internshala (server-rendered
 HTML, iterated per tech-category slug). India-native, HTTP-only (one shared curl_cffi session,
-no browser/proxy). `_pub` tries ISO then relative-date, else `None`.
+no browser/proxy). `_pub` handles Unstop's `GMT+0530` stamp, ISO (naive = UTC), then
+relative-date, else `None`.
+
+- **Depth, not cadence.** None of the three listings is recency-ordered and none accepts a sort
+  parameter, so a shallow read cannot see a new posting *at all*. The fetchers walk each listing
+  to exhaustion (bounded by `NICHE_*_MAX_PAGES` rails) and let the ledger absorb the repeats;
+  `FRESH_MODE` does **not** shorten these walks.
+- **Empty vs unreachable.** `SourceUnreachable` (page 1 dead everywhere) is distinguished from an
+  empty listing; a later-page failure keeps what was collected. One dead platform can't cost the
+  other two, but a total outage raises so the circuit breaker counts it.
+- **Cutshort dates cost a detail GET.** The listing carries no date field; the date lives on each
+  job's page as JSON-LD `datePosted`. Bounded by `NICHE_CUTSHORT_DETAIL_BUDGET` and rotated per
+  run so successive runs sweep the corpus.
+- **`source_scoped = False`.** Each job carries its platform's skills in `RawJob.extra` so the
+  classifier judges it on real signal — Unstop's API has no category filter, so batch-level trust
+  would relabel every non-tech title it fetches.
+
+> **Full detail: [niche-adapter.md](./niche-adapter.md).**
 
 ---
 

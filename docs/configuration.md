@@ -32,7 +32,7 @@ run ingest-only (`*_ENABLED=1`, `*_DELIVER=0`) to build the corpus without pushi
 | ATS (Greenhouse/Lever/Ashby/SmartRecruiters/Workable/Breezy) | `ATS_INGESTER_ENABLED` | `ATS_DELIVER` | Registry-backed; 30-min tick, real cadence from the poll scheduler. |
 | Workday | `WORKDAY_ENABLED` | `WORKDAY_DELIVER` | Registry-backed; 30-min tick. |
 | JobSpy (Indeed/Naukri/LinkedIn) | `JOBSPY_ENABLED` | `JOBSPY_DELIVER` | `JOBSPY_PROXIES` (comma-separated `user:pass@host:port`) required to unlock Naukri/LinkedIn. |
-| Niche (Unstop/Cutshort/Internshala) | `NICHE_ENABLED` | `NICHE_DELIVER` | |
+| Niche (Unstop/Cutshort/Internshala) | `NICHE_ENABLED` | `NICHE_DELIVER` | 2h tick; walks each listing to exhaustion (~4 min/run). See [niche-adapter](./niche-adapter.md). |
 | Naukri (headed browser) | `NAUKRI_ENABLED` | `NAUKRI_DELIVER` | `NAUKRI_HEADLESS` default `0` (headless is Access-Denied); needs xvfb on server. |
 | Wellfound (headed browser) | `WELLFOUND_ENABLED` | `WELLFOUND_DELIVER` | DataDome; needs xvfb. |
 | RSS / Google-Alerts | `RSS_ENABLED` (default **`1`**) | n/a | The one source ON by default. Set `0` for a structured-only run. |
@@ -52,10 +52,13 @@ run ingest-only (`*_ENABLED=1`, `*_DELIVER=0`) to build the corpus without pushi
 
 | Var | Default | Meaning |
 |---|---|---|
-| `FRESH_MODE` | `1` | Shallow newest-pages fetch (cheap hourly cycles). `0` = deep one-off backfill (more pages, larger `results_per_query`). |
+| `FRESH_MODE` | `1` | Shallow newest-pages fetch (cheap hourly cycles). `0` = deep one-off backfill (more pages, larger `results_per_query`). **Does not apply to niche** — its listings aren't recency-ordered, so a shallow read sees nothing new; there it only zeroes the Cutshort date budget. |
 | `JOBSPY_HOURS_OLD` | `48` | JobSpy's native recency filter (only jobs newer than this). |
 | `ATS_ENUM_CAP` | `2500` | Per-host slug enumeration cap during ATS registry refresh. |
 | `WORKDAY_ENUM_CAP` | `1500` | Same for Workday. |
+| `NICHE_UNSTOP_MAX_PAGES` | `40` | Safety rail on the Unstop walk. It reports `last_page` (34 / 26) and stops there, so this is never normally reached. |
+| `NICHE_INTERNSHALA_MAX_PAGES` | `100` | What actually bounds the Internshala walk (no page count is published). 5 of 6 categories end by page 15; `it-jobs` runs past 120 but its far tail is stale. Hitting it logs `niche_truncated` (INFO — expected for `it-jobs`). |
+| `NICHE_CUTSHORT_DETAIL_BUDGET` | `80` | Per-run budget for the Cutshort per-job detail GET that resolves `datePosted`. The listing has no date at all, so without this Cutshort is 100% undeliverable. Window rotates per run so successive runs sweep the corpus. |
 | `CATEGORY_LLM` | `0` | Optional Groq fallback to categorize titles the rules can't place. Off by default to spare shared Groq quota; cached. |
 
 ## Board registry & scheduler
@@ -96,6 +99,7 @@ See [registry-and-scheduler](./registry-and-scheduler.md) for the full model.
 |---|---|---|
 | `CIRCUIT_FAIL_THRESHOLD` | `3` | Consecutive failing runs before a source's breaker opens. |
 | `CIRCUIT_COOLDOWN_MINUTES` | `60` | How long the breaker stays open (source is skipped). |
+| `SOURCE_MISFIRE_GRACE_CYCLES` | `1.0` | How late a source run may start and still run, as a multiple of its own cadence. APScheduler's default is **1 second**, which silently drops a run whenever the 3-worker blocking pool is busy. Harmless for the registry-backed sources (their tick is just a "who is due?" pump), but for the registry-less ones the tick *is* the fetch, so a dropped tick loses the whole window. `coalesce=True` collapses a backlog into one run. |
 
 ## Secrets & environment
 
