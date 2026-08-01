@@ -13,8 +13,8 @@ def add_feeds(feed_urls: list[str], platform: str):
     """
     if not feed_urls:
         print("Error: No URLs provided.")
-        print("Usage: python utils/add_new_feed.py <platform> <url1> [url2] ...")
-        print("Example: python utils/add_new_feed.py google_alert \"https://...\"")
+        print("Usage: python tools/add_new_feed.py <platform> <url1> [url2] ...")
+        print("Example: python tools/add_new_feed.py google_alert \"https://...\"")
         return
 
     db = Database()
@@ -38,8 +38,8 @@ def add_feeds(feed_urls: list[str], platform: str):
 
 if __name__ == "__main__":
     if len(sys.argv) < 3:
-        print("Usage: python utils/add_new_feed.py <platform> <url1> [url2] ...")
-        print("Example: python utils/add_new_feed.py google_alert \"https://...\"")
+        print("Usage: python tools/add_new_feed.py <platform> <url1> [url2] ...")
+        print("Example: python tools/add_new_feed.py google_alert \"https://...\"")
     else:
         platform_arg = sys.argv[1]
         feed_urls_from_args = sys.argv[2:]

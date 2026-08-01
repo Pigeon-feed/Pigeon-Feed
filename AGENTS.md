@@ -88,7 +88,7 @@ These are load-bearing invariants. Violating one is a real incident, not a style
 | [sources-and-adapters.md](./docs/sources-and-adapters.md) | The fetch-only `SourceAdapter` contract, `RawJob`, per-platform handling (ATS/Workday/JobSpy/Naukri/Niche/Wellfound), ETag/304, N+1 avoidance, the India gate, why tiered structured ingestion (not a browser/VLM agent). |
 | [pipeline-and-filtering.md](./docs/pipeline-and-filtering.md) | The single-writer gauntlet (normalize→classify→scam→dedup→write), scam-only hard drop, recall-corpus/precision-delivery, categorization, the gap-aware ledger. |
 | [registry-and-scheduler.md](./docs/registry-and-scheduler.md) | The two-store model (Mongo catalog vs local SQLite), the Hybrid Priority Scheduler, `next_poll_at`, failure backoff, dormant self-prune, bootstrap + fingerprint-gated reconcile. |
-| [board-discovery.md](./docs/board-discovery.md) | The two offline tools (BigQuery/HTTP-Archive + Common Crawl/DuckDB), no geo/rank hard-filter, retired approaches, the HTTP-Archive homepage-crawl ceiling. |
+| [board-discovery.md](./docs/board-discovery.md) | How the 37k board catalog is built: the discovery tools (Common Crawl, Wayback, prober, HN, BigQuery-for-Workday), the validation rule that keeps phantom boards out, catalog hygiene, how to measure remaining coverage, retired approaches, and the platforms not yet supported. |
 | [delivery.md](./docs/delivery.md) | The single paced pusher, the feed↔bot contract + payload, freshness gate, instant-not-digest, the split anti-spam responsibility. |
 | [observability.md](./docs/observability.md) | Canonical wide events, metrics + the cardinality law, the `/metrics` pull server (Pushgateway rejected), host-native Grafana Alloy setup, split alerting. |
 | [ci-cd-and-deploy.md](./docs/ci-cd-and-deploy.md) | The production-branch model, the test→build(arm64→GHCR)→deploy(SSH, health-gated) chain, OCI Vault self-hydration + the secrets-injection fix, the requirements.txt drift-guard. |
@@ -108,4 +108,5 @@ These are load-bearing invariants. Violating one is a real incident, not a style
 - [`src/delivery/`](./src/delivery/) — the single pusher + bot client.
 - [`src/config.py`](./src/config.py) — `Config`, OCI Vault load, logging, `run_context`.
 - [`src/database/`](./src/database/) — Mongo access + schemas.
-- [`tools/`](./tools/) — the offline board-discovery importers.
+- [`tools/`](./tools/) — offline operator scripts, run by hand and never by the server: board
+  discovery/refresh (`refresh_boards.py` is the monthly entry point) and the RSS feed helpers.

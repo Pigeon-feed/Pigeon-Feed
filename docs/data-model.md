@@ -71,7 +71,7 @@ orchestrator fires exactly one admin alert. `is_source_in_cooldown` gates the ne
 ### `rss_feeds` — RSS discovery inputs (`RssFeedSchema`)
 
 `_id` = feed URL, plus `search_query`, `platform`, `category`, `is_active`. Populated by the
-`utils/` helpers (see [board-discovery](./board-discovery.md)); read by the RSS discoverer.
+`tools/` RSS helpers (see [board-discovery](./board-discovery.md)); read by the RSS discoverer.
 
 ### `ats_boards` / `workday_boards` — the durable board catalog
 
