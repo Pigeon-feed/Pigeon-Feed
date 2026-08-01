@@ -1,42 +1,72 @@
-"""BigQuery -> Mongo board-catalog import (run from your laptop; BigQuery Sandbox-safe).
+"""BigQuery (HTTP Archive) -> Mongo board catalog.
 
-ONE run discovers BOTH:
-  * the 6 globally-detectable ATS platforms (Greenhouse/Lever/Ashby/SmartRecruiters/Workable/
-    Breezy) -> Mongo `ats_boards`   (incl. the ~5,100 Lever companies CC can't see), and
-  * Workday tenants (big enterprises -> high traffic -> in HTTP Archive) -> Mongo `workday_boards`.
-Both stamp a `registry_meta` version so the server's registry reconcile auto-syncs them (no SSH).
+RUN THIS FOR WORKDAY. For the other ten platforms it is no longer worth the quota.
 
-It stores jobs NOWHERE in BigQuery and reads results straight through the Python client (no GCS
-bucket, the only thing Sandbox blocks), so it runs in a Sandbox project (no billing account).
-Sandbox can't bill you: an over-budget query just fails.
+That is a measured claim, not an opinion. HTTP Archive crawls exactly TWO pages per site (root +
+one secondary) from CrUX's list of popular ORIGINS, which splits our platforms cleanly:
 
-NOT covered (they wildcard their subdomains / are low-traffic): the India-native ATS
-Zoho/Keka/greytHR/Zappyhire -- get those with tools/securitytrails_import.py (passive DNS).
+    path-based (gh/lv/as/sr/wk)   every tenant shares ONE origin -> only that origin's root is
+                                  crawled -> a board is seen only when a company's own site fires
+                                  the embed request on one of its two crawled pages.
+                                  Measured 2026-07: 92 Greenhouse boards.
+                                  Wayback, for the same platform: 6,420.
 
-No geo/rank filter (HTTP Archive has no country signal; rank-filtering would drop small Indian
-companies) -- grab every board and store CrUX `rank` as a signal; the India filter + dormant
-tier prune downstream. Captures foreign-remote roles AND Indian companies on the global platforms.
+    subdomain (wd, and bz/ke/zr)  every tenant is its OWN origin -> CrUX lists it -> HTTP Archive
+                                  crawls it directly. Measured 2026-07: 1,237 Breezy, 176 Workday.
 
-PREREQS
-  pip install google-cloud-bigquery pymongo
-  A Google account + a NEW GCP project WITHOUT billing (that IS Sandbox mode).
-  gcloud auth application-default login
+Workday is also the one platform where probing is genuinely bad: it throttles to ~2.5 req/s and
+cuts us off within ~8k probes, and the site segment (External / Careers / External_Careers / ...)
+has to be GUESSED from a list, whereas HTTP Archive records the real one. Prod holds 76 Workday
+boards today, so a few hundred is still a large relative win.
 
-USAGE (dry-run is the default -- prints bytes only, never queries for real or writes Mongo)
-  python tools/bigquery_import.py --project MY_SANDBOX --list-dates            # newest partitions
-  python tools/bigquery_import.py --project MY_SANDBOX --crawl-date 2026-06-01 # byte estimate (free)
-  python tools/bigquery_import.py --project MY_SANDBOX --crawl-date 2026-06-01 --sample 25  # preview
-  MONGO_URI="mongodb+srv://..." python tools/bigquery_import.py \
-      --project MY_SANDBOX --crawl-date 2026-06-01 --execute                   # upsert Mongo
+TWO WAYS TO RUN IT
 
-The SQL is a validated STARTING POINT -- HTTP Archive's schema + URL shapes evolve, so run
---list-dates and --sample and sanity-check before --execute; tune the regexes if captures look off.
+  A. BROWSER ONLY -- no gcloud, no ADC, no Python client. Recommended.
+       python tools/bigquery_import.py --print-sql workday      # paste into the BQ console
+       ...run it, "Save results" -> JSON or CSV, download...
+       python tools/bigquery_import.py --load-workday ~/Downloads/results.json \
+              --target prod --execute
+     The loader accepts JSON array, NDJSON or CSV, dedupes by (tenant, site), and stamps the
+     registry version so the server's reconcile picks the boards up on its next tick.
+
+  B. FROM THIS MACHINE (needs `pip install google-cloud-bigquery` + `gcloud auth
+     application-default login`, and a GCP project with NO billing account = Sandbox, which
+     cannot charge you -- an over-budget query simply fails):
+       python tools/bigquery_import.py --project MY_SANDBOX --list-dates          # free
+       python tools/bigquery_import.py --project MY_SANDBOX --crawl-date 2026-06-01
+       python tools/bigquery_import.py --project MY_SANDBOX --crawl-date 2026-06-01 \
+              --only workday --target prod --execute
+
+COST. The free tier is 1 TB of scanned bytes per month. `WHERE date = @crawl_date` is the single
+biggest lever -- it prunes to one partition. Never remove it, and check the byte estimate shown
+above the console's Run button before running.
+
+The SQL is a validated STARTING POINT: HTTP Archive's schema and ATS URL shapes both drift, so
+sample the output and sanity-check the captures before writing to Mongo.
 """
 import argparse
 import os
 import sys
 import time
 from datetime import datetime, timezone
+
+
+def _load_repo_env():
+    """Best-effort load of feed/.env so --target dev|prod works with no manual exports."""
+    env_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
+    if not os.path.exists(env_path):
+        return
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(env_path)
+        return
+    except Exception:
+        pass
+    for raw in open(env_path, encoding="utf-8").read().splitlines():
+        line = raw.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 # ATS platform code -> board_url template (codes match src/sources/ats.py FETCHERS).
 ATS_BOARD_URL = {
@@ -89,24 +119,75 @@ GROUP BY r.ats, slug
 # Extract Workday {host, tenant, site} from the careers links big enterprises expose. Same
 # partition/client pruning. tenant is lowercased; SITE keeps its original case (Workday sites are
 # case-sensitive). The registry key is tenant/site (matches the existing workday_boards _ids).
+# =============================================================================================
+# WORKDAY -- the ONE thing BigQuery is still clearly the best tool for. Read this before running.
+# =============================================================================================
+#
+# WHY BIGQUERY IS WEAK FOR MOST PLATFORMS AND STRONG FOR WORKDAY
+#
+# HTTP Archive crawls exactly TWO pages per site (the root plus one secondary page) from the CrUX
+# list of real-user-popular ORIGINS. That single fact decides everything:
+#
+#   path-based boards      boards.greenhouse.io/acme    all tenants share ONE origin, so CrUX has
+#                                                       one entry and only its root is crawled. A
+#                                                       board is seen only if a company's own site
+#                                                       fires the embed request on one of its two
+#                                                       crawled pages -- usually /careers, which is
+#                                                       neither. Measured 2026-07: 92 Greenhouse
+#                                                       boards, where Wayback gave 6,420.
+#
+#   subdomain boards       acme.wd1.myworkdayjobs.com   each tenant is ITS OWN ORIGIN. CrUX lists
+#                                                       it, HTTP Archive crawls it directly. This
+#                                                       is the shape BigQuery handles well.
+#
+# Workday is the second shape, AND it solves something probing cannot: the site segment. Probing
+# has to guess the site name from a fixed list (External, Careers, External_Careers, ...), while
+# HTTP Archive records the real one. Probing measured 0.73% hits at ~2.5 req/s with constant
+# throttling; this query returns exact (host, tenant, site) triples in one pass.
+#
+# EXPECTATION, GROUNDED: the 2026-07 run produced 176 Workday boards. Expect the same order of
+# magnitude -- hundreds, not thousands. Prod holds 76 today, so it is still a large relative win.
+#
+# HOW TO RUN IT (BigQuery Sandbox, no billing account, free 1 TB/month)
+#   1. console.cloud.google.com -> new project (no billing = Sandbox; it CANNOT charge you)
+#   2. BigQuery -> SQL workspace -> paste the query below, replacing @crawl_date with a literal
+#      such as DATE '2026-06-01'. Find valid dates with:
+#         SELECT DISTINCT partition_id FROM `httparchive.crawl.INFORMATION_SCHEMA.PARTITIONS`
+#         WHERE table_name='requests' ORDER BY 1 DESC LIMIT 10;
+#      (that metadata query is free -- 0 bytes scanned)
+#   3. Check the byte estimate shown ABOVE the Run button before running. One month of
+#      crawl.requests filtered to one date is the cheapest useful shape; the date filter is the
+#      single biggest cost lever, so never remove it.
+#   4. Run -> "Save results" -> JSON (or CSV). Download it.
+#   5. Load it with NO further BigQuery access needed:
+#         python tools/bigquery_import.py --load-workday ~/Downloads/results.json --target prod --execute
+#
+# The dropped `client` filter is deliberate: the earlier query pinned client='desktop', which
+# discards the entire mobile crawl for no benefit -- a tenant is a tenant on either. Deduping by
+# (host, tenant, site) makes the union free.
 SQL_WORKDAY = r"""
 WITH wd_req AS (
   SELECT
     page AS req_page,
     REGEXP_EXTRACT(url, r'^https?://([^/]+\.myworkdayjobs\.com)') AS host,
     REGEXP_EXTRACT(url, r'^https?://([^.]+)\.(?:wd[0-9]+\.)?myworkdayjobs\.com') AS tenant,
+    -- the locale segment (en-US, en-GB, ...) is optional and is NOT the site
     REGEXP_EXTRACT(url, r'^https?://[^/]+/(?:[a-z]{2}-[A-Za-z]{2,4}/)?([^/?#]+)') AS site
   FROM `httparchive.crawl.requests`
-  WHERE date = @crawl_date AND client = 'desktop' AND url LIKE '%.myworkdayjobs.com/%'
+  WHERE date = @crawl_date AND url LIKE '%.myworkdayjobs.com/%'
 )
 SELECT LOWER(host) AS host, LOWER(tenant) AS tenant, site,
        ANY_VALUE(req_page) AS example_page, MIN(p.rank) AS rank
 FROM wd_req r
-LEFT JOIN `httparchive.crawl.pages` p ON p.date = @crawl_date AND p.client = 'desktop' AND p.page = r.req_page
+LEFT JOIN `httparchive.crawl.pages` p ON p.date = @crawl_date AND p.page = r.req_page
 WHERE host IS NOT NULL AND tenant IS NOT NULL AND site IS NOT NULL
+  -- `wd1`/`wd103` are Workday's own cluster labels, never a customer
   AND tenant NOT LIKE 'wd%'
+  -- asset and API routes that sit where the site segment would be
   AND LOWER(site) NOT IN ('wday','js','css','images','img','assets','static','fonts',
-                          'favicon.ico','api','robots.txt','sitemap.xml')
+                          'favicon.ico','api','robots.txt','sitemap.xml','en-us','en-gb',
+                          'health','ping','favicon.png','manifest.json')
+  AND LENGTH(site) BETWEEN 2 AND 80
 GROUP BY host, tenant, site
 """
 
@@ -194,8 +275,38 @@ def _upsert(db, coll, boards, identity_fields, version_id):
     return {"upserted_new": res.upserted_count, "matched_existing": res.matched_count, "total": len(boards)}
 
 
+def load_workday_file(path):
+    """Read a BigQuery console export (JSON array, NDJSON, or CSV) into board dicts.
+
+    Exists so the query can be run entirely in the browser -- no gcloud, no ADC, no Python client,
+    no Sandbox setup on this machine. Click "Save results", download, point this at the file.
+    Accepts all three export shapes because the console offers all three and it is not obvious
+    which one you picked an hour later.
+    """
+    import csv as _csv
+    import json as _json
+    rows = []
+    with open(path, encoding="utf-8-sig") as fh:
+        head = fh.read(1)
+        fh.seek(0)
+        if head == "[":                                   # JSON array
+            rows = _json.load(fh)
+        elif head == "{":                                 # NDJSON, one object per line
+            rows = [_json.loads(l) for l in fh if l.strip()]
+        else:                                             # CSV
+            rows = list(_csv.DictReader(fh))
+    boards = rows_to_workday_boards(rows)
+    print(f"[load] {len(rows):,} rows in file -> {len(boards):,} distinct (tenant/site) boards")
+    return boards
+
+
 def main():
     ap = argparse.ArgumentParser(description="BigQuery HTTP Archive -> Mongo ats_boards + workday_boards")
+    ap.add_argument("--load-workday", metavar="FILE",
+                    help="import a BigQuery console export (json/ndjson/csv) of SQL_WORKDAY; "
+                         "needs no BigQuery access at all")
+    ap.add_argument("--print-sql", choices=["ats", "workday"],
+                    help="print the query to paste into the BigQuery console, then exit")
     ap.add_argument("--project", default=os.getenv("GOOGLE_CLOUD_PROJECT"), help="BigQuery Sandbox project id")
     ap.add_argument("--crawl-date", help="crawl partition, e.g. 2026-06-01 (see --list-dates)")
     ap.add_argument("--list-dates", action="store_true", help="print recent crawl partitions and exit")
@@ -203,9 +314,41 @@ def main():
     ap.add_argument("--max-gb", type=float, default=500.0, help="per-query maximum_bytes_billed cap (GB)")
     ap.add_argument("--sample", type=int, default=0, metavar="N", help="run queries, print N rows, write NOTHING")
     ap.add_argument("--execute", action="store_true", help="run for real and UPSERT into Mongo")
-    ap.add_argument("--mongo-uri", default=os.getenv("MONGO_URI"))
+    # --target makes the prod/dev choice explicit; the old default silently used MONGO_URI (prod)
+    ap.add_argument("--target", choices=["dev", "prod"],
+                    help="dev -> MONGO_URI_DEV, prod -> MONGO_URI")
+    ap.add_argument("--mongo-uri")
     ap.add_argument("--db-name", default=os.getenv("DB_NAME", "content_pipeline"))
     args = ap.parse_args()
+    _load_repo_env()
+
+    # --- console paths: neither needs BigQuery credentials on this machine ---
+    if args.print_sql:
+        sql = SQL_ATS if args.print_sql == "ats" else SQL_WORKDAY
+        print("-- paste into the BigQuery console; replace @crawl_date with a literal, e.g.:")
+        print("--   DATE '2026-06-01'   (list valid dates with the free INFORMATION_SCHEMA query")
+        print("--   documented above SQL_WORKDAY)")
+        print(sql.replace("@crawl_date", "DATE '2026-06-01'"))
+        return
+
+    if args.load_workday:
+        boards = load_workday_file(args.load_workday)
+        for b in boards[: args.sample or 10]:
+            print(f"   {b['_id']:<44} host={b['host']}")
+        if not args.execute:
+            print("\n(preview only -- pass --execute to upsert into Mongo)")
+            return
+        uri = args.mongo_uri or (os.getenv("MONGO_URI_DEV") if args.target == "dev"
+                                 else os.getenv("MONGO_URI") if args.target == "prod" else None)
+        if not uri:
+            sys.exit("ERROR: --execute needs --target dev|prod (or an explicit --mongo-uri).")
+        from pymongo import MongoClient
+        db = MongoClient(uri)[args.db_name]
+        print(f"[load] target = {(args.target or 'explicit-uri').upper()}")
+        print("[workday] upsert:", _upsert(db, "workday_boards", boards,
+              ("host", "tenant", "site", "company_name"), "workday_boards_version"))
+        print("Done -- the server's registry reconcile syncs these on its next tick.")
+        return
 
     if not args.project:
         sys.exit("ERROR: --project (or GOOGLE_CLOUD_PROJECT) is required.")
@@ -228,7 +371,10 @@ def main():
     db = None
     if args.execute:
         if not args.mongo_uri:
-            sys.exit("ERROR: --mongo-uri (or MONGO_URI) required for --execute.")
+            args.mongo_uri = (os.getenv("MONGO_URI_DEV") if args.target == "dev"
+                              else os.getenv("MONGO_URI") if args.target == "prod" else None)
+        if args.execute and not args.mongo_uri:
+            sys.exit("ERROR: --execute needs --target dev|prod (or an explicit --mongo-uri).")
         from pymongo import MongoClient
         db = MongoClient(args.mongo_uri)[args.db_name]
 
