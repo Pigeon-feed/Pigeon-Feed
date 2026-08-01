@@ -182,19 +182,32 @@ async def check(sess, code, slug):
 
 
 async def check_workday(sess, tenant):
-    """Returns a list of (host, tenant, site) boards for this tenant (usually 0 or 1-3).
+    """Returns (boards, status) where boards is a list of (host, tenant, site).
 
-    Probe order matters for cost: one (wd, site) pair tells us whether the tenant exists at all
-    (422 = no such tenant), so a dead candidate costs len(WD_NUMBERS) requests worst case
-    instead of len(WD_NUMBERS) * len(WD_SITES).
+    The STATUS matters as much as the boards, and getting it wrong broke a whole run:
+    an empty list is ambiguous on its own -- it can mean "this company has no Workday tenant"
+    (a real negative, worth recording) or "we could not reach Workday at all" (no verdict).
+    Collapsing both to 0 made every non-tenant look like a throttle, so a 2026-08-01 run over
+    35,459 candidates aborted instantly with "100% of the last 200 got no answer" when in fact
+    Workday was answering perfectly -- with 422, which is exactly the definitive "no such tenant".
+
+      200 -> board(s) found
+      422 -> at least one cluster positively denied the tenant  => a REAL negative
+        0 -> nothing answered anywhere                          => no verdict, retry later
+
+    Probe order is a cost optimisation: one (cluster, site) pair rules a tenant out, so a dead
+    candidate costs len(WD_NUMBERS) requests instead of len(WD_NUMBERS) * len(WD_SITES).
     """
-    found = []
+    found, saw_denial = [], False
     for wd in WD_NUMBERS:
         host = f"{tenant}.{wd}.myworkdayjobs.com"
         s, _ = await _text(sess, f"https://{host}/wday/cxs/{tenant}/{WD_SITES[0]}/jobs",
                            method="POST", json_body={"limit": 1, "offset": 0, "searchText": ""})
-        if s == 422 or s == 0:
-            continue                       # tenant absent on this wd cluster
+        if s == 422:
+            saw_denial = True              # Workday answered: no such tenant on this cluster
+            continue
+        if s == 0 or s == 429:
+            continue                       # unreachable -- tells us nothing about this cluster
         if s == 200:
             found.append((host, tenant, WD_SITES[0]))
         if s in (200, 404):                # tenant EXISTS here -> the site sweep is worth paying for
@@ -205,7 +218,9 @@ async def check_workday(sess, tenant):
                 if s2 == 200:
                     found.append((host, tenant, site))
             break                          # a tenant lives on exactly one cluster
-    return found
+    if found:
+        return found, 200
+    return [], (422 if saw_denial else 0)
 
 
 # --------------------------- candidates ---------------------------
@@ -330,8 +345,8 @@ async def probe_platform(code, slugs, ckpt, concurrency, delay, log_every=500):
                 if delay:
                     await asyncio.sleep(delay)
                 if code == "wd":
-                    boards = await check_workday(sess, slug)
-                    ok, status = bool(boards), 200 if boards else 0
+                    boards, status = await check_workday(sess, slug)
+                    ok = bool(boards)
                     if boards:
                         hits.extend(boards)
                 else:
