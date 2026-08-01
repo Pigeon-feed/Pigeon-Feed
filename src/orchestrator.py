@@ -65,6 +65,20 @@ def enabled_sources() -> List[SourceSpec]:
     return [s for s in SOURCES if s.enabled]
 
 
+def misfire_grace_seconds(spec: SourceSpec) -> int:
+    """How late a source run may start and still run, instead of being dropped.
+
+    APScheduler's default is ONE SECOND, so any run that can't be dispatched immediately -- the
+    blocking pool has 3 workers shared with ats/workday/delivery/embed -- is skipped outright.
+    That's harmless for the registry-backed sources (their tick is just a "who is due?" pump;
+    `next_poll_at` is the durable schedule, so due boards roll to the next tick) but not for the
+    sources with no per-item poll state, where the tick IS the fetch and a dropped tick loses
+    that window entirely. One full cadence by default: start late, never skip.
+    """
+    cycles = float(getattr(Config, "SOURCE_MISFIRE_GRACE_CYCLES", 1.0))
+    return max(1, int(spec.cadence_h * 3600 * cycles))
+
+
 def _breaker_kwargs() -> dict:
     return {"fail_threshold": getattr(Config, "CIRCUIT_FAIL_THRESHOLD", 3),
             "cooldown_minutes": getattr(Config, "CIRCUIT_COOLDOWN_MINUTES", 60)}

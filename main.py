@@ -9,7 +9,7 @@ from apscheduler.executors.pool import ThreadPoolExecutor
 from src.maintenance import run_janitor
 from src.discovery.discoverer import JobDiscovererService     # RSS -> pending
 from src.enrichment.worker import EnrichmentWorker            # pending -> processed (no push)
-from src.orchestrator import SOURCES, run_source              # adapters -> pipeline -> processed
+from src.orchestrator import SOURCES, run_source, misfire_grace_seconds  # adapters -> pipeline -> processed
 from src.delivery.worker import run_delivery                  # processed -> bot (gated)
 from src.registry import boards as registry                   # SQLite board polling engine
 
@@ -237,12 +237,24 @@ async def main():
     # --- Structured sources: one scheduled job per ENABLED adapter, via the orchestrator.
     # Each runs fetch -> pipeline -> processed, fully isolated (a broken source can't
     # affect the others). All gated OFF by default (per-source *_ENABLED flags). ---
+    # APScheduler's default misfire_grace_time is ONE SECOND, so a run that can't start within a
+    # second of its slot -- the blocking pool holds only 3 workers, shared with ats/workday every
+    # 30 min, delivery every 15 min and the embed sweep every 3 min -- is dropped, not deferred.
+    # For the registry-backed sources that is harmless: their tick is only a "who is due?" pump
+    # and SQLite's next_poll_at is the durable schedule, so due boards are simply picked up by the
+    # next tick. For the sources with no per-item poll state (niche/jobspy/naukri/wellfound) the
+    # tick IS the fetch, so a dropped tick silently loses that entire window with no catch-up.
+    # Grace = one full cadence: start late if we must, but never skip. coalesce collapses a
+    # backlog into a single run so a long pause can't stampede the pool on resume.
     for spec in SOURCES:
         if spec.enabled:
+            grace = misfire_grace_seconds(spec)
             scheduler.add_job(run_source, trigger="interval", hours=spec.cadence_h,
-                              id=f"src_{spec.name}", args=[spec], executor="blocking_pool")
+                              id=f"src_{spec.name}", args=[spec], executor="blocking_pool",
+                              misfire_grace_time=grace, coalesce=True, max_instances=1)
             logger.info("Source scheduled", extra={"event_category": "initialization",
-                        "source": spec.name, "cadence_h": spec.cadence_h, "deliver": spec.deliver})
+                        "source": spec.name, "cadence_h": spec.cadence_h, "deliver": spec.deliver,
+                        "misfire_grace_s": grace})
 
     # --- Universal embedding sweep (Phase 2 L0): embed pending jobs into Mongo BinData
     # (local fastembed), best-effort + off the ingest write path. ---
