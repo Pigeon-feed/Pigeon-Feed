@@ -182,19 +182,32 @@ async def check(sess, code, slug):
 
 
 async def check_workday(sess, tenant):
-    """Returns a list of (host, tenant, site) boards for this tenant (usually 0 or 1-3).
+    """Returns (boards, status) where boards is a list of (host, tenant, site).
 
-    Probe order matters for cost: one (wd, site) pair tells us whether the tenant exists at all
-    (422 = no such tenant), so a dead candidate costs len(WD_NUMBERS) requests worst case
-    instead of len(WD_NUMBERS) * len(WD_SITES).
+    The STATUS matters as much as the boards, and getting it wrong broke a whole run:
+    an empty list is ambiguous on its own -- it can mean "this company has no Workday tenant"
+    (a real negative, worth recording) or "we could not reach Workday at all" (no verdict).
+    Collapsing both to 0 made every non-tenant look like a throttle, so a 2026-08-01 run over
+    35,459 candidates aborted instantly with "100% of the last 200 got no answer" when in fact
+    Workday was answering perfectly -- with 422, which is exactly the definitive "no such tenant".
+
+      200 -> board(s) found
+      422 -> at least one cluster positively denied the tenant  => a REAL negative
+        0 -> nothing answered anywhere                          => no verdict, retry later
+
+    Probe order is a cost optimisation: one (cluster, site) pair rules a tenant out, so a dead
+    candidate costs len(WD_NUMBERS) requests instead of len(WD_NUMBERS) * len(WD_SITES).
     """
-    found = []
+    found, saw_denial = [], False
     for wd in WD_NUMBERS:
         host = f"{tenant}.{wd}.myworkdayjobs.com"
         s, _ = await _text(sess, f"https://{host}/wday/cxs/{tenant}/{WD_SITES[0]}/jobs",
                            method="POST", json_body={"limit": 1, "offset": 0, "searchText": ""})
-        if s == 422 or s == 0:
-            continue                       # tenant absent on this wd cluster
+        if s == 422:
+            saw_denial = True              # Workday answered: no such tenant on this cluster
+            continue
+        if s == 0 or s == 429:
+            continue                       # unreachable -- tells us nothing about this cluster
         if s == 200:
             found.append((host, tenant, WD_SITES[0]))
         if s in (200, 404):                # tenant EXISTS here -> the site sweep is worth paying for
@@ -205,7 +218,9 @@ async def check_workday(sess, tenant):
                 if s2 == 200:
                     found.append((host, tenant, site))
             break                          # a tenant lives on exactly one cluster
-    return found
+    if found:
+        return found, 200
+    return [], (422 if saw_denial else 0)
 
 
 # --------------------------- candidates ---------------------------
@@ -243,11 +258,32 @@ def slug_variants(raw):
 
 def catalog_candidates(db, platforms):
     """Cross-platform transfer: a company on Greenhouse is a strong candidate on Lever/Breezy/etc.
-    Costs nothing to generate and directly targets our weakest platforms."""
+    Costs nothing to generate and directly targets our weakest platforms.
+
+    NOTE the `p not in on` filter -- this deliberately returns slugs NOT already known on platform
+    p. It is a DISCOVERY source. For re-checking boards we already hold, use recheck_candidates().
+    """
     known = {}
     for d in db.ats_boards.find({}, {"ats": 1, "slug": 1}):
         known.setdefault(d.get("slug"), set()).add(d.get("ats"))
     return {p: sorted(s for s, on in known.items() if s and p not in on) for p in platforms}
+
+
+def recheck_candidates(db, platforms):
+    """The EXISTING boards for each platform -- catalog hygiene, not discovery.
+
+    Why this is needed: Common Crawl and Wayback record that a board EXISTED when it was crawled.
+    Only a probe shows it exists NOW. A 2026-08-01 spot-audit found the two platforms whose boards
+    were never probe-validated audit far worse than the rest:
+        prober-validated platforms   87-100% still live
+        wk (100% commoncrawl)        53%
+        gt (100% commoncrawl)        67%
+    Those aren't phantoms -- they're real companies (betfair, ryanair, neural-magic) that closed
+    their boards since. Each dead row still costs a poll slot forever, so re-checking and retiring
+    them is pure win.
+    """
+    return {p: sorted(d["slug"] for d in db.ats_boards.find({"ats": p}, {"slug": 1}) if d.get("slug"))
+            for p in platforms}
 
 
 # --------------------------- checkpoint ---------------------------
@@ -274,33 +310,43 @@ class Checkpoint:
 # --------------------------- runner ---------------------------
 async def probe_platform(code, slugs, ckpt, concurrency, delay, log_every=500):
     import aiohttp
+    from collections import deque
     sem = asyncio.Semaphore(concurrency)
     hits, batch, done, t0 = [], [], 0, time.time()
-    # `streak` drives the backoff and the circuit breaker; `n` is the run total for the log line.
     throttled = {"n": 0, "streak": 0, "aborted": False}
-    ABORT_STREAK = 150      # sustained 429s mean the host has cut us off; grinding on is useless
+    # Windowed breaker, not a streak. Workable INTERLEAVES successes with 429s, so a
+    # consecutive-only counter kept resetting and never fired -- the 2026-08-01 run had to be
+    # killed by hand after 862 throttles. A rolling failure RATE catches that; a streak cannot.
+    recent = deque(maxlen=200)
+    ABORT_RATE, ABORT_MIN = 0.6, 200
 
     conn = aiohttp.TCPConnector(limit=concurrency, ttl_dns_cache=300)
     async with aiohttp.ClientSession(connector=conn, headers={"User-Agent": UA}) as sess:
         async def one(slug):
             nonlocal done
+            # Backoff must happen OUTSIDE the semaphore. Sleeping while holding a slot means N
+            # concurrent workers each burn a 60 s nap on one slot, so throughput collapses to
+            # concurrency/60 req/s (~0.2) and the run looks frozen -- no log line for 40 min,
+            # because the counter only prints every 500 probes.
+            if throttled["streak"]:
+                await asyncio.sleep(min(30, 2 ** min(throttled["streak"], 5)))
             async with sem:
                 if throttled["aborted"]:
                     return
-                if throttled["streak"] >= ABORT_STREAK:
+                if len(recent) >= ABORT_MIN and sum(recent) / len(recent) >= ABORT_RATE:
                     if not throttled["aborted"]:
                         throttled["aborted"] = True
-                        print(f"  [{code}] ABORTED after {throttled['streak']} consecutive "
-                              f"no-answer responses (429 / connection failure) -- the host has cut "
-                              f"us off. Nothing was recorded for those slugs, so a later rerun "
-                              f"resumes cleanly. Wait a few hours before retrying {code}.",
-                              flush=True)
+                        pct = 100 * sum(recent) / len(recent)
+                        print(f"  [{code}] ABORTED -- {pct:.0f}% of the last {len(recent)} requests "
+                              f"got no answer (429 / connection failure). The host has cut us off. "
+                              f"Nothing was recorded for those slugs, so a rerun resumes cleanly. "
+                              f"Wait a few hours before retrying {code}.", flush=True)
                     return
                 if delay:
                     await asyncio.sleep(delay)
                 if code == "wd":
-                    boards = await check_workday(sess, slug)
-                    ok, status = bool(boards), 200 if boards else 0
+                    boards, status = await check_workday(sess, slug)
+                    ok = bool(boards)
                     if boards:
                         hits.extend(boards)
                 else:
@@ -320,12 +366,11 @@ async def probe_platform(code, slugs, ckpt, concurrency, delay, log_every=500):
                 if status in (429, 0):
                     throttled["n"] += 1
                     throttled["streak"] += 1
-                    # Backoff only helps a throttle; a refused connection needs a pause too, or
-                    # we spin through the whole candidate list in minutes doing nothing.
-                    await asyncio.sleep(min(60, 2 ** min(throttled["streak"], 6)))
+                    recent.append(1)
                     done += 1
-                    return
+                    return              # backoff happens OUTSIDE the semaphore -- see below
                 throttled["streak"] = 0
+                recent.append(0)
                 batch.append((code, slug, 1 if ok else 0, status or 0, int(time.time())))
                 done += 1
                 if len(batch) >= 200:
@@ -379,7 +424,12 @@ def main():
                     help=f"comma-separated codes or 'all' ({','.join(ATS_CODES)})")
     ap.add_argument("--candidates", help="file with one slug/domain per line")
     ap.add_argument("--from-catalog", action="store_true",
-                    help="cross-platform transfer: probe known slugs on platforms they lack")
+                    help="DISCOVERY: probe known slugs on platforms they are NOT yet on")
+    ap.add_argument("--recheck", action="store_true",
+                    help="HYGIENE: re-probe the boards we ALREADY hold for these platforms and "
+                         "report (or with --retire, deactivate) the dead ones")
+    ap.add_argument("--retire", action="store_true",
+                    help="with --recheck --execute: set is_active=0 on boards that failed")
     ap.add_argument("--limit", type=int, default=0, help="cap candidates per platform")
     ap.add_argument("--concurrency", type=int, default=12)
     ap.add_argument("--delay", type=float, default=0.0, help="per-request delay (politeness)")
@@ -396,7 +446,7 @@ def main():
         sys.exit(f"ERROR: unsupported platform(s) {bad}. Supported: {','.join(ATS_CODES)}")
 
     uri = args.mongo_uri
-    if (args.execute or args.from_catalog) and not uri:
+    if (args.execute or args.from_catalog or args.recheck) and not uri:
         if not args.target:
             sys.exit("ERROR: --target dev|prod required (or an explicit --mongo-uri).")
         uri = os.getenv("MONGO_URI_DEV") if args.target == "dev" else os.getenv("MONGO_URI")
@@ -412,6 +462,9 @@ def main():
     pools = {}
     if args.from_catalog:
         pools = catalog_candidates(db, codes)
+    if args.recheck:
+        pools = {c: sorted(set(pools.get(c, [])) | set(v))
+                 for c, v in recheck_candidates(db, codes).items()}
     if args.candidates:
         # Two accepted shapes:
         #   *.json  -> {"lv": ["slug", ...], ...} as emitted by tools/wayback_import.py --out.
@@ -442,7 +495,7 @@ def main():
             for c in codes:
                 pools[c] = sorted(set(pools.get(c, [])) | set(variants))
     if not pools:
-        sys.exit("ERROR: pass --from-catalog and/or --candidates.")
+        sys.exit("ERROR: pass --recheck, --from-catalog and/or --candidates.")
 
     os.makedirs(os.path.dirname(args.checkpoint) or ".", exist_ok=True)
     ckpt = Checkpoint(args.checkpoint)
@@ -460,6 +513,32 @@ def main():
             hits = []
         confirmed = ckpt.hits(code) if code != "wd" else hits
         print(f"[{code}] new hits this run: {len(hits)} | confirmed total: {len(confirmed)}")
+
+        if args.recheck and code != "wd":
+            # Hygiene report. `dead` = boards we hold that answered a definite NO. Slugs that got
+            # no answer at all (429 / connection failure) were never recorded, so they simply do
+            # not appear here -- a throttled run under-reports deaths, it never invents them.
+            held = set(pools.get(code, []))
+            verdicts = {s: ok for s, ok in ckpt.cx.execute(
+                "SELECT slug, ok FROM probed WHERE platform=?", (code,))}
+            dead = sorted(s for s in held if verdicts.get(s) == 0)
+            unknown = sorted(s for s in held if s not in verdicts)
+            alive = len(held) - len(dead) - len(unknown)
+            print(f"[{code}] RECHECK: held={len(held):,} alive={alive:,} dead={len(dead):,} "
+                  f"no-answer={len(unknown):,}")
+            if dead[:8]:
+                print(f"[{code}]   dead sample: {', '.join(dead[:8])}")
+            if args.retire and args.execute and db is not None and dead:
+                res = db.ats_boards.update_many(
+                    {"_id": {"$in": [f"{code}:{s}" for s in dead]}},
+                    {"$set": {"is_active": False,
+                              "retired_at": datetime.now(timezone.utc),
+                              "retired_reason": "recheck: board no longer served"}})
+                print(f"[{code}]   retired (is_active=0): {res.modified_count:,}")
+            elif dead:
+                print(f"[{code}]   (pass --retire --execute to deactivate these)")
+            continue        # a recheck must never re-upsert; it only prunes
+
         if args.execute and db is not None and confirmed:
             print(f"[{code}] upsert:", upsert(db, code, confirmed))
         elif not args.execute:

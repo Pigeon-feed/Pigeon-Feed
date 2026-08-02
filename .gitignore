@@ -15,3 +15,6 @@ data/
 # throwaway output from manual dev/debug scripts (reports, captured build logs)
 tests/manual_tests/*.json
 tests/manual_tests/*.txt
+
+# graphify knowledge-graph output: generated artefact + AST cache, rebuilt by `graphify update .`
+graphify-out/

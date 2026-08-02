@@ -136,9 +136,9 @@ Re-run the deploy workflow (`workflow_dispatch`) pointing at an earlier tag/ref,
 `GHCR_USER`, `GHCR_PULL_TOKEN` (PAT, `read:packages`), `OCI_SECRET_ID`. `GITHUB_TOKEN` (image
 push) is automatic.
 
-> Note: `README.Docker.md` is stale scaffold (references port 8000 / amd64) — ignore it for real
-> behavior; `DEPLOY.md` predates the `production`-push trigger and calls deploy "manual", but the
-> authoritative trigger is in `deploy.yml`.
+> Note: `DEPLOY.md` predates the `production`-push trigger and calls deploy "manual", but the
+> authoritative trigger is in `deploy.yml`. (`README.Docker.md`, previously flagged here as stale
+> scaffold, was deleted on 2026-08-02.)
 
 ---
 
