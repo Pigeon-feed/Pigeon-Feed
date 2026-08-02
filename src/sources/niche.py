@@ -302,6 +302,31 @@ def fetch_cutshort(session, skills=None, detail_budget=None, detail_offset=None)
 INTERNSHALA_CATS = ["software-development-jobs", "computer-science-jobs", "programming-jobs",
     "data-science-jobs", "web-development-jobs", "it-jobs"]
 
+# The /internships/ tree is a SEPARATE corpus from /jobs/ above, and it is where this platform's
+# fresh fresher supply actually lives. Sampled the same day, /jobs/ pages ran 10-12% posted
+# within 24h; /internships/ ran 52-76%. It also behaves differently: it IS ordered by recency
+# (page 1 median age 1 day, page 5 → 6 days, page 10 → 14 days, exhausted by page 20), so unlike
+# the jobs tree a SHALLOW walk already sees everything deliverable. Same markup, same selectors,
+# so it costs no new parsing — only this list and a page cap.
+#
+# Every slug below was verified live. Internshala does NOT 404 an unknown slug: it silently
+# serves a generic all-categories listing instead. So each candidate was diffed against a
+# nonsense-slug control and kept only where the results differed. "testing", "database" and "it"
+# read like valid tech slugs and are exactly such fallbacks — they return 50 cards of video
+# editing and graphic design. Do not add a slug here without running that check.
+INTERNSHALA_INTERNSHIP_CATS = [
+    "computer-science-internship", "software-development-internship",
+    "web-development-internship", "full-stack-development-internship",
+    "mobile-app-development-internship", "android-app-development-internship",
+    "ios-app-development-internship", "data-science-internship",
+    "data-analytics-internship", "machine-learning-internship",
+    "artificial-intelligence-internship", "python-django-internship",
+    "java-internship", "javascript-internship", "react-internship", "node-js-internship",
+    "php-development-internship", "flutter-internship", "devops-internship",
+    "cloud-computing-internship", "cyber-security-internship", "blockchain-internship",
+    "game-development-internship", "ui-ux-design-internship",
+]
+
 _IS_DATE_RE = re.compile(
     r"(today|just posted|few hours ago|\d+\s*(?:day|week|hour|month)s?\s+ago)", re.I)
 _IS_NO_EXP_RE = re.compile(r"\bno experience\b", re.I)
@@ -325,7 +350,7 @@ def _internshala_exp(card):
     return None
 
 
-def _internshala_card(c):
+def _internshala_card(c, internship=False):
     """One card -> a normalized dict, or None if it has no usable title/URL.
 
     Every field gets its OWN select_one. A comma-separated selector list returns the first
@@ -334,6 +359,13 @@ def _internshala_card(c):
     onto the company ("Full Stack DeveloperInfoware"). That corrupts the display name, the
     staffing blocklist, and `dedup_key` (company is part of the key, so cross-source collapse
     never fired).
+
+    `internship` says which TREE the card came from, and it decides two fields the markup does
+    not carry. Cards under /internships/ render NO experience chip at all (verified live: the
+    briefcase `.row-1-item` is simply absent), so `_internshala_exp` returns None — and a null
+    experience is scored NEUTRAL by the bot for every user, which would put an unpaid internship
+    in front of an eight-year engineer at the same weight as a fresher. The URL tree is itself
+    the experience signal, so use it.
     """
     title = _txt(c.select_one(".job-internship-name"))
     a = c.select_one("a.job-title-href") or c.select_one("a.view_detail_button")
@@ -350,56 +382,90 @@ def _internshala_card(c):
     return {"title": title,
             "company": _txt(c.select_one(".company-name")),
             "location": _txt(c.select_one(".row-1-item.locations")) or "India",
-            "url": url, "exp": _internshala_exp(c),
+            "url": url,
+            "exp": "Entry-level" if internship else _internshala_exp(c),
+            "job_type": "Internship" if internship else None,
             "published": m.group(0) if m else None,
             "extra": skills[:400], "src": "internshala"}
 
 
-def fetch_internshala(session, pages_per_cat=None):
-    """Walk each tech category to exhaustion.
+def _internshala_walk(session, soup, tree, cats, cap, internship):
+    """Depth-walk one Internshala tree (`jobs` or `internships`) across its category slugs.
 
-    Like Unstop, the listing is not recency-ordered and accepts no sort parameter (`sort`,
-    `sort_by` and `filter` are all ignored), so depth is the only way to reach a new posting.
-    A page holding fewer than a full slate is the last one.
+    Returns (rows, reached, truncated). Both trees share this markup exactly, so the only
+    per-tree differences are the URL segment and what `_internshala_card` infers from it.
     """
-    from bs4 import BeautifulSoup
-    cap = int(pages_per_cat if pages_per_cat is not None else _cfg("NICHE_INTERNSHALA_MAX_PAGES", 12))
     out, reached, truncated = [], False, False
-    for cat in INTERNSHALA_CATS:
+    for cat in cats:
         for p in range(1, cap + 1):
-            url = (f"https://internshala.com/jobs/{cat}/" if p == 1
-                   else f"https://internshala.com/jobs/{cat}/page-{p}/")
+            url = (f"https://internshala.com/{tree}/{cat}/" if p == 1
+                   else f"https://internshala.com/{tree}/{cat}/page-{p}/")
             r = _get(session, url)
             if r is None:
                 if p > 1:
                     logger.warning("Niche page fetch failed", extra={
                         "event": "niche_page_failed", "service": "Niche",
-                        "source": "internshala", "category": cat, "page": p})
+                        "source": "internshala", "tree": tree, "category": cat, "page": p})
                 break
             reached = True
             try:
-                cards = BeautifulSoup(r.text, "html.parser").select(".individual_internship")
+                cards = soup(r.text, "html.parser").select(".individual_internship")
             except Exception:
                 break
             if not cards:
                 break
             for c in cards:
-                row = _internshala_card(c)
+                row = _internshala_card(c, internship=internship)
                 if row:
                     out.append(row)
             if len(cards) < 40:      # short slate -> last page for this category
                 break
             if p >= cap:
                 truncated = True
-    if not reached:
+    return out, reached, truncated
+
+
+def fetch_internshala(session, pages_per_cat=None, internship_pages_per_cat=None):
+    """Walk BOTH Internshala trees: /jobs/ (deep) and /internships/ (shallow).
+
+    They need opposite strategies, which is why the caps are separate. The jobs listing is not
+    recency-ordered and accepts no sort parameter (`sort`, `sort_by` and `filter` are all
+    ignored), so depth is the only way to reach a new posting there — fresh rows sit as readily
+    on page 80 as on page 1. The internships listing IS recency-ordered, so its first few pages
+    hold everything the 24h delivery gate can use and walking deeper only buys stale corpus.
+    A page holding fewer than a full slate is the last one, in either tree.
+
+    A cap of 0 skips that tree entirely — the supported way to run one tree without the other,
+    whether from a test or from a NICHE_INTERNSHALA_*_MAX_PAGES=0 env var.
+    """
+    from bs4 import BeautifulSoup
+    cap = int(pages_per_cat if pages_per_cat is not None
+              else _cfg("NICHE_INTERNSHALA_MAX_PAGES", 100))
+    icap = int(internship_pages_per_cat if internship_pages_per_cat is not None
+               else _cfg("NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES", 6))
+
+    jobs, j_reached, j_trunc = _internshala_walk(
+        session, BeautifulSoup, "jobs", INTERNSHALA_CATS, cap, False)
+    interns, i_reached, i_trunc = _internshala_walk(
+        session, BeautifulSoup, "internships", INTERNSHALA_INTERNSHIP_CATS, icap, True)
+    out = jobs + interns
+
+    # Unreachable means NEITHER tree answered. One tree failing while the other works is a
+    # partial outage, not a dead source, and must not throw away the half that succeeded.
+    if not (j_reached or i_reached):
         raise SourceUnreachable("internshala")
-    if truncated:
-        # INFO, not WARNING: `it-jobs` runs past 120 pages and the cap is deliberately set to the
-        # fresh-bearing depth, so this fires on every healthy run. Kept as a queryable event
-        # (status=truncated) rather than an alert that would train everyone to ignore it.
-        logger.info("Niche listing stopped at the page cap", extra={
-            "event": "niche_truncated", "service": "Niche", "source": "internshala",
-            "status": "truncated", "cap": cap})
+    logger.info("Internshala trees walked", extra={
+        "event": "niche_internshala_trees", "service": "Niche", "source": "internshala",
+        "jobs_rows": len(jobs), "internship_rows": len(interns),
+        "jobs_reached": j_reached, "internships_reached": i_reached})
+    for tree, trunc, c in (("jobs", j_trunc, cap), ("internships", i_trunc, icap)):
+        if trunc:
+            # INFO, not WARNING: `it-jobs` runs past 120 pages and the cap is deliberately set to
+            # the fresh-bearing depth, so this fires on every healthy run. Kept as a queryable
+            # event (status=truncated) rather than an alert everyone learns to ignore.
+            logger.info("Niche listing stopped at the page cap", extra={
+                "event": "niche_truncated", "service": "Niche", "source": "internshala",
+                "tree": tree, "status": "truncated", "cap": c})
     return out
 
 

@@ -57,7 +57,8 @@ run ingest-only (`*_ENABLED=1`, `*_DELIVER=0`) to build the corpus without pushi
 | `ATS_ENUM_CAP` | `2500` | Per-host slug enumeration cap during ATS registry refresh. |
 | `WORKDAY_ENUM_CAP` | `1500` | Same for Workday. |
 | `NICHE_UNSTOP_MAX_PAGES` | `40` | Safety rail on the Unstop walk. It reports `last_page` (34 / 26) and stops there, so this is never normally reached. |
-| `NICHE_INTERNSHALA_MAX_PAGES` | `100` | What actually bounds the Internshala walk (no page count is published). 5 of 6 categories end by page 15; `it-jobs` runs past 120 but its far tail is stale. Hitting it logs `niche_truncated` (INFO — expected for `it-jobs`). |
+| `NICHE_INTERNSHALA_MAX_PAGES` | `100` | What actually bounds the Internshala `/jobs/` walk (no page count is published). 5 of 6 categories end by page 15; `it-jobs` runs past 120 but its far tail is stale. Hitting it logs `niche_truncated` (INFO — expected for `it-jobs`). |
+| `NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES` | `6` | Depth for the Internshala `/internships/` tree — a separate, much fresher corpus (52–76% posted within 24h vs 10–12% for `/jobs/`). Unlike `/jobs/` it *is* recency-ordered, so this is a coverage setting rather than a safety rail: page 5 is already ~a week old. Set either page cap to `0` to skip that tree. |
 | `NICHE_CUTSHORT_DETAIL_BUDGET` | `80` | Per-run budget for the Cutshort per-job detail GET that resolves `datePosted`. The listing has no date at all, so without this Cutshort is 100% undeliverable. Window rotates per run so successive runs sweep the corpus. |
 | `CATEGORY_LLM` | `0` | Optional Groq fallback to categorize titles the rules can't place. Off by default to spare shared Groq quota; cached. |
 

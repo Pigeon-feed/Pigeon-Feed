@@ -107,12 +107,18 @@ def dedup_key(title, company, location=""):
     to one key. Keyed by company + normalized title + normalized location — so the same role
     in DIFFERENT cities stays separate (delivered per location, framework §9.4) while cross-
     posts of the same (company, role, location) collapse. The gap-aware collapse + ATS-preference
-    live in db.dedup_and_ledger."""
+    live in db.dedup_and_ledger.
+
+    A multi-city location is treated as an unordered SET: normalize_location now preserves every
+    city a posting names, and the source's array order is not stable (Unstop returns
+    `jobDetail.locations` in no particular order), so "Bangalore, Mumbai" and "Mumbai, Bangalore"
+    must land on the same key or the same posting would dedup against itself across runs."""
     t = (title or "").lower()
     for rx in (_REQID_RE, _YEARS_RE, _CITY_RE, _SENIOR_RE):
         t = rx.sub(" ", t)
     t = re.sub(r"[^a-z0-9 ]", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
     c = re.sub(r"[^a-z0-9]", "", (company or "").lower())
-    loc = re.sub(r"[^a-z0-9]", "", (location or "").lower())
+    parts = sorted(p.strip() for p in str(location or "").lower().split(",") if p.strip())
+    loc = re.sub(r"[^a-z0-9]", "", "".join(parts))
     return hashlib.md5(f"{c}|{t}|{loc}".encode("utf-8")).hexdigest()

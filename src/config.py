@@ -166,6 +166,13 @@ class Config:
     # 100 covers every category in full plus the fresh-bearing part of it-jobs. `niche_truncated`
     # is logged whenever this rail is what stopped a walk, so a wrong value is visible, not silent.
     NICHE_INTERNSHALA_MAX_PAGES = _int_env("NICHE_INTERNSHALA_MAX_PAGES", 100)
+    # Internshala's /internships/ tree is a separate corpus from /jobs/ above and needs the
+    # OPPOSITE strategy, hence its own cap. Measured the same day: /jobs/ pages held 10-12%
+    # postings under 24h, /internships/ pages 52-76%. And unlike /jobs/ it IS recency-ordered
+    # (page 1 median age 1 day, page 5 -> 6 days, page 10 -> 14 days, exhausted by page 20), so
+    # depth buys nothing the 24h delivery gate can use -- the first few pages ARE the fresh set.
+    # 6 pages x 24 slugs is ~140 requests worst case, and most slugs exhaust well before that.
+    NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES = _int_env("NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES", 6)
     # Cutshort's LISTING payload carries no date at all; the date lives on each job's own page as
     # JSON-LD `datePosted`. Without it every Cutshort job is undeliverable (the freshness gate is
     # `published_time >= cutoff`, which never matches null). Detail GETs are bounded per run and

@@ -86,7 +86,11 @@ class NicheAdapter:
                     url=url,
                     company=(r.get("company") or "").strip(),
                     location=r.get("location") or "India",
-                    job_type="Full-time",   # Internship decided (word-bounded) by the pipeline
+                    # A fetcher may KNOW the employment type from context the title doesn't carry
+                    # -- everything under Internshala's /internships/ tree is an internship even
+                    # when the title reads "Android App Development". Otherwise default to
+                    # Full-time and let the pipeline's word-bounded title check decide.
+                    job_type=r.get("job_type") or "Full-time",
                     published=published,
                     experience=r.get("exp"),
                     source=SRC_DOMAIN.get(tag, tag),

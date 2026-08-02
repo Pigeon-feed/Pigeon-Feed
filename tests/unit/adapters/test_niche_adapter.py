@@ -119,9 +119,23 @@ class TestClassificationOutcome:
         assert classify_category("Telecalling Executive", extra="Customer Support",
                                  source_scoped=False) is None
 
-    def test_the_same_title_used_to_be_kept_and_mislabelled(self):
+    def test_telecalling_now_drops_even_under_the_blanket_trust(self):
+        """This title used to be KEPT and relabelled software engineering whenever the source was
+        trusted, because neither "telecalling" (NON_TECH_RE only had "telecaller") nor "customer
+        support" was in the vocabulary. Both are now, and a named non-tech match outranks the
+        source's say-so -- so the drop no longer depends on source_scoped being False."""
         from src.pipeline.categorize import classify_category
         assert classify_category("Telecalling Executive", extra="Customer Support",
+                                 source_scoped=True) is None
+
+    def test_blanket_trust_still_keeps_junk_the_vocabulary_cannot_name(self):
+        """...which is why source_scoped had to go rather than just growing the blocklist. No
+        wordlist covers every non-tech role Unstop carries; "Personal Assistant" was one of the
+        measured examples and nothing in the rules disqualifies it."""
+        from src.pipeline.categorize import classify_category
+        title, extra = "Personal Assistant", "Scheduling Calendar Management"
+        assert classify_category(title, extra=extra, source_scoped=False) is None
+        assert classify_category(title, extra=extra,
                                  source_scoped=True) == "software engineering and development"
 
     def test_extra_rescues_a_real_tech_job_the_title_alone_would_lose(self):

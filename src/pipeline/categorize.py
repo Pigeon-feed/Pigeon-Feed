@@ -272,7 +272,13 @@ CATEGORY_RULES = [
         "computer vision", "deep learning", "ai engineer", "ai/ml", "ml/ai", "genai", "generative ai",
         " llm", "prompt engineer", "mlops", "ml ops", "ai researcher", "applied ai", "ai scientist",
         "business intelligence", " bi ", "bi engineer", "data platform", "quantitative", "decision scientist",
-        "analytics", "big data"]),
+        "analytics", "big data",
+        # Judgment call: "Business Analyst" is genuinely ambiguous (requirements work vs
+        # analytics work). It currently falls through to software engineering, which is wrong
+        # either way; filed here next to "data analyst"/"business intelligence" because the
+        # analytics reading dominates for this feed's early-career audience. Move the string to
+        # the product/project bucket if the delivered mix says otherwise.
+        "business analyst"]),
     ("cloud, devops and infrastructure", ["devops", "sre", "site reliability", "cloud engineer",
         "cloud architect", "infrastructure", "platform engineer", "platform reliability", "kubernetes",
         "systems engineer", "network engineer", "reliability engineer", "observability", "terraform",
@@ -288,7 +294,12 @@ CATEGORY_RULES = [
         "delivery manager", "agile coach", "technical product"]),
     ("it support and administration", ["it support", "help desk", "helpdesk", "system administrator",
         "sysadmin", "it admin", "desktop support", "technical support engineer", "it technician",
-        "it operations", "it executive", "it engineer", "network admin", "service desk", "noc "]),
+        "it operations", "it executive", "it engineer", "network admin", "service desk", "noc ",
+        # Indian boards title these "... Executive"/"... Associate" far more often than
+        # "... Engineer", so the engineer-only keywords missed them and BROAD_TECH_RE then swept
+        # them into software engineering on the strength of the word "technical" alone.
+        "technical support", "support executive", "application support", "production support",
+        "desktop engineer", "l1 support", "l2 support"]),
     ("software engineering and development", ["software engineer", "software developer", "sde", "swe",
         "backend", "back end", "frontend", "front end", "full stack", "fullstack", "full-stack",
         "android", "ios ", "mobile engineer", "web developer", "api engineer",
@@ -313,7 +324,18 @@ NON_TECH_RE = re.compile(
     r"sales engineer|service engineer|interior design|jewellery|real estate|insurance|"
     r"relationship manager|branch manager|store manager|barista|beautician|counsell?or|dietitian|"
     r"success manager|customer success|technical success|client success|"
-    r"construction manager|construction engineer|construction project)\b", re.I)
+    r"construction manager|construction engineer|construction project|"
+    # Shop-floor / phone-sales vocabulary seen on the live Unstop feed, whose `extra` carries a
+    # workfunction like "Production and Manufacturing Engineer". None of these matched, so
+    # BROAD_TECH_RE saw the bare word "engineer" in that text and kept a fabrication supervisor
+    # as a software engineering role. "telecaller" also failed to match "telecalling".
+    r"manufacturing|fabrication|welding|machinist|\bcnc\b|tele\s?calling|"
+    r"inside sales|b2b sales|b2c sales|client servicing|customer support|"
+    # Mechanical / civil CAD tooling. These names have no software-engineering reading, and they
+    # are the only reliable tell on a campus-hiring title like "Graduate Engineer Trainee", which
+    # carries no domain word of its own -- BROAD_TECH_RE sees the bare "engineer" and keeps it as
+    # a software role. The skills list is what actually says which kind of engineer.
+    r"autocad|solidworks|catia|\bansys\b|staad|\brevit\b)\b", re.I)
 
 # Any of these = a tech/IT signal; keep (default to software) even if not in a specific bucket.
 BROAD_TECH_RE = re.compile(
@@ -321,7 +343,15 @@ BROAD_TECH_RE = re.compile(
     r"backend|back.end|frontend|front.end|full.?stack|\bapi\b|database|\bsql\b|\bqa\b|\bsdet\b|automation|"
     r"\bml\b|machine learning|\bai\b|data scien|data engineer|analytics|cloud|kubernetes|docker|cyber|"
     r"infosec|security|platform|architect|blockchain|web3|firmware|embedded|salesforce|\bsap\b|\berp\b|\bux\b|\bui\b|"
-    r"orchestrat|\bagent\b|\bllm\b|\bmodel\b)",
+    r"orchestrat|\bagent\b|\bllm\b|\bmodel\b|"
+    # Silicon / hardware / robotics. These roles are the campus-hiring bread and butter of the
+    # niche tier, and none of this vocabulary appeared anywhere in the rules: "VLSI Design Intern"
+    # with skills "verilog rtl asic" matched no bucket, no non-tech pattern and no broad signal,
+    # so it fell to the (default-off) LLM branch and was DROPPED. The niche adapter's own
+    # docstring claims the classifier keeps VLSI on its merits -- this is what makes that true.
+    # NB: no "\basic\b" (would match the English word "basic") and no "mechatronic"
+    # (NON_TECH_RE deliberately drops "mechatronics engineer" -- don't fight that here).
+    r"\bvlsi\b|verilog|\bvhdl\b|\brtl\b|\bfpga\b|semiconductor|robotic|\biot\b)",
     re.I)
 
 # word-bounded so "intern" doesn't match "internal"/"international", "entry" not "data entry", etc.
@@ -372,17 +402,31 @@ def classify_category(title, extra="", source_scoped=False):
                      category, JobSpy tech search) -> trust it, don't drop unknowns.
     """
     # Normalize the title (punctuation -> space) so "SAP-Developer", "AI/ML Engineer",
-    # "ERP/CRM Specialist" match their space/boundary-encoded keywords.
+    # "ERP/CRM Specialist" match their space/boundary-encoded keywords. `extra` is wrapped in
+    # the same leading/trailing space so boundary-encoded keywords (" qa ", "sap ") can match
+    # at its very start or end too.
     title_norm = " " + " ".join(_norm(title).split()) + " "
-    for cat, kws in _CATEGORY_RULES_NORM:      # 1) specific tech bucket wins (checked first)
+    extra_norm = " " + " ".join(_norm(extra).split()) + " "
+    for cat, kws in _CATEGORY_RULES_NORM:      # 1) specific tech bucket in the TITLE wins
         if any(k in title_norm for k in kws):
             return cat
-    blob = title_norm + " ".join(_norm(extra).split())
+    blob = title_norm + extra_norm
     if NON_TECH_RE.search(blob):               # 2) clearly non-tech -> drop
         return None
-    if BROAD_TECH_RE.search(blob) or source_scoped:  # 3) tech signal / tech-scoped -> keep
+    # 3) No bucket in the title, but the title wasn't disqualifying either -- so try the SAME
+    # rules over the source's own skill / work-function text. This is what `extra` was added for:
+    # it used to feed only the keep-or-drop decision (steps 2 and 4) and never influenced WHICH
+    # bucket a job landed in, so every job with a vague title ("Associate Engineer", "Graduate
+    # Engineer Trainee") fell through to the software-engineering default no matter what the
+    # source said it was. Deliberately AFTER the non-tech drop: Unstop's `extra` is a candidate-
+    # facing skill blob, and a sales role there can list "C, C++, JAVA, PYTHON" without being a
+    # tech job -- the workfunction ("Sales") has to get its veto in first.
+    for cat, kws in _CATEGORY_RULES_NORM:
+        if any(k in extra_norm for k in kws):
+            return cat
+    if BROAD_TECH_RE.search(blob) or source_scoped:  # 4) tech signal / tech-scoped -> keep
         return "software engineering and development"
-    return _llm_category(title, extra)         # 4) truly ambiguous -> optional LLM (else None)
+    return _llm_category(title, extra)         # 5) truly ambiguous -> optional LLM (else None)
 
 
 def _llm_category(title, extra=""):

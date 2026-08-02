@@ -316,57 +316,57 @@ def _cards(n=1, title="Full Stack Developer", company="Infoware", loc="Ahmedabad
 class TestInternshala:
     def test_empty_listing_is_healthy(self):
         s = _Session([("internshala.com", _Resp(text="<html></html>"))])
-        assert niche.fetch_internshala(s, pages_per_cat=1) == []
+        assert niche.fetch_internshala(s, pages_per_cat=1, internship_pages_per_cat=0) == []
 
     def test_total_transport_failure_raises(self):
         s = _Session([("internshala.com", None)])
         with pytest.raises(niche.SourceUnreachable):
-            niche.fetch_internshala(s, pages_per_cat=1)
+            niche.fetch_internshala(s, pages_per_cat=1, internship_pages_per_cat=0)
 
     def test_company_is_not_glued_to_the_title(self):
         """`.company-name, .company` returned the first DOM-order match of the UNION -- the outer
         `.company` container -- producing 'Full Stack DeveloperInfoware' for every single card."""
         s = _Session([("internshala.com", _Resp(text=_cards(1)))])
-        out = niche.fetch_internshala(s, pages_per_cat=1)
+        out = niche.fetch_internshala(s, pages_per_cat=1, internship_pages_per_cat=0)
         assert out[0]["company"] == "Infoware"
         assert out[0]["title"] == "Full Stack Developer"
 
     def test_location_is_the_locations_row_only(self):
         s = _Session([("internshala.com", _Resp(text=_cards(1)))])
-        assert niche.fetch_internshala(s, pages_per_cat=1)[0]["location"] == "Ahmedabad"
+        assert niche.fetch_internshala(s, pages_per_cat=1, internship_pages_per_cat=0)[0]["location"] == "Ahmedabad"
 
     def test_experience_is_read_from_the_briefcase_row(self):
         s = _Session([("internshala.com", _Resp(text=_cards(1, exp="3 year(s)")))])
-        assert niche.fetch_internshala(s, pages_per_cat=1)[0]["exp"] == "3 year(s)"
+        assert niche.fetch_internshala(s, pages_per_cat=1, internship_pages_per_cat=0)[0]["exp"] == "3 year(s)"
 
     def test_no_experience_required_becomes_entry_level(self):
         s = _Session([("internshala.com", _Resp(text=_cards(1, exp="No experience required")))])
-        assert niche.fetch_internshala(s, pages_per_cat=1)[0]["exp"] == "Entry-level"
+        assert niche.fetch_internshala(s, pages_per_cat=1, internship_pages_per_cat=0)[0]["exp"] == "Entry-level"
 
     def test_posted_date_comes_from_its_own_row_not_the_description(self):
         """The card body says 'launched 2 weeks ago'; a whole-card regex used to match that."""
         s = _Session([("internshala.com", _Resp(text=_cards(1, posted="Few hours agoFresher  Job")))])
-        assert niche.fetch_internshala(s, pages_per_cat=1)[0]["published"] == "Few hours ago"
+        assert niche.fetch_internshala(s, pages_per_cat=1, internship_pages_per_cat=0)[0]["published"] == "Few hours ago"
 
     def test_posted_row_strips_trailing_badges(self):
         s = _Session([("internshala.com", _Resp(text=_cards(1, posted="3 weeks agoBe an early applicant")))])
-        assert niche.fetch_internshala(s, pages_per_cat=1)[0]["published"] == "3 weeks ago"
+        assert niche.fetch_internshala(s, pages_per_cat=1, internship_pages_per_cat=0)[0]["published"] == "3 weeks ago"
 
     def test_relative_url_is_absolutised(self):
         s = _Session([("internshala.com", _Resp(text=_cards(1)))])
-        assert niche.fetch_internshala(s, pages_per_cat=1)[0]["url"].startswith(
+        assert niche.fetch_internshala(s, pages_per_cat=1, internship_pages_per_cat=0)[0]["url"].startswith(
             "https://internshala.com/job/detail/")
 
     def test_card_without_a_link_is_skipped_not_fatal(self):
         broken = '<div class="individual_internship"><h3 class="job-internship-name">X</h3></div>'
         s = _Session([("internshala.com", _Resp(text="<html>" + broken + _cards(1) + "</html>"))])
-        out = niche.fetch_internshala(s, pages_per_cat=1)
+        out = niche.fetch_internshala(s, pages_per_cat=1, internship_pages_per_cat=0)
         assert len(out) == len(niche.INTERNSHALA_CATS), \
             "the linkless card costs itself, not the page (1 good card per category)"
 
     def test_extra_carries_skills(self):
         s = _Session([("internshala.com", _Resp(text=_cards(1, skills="Kubernetes"))) ])
-        assert "Kubernetes" in niche.fetch_internshala(s, pages_per_cat=1)[0]["extra"]
+        assert "Kubernetes" in niche.fetch_internshala(s, pages_per_cat=1, internship_pages_per_cat=0)[0]["extra"]
 
     def test_short_page_ends_the_category(self):
         pages = []
@@ -376,7 +376,7 @@ class TestInternshala:
             return _Resp(text=_cards(3))       # 3 < 40 -> last page
 
         s = _Session([("internshala.com", route)])
-        niche.fetch_internshala(s, pages_per_cat=10)
+        niche.fetch_internshala(s, pages_per_cat=10, internship_pages_per_cat=0)
         assert len(pages) == len(niche.INTERNSHALA_CATS), "one page per category, then stop"
 
     def test_full_page_continues_to_the_next(self):
@@ -387,7 +387,7 @@ class TestInternshala:
             return _Resp(text=_cards(40 if "page-2" not in url else 5))
 
         s = _Session([("internshala.com", route)])
-        niche.fetch_internshala(s, pages_per_cat=10)
+        niche.fetch_internshala(s, pages_per_cat=10, internship_pages_per_cat=0)
         assert any("page-2" in u for u in seen), "a full slate must not be treated as the last page"
 
     def test_later_page_failure_keeps_what_we_got(self):
@@ -397,7 +397,7 @@ class TestInternshala:
             return _Resp(text=_cards(40))
 
         s = _Session([("internshala.com", route)])
-        out = niche.fetch_internshala(s, pages_per_cat=5)
+        out = niche.fetch_internshala(s, pages_per_cat=5, internship_pages_per_cat=0)
         assert len(out) == 40 * len(niche.INTERNSHALA_CATS)
 
     def test_hitting_the_cap_is_reported_as_truncated(self):
@@ -405,16 +405,106 @@ class TestInternshala:
         be a queryable event or the shortfall is invisible."""
         s = _Session([("internshala.com", _Resp(text=_cards(40)))])   # always a full slate
         with patch.object(niche, "logger") as log:
-            niche.fetch_internshala(s, pages_per_cat=2)
+            niche.fetch_internshala(s, pages_per_cat=2, internship_pages_per_cat=0)
         events = [k["extra"].get("event") for _a, k in log.info.call_args_list if "extra" in k]
         assert "niche_truncated" in events
 
     def test_a_walk_that_ends_naturally_is_not_reported_as_truncated(self):
         s = _Session([("internshala.com", _Resp(text=_cards(3)))])    # short slate -> real end
         with patch.object(niche, "logger") as log:
-            niche.fetch_internshala(s, pages_per_cat=10)
+            niche.fetch_internshala(s, pages_per_cat=10, internship_pages_per_cat=0)
         events = [k["extra"].get("event") for _a, k in log.info.call_args_list if "extra" in k]
         assert "niche_truncated" not in events
+
+
+class TestInternshalaInternshipsTree:
+    """The /internships/ tree — a separate corpus from /jobs/, and the one carrying this
+    platform's fresh fresher supply (52-76% posted within 24h, vs 10-12% for /jobs/)."""
+
+    def test_both_trees_are_walked(self):
+        seen = []
+
+        def route(url):
+            seen.append(url)
+            return _Resp(text=_cards(3))          # short slate -> one page per slug
+
+        s = _Session([("internshala.com", route)])
+        niche.fetch_internshala(s, pages_per_cat=1, internship_pages_per_cat=1)
+        assert any("/jobs/" in u for u in seen), "the jobs tree must still be walked"
+        assert any("/internships/" in u for u in seen), "the internships tree was never fetched"
+
+    def test_every_internship_slug_is_requested(self):
+        seen = []
+
+        def route(url):
+            seen.append(url)
+            return _Resp(text=_cards(3))
+
+        s = _Session([("internshala.com", route)])
+        niche.fetch_internshala(s, pages_per_cat=0, internship_pages_per_cat=1)
+        for cat in niche.INTERNSHALA_INTERNSHIP_CATS:
+            assert any(f"/internships/{cat}/" in u for u in seen), f"{cat} was not fetched"
+
+    def test_internship_rows_are_forced_to_entry_level(self):
+        """The /internships/ markup carries NO briefcase chip at all, so the card parser finds no
+        experience and a null experience is scored NEUTRAL by the bot for EVERY user -- an unpaid
+        internship would reach an eight-year engineer at the same weight as a fresher. The tree
+        the card came from is the signal."""
+        no_chip = _CARD.replace(
+            '<div class="row-1-item"><span class="icon ic-16-briefcase"></span><span>{exp}</span></div>', "")
+        html = "<html>" + no_chip.format(
+            i=0, title="Android App Development", company="AppVersal", loc="Greater Noida West",
+            posted="3 days agoBe an early applicant", skills="Kotlin") + "</html>"
+        s = _Session([("internshala.com", _Resp(text=html))])
+        out = niche.fetch_internshala(s, pages_per_cat=0, internship_pages_per_cat=1)
+        assert out, "the internships tree returned nothing"
+        assert all(r["exp"] == "Entry-level" for r in out)
+
+    def test_internship_rows_carry_the_internship_job_type(self):
+        s = _Session([("internshala.com", _Resp(text=_cards(3)))])
+        out = niche.fetch_internshala(s, pages_per_cat=0, internship_pages_per_cat=1)
+        assert all(r["job_type"] == "Internship" for r in out)
+
+    def test_jobs_rows_do_not_claim_to_be_internships(self):
+        s = _Session([("internshala.com", _Resp(text=_cards(3)))])
+        out = niche.fetch_internshala(s, pages_per_cat=1, internship_pages_per_cat=0)
+        assert all(r["job_type"] is None for r in out)
+        assert all(r["exp"] == "1 year(s)" for r in out), "the jobs tree still reads its own chip"
+
+    def test_one_dead_tree_does_not_discard_the_other(self):
+        """A partial outage is not a dead source. Only BOTH trees failing is unreachable."""
+        def route(url):
+            if "/internships/" in url:
+                raise ConnectionError("dropped")
+            return _Resp(text=_cards(3))
+
+        s = _Session([("internshala.com", route)])
+        out = niche.fetch_internshala(s, pages_per_cat=1, internship_pages_per_cat=1)
+        assert len(out) == 3 * len(niche.INTERNSHALA_CATS)
+
+    def test_both_trees_dead_is_unreachable(self):
+        s = _Session([("internshala.com", None)])
+        with pytest.raises(niche.SourceUnreachable):
+            niche.fetch_internshala(s, pages_per_cat=1, internship_pages_per_cat=1)
+
+    def test_zero_cap_skips_a_tree_entirely(self):
+        seen = []
+
+        def route(url):
+            seen.append(url)
+            return _Resp(text=_cards(3))
+
+        s = _Session([("internshala.com", route)])
+        niche.fetch_internshala(s, pages_per_cat=1, internship_pages_per_cat=0)
+        assert not any("/internships/" in u for u in seen)
+
+    def test_no_known_fallback_slugs_are_shipped(self):
+        """Internshala does not 404 an unknown slug -- it silently serves a generic
+        all-categories listing. These three read like valid tech slugs and are exactly that:
+        each returns 50 cards of video editing and graphic design, identical to a
+        nonsense-slug control. Shipping one would quietly pull non-tech into the tier."""
+        for bad in ("testing-internship", "database-internship", "it-internship"):
+            assert bad not in niche.INTERNSHALA_INTERNSHIP_CATS
 
 
 # --------------------------------------------------------------------------- transport helper
