@@ -81,6 +81,87 @@ CREATE TABLE IF NOT EXISTS registry_meta (
 );
 """
 
+# ---------------------------------------------------------------------------
+# Listing sources (aggregators): a work QUEUE + a seen-URL CACHE.
+#
+# These two tables are deliberately SOURCE-AGNOSTIC. An aggregator has the same shape
+# whatever the platform: some fetch (a listing page, a search query, a skill slug) returns a
+# set of job URLs, and most of those URLs are ones we already processed on the last pass.
+# Niche (Unstop/Cutshort/Internshala) is the first adopter, but JobSpy (work unit = one
+# term x location query) and the headed-browser sources (work unit = one listing page) fit
+# without a schema change -- adopting one is seeding rows, not a migration.
+#
+# Why this exists at all: the previous design walked every listing to exhaustion on a 2h
+# tick, re-parsed ~35k cards it had already seen, and re-upserted them into Atlas where
+# `$setOnInsert` made every write a no-op. Measured: 115.6 ms to fully parse a 50-card page
+# vs 3.1 ms to pull just its URLs -- 86 seconds of CPU per sweep, in a burst, on a 3-worker
+# pool shared with delivery. The cache turns that into "parse only what is new"; the queue
+# turns the burst into a flat trickle.
+# ---------------------------------------------------------------------------
+
+# One row per unit of work. `next_poll_at` is the durable schedule, exactly as it is for
+# boards -- so a dropped scheduler tick costs nothing, the unit is simply picked up by the
+# next one. `poll_tier` is EARNED from `new_rows` (see listing_tiers.py), not configured:
+# a page that keeps producing unseen URLs is promoted, a dead page decays to the floor.
+_LISTING_TARGETS_DDL = """
+CREATE TABLE IF NOT EXISTS listing_targets (
+  id            TEXT PRIMARY KEY,
+  source        TEXT NOT NULL,
+  kind          TEXT NOT NULL,
+  slug          TEXT NOT NULL DEFAULT '',
+  page          INTEGER NOT NULL DEFAULT 1,
+  poll_tier     TEXT NOT NULL DEFAULT 'fast',
+  -- The slowest queue this target may ever decay to. Set at seed time from whether the
+  -- source is recency-ORDERED: an unsorted index puts new jobs on any page, so every page
+  -- of it must keep sweeping at the freshness target ('fast'), while a recency-ordered
+  -- listing may let its deep pages fall to 'floor'. See listing_tiers.py.
+  floor_tier    TEXT NOT NULL DEFAULT 'floor',
+  next_poll_at  INTEGER NOT NULL DEFAULT 0,
+  last_checked_at      INTEGER,
+  last_status          TEXT,
+  consecutive_failures INTEGER DEFAULT 0,
+  is_active     INTEGER DEFAULT 1,
+  rows_seen     INTEGER DEFAULT 0,
+  new_rows      INTEGER DEFAULT 0,
+  total_new     INTEGER DEFAULT 0,
+  visits        INTEGER DEFAULT 0,
+  added_at      INTEGER
+);
+CREATE INDEX IF NOT EXISTS ix_listing_due ON listing_targets (is_active, next_poll_at);
+CREATE INDEX IF NOT EXISTS ix_listing_src ON listing_targets (source, kind, slug, page);
+"""
+
+# One row per job URL we have already processed. Keyed on md5(url) -- the SAME hash the
+# pipeline uses for the Mongo `_id`, so the two agree by construction. URLs were verified
+# stable across repeated fetches on all three platforms (identical sets, no query params,
+# no session tokens), which is why a plain URL key beats hashing title+company: a field
+# hash would require the full parse this cache exists to avoid.
+#
+# `resolved` + `payload` are for the TWO-STEP sources. Cutshort's listing carries no date at
+# all -- it lives on the job's own page -- and a job with no date is permanently undeliverable
+# (the freshness gate is `published_time >= cutoff`, which never matches null). Such a row is
+# therefore held here, seen-but-unresolved, WITHOUT being ingested, until its detail GET lands.
+#
+# It has to be held rather than ingested-then-patched because `add_jobs` upserts with
+# `$setOnInsert`: a document written with a null date would keep that null forever, so a date
+# resolved on a later tick could never reach Mongo. `payload` is the parsed listing row,
+# carried across ticks so the resolver can emit a complete job in one go without re-fetching
+# the listing. Never mark resolved on failure, or a transient error writes the job off as
+# undated permanently.
+_SEEN_LISTINGS_DDL = """
+CREATE TABLE IF NOT EXISTS seen_listings (
+  url_hash    TEXT PRIMARY KEY,
+  source      TEXT NOT NULL,
+  url         TEXT,
+  first_seen  INTEGER NOT NULL,
+  last_seen   INTEGER NOT NULL,
+  resolved    INTEGER DEFAULT 1,
+  payload     TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_seen_last ON seen_listings (last_seen);
+CREATE INDEX IF NOT EXISTS ix_seen_unresolved ON seen_listings (source, resolved, first_seen);
+"""
+
 
 def _path():
     return getattr(Config, "REGISTRY_DB_PATH", "data/registry.db")
@@ -110,7 +191,8 @@ def connect():
 def bootstrap_schema(conn=None):
     """Create the tables + indexes (idempotent) and migrate existing tables."""
     conn = conn or connect()
-    conn.executescript(_ATS_DDL + _WORKDAY_DDL + _META_DDL)
+    conn.executescript(_ATS_DDL + _WORKDAY_DDL + _META_DDL
+                       + _LISTING_TARGETS_DDL + _SEEN_LISTINGS_DDL)
     for table in (ATS_TABLE, WORKDAY_TABLE):
         try:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN etag TEXT DEFAULT NULL")

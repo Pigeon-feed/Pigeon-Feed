@@ -228,22 +228,92 @@ Two vocabulary gaps were closed at the same time, both of which sent jobs to the
 
 ## Scheduling
 
-Registered in the [orchestrator](../src/orchestrator.py) `SOURCES` registry with
-`cadence_h = 2`, gated by `NICHE_ENABLED` / `NICHE_DELIVER` (both default off).
+The adapter does **not** walk the listings. It drains a bounded slice of a durable SQLite
+queue every couple of minutes, which is what turns the same coverage from a burst into a
+trickle. Two tables in the board-registry database
+([`src/registry/listings.py`](../src/registry/listings.py)):
 
-Request budget at the current defaults, worst case per run:
+- **`listing_targets`** — one row per unit of work (a listing page, a skill slug). `next_poll_at`
+  is the schedule, so a dropped scheduler tick costs nothing; the target is simply picked up by
+  the next one.
+- **`seen_listings`** — one row per job URL already processed, keyed on `md5(url)`, the same id
+  the pipeline writes as Mongo's `_id`.
 
-| Source | Requests | Note |
+Both are deliberately source-agnostic: an aggregator always has the same shape (some fetch
+returns a set of job URLs, most already known), so JobSpy — where a target is one
+term × location query — and the headed-browser sources fit without a schema change.
+
+### Why this replaced the 2-hour walk
+
+| | before | after |
 |---|---|---|
-| Unstop | ~64 | bounded by the API's own `last_page` (37 + 27 observed), not by the rail |
-| Internshala `/jobs/` | up to 600 | 6 slugs × `NICHE_INTERNSHALA_MAX_PAGES` (100) |
-| Internshala `/internships/` | up to 144 | 24 slugs × `NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES` (6); most slugs exhaust sooner |
-| Cutshort | ~98 | 18 listing pages + `NICHE_CUTSHORT_DETAIL_BUDGET` (80) detail GETs |
+| shape | ~400 requests in a ~4-min burst, 12×/day | ~2.8 requests/minute, continuous |
+| CPU per sweep | 86 s of HTML parsing | ~2 s + full parse of new rows only |
+| Atlas writes | ~35k/sweep, nearly all no-ops | new listings only |
+| peak RAM | whole corpus held in one list | a few hundred rows per tick |
+| a dropped tick | loses that 2h window entirely | costs nothing |
 
-so ~900 at the ceiling, dominated by the `/jobs/` walk. Note that the deep `/jobs/` walk is
-largely **redundant across ticks**: that tree is not recency-ordered, so its fresh set barely
-moves between two-hour runs and the `seen_jobs` ledger collapses the repeats. The trees have
-genuinely different shapes and are worth different cadences.
+The CPU figure is the load-bearing one. Measured on a real 50-card Internshala page: full field
+extraction 115.6 ms, URL-only extraction 3.1 ms. Checking the cache **between** those two steps
+is the whole optimization, so a page whose listings are all known costs ~3% of what it used to.
+The Atlas figure follows from `add_jobs` upserting with `$setOnInsert` — re-ingesting a known
+job was always a write that changed nothing.
+
+Verified live: two consecutive ticks over the *same* pages read 260 rows each; the first found
+237 new, the second found 3, and wall-clock fell from 7.5 s to 2.3 s.
+
+### Pace queues
+
+A target's cadence is **earned**, not configured:
+
+| Tier | Interval | Visits/day |
+|---|---|---|
+| hot | 1h | 24 |
+| fast | 2h | 12 |
+| medium | 4h | 6 |
+| slow | 8h | 3 |
+| floor | 24h | 1 |
+
+Produced something → one step faster. Produced nothing → one step slower. The hysteresis stops
+a single quiet visit from crashing a good page to the floor.
+
+**The floor is a hard rule**: every page is fetched at least once a day whatever its history.
+That is a product requirement, and it doubles as the backstop under the seen-cache — even a
+wedged cache cannot hide a page for more than 24 hours.
+
+**Each target also carries its own floor**, and this is the subtle part. "New rows per visit" is
+the obvious signal and it is actively wrong for an unordered listing: new jobs land on a random
+page, so visiting more often mechanically lowers new-rows-per-visit, which demotes the page,
+which is the opposite of what freshness wants — the loop fights itself. So ordering is recorded
+per source:
+
+- **Unordered** (Unstop, Internshala `/jobs/`, Cutshort) — seeded `floor_tier="fast"` and never
+  decay past 2h. Every page must keep sweeping. That is simply what an unsorted index costs.
+- **Recency-ordered** (Internshala `/internships/`) — page 1 earns `hot`; deep pages are allowed
+  to fall to the 24h floor because they genuinely have nothing to offer.
+
+Steady state is roughly **4,000 fetches/day**, against a configured capacity of 5,760
+(`NICHE_MAX_TARGETS_PER_TICK` × ticks/day).
+
+### Depth is discovered, not configured
+
+Seeding creates page 1 of each slug. A full slate creates page N+1; an empty page deactivates
+itself, and is re-activated automatically if the page before it comes back full. So the queue
+tracks each listing's real shape in both directions — which matters, because those shapes are
+nothing alike: five Internshala job categories end by page ~12 while `it-jobs` runs past 160.
+`NICHE_*_MAX_PAGES` are rails on that discovery, not coverage settings.
+
+### Cutshort's two-step
+
+Cutshort's listing carries no date at all, and a job with no date can never pass the delivery
+gate. Such a row is therefore held in `seen_listings` as **seen-but-unresolved, without being
+ingested**, with its parsed fields in `payload`, until a detail GET supplies `datePosted`.
+
+It has to be held rather than ingested-then-patched: `add_jobs` upserts with `$setOnInsert`, so
+a document written with a null date would keep that null forever and a date resolved on a later
+tick could never reach Mongo. A failed GET leaves the row unresolved for a later retry rather
+than writing the job off as undated. This also fixes what the old rotating detail window did —
+it re-dated jobs it had already dated, because nothing remembered which were done.
 
 **Misfire tolerance matters here in a way it does not for ATS/Workday.** APScheduler's default
 `misfire_grace_time` is one second, so a run that cannot be dispatched immediately — the blocking

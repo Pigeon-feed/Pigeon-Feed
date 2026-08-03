@@ -166,19 +166,51 @@ class Config:
     # 100 covers every category in full plus the fresh-bearing part of it-jobs. `niche_truncated`
     # is logged whenever this rail is what stopped a walk, so a wrong value is visible, not silent.
     NICHE_INTERNSHALA_MAX_PAGES = _int_env("NICHE_INTERNSHALA_MAX_PAGES", 100)
-    # Internshala's /internships/ tree is a separate corpus from /jobs/ above and needs the
-    # OPPOSITE strategy, hence its own cap. Measured the same day: /jobs/ pages held 10-12%
-    # postings under 24h, /internships/ pages 52-76%. And unlike /jobs/ it IS recency-ordered
-    # (page 1 median age 1 day, page 5 -> 6 days, page 10 -> 14 days, exhausted by page 20), so
-    # depth buys nothing the 24h delivery gate can use -- the first few pages ARE the fresh set.
-    # 6 pages x 24 slugs is ~140 requests worst case, and most slugs exhaust well before that.
-    NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES = _int_env("NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES", 6)
-    # Cutshort's LISTING payload carries no date at all; the date lives on each job's own page as
-    # JSON-LD `datePosted`. Without it every Cutshort job is undeliverable (the freshness gate is
-    # `published_time >= cutoff`, which never matches null). Detail GETs are bounded per run and
-    # paced, and the window rotates so successive runs sweep the corpus instead of re-dating the
-    # same head every time. Same N+1-avoidance shape as ATS_SR_MAX_DETAIL_FETCHES.
-    NICHE_CUTSHORT_DETAIL_BUDGET = _int_env("NICHE_CUTSHORT_DETAIL_BUDGET", 80)
+    # Internshala's /internships/ tree is a separate corpus from /jobs/ above and behaves
+    # oppositely. Measured the same day: /jobs/ pages held 10-12% of postings under 24h,
+    # /internships/ pages 52-76%. And unlike /jobs/ it IS recency-ordered (page 1 median age
+    # 1 day, page 5 -> 6 days, page 10 -> 14 days, exhausted by page 20).
+    # NOTE this is now a DISCOVERY rail, not a walk depth: the tier policy is what keeps the
+    # deep pages cheap (they earn the 24h floor within a few quiet visits, ~1 fetch/day each),
+    # so the rail only has to sit above the tree's real end for the queue to find it.
+    NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES = _int_env("NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES", 20)
+
+    # --- Niche pacing: how much of the listing queue one tick drains ---
+    # The niche adapter no longer walks the listings on an alarm; it drains a few targets from
+    # the durable SQLite queue every NICHE_TICK_MINUTES. Sizing, from measured page counts:
+    # Unstop 64 pages + Internshala /jobs/ ~137 + /internships/ ~150 + Cutshort 18 = ~370
+    # targets. Holding the unordered listings at the 2h tier and the internship front pages at
+    # 1h works out to ~4,000 requests/day, i.e. ~2.8/minute -- against the same coverage
+    # arriving today as twelve ~400-request bursts. 8 per tick on a 2-minute tick is 5,760/day
+    # of capacity, leaving headroom for a backlog to drain without ever bursting.
+    NICHE_TICK_MINUTES = _float_env("NICHE_TICK_MINUTES", 2.0)
+    NICHE_MAX_TARGETS_PER_TICK = _int_env("NICHE_MAX_TARGETS_PER_TICK", 8)
+    # Cutshort's date lives on each job's own page, so it costs one GET per job. Spread over
+    # the day this is ~2,000 details/day of capacity, far more than the platform produces --
+    # and unlike the old rotating window it is spent ONLY on jobs whose date we do not have.
+    NICHE_CUTSHORT_DETAIL_PER_TICK = _int_env("NICHE_CUTSHORT_DETAIL_PER_TICK", 3)
+
+    # --- Listing queue + seen-URL cache (shared by any aggregator source) ---
+    # Pace queues. `floor` is a hard product requirement, not a tuning knob: every listing page
+    # is fetched at least once a day whatever its history, which also means the seen-cache can
+    # never permanently hide a page from us.
+    LISTING_TIER_HOT_H = _float_env("LISTING_TIER_HOT_H", 1.0)
+    LISTING_TIER_FAST_H = _float_env("LISTING_TIER_FAST_H", 2.0)
+    LISTING_TIER_MEDIUM_H = _float_env("LISTING_TIER_MEDIUM_H", 4.0)
+    LISTING_TIER_SLOW_H = _float_env("LISTING_TIER_SLOW_H", 8.0)
+    LISTING_TIER_FLOOR_H = _float_env("LISTING_TIER_FLOOR_H", 24.0)
+    # Cold-start spread: a freshly seeded queue would otherwise come due all at once.
+    LISTING_SEED_WINDOW_S = _int_env("LISTING_SEED_WINDOW_S", 1800)
+    # Deliberately SHORTER than the 10-day Mongo retention. Re-processing a still-listed job
+    # while its document exists is a no-op (`add_jobs` uses `$setOnInsert`), so a weekly
+    # re-parse costs almost nothing and buys two things: edits to a live posting get picked up,
+    # and the cache can never drift permanently out of step with the collection.
+    LISTING_SEEN_TTL_DAYS = _int_env("LISTING_SEEN_TTL_DAYS", 7)
+    # Consecutive ticks that read listings but found NOTHING new before we warn. This is the
+    # only way the seen-cache can fail invisibly -- every fetch succeeds, nothing errors, and
+    # the feed silently stops producing -- so it needs its own signal. 120 ticks is ~4 hours at
+    # the 2-minute default: long enough that a genuinely quiet spell will not trip it.
+    NICHE_ZERO_NEW_ALERT_TICKS = _int_env("NICHE_ZERO_NEW_ALERT_TICKS", 120)
 
     # --- Naukri browser fetcher (HEADED Chromium; needs xvfb on server). Default OFF. ---
     NAUKRI_ENABLED = os.getenv("NAUKRI_ENABLED", "0") == "1"

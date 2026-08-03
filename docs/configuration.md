@@ -32,7 +32,7 @@ run ingest-only (`*_ENABLED=1`, `*_DELIVER=0`) to build the corpus without pushi
 | ATS (Greenhouse/Lever/Ashby/SmartRecruiters/Workable/Breezy) | `ATS_INGESTER_ENABLED` | `ATS_DELIVER` | Registry-backed; 30-min tick, real cadence from the poll scheduler. |
 | Workday | `WORKDAY_ENABLED` | `WORKDAY_DELIVER` | Registry-backed; 30-min tick. |
 | JobSpy (Indeed/Naukri/LinkedIn) | `JOBSPY_ENABLED` | `JOBSPY_DELIVER` | `JOBSPY_PROXIES` (comma-separated `user:pass@host:port`) required to unlock Naukri/LinkedIn. |
-| Niche (Unstop/Cutshort/Internshala) | `NICHE_ENABLED` | `NICHE_DELIVER` | 2h tick; walks each listing to exhaustion (~4 min/run). See [niche-adapter](./niche-adapter.md). |
+| Niche (Unstop/Cutshort/Internshala) | `NICHE_ENABLED` | `NICHE_DELIVER` | Queue-backed like ATS/Workday: a 2-min tick drains a few listing pages from SQLite, so the load is a flat trickle rather than a burst. See [niche-adapter](./niche-adapter.md). |
 | Naukri (headed browser) | `NAUKRI_ENABLED` | `NAUKRI_DELIVER` | `NAUKRI_HEADLESS` default `0` (headless is Access-Denied); needs xvfb on server. |
 | Wellfound (headed browser) | `WELLFOUND_ENABLED` | `WELLFOUND_DELIVER` | DataDome; needs xvfb. |
 | RSS / Google-Alerts | `RSS_ENABLED` (default **`1`**) | n/a | The one source ON by default. Set `0` for a structured-only run. |
@@ -52,14 +52,20 @@ run ingest-only (`*_ENABLED=1`, `*_DELIVER=0`) to build the corpus without pushi
 
 | Var | Default | Meaning |
 |---|---|---|
-| `FRESH_MODE` | `1` | Shallow newest-pages fetch (cheap hourly cycles). `0` = deep one-off backfill (more pages, larger `results_per_query`). **Does not apply to niche** — its listings aren't recency-ordered, so a shallow read sees nothing new; there it only zeroes the Cutshort date budget. |
+| `FRESH_MODE` | `1` | Shallow newest-pages fetch (cheap hourly cycles). `0` = deep one-off backfill (more pages, larger `results_per_query`). **Does not apply to niche** — its coverage is governed by the listing queue's pace tiers, not by a per-run depth. |
 | `JOBSPY_HOURS_OLD` | `48` | JobSpy's native recency filter (only jobs newer than this). |
 | `ATS_ENUM_CAP` | `2500` | Per-host slug enumeration cap during ATS registry refresh. |
 | `WORKDAY_ENUM_CAP` | `1500` | Same for Workday. |
-| `NICHE_UNSTOP_MAX_PAGES` | `40` | Safety rail on the Unstop walk. It reports `last_page` (34 / 26) and stops there, so this is never normally reached. |
-| `NICHE_INTERNSHALA_MAX_PAGES` | `100` | What actually bounds the Internshala `/jobs/` walk (no page count is published). 5 of 6 categories end by page 15; `it-jobs` runs past 120 but its far tail is stale. Hitting it logs `niche_truncated` (INFO — expected for `it-jobs`). |
-| `NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES` | `6` | Depth for the Internshala `/internships/` tree — a separate, much fresher corpus (52–76% posted within 24h vs 10–12% for `/jobs/`). Unlike `/jobs/` it *is* recency-ordered, so this is a coverage setting rather than a safety rail: page 5 is already ~a week old. Set either page cap to `0` to skip that tree. |
-| `NICHE_CUTSHORT_DETAIL_BUDGET` | `80` | Per-run budget for the Cutshort per-job detail GET that resolves `datePosted`. The listing has no date at all, so without this Cutshort is 100% undeliverable. Window rotates per run so successive runs sweep the corpus. |
+| `NICHE_UNSTOP_MAX_PAGES` | `40` | Rail on how deep page-DISCOVERY may grow the Unstop queue. The API reports `last_page` (37 / 27 observed) and discovery stops there, so this is never normally reached. |
+| `NICHE_INTERNSHALA_MAX_PAGES` | `100` | Rail on page-discovery for the Internshala `/jobs/` tree (no page count is published). Five of six categories end by page ~12; `it-jobs` runs past 160, so this is what bounds it. |
+| `NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES` | `20` | Discovery rail for the Internshala `/internships/` tree — a separate, much fresher corpus (52–76% posted within 24h vs 10–12% for `/jobs/`). It *is* recency-ordered, so its deep pages earn the 24h floor on their own; the rail only has to sit above the tree's real end (~page 16) for discovery to find it. |
+| `NICHE_TICK_MINUTES` | `2` | How often the niche adapter drains its listing queue. Minutes, not hours: a 1h pace queue can only be honoured if the pump runs far more often than the queue it drains. |
+| `NICHE_MAX_TARGETS_PER_TICK` | `8` | Targets (listing pages) fetched per tick. This is what bounds a tick's wall-clock, memory and request rate — the knob that keeps the load flat instead of bursty. 8 × 720 ticks = 5,760 fetches/day of capacity against a ~4,000/day steady state. |
+| `NICHE_CUTSHORT_DETAIL_PER_TICK` | `3` | Per-tick budget for the Cutshort detail GET that resolves `datePosted`. The listing has no date at all, so without it Cutshort is 100% undeliverable. Unlike the old rotating window, it is spent ONLY on listings whose date we do not yet have. |
+| `NICHE_ZERO_NEW_ALERT_TICKS` | `120` | Consecutive ticks that read listings but find nothing new before warning (`listing_starvation_suspected`). The seen-cache's only invisible failure mode: fetches succeed, nothing errors, and the feed silently stops producing. ~4h at the default tick. |
+| `LISTING_TIER_{HOT,FAST,MEDIUM,SLOW,FLOOR}_H` | `1/2/4/8/24` | Pace queues for listing targets. A target's tier is earned from whether it produces new rows, clamped to its own floor. `FLOOR` is a hard rule: every page is fetched at least daily. |
+| `LISTING_SEEN_TTL_DAYS` | `7` | How long a processed job URL stays cached. Deliberately shorter than the 10-day Mongo retention, so a weekly re-parse is a no-op upsert that picks up edits and stops the cache drifting out of step with the collection. |
+| `LISTING_SEED_WINDOW_S` | `1800` | Cold-start spread for a freshly seeded queue, so first polls trickle rather than stampede. |
 | `CATEGORY_LLM` | `0` | Optional Groq fallback to categorize titles the rules can't place. Off by default to spare shared Groq quota; cached. |
 
 ## Board registry & scheduler

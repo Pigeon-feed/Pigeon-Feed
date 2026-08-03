@@ -1,114 +1,233 @@
 """Niche India sources adapter — Unstop / Cutshort / Internshala (HTTP fetchers).
-Each fetcher tags its own `src`; date parsing (ISO, Unstop's GMT-offset stamp, or
-'posted X ago') is reused via `_pub`."""
+
+This adapter does NOT walk the listings. It drains a few units of work from the durable
+queue in `src/registry/listings.py` on every tick, which is what makes the load flat: the
+same coverage that used to arrive as a ~400-request burst every two hours now arrives as a
+handful of requests every couple of minutes.
+
+Three properties fall out of that, and each one fixed a real problem:
+
+  * **A dropped tick costs nothing.** `next_poll_at` in SQLite is the schedule, so an
+    undispatched tick just means the due targets are picked up by the next one. Previously
+    the tick WAS the fetch, so a missed one silently lost that entire window.
+  * **Work is not repeated.** The seen-cache is consulted between the cheap URL extraction
+    and the expensive field extraction, so a page whose 50 listings are all known costs
+    ~3 ms instead of ~116 ms, and produces no pipeline work and no Atlas writes at all.
+    (`add_jobs` upserts with `$setOnInsert`, so re-ingesting a known job was always a no-op
+    write — ~35k of them per sweep.)
+  * **Memory is flat.** A tick holds a few hundred rows, not the whole corpus.
+
+Gated by NICHE_ENABLED / NICHE_DELIVER.
+"""
 import time
 from typing import List, Optional
 
 from src import metrics
-from src.config import logger
+from src.config import Config, logger
 from src.adapters.base import RawJob
+
+
+def _cfg(name, default):
+    return getattr(Config, name, default)
 
 
 class NicheAdapter:
     name = "niche"
     needs_enrichment = False
-    # NOT source-scoped. Each job now carries its platform's own skill / work-function text in
-    # RawJob.extra, so `classify_category` can judge it on real signal. The previous blanket
-    # `source_scoped = True` asserted the whole batch was already tech-filtered, which is simply
-    # untrue for Unstop -- its API has no category filter (category=, specialization= and course=
-    # are all ignored) and the fetcher applies none -- so every title NON_TECH_RE happened to miss
-    # was kept and relabelled "software engineering and development". Measured on a live run that
-    # was 30% of intake: telecalling, telesales, personal-assistant and patent-filing roles.
-    # With `extra` populated the classifier keeps the real tech (VLSI, robotics, data-governance)
-    # and drops the rest on its own merits. Internshala's slugs and Cutshort's skill pages are
-    # genuinely tech-scoped, so they lose almost nothing (100 -> 97 on a 100-job sample).
+    # NOT source-scoped. Each job carries its platform's own skill / work-function text in
+    # RawJob.extra, so `classify_category` can judge it on real signal. A blanket
+    # `source_scoped = True` asserts the whole batch is already tech-filtered, which is simply
+    # untrue for Unstop -- its API has no category filter (category=, specialization= and
+    # course= are all ignored) and the fetcher applies none. Measured on a live run, 30% of
+    # intake was telecalling, telesales, personal-assistant and patent-filing roles.
     source_scoped = False
 
-    def __init__(self, sources: Optional[list] = None, fresh: bool = True):
-        self.sources = sources or ["unstop", "cutshort", "internshala"]
+    def __init__(self, sources: Optional[list] = None, fresh: bool = True,
+                 max_targets: Optional[int] = None, detail_budget: Optional[int] = None):
+        self.sources = sources
         self.fresh = fresh
+        self.max_targets = int(max_targets if max_targets is not None
+                               else _cfg("NICHE_MAX_TARGETS_PER_TICK", 8))
+        self.detail_budget = int(detail_budget if detail_budget is not None
+                                 else _cfg("NICHE_CUTSHORT_DETAIL_PER_TICK", 3))
+        # Filled by fetch(), applied by commit() -- see commit() for why the split exists.
+        self._pending_seen = []
+        self._pending_results = []
+        self._pending_resolved = []
 
-    def _depth(self, src: str) -> dict:
-        """Per-source depth. `fresh` no longer means "read only the first few pages": none of
-        the three listings is recency-ordered, so a shallow read cannot see a new posting at all
-        (it is invisible, not merely late). Depth is bounded by the NICHE_*_MAX_PAGES rails in
-        config; `fresh` only trims Cutshort's detail-date budget, which is the one genuinely
-        expensive part of the run."""
-        if src == "cutshort" and not self.fresh:
-            return {"detail_budget": 0}   # deep backfill: skip the per-job date pass
-        return {}
+    # ------------------------------------------------------------------ fetch
 
     def fetch(self) -> List[RawJob]:
-        from src.sources.niche import FETCHERS, SRC_DOMAIN, SourceUnreachable, _session, _pub
+        from src.registry import listings
+        from src.sources import niche as ns
 
-        session = _session()
-        out, seen = [], set()
-        outcomes = {}
+        # Idempotent: INSERT OR IGNORE, so it costs nothing on a warm queue and picks up any
+        # slug added since the last boot without touching live polling state.
+        if listings.count_targets("unstop") + listings.count_targets("internshala") == 0:
+            listings.seed_targets(ns.seed_specs())
 
-        for src in self.sources:
+        due = listings.get_due_targets(self.max_targets)
+        session = ns._session()
+        out, attempted, ok_count = [], 0, 0
+        per_source = {}
+
+        for target in due:
+            attempted += 1
+            src, kind = target["source"], target["kind"]
             t0 = time.perf_counter()
             try:
-                rows = FETCHERS[src](session, **self._depth(src))
-            except SourceUnreachable:
-                # The source answered nothing at all. Distinguished from "answered, had no rows"
-                # so a real outage cannot hide behind a quiet day -- the same empty-vs-unreachable
-                # split the ATS/Workday fetchers make.
-                outcomes[src] = "unreachable"
-                metrics.source_runs.labels(f"niche:{src}", "unreachable").inc()
-                logger.warning("Niche source unreachable", extra={
-                    "event": "niche_source_failed", "service": "Niche", "source": src,
-                    "outcome": "unreachable"})
-                continue
+                rows, deferred, meta = ns.fetch_target(
+                    session, target, lambda hs, s=src: listings.filter_new(s, hs))
             except Exception as e:
-                outcomes[src] = "error"
-                metrics.source_runs.labels(f"niche:{src}", "error").inc()
-                logger.exception("Niche source failed", extra={
-                    "event": "niche_source_failed", "service": "Niche", "source": src,
-                    "outcome": "error", "error_type": type(e).__name__, "error": str(e)[:200]})
+                logger.exception("Niche target failed", extra={
+                    "event": "niche_target_failed", "service": "Niche", "source": src,
+                    "target": target["id"], "error_type": type(e).__name__,
+                    "error": str(e)[:200]})
+                self._pending_results.append({"target": target, "ok": False})
                 continue
 
-            kept = dated = 0
-            for r in rows:
-                if not isinstance(r, dict):
-                    continue
-                url = (r.get("url") or "").strip()
-                title = (r.get("title") or "").strip()
-                if not url or not title or url in seen:
-                    continue
-                seen.add(url)
-                tag = r.get("src", src)
-                published = _pub(r.get("published"))
-                if published is not None:
-                    dated += 1
-                kept += 1
-                out.append(RawJob(
-                    title=title,
-                    url=url,
-                    company=(r.get("company") or "").strip(),
-                    location=r.get("location") or "India",
-                    # A fetcher may KNOW the employment type from context the title doesn't carry
-                    # -- everything under Internshala's /internships/ tree is an internship even
-                    # when the title reads "Android App Development". Otherwise default to
-                    # Full-time and let the pipeline's word-bounded title check decide.
-                    job_type=r.get("job_type") or "Full-time",
-                    published=published,
-                    experience=r.get("exp"),
-                    source=SRC_DOMAIN.get(tag, tag),
-                    source_tag=f"niche:{tag}",
-                    extra=(r.get("extra") or "")[:400],
-                ))
+            if not meta.get("ok"):
+                self._pending_results.append({"target": target, "ok": False})
+                metrics.source_runs.labels(f"niche:{src}", "error").inc()
+                continue
+            ok_count += 1
 
-            outcomes[src] = "ok"
+            # Two-step rows are recorded immediately: nothing is being ingested for them yet,
+            # so there is no ordering hazard, and recording them is what stops the same
+            # listing being re-queued on every single tick.
+            if deferred:
+                listings.mark_seen(src, deferred, resolved=False)
+
+            for r in rows:
+                job = self._to_raw(r, src)
+                if job is not None:
+                    out.append(job)
+                    self._pending_seen.append((src, r["url_hash"], r["url"]))
+
+            self._pending_results.append({
+                "target": target, "ok": True, "rows_seen": meta.get("rows_seen", 0),
+                "new_rows": meta.get("new_rows", 0), "exhausted": meta.get("exhausted", False)})
+
+            # A full slate means the listing continues past this page, so make sure the next
+            # one exists. Depth is discovered rather than configured.
+            if meta.get("full_slate"):
+                listings.ensure_next_page(
+                    dict(target, floor_tier=ns.floor_tier_for(src, kind, int(target["page"]) + 1)),
+                    ns.max_pages_for(src, kind))
+
+            agg = per_source.setdefault(src, {"targets": 0, "rows": 0, "new": 0})
+            agg["targets"] += 1
+            agg["rows"] += meta.get("rows_seen", 0)
+            agg["new"] += meta.get("new_rows", 0)
             metrics.source_runs.labels(f"niche:{src}", "ok").inc()
-            logger.info("Niche source complete", extra={
-                "event": "niche_source_complete", "service": "Niche", "source": src,
-                "outcome": "ok" if kept else "empty", "fetched": len(rows), "kept": kept,
-                "dated": dated, "undated": kept - dated,
+            logger.debug("Niche target complete", extra={
+                "event": "niche_target_complete", "service": "Niche", "source": src,
+                "target": target["id"], "rows_seen": meta.get("rows_seen", 0),
+                "new_rows": meta.get("new_rows", 0),
                 "fetch_ms": int((time.perf_counter() - t0) * 1000)})
 
-        # A partial outage still returns what the healthy sources produced -- but a TOTAL one must
-        # surface as a run failure, or `run_source` records ok=True, the circuit breaker never
-        # counts it, and the zero-fetch alert is the only (much later) signal.
-        if self.sources and not any(v == "ok" for v in outcomes.values()):
-            raise RuntimeError(f"all niche sources failed: {outcomes}")
+        out.extend(self._resolve_deferred(session, listings, ns))
+
+        total_rows = total_new = 0
+        for src, agg in per_source.items():
+            metrics.listing_rows_seen.labels(src).inc(agg["rows"])
+            metrics.listing_rows_new.labels(src).inc(agg["new"])
+            total_rows += agg["rows"]
+            total_new += agg["new"]
+        logger.info("Niche tick complete", extra={
+            "event": "niche_tick_complete", "service": "Niche",
+            "targets_due": len(due), "targets_ok": ok_count, "emitted": len(out),
+            "rows_seen": total_rows, "rows_new": total_new, "per_source": per_source,
+            "queue_active": listings.count_targets(active_only=True)})
+        self._check_starvation(listings, total_rows, total_new)
+
+        # Every target we tried failed -> a real run failure the circuit breaker can see.
+        # An EMPTY queue is not a failure (nothing was due); only attempted-and-all-failed is.
+        if attempted and not ok_count:
+            raise RuntimeError(f"all {attempted} niche targets failed this tick")
         return out
+
+    # ------------------------------------------------------------------ helpers
+
+    def _check_starvation(self, listings, rows_seen, new_rows):
+        """Warn when the tier is reading listings but never finding anything new.
+
+        This is the one way the seen-cache can fail invisibly: if it wrongly answers "already
+        seen", every fetch still succeeds, nothing errors, no board is marked down, and the
+        feed just quietly stops producing. `source_zero_fetch` cannot catch it either, because
+        rows ARE being fetched. So the streak is tracked in SQLite across ticks and warned on
+        once it is long enough to be implausible rather than merely quiet.
+        """
+        streak = listings.note_tick_yield(rows_seen, new_rows)
+        threshold = int(_cfg("NICHE_ZERO_NEW_ALERT_TICKS", 120))
+        if streak and streak == threshold:
+            logger.warning("Listing tier has produced nothing new for many ticks", extra={
+                "event": "listing_starvation_suspected", "service": "Niche",
+                "consecutive_zero_new_ticks": streak, "rows_seen_this_tick": rows_seen,
+                "hint": "listings are being read but nothing is new -- suspect the seen-cache"})
+
+    def _resolve_deferred(self, session, listings, ns):
+        """Spend this tick's detail budget on listings whose date we still do not have."""
+        if self.detail_budget <= 0:
+            return []
+        rows, resolved = ns.resolve_cutshort_dates(session, self.detail_budget)
+        out = []
+        for r in rows:
+            job = self._to_raw(r, "cutshort")
+            if job is not None:
+                out.append(job)
+        self._pending_resolved.extend(resolved)
+        return out
+
+    def _to_raw(self, r, src) -> Optional[RawJob]:
+        from src.sources.niche import SRC_DOMAIN, _pub
+        url = (r.get("url") or "").strip()
+        title = (r.get("title") or "").strip()
+        if not url or not title:
+            return None
+        tag = r.get("src", src)
+        return RawJob(
+            title=title,
+            url=url,
+            company=(r.get("company") or "").strip(),
+            location=r.get("location") or "India",
+            # A fetcher may KNOW the employment type from context the title does not carry --
+            # everything under Internshala's /internships/ tree is an internship even when the
+            # title reads "Android App Development".
+            job_type=r.get("job_type") or "Full-time",
+            published=_pub(r.get("published")),
+            experience=r.get("exp"),
+            source=SRC_DOMAIN.get(tag, tag),
+            source_tag=f"niche:{tag}",
+            extra=(r.get("extra") or "")[:400],
+        )
+
+    # ------------------------------------------------------------------ commit
+
+    def commit(self, stats=None):
+        """Persist queue + cache state AFTER the pipeline has accepted this tick's rows.
+
+        The split matters. If a URL were marked seen at fetch time and the ingest then failed,
+        that job would be "already processed" forever without ever having been written --
+        silently lost until the cache TTL expired days later. Deferring to here means a failed
+        ingest simply leaves the targets due and the URLs unseen, so the next tick retries
+        them. Best-effort: a failure here costs a duplicate fetch next tick, never a lost job,
+        so it must not turn a successful ingest into a failed run.
+        """
+        from src.registry import listings
+        try:
+            by_source = {}
+            for src, h, u in self._pending_seen:
+                by_source.setdefault(src, []).append((h, u))
+            for src, entries in by_source.items():
+                listings.mark_seen(src, entries)
+            if self._pending_resolved:
+                listings.mark_resolved(self._pending_resolved)
+            if self._pending_results:
+                listings.record_target_results(self._pending_results)
+        except Exception as e:
+            logger.exception("Niche commit failed", extra={
+                "event": "niche_commit_failed", "service": "Niche",
+                "error_type": type(e).__name__, "error": str(e)[:200]})
+        finally:
+            self._pending_seen, self._pending_results, self._pending_resolved = [], [], []

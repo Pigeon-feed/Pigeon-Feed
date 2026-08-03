@@ -4,6 +4,7 @@ Each adapter's underlying fetcher is mocked with sample rows; we assert the
 fetch()->[RawJob] mapping (fields, source tagging, date normalization). No network,
 no browser, no DB.
 """
+import json
 from datetime import datetime, timezone
 
 import pytest
@@ -57,34 +58,57 @@ class TestNaukriAdapter:
 
 
 class TestNicheAdapter:
-    def test_maps_and_tags_by_source(self, mocker):
+    """The adapter now drains a bounded slice of the SQLite listing queue rather than walking
+    the listings; its behaviour is covered in depth in test_niche_adapter.py. What is pinned
+    here is the row -> RawJob mapping that the rest of the pipeline depends on."""
+
+    def test_maps_and_tags_by_source(self, mocker, tmp_path, monkeypatch):
+        from src.config import Config
+        from src.registry import db as rdb
+        monkeypatch.setattr(Config, "REGISTRY_DB_PATH", str(tmp_path / "l.db"), raising=False)
+        rdb.reset()
+
         rows = [{"title": "Python Developer", "company": "Acme", "location": "Remote",
                  "url": "https://unstop.com/j1", "exp": "Entry-level",
-                 "published": "2026-06-01T00:00:00", "src": "unstop"}]
-        fake = {"unstop": lambda s, **k: rows,
-                "cutshort": lambda s, **k: [],
-                "internshala": lambda s, **k: []}
-        mocker.patch("src.sources.niche.FETCHERS", fake)
+                 "published": "2026-06-01T00:00:00", "src": "unstop",
+                 "url_hash": "h1"}]
+        target = {"id": "unstop:jobs::1", "source": "unstop", "kind": "jobs", "slug": "",
+                  "page": 1, "poll_tier": "fast", "floor_tier": "fast"}
+        mocker.patch("src.registry.listings.get_due_targets", return_value=[target])
+        mocker.patch("src.sources.niche.fetch_target", return_value=(
+            rows, [], {"ok": True, "exhausted": False, "full_slate": False,
+                       "rows_seen": 1, "new_rows": 1}))
         mocker.patch("src.sources.niche._session", return_value=None)
 
-        jobs = NicheAdapter().fetch()
+        jobs = NicheAdapter(detail_budget=0).fetch()
 
         assert len(jobs) == 1
         assert jobs[0].source == "unstop.com"
         assert jobs[0].source_tag == "niche:unstop"
         assert jobs[0].published is not None    # ISO parsed
 
-    def test_deduplicates_within_batch(self, mocker):
-        rows = [{"title": "A", "url": "https://x/1", "src": "unstop"},
-                {"title": "B", "url": "https://x/1", "src": "unstop"}]  # same url
-        mocker.patch("src.sources.niche.FETCHERS",
-                     {"unstop": lambda s, **k: rows, "cutshort": lambda s, **k: [],
-                      "internshala": lambda s, **k: []})
-        mocker.patch("src.sources.niche._session", return_value=None)
+    def test_duplicate_urls_within_a_page_collapse(self, tmp_path, monkeypatch):
+        """`fresh` is a set, so a URL repeated on one page would pass the cache check twice."""
+        from src.sources.niche import fetch_target, _job_id
+        dupe = {"headline": "A", "publicUrl": "https://cutshort.io/j/1",
+                "companyDetails": {"name": "Acme"}, "locations": ["Pune"],
+                "expRange": {"min": 1}, "allSkills": []}
 
-        jobs = NicheAdapter(sources=["unstop"]).fetch()
+        class _R:
+            status_code = 200
+            text = ('<script id="__NEXT_DATA__">'
+                    + json.dumps({"p": {"jobs": [dupe, dict(dupe)]}}) + "</script>")
 
-        assert len(jobs) == 1
+        class _S:
+            def get(self, url, timeout=None, **kw):
+                return _R()
+
+        _rows, deferred, meta = fetch_target(
+            _S(), {"id": "cutshort:skill:python:1", "source": "cutshort", "kind": "skill",
+                   "slug": "python", "page": 1, "poll_tier": "fast", "floor_tier": "fast"},
+            lambda hs: set(hs))
+        assert meta["rows_seen"] == 2
+        assert len(deferred) == 1, "the same URL is only carried forward once"
 
 
 class _FakeDF:

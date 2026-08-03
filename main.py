@@ -213,6 +213,27 @@ async def main():
     if Config.WORKDAY_ENABLED:
         registry.bootstrap_from_mongo("workday", _wd_col())
 
+    # --- Listing queue: seed the niche work units (one per listing page / skill slug). Runs on
+    # every boot because it is INSERT OR IGNORE -- it picks up slugs added since the last
+    # deploy and never resets live polling state. Depth beyond page 1 is discovered at runtime
+    # from a full slate, so this seeds only the entry points. ---
+    if Config.NICHE_ENABLED:
+        from src.registry import listings as _listings
+        from src.sources import niche as _niche
+        _seeded = _listings.seed_targets(_niche.seed_specs())
+        logger.info("Listing queue ready", extra={
+            "event_category": "initialization", "service": "Niche", "seeded": _seeded,
+            "targets_total": _listings.count_targets(),
+            "targets_active": _listings.count_targets(active_only=True)})
+
+        def _prune_seen_listings():
+            _listings.prune_seen()
+
+        # Daily: expire cache entries not seen for LISTING_SEEN_TTL_DAYS, so every job is
+        # re-parsed at least weekly (picks up edits, bounds the table).
+        scheduler.add_job(_prune_seen_listings, trigger="interval", hours=24,
+                          id="listing_seen_prune", executor="blocking_pool")
+
     # --- Registry reconcile: keep SQLite in sync with the Mongo catalog on an interval, so a
     # BigQuery refresh (updates Mongo from a laptop) auto-propagates to the running server --
     # adds new boards, retires dropped ones, never touches live polling state. No-op when the

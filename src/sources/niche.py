@@ -5,16 +5,23 @@ the ATS (differentiation) and JobSpy (Indeed/LinkedIn volume) tiers. All HTTP-on
 (no proxy, no browser). Every source is India-native, so no India re-filter needed.
 Gated by NICHE_ENABLED / NICHE_DELIVER.
 
-Two invariants this module exists to hold:
+Nothing here walks a listing. Each function fetches exactly ONE target — a page, a skill slug
+— and the adapter drains a bounded slice of the queue in `src/registry/listings.py` per tick.
 
-  1. **Empty is not unreachable.** A listing that returns zero rows is a healthy answer; a
-     listing we could not reach is a health failure. Collapsing the two hides an outage behind
-     "no new jobs today", so a source that cannot be reached at all raises `SourceUnreachable`
-     and the adapter turns that into a real run failure the circuit breaker can see.
+Three invariants this module exists to hold:
+
+  1. **Empty is not unreachable.** A listing that returns zero rows is a healthy answer that
+     retires the target; a listing we could not REACH is a transient failure that must back
+     off and try again. Collapsing the two would let one timeout permanently truncate a
+     source, so every fetcher reports `ok` and `exhausted` separately.
   2. **Real date or None, never now().** The delivery freshness gate is
      `published_time >= now - MAX_DELIVER_AGE_HOURS`, and a faked date would push a months-old
      posting as new. Each source's own format is parsed here; anything unparseable stays None
      (stored for the corpus, never delivered).
+  3. **Cheap before expensive.** The seen-cache is consulted between URL extraction and field
+     extraction. On a real 50-card Internshala page that is 3.1 ms against 115.6 ms, so a page
+     of already-known listings costs almost nothing — which is what makes visiting pages every
+     couple of hours affordable in the first place.
 
 See docs/niche-adapter.md for the per-source shape and why each choice was made.
 """
@@ -30,14 +37,6 @@ from src.pipeline.ghost import parse_relative_date
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 SRC_DOMAIN = {"unstop": "unstop.com", "internshala": "internshala.com", "cutshort": "cutshort.io"}
-
-
-class SourceUnreachable(RuntimeError):
-    """A niche source could not be reached AT ALL (every entry point failed).
-
-    Mirrors `workday.BoardUnreachable`. Raised only when nothing came back; a source that
-    answered and happened to have no rows returns an empty list instead.
-    """
 
 
 def _cfg(name, default):
@@ -139,48 +138,26 @@ def _unstop_row(j, opp):
             "exp": exp, "published": published, "extra": _unstop_extra(j), "src": "unstop"}
 
 
-def fetch_unstop(session, pages=None, per_page=30):
-    """Both jobs (~1k) AND internships (~770, all fresher).
+def _unstop_page(session, opp, page, per_page=30):
+    """ONE Unstop listing page -> (items, meta). `items` are raw API dicts.
 
-    Walks the whole listing. The API is NOT ordered by recency (page 5 held rows four days older
-    than page 17) and exposes no sort parameter, so reading only the first few pages leaves a
-    newly-posted job invisible forever rather than merely late. `last_page` is authoritative for
-    where to stop; `pages` is a safety rail.
+    The API is not ordered by recency (page 5 held rows four days older than page 17) and
+    exposes no sort parameter, so no page is more valuable than another and every one of them
+    has to be swept at the freshness target — see `floor_tier` in listing_tiers.py.
     """
-    cap = int(pages if pages is not None else _cfg("NICHE_UNSTOP_MAX_PAGES", 40))
-    out, reached, truncated = [], False, False
-    for opp in ("jobs", "internships"):
-        for p in range(1, cap + 1):
-            r = _get(session, _UNSTOP_URL.format(opp=opp, per_page=per_page, page=p))
-            if r is None:
-                if p > 1:      # keep what we have; a later-page failure is not a dead source
-                    logger.warning("Niche page fetch failed", extra={
-                        "event": "niche_page_failed", "service": "Niche",
-                        "source": "unstop", "opportunity": opp, "page": p})
-                break
-            try:
-                d = (r.json() or {}).get("data") or {}
-            except Exception:
-                break
-            reached = True
-            rows = d.get("data") or []
-            if not rows:
-                break
-            for j in rows:
-                if isinstance(j, dict):
-                    out.append(_unstop_row(j, opp))
-            last_page = d.get("last_page")
-            if last_page and p >= int(last_page):
-                break
-            if p >= cap and last_page and int(last_page) > cap:
-                truncated = True
-    if not reached:
-        raise SourceUnreachable("unstop")
-    if truncated:
-        logger.warning("Niche listing truncated by page cap", extra={
-            "event": "niche_truncated", "service": "Niche", "source": "unstop",
-            "status": "truncated", "cap": cap})
-    return out
+    r = _get(session, _UNSTOP_URL.format(opp=opp, per_page=per_page, page=page))
+    if r is None:
+        return [], {"ok": False, "exhausted": False, "full_slate": False}
+    try:
+        d = (r.json() or {}).get("data") or {}
+    except Exception:
+        return [], {"ok": False, "exhausted": False, "full_slate": False}
+    rows = [j for j in (d.get("data") or []) if isinstance(j, dict)]
+    last_page = d.get("last_page")
+    # `last_page` is authoritative for where the listing ends, so a page beyond it is
+    # exhausted even if this particular request happened to return rows.
+    beyond = bool(last_page) and page >= int(last_page)
+    return rows, {"ok": True, "exhausted": not rows, "full_slate": bool(rows) and not beyond}
 
 
 # ---------------- Cutshort ----------------
@@ -243,56 +220,66 @@ def _cutshort_detail_date(session, url):
     return _pub(m.group(1)) if m else None
 
 
-def fetch_cutshort(session, skills=None, detail_budget=None, detail_offset=None):
-    """Listing pass over the skill slugs, then a BOUNDED date-resolution pass.
+def _cutshort_page(session, skill, page=1):
+    """ONE Cutshort skill listing -> (items, meta). `items` are raw job dicts from
+    `__NEXT_DATA__`.
 
-    The listing payload has no date field of any kind, so listing-only output is 100%
-    undeliverable (the freshness gate never matches a null `published_time`). The date exists
-    only on each job's own page, so we spend a capped number of detail GETs per run, paced with
-    jitter against the single host. The window ROTATES on the clock so successive runs sweep the
-    corpus instead of re-dating the same head forever — there is no recency order to exploit.
+    Cutshort's `?page=N` does not paginate — SSR always renders page 1 — so a skill slug is a
+    single target and `full_slate` is always False. Breadth comes from the slug list.
     """
-    budget = int(_cfg("NICHE_CUTSHORT_DETAIL_BUDGET", 80) if detail_budget is None else detail_budget)
-    out, seen, reached = [], set(), False
-    for sk in (skills if skills is not None else CUTSHORT_SKILLS):
-        r = _get(session, f"https://cutshort.io/jobs/{sk}-jobs", timeout=25)
-        if r is None:
-            continue
-        reached = True
-        for j in (_cutshort_jobs(r.text) or []):
-            if not isinstance(j, dict):
-                continue
-            url = j.get("publicUrl", "")
-            if not url or url in seen:
-                continue
-            seen.add(url)
-            cd = j.get("companyDetails") or {}
-            out.append({"title": j.get("headline", ""),
-                        "company": cd.get("name") or cd.get("companyName") or "",
-                        "location": ", ".join(str(l) for l in (j.get("locations") or [])) or "India",
-                        "url": url, "exp": _cutshort_exp(j.get("expRange")),
-                        "published": None, "extra": " ".join(j.get("allSkills") or [])[:400],
-                        "src": "cutshort"})
-    if not reached:
-        raise SourceUnreachable("cutshort")
+    r = _get(session, f"https://cutshort.io/jobs/{skill}-jobs", timeout=25)
+    if r is None:
+        return [], {"ok": False, "exhausted": False, "full_slate": False}
+    items = [j for j in (_cutshort_jobs(r.text) or []) if isinstance(j, dict)]
+    return items, {"ok": True, "exhausted": not items, "full_slate": False}
 
-    if out and budget > 0:
-        if detail_offset is None:
-            detail_offset = (int(time.time()) // 3600) * budget
-        dated = 0
-        for i in range(min(budget, len(out))):
-            job = out[(detail_offset + i) % len(out)]
-            if job["published"]:
-                continue
-            d = _cutshort_detail_date(session, job["url"])
-            if d:
-                job["published"] = d
-                dated += 1
+
+def _cutshort_row(j):
+    cd = j.get("companyDetails") or {}
+    return {"title": j.get("headline", ""),
+            "company": cd.get("name") or cd.get("companyName") or "",
+            "location": ", ".join(str(l) for l in (j.get("locations") or [])) or "India",
+            "url": j.get("publicUrl", ""), "exp": _cutshort_exp(j.get("expRange")),
+            "published": None, "job_type": None,
+            "extra": " ".join(j.get("allSkills") or [])[:400], "src": "cutshort"}
+
+
+def resolve_cutshort_dates(session, limit, pace=True):
+    """Second step for Cutshort: read `datePosted` off each job's own page.
+
+    The listing payload carries no date at all, so a listing-only Cutshort job is permanently
+    undeliverable — the freshness gate is `published_time >= cutoff`, which never matches null.
+    The date exists only on the job's page, so it costs one GET each.
+
+    This used to be a blind rotating window over the WHOLE corpus, re-dating jobs it had
+    already dated, because nothing remembered which ones were done. The seen-cache now feeds
+    it: only listings recorded as unresolved are queued, so the budget is spent exclusively on
+    jobs whose date we do not yet have. Returns (rows, resolved_hashes).
+
+    A failed GET leaves the row unresolved on purpose — it is retried on a later tick rather
+    than being silently written off as undated forever.
+    """
+    from src.registry import listings
+    pending = listings.get_unresolved("cutshort", limit)
+    rows, resolved = [], []
+    for p in pending:
+        d = _cutshort_detail_date(session, p["url"])
+        if d:
+            try:
+                row = json.loads(p.get("payload") or "{}")
+            except Exception:
+                row = {}
+            if row.get("url"):
+                row["published"] = d
+                rows.append(row)
+                resolved.append(p["url_hash"])
+        if pace:
             time.sleep(0.2 + random.random() * 0.4)
+    if pending:
         logger.info("Cutshort detail dates resolved", extra={
             "event": "niche_cutshort_dated", "service": "Niche", "source": "cutshort",
-            "dated": dated, "attempted": min(budget, len(out)), "total": len(out)})
-    return out
+            "dated": len(resolved), "attempted": len(pending)})
+    return rows, resolved
 
 
 # ---------------- Internshala ----------------
@@ -389,84 +376,168 @@ def _internshala_card(c, internship=False):
             "extra": skills[:400], "src": "internshala"}
 
 
-def _internshala_walk(session, soup, tree, cats, cap, internship):
-    """Depth-walk one Internshala tree (`jobs` or `internships`) across its category slugs.
+def _internshala_url(card):
+    """Just the job URL from a card — the CHEAP half of parsing.
 
-    Returns (rows, reached, truncated). Both trees share this markup exactly, so the only
-    per-tree differences are the URL segment and what `_internshala_card` infers from it.
+    This is the whole reason the seen-cache pays for itself on an HTML source. Measured on a
+    real 50-card page: the full field extraction below costs 115.6 ms, this costs 3.1 ms. At
+    a few hundred listing pages that is the difference between ~86 seconds of CPU per sweep
+    and ~2 seconds, and it is why the URL is checked against the cache BEFORE anything else
+    is read off the card.
     """
-    out, reached, truncated = [], False, False
-    for cat in cats:
-        for p in range(1, cap + 1):
-            url = (f"https://internshala.com/{tree}/{cat}/" if p == 1
-                   else f"https://internshala.com/{tree}/{cat}/page-{p}/")
-            r = _get(session, url)
-            if r is None:
-                if p > 1:
-                    logger.warning("Niche page fetch failed", extra={
-                        "event": "niche_page_failed", "service": "Niche",
-                        "source": "internshala", "tree": tree, "category": cat, "page": p})
-                break
-            reached = True
-            try:
-                cards = soup(r.text, "html.parser").select(".individual_internship")
-            except Exception:
-                break
-            if not cards:
-                break
-            for c in cards:
-                row = _internshala_card(c, internship=internship)
-                if row:
-                    out.append(row)
-            if len(cards) < 40:      # short slate -> last page for this category
-                break
-            if p >= cap:
-                truncated = True
-    return out, reached, truncated
+    a = card.select_one("a.job-title-href") or card.select_one("a.view_detail_button")
+    url = (a.get("href") if a else "") or ""
+    if url.startswith("/"):
+        url = "https://internshala.com" + url
+    return url
 
 
-def fetch_internshala(session, pages_per_cat=None, internship_pages_per_cat=None):
-    """Walk BOTH Internshala trees: /jobs/ (deep) and /internships/ (shallow).
-
-    They need opposite strategies, which is why the caps are separate. The jobs listing is not
-    recency-ordered and accepts no sort parameter (`sort`, `sort_by` and `filter` are all
-    ignored), so depth is the only way to reach a new posting there — fresh rows sit as readily
-    on page 80 as on page 1. The internships listing IS recency-ordered, so its first few pages
-    hold everything the 24h delivery gate can use and walking deeper only buys stale corpus.
-    A page holding fewer than a full slate is the last one, in either tree.
-
-    A cap of 0 skips that tree entirely — the supported way to run one tree without the other,
-    whether from a test or from a NICHE_INTERNSHALA_*_MAX_PAGES=0 env var.
-    """
+def _internshala_page(session, tree, slug, page):
+    """ONE Internshala listing page -> (cards, meta). Cards are un-parsed soup elements."""
     from bs4 import BeautifulSoup
-    cap = int(pages_per_cat if pages_per_cat is not None
-              else _cfg("NICHE_INTERNSHALA_MAX_PAGES", 100))
-    icap = int(internship_pages_per_cat if internship_pages_per_cat is not None
-               else _cfg("NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES", 6))
-
-    jobs, j_reached, j_trunc = _internshala_walk(
-        session, BeautifulSoup, "jobs", INTERNSHALA_CATS, cap, False)
-    interns, i_reached, i_trunc = _internshala_walk(
-        session, BeautifulSoup, "internships", INTERNSHALA_INTERNSHIP_CATS, icap, True)
-    out = jobs + interns
-
-    # Unreachable means NEITHER tree answered. One tree failing while the other works is a
-    # partial outage, not a dead source, and must not throw away the half that succeeded.
-    if not (j_reached or i_reached):
-        raise SourceUnreachable("internshala")
-    logger.info("Internshala trees walked", extra={
-        "event": "niche_internshala_trees", "service": "Niche", "source": "internshala",
-        "jobs_rows": len(jobs), "internship_rows": len(interns),
-        "jobs_reached": j_reached, "internships_reached": i_reached})
-    for tree, trunc, c in (("jobs", j_trunc, cap), ("internships", i_trunc, icap)):
-        if trunc:
-            # INFO, not WARNING: `it-jobs` runs past 120 pages and the cap is deliberately set to
-            # the fresh-bearing depth, so this fires on every healthy run. Kept as a queryable
-            # event (status=truncated) rather than an alert everyone learns to ignore.
-            logger.info("Niche listing stopped at the page cap", extra={
-                "event": "niche_truncated", "service": "Niche", "source": "internshala",
-                "tree": tree, "status": "truncated", "cap": c})
-    return out
+    url = (f"https://internshala.com/{tree}/{slug}/" if page == 1
+           else f"https://internshala.com/{tree}/{slug}/page-{page}/")
+    r = _get(session, url)
+    if r is None:
+        return [], {"ok": False, "exhausted": False, "full_slate": False}
+    try:
+        cards = BeautifulSoup(r.text, "html.parser").select(".individual_internship")
+    except Exception:
+        return [], {"ok": False, "exhausted": False, "full_slate": False}
+    # A short slate is the last page of this slug; a full one means there is another.
+    return cards, {"ok": True, "exhausted": not cards, "full_slate": len(cards) >= 40}
 
 
-FETCHERS = {"unstop": fetch_unstop, "cutshort": fetch_cutshort, "internshala": fetch_internshala}
+# ---------------- targets ----------------
+#
+# A "target" is one unit of fetchable work: an Unstop listing page, a Cutshort skill slug, or
+# an Internshala page within a tree. The adapter drains a few of these per tick instead of
+# walking every listing to exhaustion on a 2h alarm, which is what turns a ~400-request burst
+# into a flat trickle. The queue and pacing live in src/registry/listings.py; this module only
+# knows how to fetch ONE target and how the set of them is seeded.
+
+# Is the listing ordered newest-first? This is the single property that decides how cheaply a
+# source can be covered, so it is recorded per (source, kind) rather than assumed.
+#
+#   ordered   -> new jobs arrive on page 1; deep pages may decay to the 24h floor.
+#   unordered -> a new job can appear on ANY page, so every page must keep sweeping at the
+#                freshness target. No scheduling cleverness avoids that; it is what an
+#                unsorted index costs.
+#
+# Verified live: Internshala /internships/ page 1 had a median age of 1 day against 6 days at
+# page 5 and 14 at page 10, while /jobs/ held ~14-day medians at every depth including page
+# 120, and Unstop interleaved four-day-old rows across pages 5 and 17.
+RECENCY_ORDERED = {("internshala", "internships"): True}
+
+# Pages of an ordered listing that still count as "the front" and keep the fast floor.
+_ORDERED_FRONT_PAGES = 2
+
+
+def is_recency_ordered(source, kind):
+    return bool(RECENCY_ORDERED.get((source, kind), False))
+
+
+def floor_tier_for(source, kind, page):
+    """The slowest queue a target may decay to. See listing_tiers.next_tier."""
+    if not is_recency_ordered(source, kind):
+        return "fast"
+    return "fast" if int(page or 1) <= _ORDERED_FRONT_PAGES else "floor"
+
+
+def max_pages_for(source, kind):
+    """Rail on how deep page-discovery may grow a listing (not a coverage knob)."""
+    if source == "unstop":
+        return int(_cfg("NICHE_UNSTOP_MAX_PAGES", 40))
+    if source == "cutshort":
+        return 1                                   # ?page=N does not paginate; SSR renders p1
+    if kind == "internships":
+        return int(_cfg("NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES", 20))
+    return int(_cfg("NICHE_INTERNSHALA_MAX_PAGES", 100))
+
+
+def seed_specs():
+    """Page-1 targets for every slug. Depth is DISCOVERED from there (a full slate creates the
+    next page), so the queue grows to each listing's real shape instead of a hardcoded depth
+    that drifts — five Internshala job categories end by page ~12 while `it-jobs` runs past 160.
+    """
+    specs = []
+    for opp in ("jobs", "internships"):
+        specs.append({"source": "unstop", "kind": opp, "slug": "", "page": 1,
+                      "floor_tier": floor_tier_for("unstop", opp, 1), "poll_tier": "fast"})
+    for sk in CUTSHORT_SKILLS:
+        specs.append({"source": "cutshort", "kind": "skill", "slug": sk, "page": 1,
+                      "floor_tier": floor_tier_for("cutshort", "skill", 1), "poll_tier": "fast"})
+    for cat in INTERNSHALA_CATS:
+        specs.append({"source": "internshala", "kind": "jobs", "slug": cat, "page": 1,
+                      "floor_tier": floor_tier_for("internshala", "jobs", 1), "poll_tier": "fast"})
+    for cat in INTERNSHALA_INTERNSHIP_CATS:
+        specs.append({"source": "internshala", "kind": "internships", "slug": cat, "page": 1,
+                      "floor_tier": floor_tier_for("internshala", "internships", 1),
+                      "poll_tier": "hot"})
+    return specs
+
+
+def fetch_target(session, target, filter_new):
+    """Fetch ONE target and return (rows, deferred, meta).
+
+    `filter_new(url_hashes) -> set of hashes NOT processed before` is injected rather than
+    imported so this module stays free of the registry (and trivially testable). It is called
+    BETWEEN the cheap URL extraction and the expensive field extraction — that ordering is the
+    entire optimization, worth ~97% of the parse cost on an HTML page.
+
+      rows     : fully-parsed, ready for the pipeline.
+      deferred : (url_hash, url, payload_json) for two-step sources — recorded as seen-but-
+                 unresolved and NOT ingested until their date is read off the detail page.
+      meta     : ok / exhausted / full_slate / rows_seen / new_rows, for the tier policy.
+    """
+    source, kind = target["source"], target["kind"]
+    slug, page = target.get("slug") or "", int(target.get("page") or 1)
+
+    if source == "unstop":
+        items, meta = _unstop_page(session, kind, page)
+        urls = [(j.get("seo_url") or j.get("public_url") or "") for j in items]
+    elif source == "cutshort":
+        items, meta = _cutshort_page(session, slug, page)
+        urls = [(j.get("publicUrl") or "") for j in items]
+    elif source == "internshala":
+        items, meta = _internshala_page(session, kind, slug, page)
+        urls = [_internshala_url(c) for c in items]
+    else:
+        raise ValueError(f"unknown listing source: {source!r}")
+
+    meta = dict(meta, rows_seen=len(items), new_rows=0)
+    if not meta["ok"] or not items:
+        return [], [], meta
+
+    pairs = [(u, it) for u, it in zip(urls, items) if u]
+    fresh = filter_new([_job_id(u) for u, _ in pairs])
+    meta["new_rows"] = len(fresh)
+    if not fresh:
+        return [], [], meta
+
+    rows, deferred, emitted = [], [], set()
+    for u, it in pairs:
+        h = _job_id(u)
+        # `fresh` is a SET, so a URL repeated within one page would otherwise pass the check
+        # twice and be emitted twice. The pipeline would collapse the pair anyway, but only
+        # after paying for both.
+        if h not in fresh or h in emitted:
+            continue
+        emitted.add(h)
+        if source == "unstop":
+            row = _unstop_row(it, kind)
+        elif source == "cutshort":
+            # Held, not emitted: the listing has no date field at all, and a job with no date
+            # can never pass the delivery gate. Carry the parsed row forward so the detail pass
+            # can emit it complete rather than re-fetching this listing.
+            row = _cutshort_row(it)
+            row["url_hash"] = h
+            deferred.append((h, u, json.dumps(row)))
+            continue
+        else:
+            row = _internshala_card(it, internship=(kind == "internships"))
+        if not row or not row.get("url") or not row.get("title"):
+            continue        # unparseable card: left UNSEEN so a markup fix can recover it
+        row["url_hash"] = h
+        rows.append(row)
+    return rows, deferred, meta

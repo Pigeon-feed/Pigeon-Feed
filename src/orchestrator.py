@@ -52,7 +52,12 @@ SOURCES: List[SourceSpec] = [
     SourceSpec("jobspy", lambda: JobSpyAdapter(
         hours_old=(getattr(Config, "JOBSPY_HOURS_OLD", 48) if _fresh() else 336),
         results_per_query=(40 if _fresh() else 100)), 1, "JOBSPY_ENABLED", "JOBSPY_DELIVER"),
-    SourceSpec("niche", lambda: NicheAdapter(fresh=_fresh()), 2, "NICHE_ENABLED", "NICHE_DELIVER"),
+    # Queue-backed, like ats/workday: the tick is a "who is due?" pump over the SQLite listing
+    # queue, NOT a full walk. Minutes rather than hours because a 1h pace queue can only be
+    # honoured if the pump runs far more often than the queue it drains.
+    SourceSpec("niche", lambda: NicheAdapter(fresh=_fresh()),
+               getattr(Config, "NICHE_TICK_MINUTES", 2.0) / 60.0,
+               "NICHE_ENABLED", "NICHE_DELIVER"),
     SourceSpec("naukri", lambda: NaukriAdapter(pages=(3 if _fresh() else 8)), 3, "NAUKRI_ENABLED", "NAUKRI_DELIVER"),
     SourceSpec("workday", lambda: WorkdayAdapter(), 0.5, "WORKDAY_ENABLED", "WORKDAY_DELIVER"),  # 30-min tick; backoff polling gates real cadence
     SourceSpec("wellfound", lambda: WellfoundAdapter(), 3, "WELLFOUND_ENABLED", "WELLFOUND_DELIVER"),
@@ -74,6 +79,10 @@ def misfire_grace_seconds(spec: SourceSpec) -> int:
     `next_poll_at` is the durable schedule, so due boards roll to the next tick) but not for the
     sources with no per-item poll state, where the tick IS the fetch and a dropped tick loses
     that window entirely. One full cadence by default: start late, never skip.
+
+    Niche has since moved to the registry-backed shape too (its SQLite listing queue holds
+    `next_poll_at`), so a dropped tick there is now equally harmless -- but the grace is
+    harmless in turn, and the rule stays uniform for the sources that still need it.
     """
     cycles = float(getattr(Config, "SOURCE_MISFIRE_GRACE_CYCLES", 1.0))
     return max(1, int(spec.cadence_h * 3600 * cycles))
@@ -113,6 +122,16 @@ def run_source(spec: SourceSpec, db=None) -> Optional[dict]:
                 db=db,
             )
             pipeline_ms = int((time.perf_counter() - t1) * 1000)
+
+            # Post-ingest commit hook. A queue-backed adapter (niche) holds its "I have
+            # processed this URL" and "this target is done" writes until the pipeline has
+            # actually accepted the batch -- otherwise a failed ingest would leave those jobs
+            # marked seen forever without having been written anywhere. Adapters that keep no
+            # durable state simply don't define it.
+            commit = getattr(adapter, "commit", None)
+            if callable(commit):
+                commit(stats)
+
             db.record_source_health(spec.name, ok=True, counts=stats, **_breaker_kwargs())
             metrics.record_ingest(spec.name, stats)
             metrics.record_source_run(spec.name, ok=True, duration_seconds=time.perf_counter() - t0)
