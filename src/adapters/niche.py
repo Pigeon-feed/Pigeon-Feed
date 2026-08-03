@@ -25,6 +25,7 @@ from typing import List, Optional
 from src import metrics
 from src.config import Config, logger
 from src.adapters.base import RawJob
+from src.notifier.admin_alerts import try_admin_alert
 
 
 def _cfg(name, default):
@@ -160,11 +161,15 @@ class NicheAdapter:
         """
         streak = listings.note_tick_yield(rows_seen, new_rows)
         threshold = int(_cfg("NICHE_ZERO_NEW_ALERT_TICKS", 120))
+        # `== threshold`, not `>=`: fire ONCE when the streak crosses, not on every tick after.
         if streak and streak == threshold:
+            hours = streak * float(_cfg("NICHE_TICK_MINUTES", 2.0)) / 60.0
             logger.warning("Listing tier has produced nothing new for many ticks", extra={
                 "event": "listing_starvation_suspected", "service": "Niche",
                 "consecutive_zero_new_ticks": streak, "rows_seen_this_tick": rows_seen,
+                "hours": round(hours, 1),
                 "hint": "listings are being read but nothing is new -- suspect the seen-cache"})
+            try_admin_alert(lambda c: c.send_listing_starvation_alert(streak, rows_seen, hours))
 
     def _resolve_deferred(self, session, listings, ns):
         """Spend this tick's detail budget on listings whose date we still do not have."""

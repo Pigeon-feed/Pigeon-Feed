@@ -298,7 +298,11 @@ CATEGORY_RULES = [
         # Indian boards title these "... Executive"/"... Associate" far more often than
         # "... Engineer", so the engineer-only keywords missed them and BROAD_TECH_RE then swept
         # them into software engineering on the strength of the word "technical" alone.
-        "technical support", "support executive", "application support", "production support",
+        # Each of these has to NAME the technical domain. A bare "support executive" was tried
+        # and had to be reverted: bucket keywords are matched BEFORE the non-tech veto, so it
+        # captured "Customer Support Executive" and filed a call-centre role under IT support --
+        # beating the "customer support" drop rule sitting right there in NON_TECH_RE.
+        "technical support", "application support", "production support",
         "desktop engineer", "l1 support", "l2 support"]),
     ("software engineering and development", ["software engineer", "software developer", "sde", "swe",
         "backend", "back end", "frontend", "front end", "full stack", "fullstack", "full-stack",

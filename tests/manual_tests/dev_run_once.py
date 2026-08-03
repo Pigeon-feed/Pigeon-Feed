@@ -34,16 +34,28 @@ import time
 # guard + empty-vs-unreachable health verdicts). The rest are WORK-IN-PROGRESS (jobspy =
 # Indeed/LinkedIn scraping; naukri/wellfound = headed Chromium) and still need the same
 # treatment -- leave them False until each is finished.
-# NOTE: a full niche run walks both corpora to exhaustion and takes ~4 min.
 RUN = {
-    "ats":       True,
+    "ats":       False,
     "workday":   False,
     "jobspy":    False,   # WIP - not finished / not hardened
-    "niche":     False,   # hardened; see docs/niche-adapter.md
+    "niche":     True,    # queue-backed; see docs/niche-adapter.md
     "naukri":    False,   # WIP - headed browser, not finished
     "wellfound": False,   # WIP - headed browser, not finished
 }
 BOARDS_PER_SOURCE   = 25     # registry sources: India boards to force-due (ATS = N per kind)
+
+# --- Niche: it is QUEUE-backed, so one tick deliberately drains only a few listing pages.
+# For an end-to-end run we want full coverage in one shot, so the harness loops the tick until
+# the queue is empty. Page discovery GROWS that queue as full slates are found (page 1 of a
+# slug spawns page 2, and so on), so the target count climbs during the run before it settles.
+NICHE_DRAIN_ALL     = True   # loop the tick until nothing is due
+NICHE_PER_TICK      = 25     # targets per tick (prod default is 8; bigger just finishes sooner)
+NICHE_DETAIL_TICK   = 25     # Cutshort detail GETs per tick -- without these its jobs stay
+                             # unresolved and are never emitted (its listing carries no date)
+NICHE_MAX_TICKS     = 400    # safety rail on the drain loop
+# The seen-URL cache is DURABLE, which is the whole point of it -- so a second harness run
+# would correctly find nothing new and deliver nothing. Clear it so each E2E run starts cold.
+NICHE_RESET_CACHE   = True
 EMBED               = True   # run the embedding sweep after ingest
 # deliver to the LIVE bot (needs the bot running -- pre-checked). Set DEV_NO_DELIVER=1 to
 # validate the ingest half (fetch -> pipeline -> write -> embed) without starting the bot.
@@ -78,6 +90,8 @@ if not SELECTED:
 os.environ.setdefault("DEVELOPMENT_MODE", "1")
 os.environ["DELIVERY_ENABLED"] = "1" if DELIVER else "0"
 os.environ["MAX_DELIVER_AGE_HOURS"] = str(DEV_FRESHNESS_HOURS)
+os.environ["NICHE_MAX_TARGETS_PER_TICK"] = str(NICHE_PER_TICK)
+os.environ["NICHE_CUTSHORT_DETAIL_PER_TICK"] = str(NICHE_DETAIL_TICK)
 _ENABLE_FLAG = {"ats": "ATS_INGESTER_ENABLED", "workday": "WORKDAY_ENABLED",
                 "jobspy": "JOBSPY_ENABLED", "niche": "NICHE_ENABLED",
                 "naukri": "NAUKRI_ENABLED", "wellfound": "WELLFOUND_ENABLED"}
@@ -182,6 +196,61 @@ def _force_due_registry(name, n, kinds=None):
     return len(ids)
 
 
+def _force_due_niche():
+    """Seed the listing queue, clear the cold-start spread, and optionally reset the cache.
+
+    Seeding is INSERT OR IGNORE, so this is safe on a warm queue. Two harness-only deviations
+    from prod: every target is forced due at once (prod spreads them over LISTING_SEED_WINDOW_S
+    so a cold start trickles), and the seen-URL cache is wiped so the run actually produces
+    jobs -- that cache is durable by design, so a second run would otherwise correctly find
+    nothing new and deliver nothing.
+    """
+    from src.registry import listings
+    from src.sources import niche as ns
+    seeded = listings.seed_targets(ns.seed_specs())
+    conn = rdb.connect()
+    if NICHE_RESET_CACHE:
+        wiped = conn.execute("DELETE FROM seen_listings").rowcount
+        conn.execute("UPDATE listing_targets SET rows_seen=0, new_rows=0, total_new=0, visits=0")
+        print(f"[niche] cleared {wiped} seen-URL cache row(s) so this run starts cold")
+    conn.execute("UPDATE listing_targets SET next_poll_at=0, is_active=1")
+    conn.commit()
+    total = listings.count_targets()
+    print(f"[niche] queue: seeded {seeded} new, {total} target(s) total, all forced due now")
+    return total
+
+
+def _drain_niche(db):
+    """Run the niche tick until the queue is empty -- 'all the pages' in one shot.
+
+    Returns the accumulated stats dicts. Each iteration is a REAL run_source call, so the
+    ingest, the commit hook and the tier updates all go through the production path.
+    """
+    from src.registry import listings
+    spec = SOURCES_BY_NAME["niche"]
+    all_stats, ticks = [], 0
+    while ticks < NICHE_MAX_TICKS:
+        if not listings.get_due_targets(1):
+            break
+        ticks += 1
+        stats = run_source(spec, db=db)
+        if stats:
+            all_stats.append(stats)
+        if ticks % 5 == 0 or not stats:
+            pending = listings.count_targets(active_only=True)
+            due = len(listings.get_due_targets(NICHE_MAX_TICKS))
+            seen = listings.seen_stats()
+            print(f"  [niche tick {ticks:3}] due={due:4} active={pending:4} "
+                  f"cached={seen['total']:5} unresolved={seen['unresolved']:4} "
+                  f"written_so_far={sum(s.get('written', 0) or 0 for s in all_stats)}")
+        if not NICHE_DRAIN_ALL:
+            break
+    if ticks >= NICHE_MAX_TICKS:
+        print(f"[niche] stopped at the {NICHE_MAX_TICKS}-tick rail (queue not fully drained)")
+    print(f"[niche] drained in {ticks} tick(s); tiers={listings.tier_counts()}")
+    return all_stats
+
+
 def main():
     print("=" * 64)
     print(f"DEV E2E harness | sources={SELECTED} | boards/kind={BOARDS_PER_SOURCE} | "
@@ -222,31 +291,40 @@ def main():
                                          kinds=ATS_KINDS if name == "ats" else None)
             if forced == 0:
                 continue
+        elif name == "niche":
+            _force_due_niche()
         else:
             print(f"[note] {name}: direct (non-registry) source, WIP -- running once as-is")
 
         print(f"\n{'=' * 64}\n[run] {name} once ...\n{'=' * 64}")
         t0 = time.time()
-        stats = run_source(SOURCES_BY_NAME[name], db=db)
+        # Niche is queue-backed: one tick is a bounded slice, so drain the whole queue to get
+        # the equivalent of the old walk-everything run.
+        runs = _drain_niche(db) if name == "niche" else [run_source(SOURCES_BY_NAME[name], db=db)]
+        runs = [s for s in runs if s]
         ms = int((time.time() - t0) * 1000)
-        if not stats:
+        if not runs:
             print(f"[run] {name}: FAILED or skipped ({ms}ms) -- see the source_run_failed log above")
             continue
 
-        d = stats.get("dropped") or {}
-        funnel["fetched"] += stats.get("fetched", 0) or 0
-        funnel["candidates"] += stats.get("candidates", 0) or 0
-        funnel["deduped"] += stats.get("deduped", 0) or 0
-        funnel["written"] += stats.get("written", 0) or 0
-        funnel["nontech"] += d.get("nontech", 0) or 0
-        funnel["scam"] += d.get("scam", 0) or 0
-        funnel["malformed"] += d.get("malformed", 0) or 0
-        for c, k in (stats.get("per_category") or {}).items():
-            per_category[c] = per_category.get(c, 0) + k
-        for e, k in (stats.get("per_experience") or {}).items():
-            per_experience[e] = per_experience.get(e, 0) + k
-        print(f"[run] {name} done ({ms}ms): fetched={stats.get('fetched')} "
-              f"written={stats.get('written')} dropped={d}")
+        agg = {"fetched": 0, "candidates": 0, "deduped": 0, "written": 0}
+        dd = {"nontech": 0, "scam": 0, "malformed": 0}
+        for stats in runs:
+            d = stats.get("dropped") or {}
+            for k in agg:
+                agg[k] += stats.get(k, 0) or 0
+            for k in dd:
+                dd[k] += d.get(k, 0) or 0
+            for c, k in (stats.get("per_category") or {}).items():
+                per_category[c] = per_category.get(c, 0) + k
+            for e, k in (stats.get("per_experience") or {}).items():
+                per_experience[e] = per_experience.get(e, 0) + k
+        for k in agg:
+            funnel[k] += agg[k]
+        for k in dd:
+            funnel[k] += dd[k]
+        print(f"[run] {name} done ({ms}ms, {len(runs)} tick(s)): fetched={agg['fetched']} "
+              f"written={agg['written']} dropped={dd}")
 
     # --- Embed (so the bot's cosine match has vectors) ---
     embedded = 0

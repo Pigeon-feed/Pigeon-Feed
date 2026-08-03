@@ -193,3 +193,23 @@ class TestSiliconAndHardwareSurvive:
         """"ASIC" would have been matched by a \basic\b alternative -- which also matches the
         English word "basic", present in half the non-tech listings on these boards."""
         assert classify_category("Office Assistant", extra="basic computer knowledge") is None
+
+
+class TestBucketKeywordsMustNameTheirDomain:
+    """Bucket keywords are matched BEFORE the non-tech veto, so a keyword generic enough to
+    appear in a non-tech title silently outranks the drop rule sitting right next to it. Caught
+    in a live delivery run: a bare "support executive" keyword filed "Customer Support
+    Executive" -- a call-centre role -- under IT support, beating NON_TECH_RE's "customer
+    support". A bucket keyword has to name the technical domain, not just the job shape."""
+
+    def test_customer_support_is_not_it_support(self):
+        assert classify_category("Customer Support Executive",
+                                 extra="Communication Skills Customer Service") is None
+
+    @pytest.mark.parametrize("title", [
+        "Technical Support Executive", "Application Support Analyst",
+        "Desktop Support Engineer", "IT Support Associate",
+    ])
+    def test_real_it_support_titles_still_land(self, title):
+        assert classify_category(title, extra="windows troubleshooting") == \
+            "it support and administration"
