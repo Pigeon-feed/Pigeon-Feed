@@ -48,6 +48,22 @@ CDX = "http://web.archive.org/cdx/search/cdx"
 
 # mode "path" -> slug is the first path segment of a fixed host
 # mode "domain" -> slug is the subdomain label under a registered domain
+# EMBED URLs carry the slug in the QUERY STRING, not the path, and they are the single densest
+# source we have found. A company that iframes its board never produces a crawlable
+# `boards.greenhouse.io/acme` page -- but the iframe's own URL,
+# `boards.greenhouse.io/embed/job_board?for=acme`, IS archived.
+#
+# Measured 2026-08-01: `boards.greenhouse.io/embed/job_board*` has 23 CDX pages, and a 200-record
+# sample yielded 143 distinct slugs -- ~4x the slug density of ordinary board URLs, because each
+# board contributes one embed URL rather than one URL per job posting.
+#
+# We threw ALL of these away until now: the path extractor took the first segment, got "embed",
+# and the infra filter dropped it. This is exactly the embedded-board class Common Crawl cannot
+# see, so it is the highest-value thing left in Wayback.
+QUERY_SLUG = {
+    "gh": ("boards.greenhouse.io/embed*", re.compile(r"[?&]for=([A-Za-z0-9._-]{2,63})", re.I)),
+}
+
 PLATFORMS = {
     "gh": {"mode": "path", "hosts": ["boards.greenhouse.io", "job-boards.greenhouse.io"]},
     "lv": {"mode": "path", "hosts": ["jobs.lever.co"]},
@@ -83,13 +99,15 @@ def clean(slug):
 
 
 def _url(host_or_domain, mode, page=None, num_pages=False):
-    q = {"url": (host_or_domain + "*") if mode == "path" else host_or_domain,
+    url_q = host_or_domain if host_or_domain.endswith("*") else (
+        (host_or_domain + "*") if mode == "path" else host_or_domain)
+    q = {"url": url_q,
          "output": "text", "fl": "original", "collapse": "urlkey",
          "filter": "statuscode:200"}
     if mode == "domain":
         q["matchType"] = "domain"
     if num_pages:
-        q = {"url": q["url"], "showNumPages": "true"}
+        q = {"url": url_q, "showNumPages": "true"}
         if mode == "domain":
             q["matchType"] = "domain"
     else:
@@ -115,8 +133,18 @@ def num_pages(target, mode):
     return int(txt) if txt.isdigit() else 0
 
 
-def extract(code, text):
+def extract(code, text, query_mode=False):
     cfg, out = PLATFORMS[code], set()
+    if query_mode:
+        # slug lives in the query string (e.g. ...?for=acme), not the path
+        _, rx = QUERY_SLUG[code]
+        for line in text.splitlines():
+            m = rx.search(urllib.parse.unquote(line.strip()))
+            if m:
+                s2 = clean(m.group(1))
+                if s2:
+                    out.add(s2)
+        return out
     if cfg["mode"] == "path":
         pats = [re.compile(rf"^https?://{re.escape(h)}/([^/?#\s]+)", re.I) for h in cfg["hosts"]]
     else:
@@ -165,6 +193,8 @@ class Store:
 def harvest(code, store, max_pages=0, delay=1.0, verbose=True):
     cfg = PLATFORMS[code]
     targets = cfg["hosts"] if cfg["mode"] == "path" else [cfg["domain"]]
+    if code in QUERY_SLUG:
+        targets = targets + [QUERY_SLUG[code][0]]
     for target in targets:
         total = num_pages(target, cfg["mode"])
         done = store.done(target)
@@ -175,7 +205,8 @@ def harvest(code, store, max_pages=0, delay=1.0, verbose=True):
         t0 = time.time()
         for i, page in enumerate(todo, 1):
             try:
-                slugs = extract(code, _get(_url(target, cfg["mode"], page=page)))
+                qm = code in QUERY_SLUG and target == QUERY_SLUG[code][0]
+                slugs = extract(code, _get(_url(target, cfg["mode"], page=page)), query_mode=qm)
             except Exception as e:
                 print(f"  {target} page {page} FAILED: {type(e).__name__}: {str(e)[:70]}", flush=True)
                 continue

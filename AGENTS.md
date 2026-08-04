@@ -110,4 +110,5 @@ These are load-bearing invariants. Violating one is a real incident, not a style
 - [`src/delivery/`](./src/delivery/) — the single pusher + bot client.
 - [`src/config.py`](./src/config.py) — `Config`, OCI Vault load, logging, `run_context`.
 - [`src/database/`](./src/database/) — Mongo access + schemas.
-- [`tools/`](./tools/) — the offline board-discovery importers.
+- [`tools/`](./tools/) — offline operator scripts, run by hand and never by the server: board
+  discovery/refresh (`refresh_boards.py` is the monthly entry point) and the RSS feed helpers.

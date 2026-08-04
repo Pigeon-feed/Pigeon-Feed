@@ -32,10 +32,11 @@ the pipeline ingests and runs correctly. Fix these in a future iteration.
   `processing` to **`failed`** (the enrichment loop re-picks `failed` jobs), but its docstring says
   it puts them "back to the queue" (implying `pending`). Behaviour is correct; the docstring lies.
   → Fix the docstring.
-- **`README.Docker.md` and `DEPLOY.md` are stale.** `README.Docker.md` is default Docker scaffold
-  (port 8000, amd64 — wrong for the 9109/arm64 setup); `DEPLOY.md` still calls the deploy "manual"
-  when the real trigger is the `production`-branch push (see
-  [ci-cd-and-deploy](./ci-cd-and-deploy.md)). → Update or delete both.
+- **`DEPLOY.md` is stale.** It still calls the deploy "manual" when the real trigger is the
+  `production`-branch push (see [ci-cd-and-deploy](./ci-cd-and-deploy.md)). → Update it.
+  (`README.Docker.md` was the other half of this item; it was default `docker init` scaffold
+  referencing port 8000 / amd64 and was deleted on 2026-08-02. `README.md` now carries the real
+  entry points.)
 
 ## Dead references
 
