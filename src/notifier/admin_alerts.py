@@ -87,6 +87,41 @@ class BotApiClient:
         return self.send_admin_alert(message)
 
 
+    def send_site_blocked_alert(self, site: str, runs: int, reason: str, proxies=None) -> bool:
+        """A job board is refusing us (429 / 406 recaptcha / 403), not erroring.
+
+        Worth its own alert because the action is physical: the proxies are mobile phones and
+        rotation is manual, so the fix is usually "toggle airplane mode". Fired once per block
+        episode, not once per tick -- rotation interrupts the founder's own hotspot, so this must
+        not cry wolf.
+        """
+        health = ""
+        for p in (proxies or []):
+            health += (f"\n  {p.get('proxy')}: "
+                       f"{'ok' if p.get('healthy') else 'benched'} "
+                       f"({p.get('blocks', 0)} blocks, {p.get('errors', 0)} errors)")
+        message = (
+            f"<b>🟡 BOARD BLOCKING US: {site} 🟡</b>\n\n"
+            f"Refused on <b>{runs}</b> consecutive runs.\n"
+            f"<b>Reason:</b> <code>{(reason or 'n/a')[:200]}</code>\n"
+            f"<b>Proxies:</b><code>{health or ' none configured'}</code>\n\n"
+            f"<b>ACTION:</b> toggle airplane mode on the phone to get a new IP, "
+            f"then this board recovers on its own. Other boards are unaffected."
+        )
+        return self.send_admin_alert(message)
+
+    def send_scraper_broken_alert(self, site: str, reason: str) -> bool:
+        """The scraper failed in a way that is NOT a refusal — a schema change, a bad site name,
+        or the library breaking against a site redesign. Rotating an IP will not fix this."""
+        message = (
+            f"<b>🔴 SCRAPER BROKEN: {site} 🔴</b>\n\n"
+            f"Failed in a way that is not a block, so a new IP will not help.\n"
+            f"<b>Detail:</b> <code>{(reason or 'n/a')[:250]}</code>\n\n"
+            f"<b>CHECK:</b> whether the site changed shape, and whether python-jobspy has an "
+            f"upstream fix. This is the case the per-site seam exists for."
+        )
+        return self.send_admin_alert(message)
+
     def send_listing_starvation_alert(self, ticks: int, rows_seen: int, hours: float) -> bool:
         """The listing tier is READING pages but never finding anything new.
 

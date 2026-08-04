@@ -95,13 +95,14 @@ SOURCES: List[SourceSpec] = [
     SourceSpec("workday", lambda b: WorkdayAdapter(max_boards=b),
                _cfg("WORKDAY_TICK_MINUTES", 10.0), _cfg("WORKDAY_MAX_BOARDS_PER_RUN", 8), 40,
                "WORKDAY_ENABLED", "WORKDAY_DELIVER"),
-    # WIP sources. They keep their old whole-run cadence until each is hardened and moved onto
-    # a queue (for JobSpy a target is one term x location query; for the browser sources it is
-    # one listing page). `batch=None` means "adapter default" until then.
-    SourceSpec("jobspy", lambda b: JobSpyAdapter(
-        hours_old=(getattr(Config, "JOBSPY_HOURS_OLD", 48) if _fresh() else 336),
-        results_per_query=(40 if _fresh() else 100)),
-        _cfg("JOBSPY_TICK_MINUTES", 60.0), None, 60, "JOBSPY_ENABLED", "JOBSPY_DELIVER"),
+    # Queue-backed. `batch` is the NON-proxied budget; the adapter carries a second, smaller one
+    # for LinkedIn/Naukri because those share a single mobile phone and are limited by that IP
+    # rather than by time. See docs/jobspy-adapter-design.md.
+    SourceSpec("jobspy", lambda b: JobSpyAdapter(max_targets=b),
+               _cfg("JOBSPY_TICK_MINUTES", 2.0), _cfg("JOBSPY_MAX_TARGETS_PER_TICK", 5), 60,
+               "JOBSPY_ENABLED", "JOBSPY_DELIVER"),
+    # WIP browser sources. They keep a whole-run cadence until each is hardened and moved onto
+    # the queue (a target there is one listing page). `batch=None` means "adapter default".
     SourceSpec("naukri", lambda b: NaukriAdapter(pages=(3 if _fresh() else 8)),
                180.0, None, 80, "NAUKRI_ENABLED", "NAUKRI_DELIVER"),
     SourceSpec("wellfound", lambda b: WellfoundAdapter(),

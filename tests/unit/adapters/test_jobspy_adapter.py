@@ -1,0 +1,262 @@
+"""JobSpy adapter: budgets, proxy fallback, degradation and site blocking.
+
+The shape that matters: the two halves of this source consume DIFFERENT resources. Indeed
+answers a plain IP so it costs only time; LinkedIn and Naukri go through a single mobile phone,
+serially, so their limit is that IP rather than the clock. Hence separate budgets, separate
+floors, and a failure model where a blocked board is expected weather rather than an outage.
+"""
+import os
+import tempfile
+
+import pytest
+from unittest.mock import patch
+
+from src.config import Config
+from src.adapters.jobspy import JobSpyAdapter, reset_site_health
+from src.sources import jobspy as js
+
+
+@pytest.fixture(autouse=True)
+def _isolated(monkeypatch):
+    from src.registry import db as rdb
+    from src.sources import proxy_pool
+    monkeypatch.setattr(Config, "REGISTRY_DB_PATH",
+                        os.path.join(tempfile.mkdtemp(), "l.db"), raising=False)
+    monkeypatch.setattr(Config, "PROXY_URLS", ["http://u:p@phone1:1", "http://u:p@phone2:2"],
+                        raising=False)
+    monkeypatch.setattr(Config, "JOBSPY_PROXY_PACE_SECONDS", 0, raising=False)
+    rdb.reset()
+    proxy_pool.reset_pool()
+    reset_site_health()
+    yield
+    rdb.reset()
+    proxy_pool.reset_pool()
+    reset_site_health()
+
+
+def _target(site, term="software engineer", loc="India"):
+    return {"id": f"jobspy:{site}:{term}|{loc}:1", "source": "jobspy", "kind": site,
+            "slug": js.make_slug(term, loc), "page": 1,
+            "poll_tier": "fast", "floor_tier": js.floor_tier_for(site)}
+
+
+def _row(i=1, site="indeed"):
+    url = f"https://{site}.com/j{i}"
+    return {"title": f"Backend Engineer {i}", "url": url, "company": "Acme",
+            "location": "Bengaluru, India", "job_type": "Full-time",
+            "published": "2026-08-01", "extra": "python", "src": site,
+            "source_tag": f"jobspy:{site}:India", "url_hash": js._job_id(url)}
+
+
+def _meta(verdict=js.OK, rows=1, new=1, reason=""):
+    return {"verdict": verdict, "rows_seen": rows, "new_rows": new, "blocked_reason": reason}
+
+
+def _run(targets, results, **kw):
+    """Drive one tick. `results` is a list of (rows, meta) or a callable(target, proxy_url)."""
+    calls = []
+
+    def fake_fetch(target, filter_new, proxy_url=None, **_):
+        calls.append({"site": target["kind"], "proxy": proxy_url})
+        filter_new([r["url_hash"] for r in _row_list(results, len(calls) - 1)[0]])
+        return _row_list(results, len(calls) - 1)
+
+    def _row_list(res, i):
+        if callable(res):
+            return res(calls[-1])
+        return res[min(i, len(res) - 1)]
+
+    with patch("src.registry.listings.get_due_targets", return_value=targets), \
+         patch("src.sources.jobspy.fetch_target", side_effect=fake_fetch):
+        a = JobSpyAdapter(**kw)
+        jobs = a.fetch()
+    return a, jobs, calls
+
+
+class TestSeparateBudgets:
+    def test_proxied_and_free_targets_have_their_own_caps(self):
+        """One shared cap would let a backlog of LinkedIn targets crowd Indeed out entirely."""
+        targets = [_target("indeed", f"t{i}") for i in range(10)] + \
+                  [_target("linkedin", f"t{i}") for i in range(10)]
+        _a, _j, calls = _run(targets, [([], _meta(js.EMPTY, 0, 0))],
+                             max_targets=2, proxied_per_tick=1)
+        assert sum(1 for c in calls if c["site"] == "indeed") == 2
+        assert sum(1 for c in calls if c["site"] == "linkedin") == 1
+
+    def test_indeed_never_gets_a_proxy(self):
+        """Spending phone capacity on a board that does not need one would starve the two
+        boards that do."""
+        _a, _j, calls = _run([_target("indeed")], [([_row(1)], _meta())],
+                             max_targets=1, proxied_per_tick=0)
+        assert calls[0]["proxy"] is None
+
+    def test_proxied_sites_do_get_one(self):
+        _a, _j, calls = _run([_target("linkedin")], [([_row(1, "linkedin")], _meta())],
+                             max_targets=0, proxied_per_tick=1)
+        assert calls[0]["proxy"] is not None
+
+
+class TestProxyPriorityAndFallback:
+    def test_the_first_proxy_is_used_by_default(self):
+        _a, _j, calls = _run([_target("naukri")], [([_row(1, "naukri")], _meta())],
+                             max_targets=0, proxied_per_tick=1)
+        assert calls[0]["proxy"] == "http://u:p@phone1:1"
+
+    def test_a_block_retries_once_on_the_other_phone(self):
+        """An IP-level refusal is the one failure a different proxy can actually fix."""
+        seq = [([], _meta(js.BLOCKED, 0, 0, "429")), ([_row(1, "naukri")], _meta())]
+        _a, jobs, calls = _run([_target("naukri")], seq, max_targets=0, proxied_per_tick=1)
+        assert [c["proxy"] for c in calls] == ["http://u:p@phone1:1", "http://u:p@phone2:2"]
+        assert len(jobs) == 1, "the retry succeeded, so the job still lands"
+
+    def test_it_does_not_retry_forever(self):
+        _a, _j, calls = _run([_target("naukri")], [([], _meta(js.BLOCKED, 0, 0, "429"))],
+                             max_targets=0, proxied_per_tick=1)
+        assert len(calls) == 2, "one retry on the other proxy, then stop"
+
+    def test_a_normal_empty_is_not_retried(self):
+        """Only failures an IP change could fix are worth a second phone."""
+        _a, _j, calls = _run([_target("naukri")], [([], _meta(js.EMPTY, 0, 0))],
+                             max_targets=0, proxied_per_tick=1)
+        assert len(calls) == 1
+
+
+class TestDegradation:
+    def test_no_healthy_proxy_skips_proxied_boards_but_keeps_indeed(self):
+        """A dead phone must not silence the whole source."""
+        from src.sources.proxy_pool import get_pool, BLOCKED
+        pool = get_pool()
+        pool.report("proxy_1", BLOCKED)
+        pool.report("proxy_2", BLOCKED)
+        targets = [_target("indeed"), _target("linkedin"), _target("naukri")]
+        _a, jobs, calls = _run(targets, [([_row(1)], _meta())],
+                               max_targets=5, proxied_per_tick=5)
+        assert [c["site"] for c in calls] == ["indeed"]
+        assert len(jobs) == 1
+
+    def test_a_blocked_site_is_rested_rather_than_retried_every_tick(self):
+        """Both phones failing the same query means it is not an IP problem, so we stop asking
+        that board for a while instead of burning both devices."""
+        blocked = [([], _meta(js.BLOCKED, 0, 0, "406 recaptcha"))]
+        _a, _j, calls = _run([_target("naukri")], blocked, max_targets=0, proxied_per_tick=1)
+        assert calls, "first tick tries"
+        _a2, _j2, calls2 = _run([_target("naukri")], blocked, max_targets=0, proxied_per_tick=1)
+        assert calls2 == [], "second tick skips the cooling site"
+
+    def test_a_block_does_not_fail_the_run(self):
+        """LinkedIn and Naukri fingerprint more than IP, so blocks are normal weather. Failing
+        the run would trip the breaker and stop the healthy boards too."""
+        _a, jobs, _c = _run([_target("naukri")], [([], _meta(js.BLOCKED, 0, 0, "429"))],
+                            max_targets=0, proxied_per_tick=1)
+        assert jobs == []          # no exception
+
+
+class TestAlerting:
+    def test_a_sustained_block_asks_for_an_airplane_mode_toggle(self):
+        """Rotation is manual and interrupts the founder's own hotspot, so this must not fire
+        on the first refusal, and must not repeat once it has."""
+        sent, threshold = [], 3
+        blocked = [([], _meta(js.BLOCKED, 0, 0, "406 recaptcha"))]
+        with patch.object(Config, "PROXY_BLOCK_ALERT_RUNS", threshold, create=True), \
+             patch.object(Config, "PROXY_BLOCKED_COOLDOWN_S", 0, create=True), \
+             patch("src.adapters.jobspy.try_admin_alert", side_effect=lambda f: sent.append(f)):
+            for run in range(1, threshold + 3):
+                _run([_target("naukri")], blocked, max_targets=0, proxied_per_tick=1)
+                if run < threshold:
+                    assert sent == [], f"must stay quiet on run {run}"
+        assert len(sent) == 1, "fires once per episode, not once per tick"
+
+    def test_the_message_names_the_action(self):
+        from src.notifier.admin_alerts import BotApiClient
+        sent = []
+        with patch.object(Config, "PROXY_BLOCK_ALERT_RUNS", 1, create=True), \
+             patch.object(Config, "PROXY_BLOCKED_COOLDOWN_S", 0, create=True), \
+             patch("src.adapters.jobspy.try_admin_alert", side_effect=lambda f: sent.append(f)):
+            _run([_target("naukri")], [([], _meta(js.BLOCKED, 0, 0, "406 recaptcha required"))],
+                 max_targets=0, proxied_per_tick=1)
+        with patch.object(BotApiClient, "send_admin_alert", return_value=True) as send:
+            sent[0](BotApiClient())
+        body = send.call_args[0][0]
+        assert "airplane mode" in body and "naukri" in body and "406" in body
+
+    def test_a_broken_scraper_gets_a_different_alert(self):
+        """A schema change is not a refusal; a new IP would not help, so it must not read as
+        'go toggle your phone'. Paired with a healthy target, because a tick where EVERY target
+        failed hard is a genuine run failure and raises (see TestRunFailure)."""
+        from src.notifier.admin_alerts import BotApiClient
+        sent = []
+        seq = [([_row(1)], _meta()), ([], _meta(js.BROKEN, 0, 0, "KeyError: card"))]
+        with patch("src.adapters.jobspy.try_admin_alert", side_effect=lambda f: sent.append(f)):
+            _run([_target("indeed", "t1"), _target("indeed", "t2")], seq,
+                 max_targets=2, proxied_per_tick=0)
+        with patch.object(BotApiClient, "send_admin_alert", return_value=True) as send:
+            sent[0](BotApiClient())
+        body = send.call_args[0][0]
+        assert "SCRAPER BROKEN" in body and "not a block" in body
+
+
+class TestCommitOrdering:
+    def test_nothing_is_cached_before_commit(self):
+        """A URL marked seen at fetch time whose ingest then failed would be 'already
+        processed' forever without ever having been written."""
+        from src.registry import listings
+        a, jobs, _c = _run([_target("indeed")], [([_row(1)], _meta())],
+                           max_targets=1, proxied_per_tick=0)
+        assert len(jobs) == 1
+        assert listings.seen_stats("jobspy")["total"] == 0
+        a.commit({})
+        assert listings.seen_stats("jobspy")["total"] == 1
+
+    def test_a_blocked_target_stays_queued(self):
+        """Never skipped: a refused query is still a valid query."""
+        a, _j, _c = _run([_target("naukri")], [([], _meta(js.BLOCKED, 0, 0, "429"))],
+                         max_targets=0, proxied_per_tick=1)
+        assert a._pending_results and a._pending_results[0]["ok"] is False
+        assert a._pending_results[0]["exhausted"] is False, "a block is not end-of-data"
+
+    def test_commit_failure_does_not_sink_a_good_ingest(self):
+        a, _j, _c = _run([_target("indeed")], [([_row(1)], _meta())],
+                         max_targets=1, proxied_per_tick=0)
+        with patch("src.registry.listings.mark_seen", side_effect=RuntimeError("db gone")):
+            a.commit({})       # must not raise
+        assert a._pending_seen == []
+
+
+class TestRunFailure:
+    """Distinguishing "the boards refused us" from "our code is broken" decides whether the
+    circuit breaker should count a tick. Getting this wrong either hides a real outage or
+    pauses the whole source because LinkedIn had a bad hour."""
+
+    def test_a_tick_of_only_blocks_is_not_a_run_failure(self):
+        blocked = [([], _meta(js.BLOCKED, 0, 0, "429"))]
+        _a, jobs, _c = _run([_target("naukri"), _target("linkedin")], blocked,
+                            max_targets=0, proxied_per_tick=2)
+        assert jobs == []          # no exception: expected weather
+
+    def test_a_tick_of_only_hard_failures_raises(self):
+        """Swallowing this would let run_source record ok=True, so the breaker never counts it
+        and the zero-fetch alert is the only, much later, signal."""
+        broken = [([], _meta(js.BROKEN, 0, 0, "KeyError"))]
+        with pytest.raises(RuntimeError, match="jobspy targets failed"):
+            _run([_target("indeed"), _target("indeed", "t2")], broken,
+                 max_targets=2, proxied_per_tick=0)
+
+    def test_one_healthy_target_saves_the_run(self):
+        seq = [([_row(1)], _meta()), ([], _meta(js.BROKEN, 0, 0, "KeyError"))]
+        _a, jobs, _c = _run([_target("indeed", "t1"), _target("indeed", "t2")], seq,
+                            max_targets=2, proxied_per_tick=0)
+        assert len(jobs) == 1
+
+    def test_an_empty_queue_is_not_a_failure(self):
+        with patch("src.registry.listings.get_due_targets", return_value=[]), \
+             patch("src.sources.jobspy.fetch_target"):
+            assert JobSpyAdapter(max_targets=5, proxied_per_tick=3).fetch() == []
+
+    def test_proxy_exhaustion_mid_tick_does_not_raise(self):
+        """Both phones benching partway through a tick leaves the remaining proxied targets with
+        nowhere to go. That is degradation, not breakage -- raising would trip the breaker and
+        pause Indeed too, which needs no proxy and was working."""
+        blocked = [([], _meta(js.BLOCKED, 0, 0, "429"))]
+        _a, jobs, _c = _run([_target("naukri"), _target("linkedin")], blocked,
+                            max_targets=0, proxied_per_tick=2)
+        assert jobs == []

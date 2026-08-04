@@ -132,10 +132,16 @@ class Config:
     PIGEON_CLAW_API_URL = _secret("PIGEON_CLAW_API_URL", "PIGEON_CLAW_API_URL_DEV")
     PIGEON_CLAW_API_KEY = _secret("PIGEON_CLAW_API_KEY", "PIGEON_CLAW_API_KEY_DEV")
 
-    # Residential proxies ("user:pass@host:port", comma-separated). Carries credentials, and
-    # required to unlock Naukri (recaptcha) and LinkedIn (rate-limit); Indeed works without.
-    _jobspy_proxies = os.getenv("JOBSPY_PROXIES")
-    JOBSPY_PROXIES = [p.strip() for p in _jobspy_proxies.split(",")] if _jobspy_proxies else None
+    # Proxies, in PRIORITY order: PROXY_URL_1 is used until it is unhealthy, then _2. They are
+    # Proxidize mobile endpoints (personal phones), so the order is not cosmetic -- _2 belongs to
+    # someone else. JOBSPY_PROXIES stays supported as a comma-separated fallback.
+    # Never pass this whole list to jobspy: it round-robins with cycle(), which would put the
+    # second phone on half the traffic. src/sources/proxy_pool.py picks ONE per request.
+    _proxy_urls = [os.getenv("PROXY_URL_1"), os.getenv("PROXY_URL_2")]
+    if not any(_proxy_urls):
+        _proxy_urls = (os.getenv("JOBSPY_PROXIES") or "").split(",")
+    PROXY_URLS = [p.strip() for p in _proxy_urls if p and p.strip()]
+    JOBSPY_PROXIES = PROXY_URLS or None       # legacy name, still read by the old adapter path
 
     # =========================================================================
     # 2. DEPLOYMENT                                                 (environment)
@@ -220,9 +226,14 @@ class Config:
     # Cutshort's date lives on each job's own page, so it costs one GET per job.
     NICHE_CUTSHORT_DETAIL_PER_TICK = 3
 
-    # Not queue-backed yet, so it still runs whole-run. Drops to minutes once its
-    # term x location queries become queue targets.
-    JOBSPY_TICK_MINUTES = 60.0
+    # jobspy: one target per (term x location x site), with SEPARATE budgets because the two
+    # halves consume different resources. Indeed costs only time; LinkedIn and Naukri share one
+    # phone, serially, so their budget is what keeps the IP from looking like a scraper.
+    #   indeed   264 targets @ 2h floor -> ~3,200/day  vs  5 x 720 = 3,600/day capacity
+    #   proxied  264 targets @ 4h floor -> ~1,600/day  vs  3 x 720 = 2,160/day capacity
+    JOBSPY_TICK_MINUTES = 2.0
+    JOBSPY_MAX_TARGETS_PER_TICK = 5          # non-proxied (indeed)
+    JOBSPY_PROXIED_PER_TICK = 3              # linkedin + naukri combined
 
     # How late a tick may start and still run, as a multiple of its own interval.
     # APScheduler's default is 1 second, which drops any run that cannot start instantly.
@@ -288,8 +299,28 @@ class Config:
     # Postings past the budget keep their structured experienceLevel, just no JD fallback.
     ATS_SR_MAX_DETAIL_FETCHES = 40
 
-    # JobSpy's own recency filter: ask its boards only for jobs newer than this.
-    JOBSPY_HOURS_OLD = 48
+    # JobSpy's own recency filter, in hours. Sized to the pace tier with a safety factor: a small
+    # window returns few rows, which means fewer pages, which is both faster to detect AND less
+    # likely to trip a block.
+    JOBSPY_HOURS_OLD = 6
+    # Rows per query. Deliberately modest: LinkedIn's rate-limit is about paging DEEP, and a
+    # 10-result query worked with no proxy at all.
+    JOBSPY_RESULTS_PER_QUERY = 20
+    # Seconds to wait between requests through the SAME proxy. A mobile proxy is one IP, so
+    # parallel or rapid requests look like a burst from one phone.
+    JOBSPY_PROXY_PACE_SECONDS = 2.0
+    JOBSPY_REQUEST_TIMEOUT = 60          # mobile links are slow; a short timeout invents failures
+
+    # --- Proxy health (src/sources/proxy_pool.py) ---
+    # Consecutive failures before a proxy is benched, and how long it sits out. A block earns a
+    # much longer rest than a transport error: the IP is what got flagged, and hammering it again
+    # only deepens the block.
+    PROXY_MAX_FAILURES = 3
+    PROXY_ERROR_COOLDOWN_S = 300          # 5 min: phone dropped signal, hotspot moved, etc.
+    PROXY_BLOCKED_COOLDOWN_S = 3600       # 1 h: the IP itself was flagged
+    # Consecutive blocked runs on one site before the admin is asked to toggle airplane mode.
+    # Rotation is manual and disruptive during the day, so this must not fire lightly.
+    PROXY_BLOCK_ALERT_RUNS = 5
 
     # Niche page-discovery rails. Not coverage settings -- the tier policy keeps deep pages
     # cheap; these only stop discovery growing a listing without bound.

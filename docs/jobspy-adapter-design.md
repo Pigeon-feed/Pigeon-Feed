@@ -1,9 +1,22 @@
 # JobSpy adapter — design
 
-**Status: designed, not built.** Written 2026-08-04. This is the plan for hardening the JobSpy
-tier and moving it onto the queue architecture, plus every measurement the plan rests on. Read
-this before touching `src/adapters/jobspy.py` — most of the non-obvious decisions here came from
-probing the live boards, and re-deriving them costs an afternoon.
+**Status: built 2026-08-04, not yet enabled in production** (`JOBSPY_ENABLED=0`). This is the
+design and every measurement it rests on. Read it before touching `src/adapters/jobspy.py` —
+most of the non-obvious decisions came from probing the live boards, and re-deriving them costs
+an afternoon.
+
+Where the pieces live:
+
+| Piece | File |
+|---|---|
+| Proxy priority + health | `src/sources/proxy_pool.py` |
+| Per-site fetch, verdicts, block detector | `src/sources/jobspy.py` |
+| Queue draining, budgets, degradation | `src/adapters/jobspy.py` |
+| Alerts | `src/notifier/admin_alerts.py` |
+
+**Still to do before enabling:** confirm `PROXY_URL_1/2` reach the boards from the OCI box (they
+were only tested from the dev laptop), then run with `JOBSPY_DELIVER=0` for a few days and read
+the numbers in §6.7 before flipping delivery on.
 
 ---
 
@@ -23,13 +36,12 @@ proxy constraint is a problem to solve, not a reason to shrink the target.
 
 ---
 
-## 2. Current state
+## 2. What was wrong before this was built
 
-`src/adapters/jobspy.py` is 63 lines and **has never run in production** — `source_health` has no
-`jobspy` record and the `jobs` collection holds zero documents from `indeed.com`,
-`linkedin.com`, `naukri.com` or `glassdoor.com`.
-
-What is wrong with it today:
+Kept as the record of why each piece exists. At the time, `src/adapters/jobspy.py` was 63 lines
+and **had never run in production** — `source_health` had no `jobspy` record and the `jobs`
+collection held zero documents from `indeed.com`, `linkedin.com`, `naukri.com` or
+`glassdoor.com`. All of the following are now fixed.
 
 | Problem | Detail |
 |---|---|
@@ -322,6 +334,22 @@ This is also the data that decides whether auto-rotation is needed (§4).
 - **Truncate `extra`.** Whole JDs run through `classify_category` and `hard_reject` per row. The
   niche tier caps it at 400 characters.
 - **Add tests.** There are none today.
+
+---
+
+## 6.9 Found while building: Indeed returns state codes
+
+The first live run through the real path surfaced a parsing bug that had nothing to do with
+jobspy. Indeed writes a location as `"TN, IN"` when it has no city for the job, and
+`normalize_location` title-cased that into `"Tn, In"` — unreadable, and matching nobody: a
+Chennai user scored 0.4 on a Tamil Nadu job.
+
+Fixed in `normalize.py` by expanding the code to the state NAME (`"Tamil Nadu"`), which is both
+truthful and useful, because the bot's own location map already turns `tamil nadu` into chennai
+and `karnataka` into bangalore. Verified end to end: that Chennai user now scores 1.00.
+
+The expansion only fires when the string carried an India marker, since a bare `"TN"` is as
+likely to be Tennessee.
 
 ---
 

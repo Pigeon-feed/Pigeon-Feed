@@ -1,63 +1,284 @@
-"""JobSpy adapter — T1 volume tier (Indeed direct; LinkedIn/Naukri when proxied).
-Scrapes per (tech-category-term x India-location) and maps DataFrame rows to RawJob.
-The JD text goes into `extra` so the pipeline's scam rail / classifier can use it."""
+"""JobSpy adapter — the LinkedIn / Indeed / Naukri tier, queue-backed.
+
+This is the highest-value source: LinkedIn and Naukri are the #1 job platforms in India and
+roughly 70-80% of companies post there. See docs/jobspy-adapter-design.md.
+
+A tick drains a bounded slice of the listing queue, exactly like the niche tier, with one
+difference that shapes everything: **the two halves of this source consume different
+resources.** Indeed answers a plain IP, so it costs only time. LinkedIn and Naukri go through a
+single mobile phone, serially, so their budget is what keeps that IP from looking like a
+scraper. They therefore get separate per-tick budgets and separate pace floors.
+
+Three failure rules:
+
+  * **A blocked site never fails the run.** LinkedIn and Naukri fingerprint TLS, headers and
+    rhythm as well as IP, so blocks are a normal operating condition. A block demotes the site
+    and reports; it does not stop the other sites or trip the breaker.
+  * **A dead phone degrades to Indeed.** If every proxy is benched we keep fetching the boards
+    that need none, rather than going silent.
+  * **Nothing is skipped.** A failed query is a queue target, so it backs off and stays queued.
+"""
+import time
 from typing import List, Optional
 
+from src import metrics
+from src.config import Config, logger
 from src.adapters.base import RawJob
+from src.notifier.admin_alerts import try_admin_alert
+
+# Site health has to outlive one tick, and the scheduler is a single long-lived process.
+# {site: {"blocked_runs": int, "cooldown_until": float, "alerted": bool}}
+_SITE_HEALTH = {}
+
+
+def _cfg(name, default):
+    return getattr(Config, name, default)
+
+
+def _site_state(site):
+    return _SITE_HEALTH.setdefault(site, {"blocked_runs": 0, "cooldown_until": 0.0,
+                                          "alerted": False})
+
+
+def reset_site_health():
+    """Test hook."""
+    _SITE_HEALTH.clear()
 
 
 class JobSpyAdapter:
     name = "jobspy"
     needs_enrichment = False
-    source_scoped = True   # tech-category search terms
+    # NOT source-scoped. The search terms are tech terms, but a board search for "software
+    # engineer" still returns recruiter and sales roles, and asserting otherwise tells the
+    # classifier to keep anything it cannot place -- the same mistake the niche tier made.
+    source_scoped = False
 
-    def __init__(self, sites: Optional[list] = None, locations: Optional[list] = None,
-                 results_per_query: int = 40, hours_old: int = 48):
-        self.sites = sites
-        self.locations = locations
-        self.results_per_query = results_per_query
+    def __init__(self, max_targets: Optional[int] = None, proxied_per_tick: Optional[int] = None,
+                 hours_old: Optional[int] = None, results_per_query: Optional[int] = None):
+        self.max_targets = int(max_targets if max_targets is not None
+                               else _cfg("JOBSPY_MAX_TARGETS_PER_TICK", 5))
+        self.proxied_per_tick = int(proxied_per_tick if proxied_per_tick is not None
+                                    else _cfg("JOBSPY_PROXIED_PER_TICK", 3))
         self.hours_old = hours_old
+        self.results_per_query = results_per_query
+        self._pending_seen = []
+        self._pending_results = []
+
+    # ------------------------------------------------------------------ fetch
 
     def fetch(self) -> List[RawJob]:
-        from jobspy import scrape_jobs   # lazy: heavy dep
-        from src.config import Config, logger
-        from src.sources.jobspy import (
-            _clean, _pub, _job_type, SITE_SOURCE, CATEGORY_TERMS, DEFAULT_LOCATIONS)
+        from src.registry import listings
+        from src.sources import jobspy as js
+        from src.sources.proxy_pool import get_pool
 
-        proxies = getattr(Config, "JOBSPY_PROXIES", None)
-        sites = self.sites if self.sites is not None else (["indeed"] + (["linkedin"] if proxies else []))
-        locations = self.locations or DEFAULT_LOCATIONS
+        specs = js.seed_specs()
+        if listings.count_targets("jobspy") == 0:
+            listings.seed_targets(specs)
+        pool = get_pool()
 
-        out, seen = [], set()
-        for _cat, term in CATEGORY_TERMS.items():
-            for loc in locations:
-                try:
-                    df = scrape_jobs(site_name=sites, search_term=term, location=loc,
-                                     results_wanted=self.results_per_query, country_indeed="india",
-                                     hours_old=self.hours_old, proxies=proxies, verbose=0)
-                except Exception as e:
-                    logger.warning("JobSpy scrape failed", extra={"service": "JobSpyAdapter",
-                                   "term": term, "loc": loc, "error_type": type(e).__name__,
-                                   "error": str(e)[:150]})
-                    continue
-                if df is None or len(df) == 0:
-                    continue
-                for _, r in df.iterrows():
-                    url = _clean(r.get("job_url"))
-                    title = _clean(r.get("title"))
-                    if not url or not title or url in seen:
-                        continue
-                    seen.add(url)
-                    site = _clean(r.get("site")) or (sites[0] if sites else "indeed")
-                    out.append(RawJob(
-                        title=title,
-                        url=url,
-                        company=_clean(r.get("company")),
-                        location=_clean(r.get("location")) or "India",
-                        job_type=_job_type(r, title),
-                        published=_pub(r.get("date_posted")),
-                        source=SITE_SOURCE.get(site, site),
-                        source_tag=f"jobspy:{site}:{loc}",
-                        extra=_clean(r.get("description")),
-                    ))
+        due = self._claim(listings, js, pool)
+        out, attempted, ok_count, broken_count = [], 0, 0, 0
+        per_site = {}
+
+        for target in due:
+            attempted += 1
+            site = target["kind"]
+            rows, meta, proxy_label = self._fetch_one(target, listings, js, pool)
+            agg = per_site.setdefault(site, {"targets": 0, "rows": 0, "new": 0, "blocked": 0})
+            agg["targets"] += 1
+            agg["rows"] += meta.get("rows_seen", 0)
+            agg["new"] += meta.get("new_rows", 0)
+
+            verdict = meta.get("verdict")
+            if verdict in (js.OK, js.EMPTY):
+                ok_count += 1
+                self._note_site_ok(site)
+            elif verdict == js.BLOCKED:
+                agg["blocked"] += 1
+                self._note_site_blocked(site, meta, proxy_label, pool)
+            elif verdict == js.BROKEN:
+                broken_count += 1
+                self._note_site_broken(site, meta)
+
+            for r in rows:
+                job = self._to_raw(r)
+                if job is not None:
+                    out.append(job)
+                    self._pending_seen.append((r["url_hash"], r["url"]))
+
+            # A block or an error is NOT exhaustion -- the query is still valid, the board just
+            # refused us. `ok=False` backs the target off and keeps it queued.
+            self._pending_results.append({
+                "target": target, "ok": verdict in (js.OK, js.EMPTY),
+                "rows_seen": meta.get("rows_seen", 0), "new_rows": meta.get("new_rows", 0),
+                "exhausted": False})
+
+            metrics.source_runs.labels(f"jobspy:{site}", verdict).inc()
+
+        for site, agg in per_site.items():
+            metrics.listing_rows_seen.labels(f"jobspy:{site}").inc(agg["rows"])
+            metrics.listing_rows_new.labels(f"jobspy:{site}").inc(agg["new"])
+
+        logger.info("JobSpy tick complete", extra={
+            "event": "jobspy_tick_complete", "service": "JobSpy",
+            "targets_due": len(due), "targets_ok": ok_count, "emitted": len(out),
+            "per_site": per_site, "proxies": pool.stats(),
+            "queue_active": listings.count_targets("jobspy", active_only=True)})
+
+        # Raise ONLY when every target we tried was `broken` -- a bad site name, a schema change,
+        # the library failing against a redesign. That is our problem and the breaker should
+        # count it.
+        #
+        # Blocks and proxy exhaustion deliberately do NOT raise. Both are expected weather here:
+        # LinkedIn and Naukri fingerprint more than IP, and the proxies are phones that go out of
+        # signal. Treating either as a run failure would trip the breaker and pause the whole
+        # source -- including Indeed, which needs no proxy and was working fine.
+        if attempted and ok_count == 0 and broken_count == attempted:
+            raise RuntimeError(f"all {attempted} jobspy targets failed this tick (broken)")
         return out
+
+    # ------------------------------------------------------------------ helpers
+
+    def _claim(self, listings, js, pool):
+        """Take the due targets, applying the two budgets separately.
+
+        Proxied and non-proxied work draw on different resources, so one queue with one cap
+        would let a backlog of LinkedIn targets crowd out Indeed entirely (or the reverse).
+        """
+        want = (self.max_targets + self.proxied_per_tick) * 4     # over-fetch, then split
+        due = listings.get_due_targets(want, source="jobspy")
+        free_budget, prox_budget = self.max_targets, self.proxied_per_tick
+        proxies_up = pool.configured and not pool.all_benched()
+        picked = []
+        for t in due:
+            if js.needs_proxy(t["kind"]):
+                # Degrade rather than fail: with no usable phone we simply do not schedule the
+                # proxied boards this tick, and Indeed keeps producing.
+                if not proxies_up or prox_budget <= 0 or self._site_cooling(t["kind"]):
+                    continue
+                prox_budget -= 1
+            else:
+                if free_budget <= 0:
+                    continue
+                free_budget -= 1
+            picked.append(t)
+        if pool.configured and not proxies_up:
+            logger.warning("All proxies benched; running unproxied boards only", extra={
+                "event": "jobspy_degraded", "service": "JobSpy", "proxies": pool.stats()})
+        return picked
+
+    def _site_cooling(self, site, now=None):
+        return (now or time.time()) < _site_state(site)["cooldown_until"]
+
+    def _fetch_one(self, target, listings, js, pool):
+        """One target, with a single retry on the OTHER proxy when the first one is refused."""
+        site = target["kind"]
+        needs = js.needs_proxy(site)
+        tried = None
+
+        for attempt in (1, 2):
+            label, url = (None, None)
+            if needs:
+                label, url = pool.choose(exclude=tried)
+                if not url:
+                    return [], {"verdict": js.PROXY_ERROR, "rows_seen": 0, "new_rows": 0,
+                                "blocked_reason": "no healthy proxy"}, None
+                pool.pace(label)
+
+            t0 = time.perf_counter()
+            try:
+                rows, meta = js.fetch_target(
+                    target, lambda hs: listings.filter_new("jobspy", hs), proxy_url=url)
+            except Exception as e:
+                logger.exception("JobSpy target raised", extra={
+                    "event": "jobspy_target_failed", "service": "JobSpy", "site": site,
+                    "target": target["id"], "error_type": type(e).__name__})
+                return [], {"verdict": js.BROKEN, "rows_seen": 0, "new_rows": 0,
+                            "blocked_reason": f"{type(e).__name__}: {str(e)[:150]}"}, label
+            meta["latency_ms"] = int((time.perf_counter() - t0) * 1000)
+
+            if needs and label:
+                v = meta.get("verdict")
+                pool.report(label, "blocked" if v == js.BLOCKED
+                            else "error" if v == js.PROXY_ERROR else "ok")
+
+            # Retry once on the other phone, but only for failures an IP change could fix.
+            if needs and attempt == 1 and meta.get("verdict") in (js.BLOCKED, js.PROXY_ERROR):
+                tried = label
+                continue
+            return rows, meta, label
+        return [], {"verdict": js.PROXY_ERROR, "rows_seen": 0, "new_rows": 0,
+                    "blocked_reason": "both proxies refused"}, tried
+
+    def _note_site_ok(self, site):
+        st = _site_state(site)
+        st["blocked_runs"] = 0
+        st["alerted"] = False
+
+    def _note_site_blocked(self, site, meta, proxy_label, pool):
+        """A block demotes the SITE, not just the target.
+
+        Both proxies failing the same query means it is not an IP problem, so switching phones
+        will not help -- we stop asking this board for a while instead of burning both devices.
+        """
+        st = _site_state(site)
+        st["blocked_runs"] += 1
+        st["cooldown_until"] = time.time() + float(_cfg("PROXY_BLOCKED_COOLDOWN_S", 3600))
+        logger.warning("JobSpy site blocked", extra={
+            "event": "jobspy_site_blocked", "service": "JobSpy", "site": site,
+            "consecutive_runs": st["blocked_runs"], "proxy": proxy_label,
+            "reason": meta.get("blocked_reason", "")[:200]})
+        threshold = int(_cfg("PROXY_BLOCK_ALERT_RUNS", 5))
+        if st["blocked_runs"] >= threshold and not st["alerted"]:
+            st["alerted"] = True         # once per block episode, not once per tick
+            try_admin_alert(lambda c: c.send_site_blocked_alert(
+                site, st["blocked_runs"], meta.get("blocked_reason", ""), pool.stats()))
+
+    def _note_site_broken(self, site, meta):
+        """Not a refusal. Either our config is wrong or the site's shape changed under jobspy."""
+        logger.error("JobSpy site returned an unexpected failure", extra={
+            "event": "jobspy_site_broken", "service": "JobSpy", "site": site,
+            "reason": meta.get("blocked_reason", "")[:200]})
+        st = _site_state(site)
+        if not st["alerted"]:
+            st["alerted"] = True
+            try_admin_alert(lambda c: c.send_scraper_broken_alert(
+                site, meta.get("blocked_reason", "")))
+
+    def _to_raw(self, r) -> Optional[RawJob]:
+        from src.sources.jobspy import SITE_SOURCE, _pub
+        url, title = (r.get("url") or "").strip(), (r.get("title") or "").strip()
+        if not url or not title:
+            return None
+        site = r.get("src", "")
+        return RawJob(
+            title=title, url=url,
+            company=(r.get("company") or "").strip(),
+            location=r.get("location") or "India",
+            job_type=r.get("job_type") or "Full-time",
+            published=_pub(r.get("published")),
+            source=SITE_SOURCE.get(site, site),
+            source_tag=r.get("source_tag") or f"jobspy:{site}",
+            extra=(r.get("extra") or "")[:400],
+        )
+
+    # ------------------------------------------------------------------ commit
+
+    def commit(self, stats=None):
+        """Persist queue + cache state AFTER the pipeline accepted this tick's rows.
+
+        Marking a URL seen at fetch time would mean a failed ingest leaves those jobs
+        'already processed' forever without ever having been written.
+        """
+        from src.registry import listings
+        try:
+            if self._pending_seen:
+                listings.mark_seen("jobspy", self._pending_seen)
+            if self._pending_results:
+                listings.record_target_results(self._pending_results)
+        except Exception as e:
+            logger.exception("JobSpy commit failed", extra={
+                "event": "jobspy_commit_failed", "service": "JobSpy",
+                "error_type": type(e).__name__, "error": str(e)[:200]})
+        finally:
+            self._pending_seen, self._pending_results = [], []

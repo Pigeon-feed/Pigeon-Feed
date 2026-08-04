@@ -126,28 +126,36 @@ class _FakeDF:
 
 
 class TestJobSpyAdapter:
-    def test_maps_dataframe_rows(self, mocker):
-        import sys
-        import types
-        df = _FakeDF([{
-            "job_url": "https://indeed.com/j1", "title": "Data Scientist", "site": "indeed",
-            "company": "Acme", "location": "Bengaluru, India", "description": "python ml",
-            "date_posted": "2026-06-01", "job_type": "fulltime",
-        }])
-        # Inject a fake `jobspy` module so the test doesn't need python-jobspy/pandas installed
-        fake_jobspy = types.ModuleType("jobspy")
-        fake_jobspy.scrape_jobs = lambda **kwargs: df
-        mocker.patch.dict(sys.modules, {"jobspy": fake_jobspy})
+    """The adapter is queue-backed now; its behaviour is covered in depth in
+    test_jobspy_adapter.py. What is pinned here is the row -> RawJob mapping the rest of the
+    pipeline depends on."""
 
-        jobs = JobSpyAdapter(sites=["indeed"], locations=["India"]).fetch()
+    def test_maps_a_scraped_row(self, mocker, tmp_path, monkeypatch):
+        from src.config import Config
+        from src.registry import db as rdb
+        monkeypatch.setattr(Config, "REGISTRY_DB_PATH", str(tmp_path / "l.db"), raising=False)
+        rdb.reset()
 
-        # 8 category terms x 1 location all return the same row -> deduped to 1
+        row = {"title": "Data Scientist", "url": "https://indeed.com/j1", "company": "Acme",
+               "location": "Bengaluru, India", "job_type": "fulltime",
+               "published": "2026-06-01", "extra": "python ml", "src": "indeed",
+               "source_tag": "jobspy:indeed:India", "url_hash": "h1"}
+        target = {"id": "jobspy:indeed:x:1", "source": "jobspy", "kind": "indeed",
+                  "slug": "data scientist|India", "page": 1,
+                  "poll_tier": "fast", "floor_tier": "fast"}
+        mocker.patch("src.registry.listings.get_due_targets", return_value=[target])
+        mocker.patch("src.sources.jobspy.fetch_target", return_value=(
+            [row], {"verdict": "ok", "rows_seen": 1, "new_rows": 1, "blocked_reason": ""}))
+
+        jobs = JobSpyAdapter(max_targets=1, proxied_per_tick=0).fetch()
+
         assert len(jobs) == 1
         j = jobs[0]
         assert j.title == "Data Scientist"
-        assert j.source == "indeed.com"
+        assert j.source == "indeed.com"          # site -> job domain
+        assert j.source_tag == "jobspy:indeed:India"
         assert "python ml" in j.extra
-        assert j.published is not None
+        assert j.published is not None           # a real date, never now()
 
 
 class TestAtsAdapter:

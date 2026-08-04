@@ -1,0 +1,228 @@
+"""The jobspy source: verdicts, the block detector, and the search matrix.
+
+The rule this module exists to hold: **empty is not blocked.** Measured 2026-08-04 — when
+Naukri refuses us it answers `406 recaptcha required` and python-jobspy returns an EMPTY
+DataFrame and raises nothing, so from the caller's side a block is indistinguishable from "no
+new jobs today". jobspy does log the reason, to a per-site logger named `JobSpy:<Site>` with
+`propagate = False`, which is why only a handler on that exact name can see it.
+"""
+import logging
+
+import pytest
+
+from src.sources import jobspy as js
+
+
+class _Row(dict):
+    """Stands in for a pandas Series: jobspy hands us .get()-able rows."""
+
+
+class _DF:
+    def __init__(self, rows):
+        self._rows = [_Row(r) for r in rows]
+
+    def __len__(self):
+        return len(self._rows)
+
+    def iterrows(self):
+        return enumerate(self._rows)
+
+
+def _target(site="indeed", term="software engineer", location="India"):
+    return {"id": f"jobspy:{site}::1", "source": "jobspy", "kind": site,
+            "slug": js.make_slug(term, location), "page": 1,
+            "poll_tier": "fast", "floor_tier": "fast"}
+
+
+def _row(i=1, **kw):
+    d = {"job_url": f"https://indeed.com/j{i}", "title": f"Backend Engineer {i}",
+         "company": "Acme", "location": "Bengaluru, India", "description": "python django",
+         "date_posted": "2026-08-01", "job_type": "fulltime"}
+    d.update(kw)
+    return d
+
+
+ALL_NEW = lambda hs: set(hs)      # noqa: E731
+NONE_NEW = lambda hs: set()       # noqa: E731
+
+
+def _scraper(rows=(), log=None, raises=None, site="Indeed"):
+    """A fake scrape_jobs that can also write to jobspy's per-site logger, the way the real
+    library does when a board refuses it."""
+    def _fn(**kwargs):
+        if raises is not None:
+            raise raises
+        if log:
+            logging.getLogger(f"JobSpy:{site}").error(log)
+        return _DF(list(rows))
+    return _fn
+
+
+class TestBlockedIsNotEmpty:
+    def test_a_406_recaptcha_is_reported_as_blocked(self):
+        """The exact live failure: zero rows, no exception, and the only evidence is the log."""
+        _r, meta = js.fetch_target(
+            _target("naukri"), ALL_NEW,
+            scrape=_scraper(rows=[], log="Naukri API response status code 406 - "
+                                         '{"message":"recaptcha required"}', site="Naukri"))
+        assert meta["verdict"] == js.BLOCKED
+        assert "406" in meta["blocked_reason"]
+
+    def test_a_genuine_empty_is_reported_as_empty(self):
+        _r, meta = js.fetch_target(_target(), ALL_NEW, scrape=_scraper(rows=[]))
+        assert meta["verdict"] == js.EMPTY and meta["rows_seen"] == 0
+
+    @pytest.mark.parametrize("msg", ["429 Too Many Requests", "403 Forbidden",
+                                     "rate limit exceeded", "captcha required"])
+    def test_other_refusals_are_blocked_too(self, msg):
+        _r, meta = js.fetch_target(_target(), ALL_NEW, scrape=_scraper(rows=[], log=msg))
+        assert meta["verdict"] == js.BLOCKED
+
+    def test_an_unexpected_complaint_is_broken_not_blocked(self):
+        """A refusal and a shape change need different responses: one wants a new IP, the other
+        wants a code fix. Rotating an IP for a schema change would loop forever."""
+        _r, meta = js.fetch_target(
+            _target(), ALL_NEW, scrape=_scraper(rows=[], log="KeyError parsing job card"))
+        assert meta["verdict"] == js.BROKEN
+
+    def test_the_handler_is_removed_afterwards(self):
+        """The capture attaches to a global logger; leaking handlers would make every later
+        call inherit earlier runs' messages."""
+        lg = logging.getLogger("JobSpy:Indeed")
+        before = len(lg.handlers)
+        js.fetch_target(_target(), ALL_NEW, scrape=_scraper(rows=[_row(1)]))
+        assert len(lg.handlers) == before
+
+    def test_a_block_returns_no_rows_even_if_some_came_back(self):
+        """A partial page during a refusal is not trustworthy."""
+        rows, meta = js.fetch_target(
+            _target(), ALL_NEW, scrape=_scraper(rows=[_row(1)], log="429 Too Many Requests"))
+        assert meta["verdict"] == js.BLOCKED and rows == []
+
+
+class TestExceptionsAreClassified:
+    def test_a_proxy_error_is_its_own_verdict(self):
+        """A dead phone is not a block: the fix is the other proxy, not a new IP."""
+        class ProxyError(Exception):
+            pass
+        _r, meta = js.fetch_target(_target("linkedin"), ALL_NEW,
+                                   scrape=_scraper(raises=ProxyError("tunnel failed")))
+        assert meta["verdict"] == js.PROXY_ERROR
+
+    def test_any_other_exception_is_broken(self):
+        _r, meta = js.fetch_target(_target(), ALL_NEW,
+                                   scrape=_scraper(raises=KeyError("NOTAREAL")))
+        assert meta["verdict"] == js.BROKEN
+
+    def test_nothing_raises_out_of_fetch_target(self):
+        """One bad target must never take down the tick."""
+        rows, meta = js.fetch_target(_target(), ALL_NEW,
+                                     scrape=_scraper(raises=RuntimeError("boom")))
+        assert rows == [] and meta["verdict"] == js.BROKEN
+
+
+class TestSeenCacheGate:
+    def test_known_rows_are_not_rebuilt(self):
+        rows, meta = js.fetch_target(_target(), NONE_NEW,
+                                     scrape=_scraper(rows=[_row(i) for i in range(4)]))
+        assert rows == [] and meta["rows_seen"] == 4 and meta["new_rows"] == 0
+
+    def test_only_new_rows_are_emitted(self):
+        rows, meta = js.fetch_target(_target(), lambda hs: {hs[0]},
+                                     scrape=_scraper(rows=[_row(i) for i in range(3)]))
+        assert len(rows) == 1 and meta["new_rows"] == 1
+
+    def test_the_cache_key_is_the_pipeline_job_id(self):
+        seen = {}
+        js.fetch_target(_target(), lambda hs: seen.setdefault("h", list(hs)) or set(hs),
+                        scrape=_scraper(rows=[_row(1)]))
+        assert seen["h"] == [js._job_id("https://indeed.com/j1")]
+
+    def test_duplicate_urls_in_one_response_collapse(self):
+        rows, _m = js.fetch_target(_target(), ALL_NEW,
+                                   scrape=_scraper(rows=[_row(1), _row(1)]))
+        assert len(rows) == 1
+
+
+class TestRowMapping:
+    def _one(self, **kw):
+        rows, _m = js.fetch_target(_target(), ALL_NEW, scrape=_scraper(rows=[_row(1, **kw)]))
+        return rows[0]
+
+    def test_core_fields(self):
+        r = self._one()
+        assert r["title"] == "Backend Engineer 1" and r["company"] == "Acme"
+        assert r["src"] == "indeed" and r["url_hash"] == js._job_id(r["url"])
+
+    def test_source_tag_records_the_query(self):
+        assert self._one()["source_tag"] == "jobspy:indeed:India"
+
+    def test_description_is_truncated(self):
+        """Whole JDs used to run through the classifier and the scam regex for every row."""
+        assert len(self._one(description="x" * 5000)["extra"]) == 400
+
+    def test_rows_without_a_url_or_title_are_dropped(self):
+        rows, _m = js.fetch_target(
+            _target(), ALL_NEW,
+            scrape=_scraper(rows=[_row(1), _row(2, job_url=""), _row(3, title="")]))
+        assert len(rows) == 1
+
+    def test_nan_cells_become_empty_not_the_string_nan(self):
+        assert self._one(company=float("nan"))["company"] == ""
+
+
+class TestDates:
+    @pytest.mark.parametrize("junk", [None, "", "not a date", float("nan")])
+    def test_unparseable_stays_none_never_now(self, junk):
+        assert js._pub(junk) is None
+
+    def test_iso_string_parses_to_utc(self):
+        from datetime import timezone
+        assert js._pub("2026-08-01").tzinfo == timezone.utc
+
+
+class TestSearchMatrix:
+    def test_naukri_is_actually_reachable(self):
+        """It was in SITE_SOURCE and in the docstring but never in the site list, so it could
+        never run -- even with proxies configured."""
+        assert "naukri" in js.DEFAULT_SITES
+        assert any(s["kind"] == "naukri" for s in js.seed_specs())
+
+    def test_indeed_needs_no_proxy_and_the_others_do(self):
+        assert js.needs_proxy("indeed") is False
+        assert js.needs_proxy("linkedin") is True and js.needs_proxy("naukri") is True
+
+    def test_proxied_sites_use_the_shorter_location_list(self):
+        """The one place coverage is traded away, and it is a capacity fact: those requests all
+        go through a single phone."""
+        assert len(js.locations_for("linkedin")) < len(js.locations_for("indeed"))
+
+    def test_proxied_sites_get_a_slower_floor(self):
+        """Not a judgement about their value -- they matter more. A 2h floor on 264 proxied
+        targets would leave the queue permanently oversubscribed."""
+        assert js.floor_tier_for("indeed") == "fast"
+        assert js.floor_tier_for("linkedin") == "medium"
+
+    def test_the_matrix_is_wider_than_one_term_per_category(self):
+        """Measured coverage: city queries were 80-93% marginal and terms 57-100%, so the old
+        eight-term matrix was sampling a small corner."""
+        assert len(js.CATEGORY_TERMS) > 8
+
+    def test_slugs_round_trip(self):
+        for term, loc in [("software engineer", "India"), ("ui ux designer", "Pune, India")]:
+            assert js._split_slug(js.make_slug(term, loc)) == (term, loc)
+
+    def test_no_duplicate_targets(self):
+        ids = [(s["kind"], s["slug"]) for s in js.seed_specs()]
+        assert len(ids) == len(set(ids))
+
+    def test_capacity_covers_demand(self):
+        """The ATS tick taught this: an oversubscribed queue does not go faster, it just
+        guarantees every tick is a full batch."""
+        from src.config import Config
+        ticks = 24 * 60 / Config.JOBSPY_TICK_MINUTES
+        specs = js.seed_specs()
+        prox = [s for s in specs if js.needs_proxy(s["kind"])]
+        free = [s for s in specs if not js.needs_proxy(s["kind"])]
+        assert len(free) * (24 / 2) <= Config.JOBSPY_MAX_TARGETS_PER_TICK * ticks
+        assert len(prox) * (24 / 4) <= Config.JOBSPY_PROXIED_PER_TICK * ticks
