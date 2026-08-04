@@ -86,12 +86,9 @@ if not SELECTED:
     print("No sources selected. Set one True in RUN, or pass e.g. `ats` on the CLI.")
     sys.exit(1)
 
-# --- env MUST be set BEFORE importing Config (Config reads env at import time) ---
+# --- SWITCHES are env, and must be set BEFORE importing Config (it reads env at import) ---
 os.environ.setdefault("DEVELOPMENT_MODE", "1")
 os.environ["DELIVERY_ENABLED"] = "1" if DELIVER else "0"
-os.environ["MAX_DELIVER_AGE_HOURS"] = str(DEV_FRESHNESS_HOURS)
-os.environ["NICHE_MAX_TARGETS_PER_TICK"] = str(NICHE_PER_TICK)
-os.environ["NICHE_CUTSHORT_DETAIL_PER_TICK"] = str(NICHE_DETAIL_TICK)
 _ENABLE_FLAG = {"ats": "ATS_INGESTER_ENABLED", "workday": "WORKDAY_ENABLED",
                 "jobspy": "JOBSPY_ENABLED", "niche": "NICHE_ENABLED",
                 "naukri": "NAUKRI_ENABLED", "wellfound": "WELLFOUND_ENABLED"}
@@ -107,6 +104,14 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(
 
 from datetime import datetime, timezone, timedelta
 from src.config import Config
+
+# --- TUNING values are constants, not env, so they are overridden on Config directly. This
+# MUST happen before importing the orchestrator, whose SOURCES registry reads the batch sizes
+# at module-import time. Setting the old env vars here would now do nothing at all. ---
+Config.NICHE_MAX_TARGETS_PER_TICK = NICHE_PER_TICK
+Config.NICHE_CUTSHORT_DETAIL_PER_TICK = NICHE_DETAIL_TICK
+Config.MAX_DELIVER_AGE_HOURS = DEV_FRESHNESS_HOURS
+
 from src.database.db import Database
 from src.registry import boards as registry, db as rdb
 from src.orchestrator import run_source, SOURCES_BY_NAME
