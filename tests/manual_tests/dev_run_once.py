@@ -207,7 +207,11 @@ def _force_due_niche():
     """
     from src.registry import listings
     from src.sources import niche as ns
-    seeded = listings.seed_targets(ns.seed_specs())
+    specs = ns.seed_specs()
+    seeded = listings.seed_targets(specs)
+    retired = listings.retire_unlisted_targets(specs)
+    if retired:
+        print(f"[niche] retired {retired} target(s) whose slug left the seed list")
     conn = rdb.connect()
     if NICHE_RESET_CACHE:
         wiped = conn.execute("DELETE FROM seen_listings").rowcount

@@ -193,7 +193,13 @@ def _cutshort_exp(exp_range):
 # per-skill URLs each render ~50 jobs — so iterate skills instead.
 CUTSHORT_SKILLS = ["python", "java", "javascript", "nodejs", "reactjs", "angular", "php",
     "dotnet", "android", "ios", "devops", "aws", "machine-learning", "golang", "fullstack",
-    "sql", "qa-automation", "testing"]
+    "sql", "qa-automation", "testing",
+    # Role-shaped slugs linked from Cutshort's own /jobs hub. The skill slugs above are
+    # technology-shaped, so they miss anyone who indexed a job by role instead. Unlike
+    # Internshala, Cutshort answers an unknown slug with an EMPTY listing rather than a
+    # fallback, so a bad slug here costs one wasted request, not a flood of non-tech.
+    "backend-developer", "frontend-developer", "android-developer", "ios-developer",
+    "datascience", "internet-of-things-iot", "ux-design", "product-manager"]
 
 _NEXT_DATA_RE = re.compile(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S)
 _LD_DATE_RE = re.compile(r'"datePosted"\s*:\s*"([^"]+)"')
@@ -210,14 +216,37 @@ def _cutshort_jobs(text):
 
 
 def _cutshort_detail_date(session, url):
-    """Read `datePosted` off a job's own page. It appears in both the JSON-LD JobPosting block
-    and the page's __NEXT_DATA__; one regex covers both. Returns None on any failure — a missing
-    date must stay missing rather than become a guess."""
+    """Read `datePosted` off a job's own page -> (date, status).
+
+    The date appears in both the JSON-LD JobPosting block and the page's __NEXT_DATA__; one
+    regex covers both. A missing date stays missing rather than becoming a guess.
+
+    `status` separates two outcomes that look identical from the HTTP layer:
+
+      "ok"    - a real date was found.
+      "gone"  - the job has been delisted. Cutshort does NOT 404 these. It redirects
+                /job/<id> to a /jobs/<category> LISTING page and answers 200 with ~1.2 MB of
+                perfectly valid HTML that simply has no JobPosting block, because it is not a
+                job page. Treating that as a retryable failure is what let five dead rows
+                occupy the whole per-tick detail budget forever.
+      "retry" - transport failure, or a job page that genuinely had no date. Worth another go.
+
+    The redirect is detected by PATH: a job page is /job/<id> (singular), a listing is
+    /jobs/<category> (plural). Content sniffing was the alternative and it is weaker — the
+    listing page contains __NEXT_DATA__ and ld+json too, just not for a job.
+    """
     r = _get(session, url, timeout=20, retries=0)
     if r is None:
-        return None
+        return None, "retry"
+    final = str(getattr(r, "url", "") or "")
+    if final and "/job/" not in final:
+        return None, "gone"
     m = _LD_DATE_RE.search(r.text or "")
-    return _pub(m.group(1)) if m else None
+    if m:
+        d = _pub(m.group(1))
+        if d:
+            return d, "ok"
+    return None, "retry"
 
 
 def _cutshort_page(session, skill, page=1):
@@ -260,11 +289,12 @@ def resolve_cutshort_dates(session, limit, pace=True):
     than being silently written off as undated forever.
     """
     from src.registry import listings
+    max_attempts = int(_cfg("LISTING_MAX_RESOLVE_ATTEMPTS", 3))
     pending = listings.get_unresolved("cutshort", limit)
-    rows, resolved = [], []
+    rows, resolved, gone, retry = [], [], [], []
     for p in pending:
-        d = _cutshort_detail_date(session, p["url"])
-        if d:
+        d, status = _cutshort_detail_date(session, p["url"])
+        if status == "ok":
             try:
                 row = json.loads(p.get("payload") or "{}")
             except Exception:
@@ -273,21 +303,57 @@ def resolve_cutshort_dates(session, limit, pace=True):
                 row["published"] = d
                 rows.append(row)
                 resolved.append(p["url_hash"])
+            else:
+                gone.append(p["url_hash"])     # payload unusable -> nothing to emit, ever
+        elif status == "gone":
+            gone.append(p["url_hash"])
+        elif int(p.get("attempts") or 0) + 1 >= max_attempts:
+            gone.append(p["url_hash"])         # out of tries; stop spending budget on it
+        else:
+            retry.append(p["url_hash"])
         if pace:
             time.sleep(0.2 + random.random() * 0.4)
+
+    # Bookkeeping about the FETCH is applied now: whether a job is delisted, or has burned its
+    # last attempt, is settled regardless of what the pipeline does next, and losing that on a
+    # failed ingest would mean retrying dead rows forever.
+    # Marking a row RESOLVED is different -- it means "we emitted this job" -- so it stays with
+    # the adapter's commit(), after the pipeline has actually accepted the batch.
+    if gone:
+        listings.retire_unresolved(gone, reason="delisted_or_max_attempts")
+    if retry:
+        listings.note_resolve_failure(retry)
     if pending:
         logger.info("Cutshort detail dates resolved", extra={
             "event": "niche_cutshort_dated", "service": "Niche", "source": "cutshort",
-            "dated": len(resolved), "attempted": len(pending)})
+            "dated": len(resolved), "attempted": len(pending),
+            "retired": len(gone), "will_retry": len(retry),
+            "queue_remaining": listings.seen_stats("cutshort")["unresolved"]})
     return rows, resolved
 
 
 # ---------------- Internshala ----------------
 
-# Internshala tech-category slugs (verified) — query these directly so we're not
-# fetching 76% non-tech from the generic /jobs/ feed.
-INTERNSHALA_CATS = ["software-development-jobs", "computer-science-jobs", "programming-jobs",
-    "data-science-jobs", "web-development-jobs", "it-jobs"]
+# Internshala /jobs/ tech-category slugs. Every one verified against a nonsense-slug control
+# (see "Adding an Internshala slug" in docs/niche-adapter.md) — the site answers an unknown
+# slug with a generic all-jobs listing instead of a 404, so an unverified slug looks like it
+# works while quietly pulling in the whole non-tech corpus.
+#
+# "it-jobs" USED to be in this list and was exactly that trap. It is not a real category:
+# 9 of its first 12 results matched the nonsense control, and its top result is "Sales
+# Associate". We had been walking the entire Internshala jobs corpus believing it was scoped
+# to IT. It alone reached 100 pages — a third of the whole listing queue — and the deep pages
+# converted at 1.8% (2,212 new listings -> 40 jobs written). The real IT category is
+# "information-technology-jobs".
+INTERNSHALA_CATS = [
+    "software-development-jobs", "computer-science-jobs", "programming-jobs",
+    "data-science-jobs", "web-development-jobs", "information-technology-jobs",
+    "full-stack-development-jobs", "web-developer-jobs", "java-jobs", "python-jobs",
+    "android-app-development-jobs", "mobile-app-development-jobs",
+    "machine-learning-jobs", "artificial-intelligence-jobs", "data-analyst-jobs",
+    "devops-jobs", "cloud-computing-jobs", "cyber-security-jobs",
+    "network-engineer-jobs", "ui-ux-designer-jobs",
+]
 
 # The /internships/ tree is a SEPARATE corpus from /jobs/ above, and it is where this platform's
 # fresh fresher supply actually lives. Sampled the same day, /jobs/ pages ran 10-12% posted

@@ -233,6 +233,50 @@ class TestTwoStepRows:
         assert L.seen_stats("cutshort") == {"total": 2, "unresolved": 1}
 
 
+class TestAStuckRowCannotBlockTheQueue:
+    """The failure this guards against was live. A delisted Cutshort job is answered with a 200
+    from a /jobs/ listing page, so it can never resolve. The queue was ordered oldest-first, so
+    those rows were the oldest, were re-picked on every tick, and consumed the entire per-tick
+    detail budget -- meaning no newly discovered job was ever dated and the source would have
+    gone quiet with nothing in the logs to show why."""
+
+    def _queue(self, L, n):
+        for i in range(n):
+            L.mark_seen("cutshort", [(f"h{i}", f"u{i}", "{}")], resolved=False, now=NOW + i)
+
+    def test_failed_rows_fall_behind_fresh_ones(self, L):
+        self._queue(L, 3)
+        L.note_resolve_failure(["h0"])          # h0 is the OLDEST but has now failed
+        order = [r["url_hash"] for r in L.get_unresolved("cutshort", 10)]
+        assert order == ["h1", "h2", "h0"], "fewest attempts first, age only as a tiebreak"
+
+    def test_age_still_orders_rows_with_equal_attempts(self, L):
+        self._queue(L, 3)
+        assert [r["url_hash"] for r in L.get_unresolved("cutshort", 10)] == ["h0", "h1", "h2"]
+
+    def test_attempts_accumulate_and_are_visible_to_the_caller(self, L):
+        self._queue(L, 1)
+        L.note_resolve_failure(["h0"])
+        L.note_resolve_failure(["h0"])
+        assert L.get_unresolved("cutshort", 1)[0]["attempts"] == 2
+
+    def test_a_retired_row_leaves_the_queue_for_good(self, L):
+        self._queue(L, 2)
+        L.retire_unresolved(["h0"], reason="delisted")
+        assert [r["url_hash"] for r in L.get_unresolved("cutshort", 10)] == ["h1"]
+
+    def test_a_retired_row_is_still_cached(self, L):
+        """Retiring means 'stop trying to date it', not 'forget it' -- otherwise the next
+        listing pass rediscovers it as new and queues it all over again."""
+        self._queue(L, 1)
+        L.retire_unresolved(["h0"])
+        assert L.filter_new("cutshort", ["h0"], now=NOW) == set()
+
+    def test_retiring_nothing_is_a_no_op(self, L):
+        assert L.retire_unresolved([]) == 0
+        assert L.note_resolve_failure([]) == 0
+
+
 class TestStarvationSignal:
     """The seen-cache's one invisible failure: fetches succeed, nothing errors, and the feed
     silently stops producing. `source_zero_fetch` cannot see it because rows ARE fetched."""
@@ -250,3 +294,70 @@ class TestStarvationSignal:
         """An empty queue or a dead network is a different failure with its own alarms."""
         L.note_tick_yield(rows_seen=50, new_rows=0)
         assert L.note_tick_yield(rows_seen=0, new_rows=0) == 1, "streak held, not advanced"
+
+
+class TestRetiringUnlistedSlugs:
+    """Removing a slug from the code must also remove its work from the queue. Deleting the
+    string alone reclaims nothing: "it-jobs" had grown to 100 discovered pages, a third of the
+    whole queue, and every one of them would have kept coming due and kept being fetched."""
+
+    def _seed(self, L, slugs):
+        L.seed_targets([_spec(slug=s) for s in slugs], now=NOW)
+
+    def test_a_dropped_slug_is_deactivated(self, L):
+        self._seed(L, ["it-jobs", "python-jobs"])
+        n = L.retire_unlisted_targets([_spec(slug="python-jobs")], now=NOW)
+        assert n == 1
+        assert L.count_targets(active_only=True) == 1
+
+    def test_its_discovered_pages_go_too(self, L):
+        """The deep pages are the actual cost, and they are not in the seed list at all."""
+        self._seed(L, ["it-jobs"])
+        t = L.get_due_targets(1, now=NOW + 10 ** 6)[0]
+        for _ in range(3):
+            L.ensure_next_page(t, max_pages=10, now=NOW)
+            t = dict(t, page=t["page"] + 1)
+        assert L.count_targets(active_only=True) == 4
+        L.retire_unlisted_targets([_spec(slug="python-jobs")], now=NOW)
+        assert L.count_targets(active_only=True) == 0
+
+    def test_a_kept_slug_is_untouched(self, L):
+        self._seed(L, ["python-jobs"])
+        L.retire_unlisted_targets([_spec(slug="python-jobs")], now=NOW)
+        assert L.count_targets(active_only=True) == 1
+
+    def test_other_sources_are_never_touched(self, L):
+        """Scoped to the sources in the spec list, so one source's seeding can never retire
+        another's — this table is shared by every aggregator."""
+        L.seed_targets([_spec(source="internshala", slug="it-jobs"),
+                        _spec(source="cutshort", kind="skill", slug="python")], now=NOW)
+        L.retire_unlisted_targets([_spec(source="internshala", slug="python-jobs")], now=NOW)
+        rows = L.get_due_targets(10, now=NOW + 10 ** 6)
+        assert [r["source"] for r in rows] == ["cutshort"]
+
+    def test_an_empty_spec_list_retires_nothing(self, L):
+        """Guard against a bug elsewhere wiping the queue."""
+        self._seed(L, ["python-jobs"])
+        assert L.retire_unlisted_targets([], now=NOW) == 0
+        assert L.count_targets(active_only=True) == 1
+
+    def test_readding_a_slug_revives_it(self, L):
+        """INSERT OR IGNORE alone cannot do this: the row still exists with is_active=0, so the
+        insert is skipped and the slug would stay dead forever."""
+        self._seed(L, ["python-jobs"])
+        L.retire_unlisted_targets([_spec(slug="other-jobs")], now=NOW)
+        assert L.count_targets(active_only=True) == 0
+        L.seed_targets([_spec(slug="python-jobs")], now=NOW)
+        assert L.count_targets(active_only=True) == 1
+        assert L.count_targets() == 1, "revived, not duplicated"
+
+    def test_reviving_does_not_resurrect_an_exhausted_page(self, L):
+        """An exhausted page is past the end of its listing. It has to earn its way back when
+        the page before it comes back full, not because someone re-ran seeding."""
+        self._seed(L, ["python-jobs"])
+        t = L.get_due_targets(1, now=NOW + 10 ** 6)[0]
+        L.record_target_results([{"target": t, "ok": True, "rows_seen": 0, "new_rows": 0,
+                                  "exhausted": True}], now=NOW)
+        assert L.count_targets(active_only=True) == 0
+        L.seed_targets([_spec(slug="python-jobs")], now=NOW)
+        assert L.count_targets(active_only=True) == 0

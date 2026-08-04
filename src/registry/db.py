@@ -149,6 +149,13 @@ CREATE INDEX IF NOT EXISTS ix_listing_src ON listing_targets (source, kind, slug
 # the listing. Never mark resolved on failure, or a transient error writes the job off as
 # undated permanently.
 _SEEN_LISTINGS_DDL = """
+-- `attempts` exists because a row can be un-resolvable rather than merely unlucky, and the
+-- two look identical from one fetch. A delisted Cutshort job does NOT 404: the site redirects
+-- /job/<id> to a /jobs/<category> listing page and answers 200, which has no date on it. Such
+-- a row would retry forever -- and since the queue is ordered oldest-first, a handful of them
+-- sit permanently at the head and consume the entire per-tick detail budget, so no NEW job
+-- ever gets dated and the source silently stops delivering. Counting attempts (and ordering by
+-- them) means a stuck row can never starve live work.
 CREATE TABLE IF NOT EXISTS seen_listings (
   url_hash    TEXT PRIMARY KEY,
   source      TEXT NOT NULL,
@@ -156,10 +163,12 @@ CREATE TABLE IF NOT EXISTS seen_listings (
   first_seen  INTEGER NOT NULL,
   last_seen   INTEGER NOT NULL,
   resolved    INTEGER DEFAULT 1,
-  payload     TEXT
+  payload     TEXT,
+  attempts    INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS ix_seen_last ON seen_listings (last_seen);
-CREATE INDEX IF NOT EXISTS ix_seen_unresolved ON seen_listings (source, resolved, first_seen);
+CREATE INDEX IF NOT EXISTS ix_seen_unresolved
+  ON seen_listings (source, resolved, attempts, first_seen);
 """
 
 
@@ -198,6 +207,11 @@ def bootstrap_schema(conn=None):
             conn.execute(f"ALTER TABLE {table} ADD COLUMN etag TEXT DEFAULT NULL")
         except sqlite3.OperationalError:
             pass  # column already exists
+    # Added after seen_listings shipped, so an existing volume needs the column backfilled.
+    try:
+        conn.execute("ALTER TABLE seen_listings ADD COLUMN attempts INTEGER DEFAULT 0")
+    except sqlite3.OperationalError:
+        pass  # column already exists
     conn.commit()
 
 

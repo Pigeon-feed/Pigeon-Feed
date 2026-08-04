@@ -19,10 +19,13 @@ from src.sources import niche
 # --------------------------------------------------------------------------- helpers
 
 class _Resp:
-    def __init__(self, payload=None, text="", status=200):
+    def __init__(self, payload=None, text="", status=200, url=""):
         self._payload = payload
         self.text = text
         self.status_code = status
+        # The FINAL url after redirects. Load-bearing for Cutshort: a delisted job is answered
+        # with a 200 from a different path, and that path is the only reliable tell.
+        self.url = url
 
     def json(self):
         if self._payload is None:
@@ -298,36 +301,80 @@ class TestCutshortTarget:
 
 
 class TestCutshortDateResolution:
-    def _pending(self, n=2):
+    def _pending(self, n=2, attempts=0):
         return [{"url_hash": niche._job_id(f"https://cutshort.io/job/x-{i}"),
-                 "url": f"https://cutshort.io/job/x-{i}", "first_seen": 0,
+                 "url": f"https://cutshort.io/job/x-{i}", "first_seen": 0, "attempts": attempts,
                  "payload": json.dumps({"title": f"Dev {i}", "company": "Acme",
                                         "url": f"https://cutshort.io/job/x-{i}",
                                         "location": "Bangalore", "src": "cutshort"})}
                 for i in range(n)]
 
+    def _run(self, resp, pending, budget=5):
+        """Run the resolver with the queue stubbed; returns (rows, resolved, calls)."""
+        s = _Session([("cutshort.io", resp)])
+        calls = {}
+        with patch("src.registry.listings.get_unresolved", return_value=pending), \
+             patch("src.registry.listings.retire_unresolved",
+                   side_effect=lambda h, reason="": calls.setdefault("retired", list(h))), \
+             patch("src.registry.listings.note_resolve_failure",
+                   side_effect=lambda h: calls.setdefault("retry", list(h))), \
+             patch("src.registry.listings.seen_stats", return_value={"total": 0, "unresolved": 0}):
+            rows, resolved = niche.resolve_cutshort_dates(s, budget, pace=False)
+        return rows, resolved, calls
+
     def test_date_comes_from_json_ld_and_completes_the_row(self):
-        s = _Session([("cutshort.io", _Resp(text='{"datePosted":"2026-07-29"}'))])
-        with patch("src.registry.listings.get_unresolved", return_value=self._pending(1)):
-            rows, resolved = niche.resolve_cutshort_dates(s, 5, pace=False)
+        rows, resolved, _c = self._run(
+            _Resp(text='{"datePosted":"2026-07-29"}', url="https://cutshort.io/job/x-0"),
+            self._pending(1))
         assert len(rows) == 1 and len(resolved) == 1
         assert rows[0]["published"].year == 2026
         assert rows[0]["company"] == "Acme", "carried through from the listing payload"
 
     def test_budget_is_passed_to_the_queue(self):
         s = _Session([("cutshort.io", _Resp(text='{"datePosted":"2026-07-29"}'))])
-        with patch("src.registry.listings.get_unresolved",
-                   return_value=self._pending(2)) as g:
+        with patch("src.registry.listings.get_unresolved", return_value=[]) as g:
             niche.resolve_cutshort_dates(s, 2, pace=False)
         assert g.call_args[0][1] == 2
 
     def test_a_failed_detail_leaves_it_unresolved_for_retry(self):
-        """Never write a job off as undated because of one bad GET -- it is retried on a later
-        tick instead."""
-        s = _Session([("cutshort.io", _Resp(text="<html>no date here</html>"))])
-        with patch("src.registry.listings.get_unresolved", return_value=self._pending(1)):
-            rows, resolved = niche.resolve_cutshort_dates(s, 5, pace=False)
+        """Never write a job off as undated because of one bad GET -- it is retried later."""
+        rows, resolved, calls = self._run(
+            _Resp(text="<html>no date here</html>", url="https://cutshort.io/job/x-0"),
+            self._pending(1))
         assert rows == [] and resolved == []
+        assert calls.get("retry") and not calls.get("retired")
+
+    def test_a_delisted_job_is_retired_not_retried(self):
+        """Cutshort does NOT 404 a delisted job. It redirects /job/<id> to a /jobs/<category>
+        LISTING page and answers 200 with valid HTML that has no JobPosting block. Retrying that
+        can never succeed, and because the queue was ordered oldest-first these rows sat at the
+        head and consumed the entire per-tick budget forever -- so no new job was ever dated."""
+        rows, _r, calls = self._run(
+            _Resp(text="<html>50+ Backend Developer Jobs in Mumbai</html>",
+                  url="https://cutshort.io/jobs/backend-developer-jobs-in-mumbai"),
+            self._pending(1))
+        assert rows == []
+        assert calls.get("retired"), "a delisted job must leave the queue"
+        assert not calls.get("retry")
+
+    def test_a_row_out_of_attempts_is_retired(self):
+        """Any other permanent failure has to end too, or it crowds out live work."""
+        rows, _r, calls = self._run(
+            _Resp(text="<html>no date</html>", url="https://cutshort.io/job/x-0"),
+            self._pending(1, attempts=2))       # LISTING_MAX_RESOLVE_ATTEMPTS defaults to 3
+        assert rows == [] and calls.get("retired") and not calls.get("retry")
+
+    def test_a_transport_failure_is_retryable_not_fatal(self):
+        rows, _r, calls = self._run(None, self._pending(1))
+        assert rows == [] and calls.get("retry") and not calls.get("retired")
+
+    def test_resolution_does_not_mark_resolved_itself(self):
+        """That happens in the adapter's commit(), after the pipeline accepted the row --
+        otherwise a failed ingest would drop the job from the queue without ever writing it."""
+        with patch("src.registry.listings.mark_resolved") as mr:
+            self._run(_Resp(text='{"datePosted":"2026-07-29"}',
+                            url="https://cutshort.io/job/x-0"), self._pending(1))
+        mr.assert_not_called()
 
 
 # --------------------------------------------------------------------------- internshala
@@ -434,3 +481,37 @@ class TestSeedingAndOrdering:
 
     def test_cutshort_depth_is_one_page(self):
         assert niche.max_pages_for("cutshort", "skill") == 1
+
+
+class TestNoFallbackSlugsAreShipped:
+    """Internshala answers an UNKNOWN slug with a generic all-jobs listing instead of a 404, so
+    a bogus slug looks like it works while quietly pulling in the whole non-tech corpus. Every
+    slug must be diffed against a nonsense-slug control before it is added."""
+
+    @pytest.mark.parametrize("bad", ["it-jobs", "testing-jobs", "database-jobs"])
+    def test_known_fallback_job_slugs_are_absent(self, bad):
+        """`it-jobs` was shipped and was exactly this trap. 9 of its first 12 results matched
+        the nonsense control and its top result was "Sales Associate" — it is not a category at
+        all. It had grown to 100 pages, a third of the whole queue, converting at 1.8%. The real
+        one is `information-technology-jobs`."""
+        assert bad not in niche.INTERNSHALA_CATS
+
+    @pytest.mark.parametrize("bad", ["testing-internship", "database-internship",
+                                     "it-internship"])
+    def test_known_fallback_internship_slugs_are_absent(self, bad):
+        assert bad not in niche.INTERNSHALA_INTERNSHIP_CATS
+
+    def test_the_real_it_category_is_used(self):
+        assert "information-technology-jobs" in niche.INTERNSHALA_CATS
+
+    def test_the_categories_you_asked_about_are_covered(self):
+        """AI, ML and DevOps have their own Internshala categories. Relying on a single broad
+        slug to surface them does not work."""
+        for slug in ("devops-jobs", "machine-learning-jobs", "artificial-intelligence-jobs",
+                     "cloud-computing-jobs", "cyber-security-jobs"):
+            assert slug in niche.INTERNSHALA_CATS
+
+    def test_slug_lists_have_no_duplicates(self):
+        for name in ("INTERNSHALA_CATS", "INTERNSHALA_INTERNSHIP_CATS", "CUTSHORT_SKILLS"):
+            lst = getattr(niche, name)
+            assert len(lst) == len(set(lst)), f"{name} has a duplicate"

@@ -206,6 +206,10 @@ class Config:
     # re-parse costs almost nothing and buys two things: edits to a live posting get picked up,
     # and the cache can never drift permanently out of step with the collection.
     LISTING_SEEN_TTL_DAYS = _int_env("LISTING_SEEN_TTL_DAYS", 7)
+    # How many times a two-step row may fail its second fetch before we stop trying. Guards the
+    # per-tick detail budget: without a cap, a row that can never resolve is retried forever and
+    # (being the oldest) crowds out every newly discovered job.
+    LISTING_MAX_RESOLVE_ATTEMPTS = _int_env("LISTING_MAX_RESOLVE_ATTEMPTS", 3)
     # Consecutive ticks that read listings but found NOTHING new before we warn. This is the
     # only way the seen-cache can fail invisibly -- every fetch succeeds, nothing errors, and
     # the feed silently stops producing -- so it needs its own signal. 120 ticks is ~4 hours at

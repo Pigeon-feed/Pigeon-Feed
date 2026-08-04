@@ -102,8 +102,59 @@ def seed_targets(specs, now=None):
             f"INSERT OR IGNORE INTO {TABLE} "
             f"(id, source, kind, slug, page, poll_tier, floor_tier, next_poll_at, added_at) "
             f"VALUES (?,?,?,?,?,?,?,?,?)", rows)
+        inserted = cur.rowcount or 0
+        # Re-adding a slug that was previously removed must bring it back. INSERT OR IGNORE
+        # alone cannot: the row already exists with is_active=0, so the insert is skipped and
+        # the slug would stay dead forever. Only rows retired for being UNLISTED are revived --
+        # an 'exhausted' page is past the end of its listing and has to earn its way back via
+        # ensure_next_page, not via a re-seed.
+        ids = [r[0] for r in rows]
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]
+            q = ",".join("?" * len(chunk))
+            conn.execute(
+                f"UPDATE {TABLE} SET is_active=1, next_poll_at=? "
+                f"WHERE id IN ({q}) AND is_active=0 AND last_status='unlisted'",
+                [now] + chunk)
         conn.commit()
-        return cur.rowcount or 0
+        return inserted
+
+
+def retire_unlisted_targets(specs, now=None):
+    """Deactivate targets whose slug has been REMOVED from the seed list.
+
+    Without this, dropping a slug from the code leaves its rows in the queue forever: they are
+    still active, still come due, and still get fetched. Removing "it-jobs" mattered precisely
+    here — it had grown to 100 discovered pages, a third of the entire queue, and deleting the
+    string alone would not have reclaimed a single request.
+
+    Scoped to the SOURCES present in `specs`, so passing one source's list can never retire
+    another's. Deactivates rather than deletes, matching how an exhausted page is handled, so
+    re-adding a slug later revives its history instead of starting from nothing.
+    """
+    keep = {(s["source"], s["kind"], s.get("slug", "")) for s in specs}
+    sources = {s["source"] for s in specs}
+    if not sources:
+        return 0
+    now = now if now is not None else _now()
+    with rdb._lock:
+        conn = rdb.connect()
+        q = ",".join("?" * len(sources))
+        rows = conn.execute(
+            f"SELECT DISTINCT source, kind, slug FROM {TABLE} "
+            f"WHERE is_active=1 AND source IN ({q})", list(sources)).fetchall()
+        drop = [tuple(r) for r in rows if tuple(r) not in keep]
+        n = 0
+        for src, kind, slug in drop:
+            n += conn.execute(
+                f"UPDATE {TABLE} SET is_active=0, last_status='unlisted', last_checked_at=? "
+                f"WHERE source=? AND kind=? AND slug=?", (now, src, kind, slug)).rowcount or 0
+        conn.commit()
+    if n:
+        logger.info("Retired unlisted listing targets", extra={
+            "event": "listing_targets_retired", "service": "Registry", "targets": n,
+            "slugs": [f"{s}:{k}:{g}" for s, k, g in drop][:20]})
+    return n
 
 
 def ensure_next_page(target, max_pages, now=None):
@@ -234,28 +285,61 @@ def mark_seen(source, entries, resolved=True, now=None):
 
 def get_unresolved(source, limit, now=None):
     """Rows that were seen but whose second step never completed — Cutshort listings whose
-    date still has to be read off the job's own page. Oldest first so nothing starves."""
+    date still has to be read off the job's own page.
+
+    Ordered by ATTEMPTS first, then age. Ordering by age alone is what let a small number of
+    permanently-unresolvable rows sit at the head of the queue forever: they are the oldest, so
+    they were re-picked on every tick and consumed the entire per-tick budget, and no newly
+    discovered job was ever dated. Fewest-attempts-first means fresh work always goes ahead of
+    something that has already failed.
+    """
     with rdb._lock:
         return [dict(r) for r in rdb.connect().execute(
-            f"SELECT url_hash, url, first_seen, payload FROM {SEEN} "
-            f"WHERE source=? AND resolved=0 ORDER BY first_seen ASC LIMIT ?",
+            f"SELECT url_hash, url, first_seen, payload, attempts FROM {SEEN} "
+            f"WHERE source=? AND resolved=0 ORDER BY attempts ASC, first_seen ASC LIMIT ?",
             (source, int(limit))).fetchall()]
 
 
-def mark_resolved(url_hashes):
-    if not url_hashes:
+def _bulk_update(sql, hashes):
+    if not hashes:
         return 0
-    hashes = list(url_hashes)
+    hashes = list(hashes)
     with rdb._lock:
         conn = rdb.connect()
         n = 0
         for i in range(0, len(hashes), 400):
             chunk = hashes[i:i + 400]
             q = ",".join("?" * len(chunk))
-            n += conn.execute(f"UPDATE {SEEN} SET resolved=1 WHERE url_hash IN ({q})",
-                              chunk).rowcount or 0
+            n += conn.execute(sql.format(q=q), chunk).rowcount or 0
         conn.commit()
         return n
+
+
+def mark_resolved(url_hashes):
+    """The second step succeeded — the row is complete and leaves the queue."""
+    return _bulk_update(f"UPDATE {SEEN} SET resolved=1 WHERE url_hash IN ({{q}})", url_hashes)
+
+
+def note_resolve_failure(url_hashes):
+    """The second step failed. Count it, but leave the row in the queue to try again."""
+    return _bulk_update(
+        f"UPDATE {SEEN} SET attempts=attempts+1 WHERE url_hash IN ({{q}})", url_hashes)
+
+
+def retire_unresolved(url_hashes, reason=""):
+    """Give up on a row for good.
+
+    Two ways to get here. Either the fetch proved the job is GONE (Cutshort answers a delisted
+    job by redirecting to a category listing page, so there is no date to ever find), or the row
+    has simply failed too many times. Both are marked resolved: not because the second step
+    succeeded, but because retrying can only waste budget that live jobs need. Logged so a rising
+    retirement rate is visible rather than silent.
+    """
+    n = _bulk_update(f"UPDATE {SEEN} SET resolved=1 WHERE url_hash IN ({{q}})", url_hashes)
+    if n:
+        logger.info("Retired unresolvable listings", extra={
+            "event": "listing_retired", "service": "Registry", "count": n, "reason": reason})
+    return n
 
 
 def prune_seen(ttl_days=None, now=None):

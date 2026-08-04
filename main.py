@@ -220,10 +220,14 @@ async def main():
     if Config.NICHE_ENABLED:
         from src.registry import listings as _listings
         from src.sources import niche as _niche
-        _seeded = _listings.seed_targets(_niche.seed_specs())
+        _specs = _niche.seed_specs()
+        _seeded = _listings.seed_targets(_specs)
+        # A slug removed from the code must also leave the queue, or its already-discovered
+        # pages keep coming due and keep being fetched.
+        _retired = _listings.retire_unlisted_targets(_specs)
         logger.info("Listing queue ready", extra={
             "event_category": "initialization", "service": "Niche", "seeded": _seeded,
-            "targets_total": _listings.count_targets(),
+            "retired": _retired, "targets_total": _listings.count_targets(),
             "targets_active": _listings.count_targets(active_only=True)})
 
         def _prune_seen_listings():
