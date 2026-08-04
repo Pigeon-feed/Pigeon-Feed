@@ -1,129 +1,186 @@
 # Configuration reference
 
-All runtime configuration lives in [`src/config.py`](../src/config.py) as the `Config`
-class. Values are read from environment variables (loaded from `.env` in dev, from OCI
-Vault in prod — see [secrets](#secrets--environment)). Two helpers, `_int_env` and
-`_float_env`, treat a **set-but-empty** var (`FOO=`) as the default rather than crashing —
-so a blank line in Vault or `.env` never takes the process down.
+All configuration lives in [`src/config.py`](../src/config.py) as the `Config` class, split
+into two kinds:
+
+| Kind | Where | What |
+|---|---|---|
+| **Environment** | `.env` in dev, OCI Vault in prod | Secrets, per-host addresses, and the ON/OFF switches. |
+| **Constant** | plain Python in `src/config.py` | Everything else: batch sizes, intervals, caps, thresholds. |
+
+**The rule:** if it differs between one deployment and the next, it is an environment
+variable. If it describes how the code behaves, it is a constant.
+
+That means a tuning value is changed by editing `src/config.py` and deploying, the same as any
+other code change — not by editing an env file. Two reasons:
+
+1. **The value in git is the value that is running.** A constant cannot be silently overridden.
+   This was a real problem: `.env` and the Vault bundle pinned the old board pacing, so editing
+   the defaults in `config.py` changed nothing in production, and nothing said so.
+2. **Tuning values are code-level detail.** A batch size or a poll interval is meaningless
+   without the code around it, so it belongs next to that code and goes through review.
+
+**The switches stay in the environment** because they are the mechanism for running different
+sources on different servers — see
+[source-pacing-and-server-split](./source-pacing-and-server-split.md).
 
 **The single most important rule: every ingestion and delivery capability is gated OFF by
-default.** A fresh boot fetches nothing and delivers nothing until you flip the specific
-flags. This is the top guardrail (see [AGENTS.md](../AGENTS.md)).
+default.** A fresh boot fetches nothing and delivers nothing until you flip the specific flags.
 
 ---
+
+# Environment variables
+
+These are the only names read from the environment.
 
 ## Global mode
 
 | Var | Default | Meaning |
 |---|---|---|
-| `DEVELOPMENT_MODE` | unset (prod) | `1` selects the `*_DEV` credential variants (`MONGO_URI_DEV`, `BOT_SERVICE_URL_DEV`, `WORKER_API_KEY_DEV`, `GROQ_API_KEY_DEV`, `TELEGRAM_*_DEV`, …) and **skips the OCI Vault load**. |
-| `OCI_SECRET_ID` | unset | OCID of the Vault secret bundle the prod box self-hydrates from at boot (`load_oci_secrets`). Empty/blank → skip. See [ci-cd-and-deploy](./ci-cd-and-deploy.md). |
-| `LOG_LEVEL` | `INFO` | Set `DEBUG` to emit the per-item debug logs (normally suppressed — see [observability](./observability.md)). |
-| `METRICS_PORT` | `9109` | Port for the in-process Prometheus `/metrics` pull server. |
+| `DEVELOPMENT_MODE` | unset (prod) | `1` selects the `*_DEV` credential variants and **skips the OCI Vault load**. |
+| `OCI_SECRET_ID` | unset | OCID of the Vault bundle the prod box self-hydrates from at boot. Empty → skip. |
+| `LOG_LEVEL` | `INFO` | Set `DEBUG` to emit the per-item debug logs. |
 
-## Source master switches
+## Deployment
 
-Each structured source has an `*_ENABLED` flag (run its scheduled job at all) and a
-`*_DELIVER` flag (mark its ingested jobs as deliverable). **Both default OFF.** A source can
-run ingest-only (`*_ENABLED=1`, `*_DELIVER=0`) to build the corpus without pushing to users.
+Per-host paths and ports. These genuinely differ between machines.
+
+| Var | Default | Meaning |
+|---|---|---|
+| `REGISTRY_DB_PATH` | `data/registry.db` | Local SQLite: board catalog, live polling state, and the listing queue. **Must live on a Docker volume in prod** or a redeploy wipes it. |
+| `METRICS_PORT` | `9109` | Prometheus `/metrics` port that Alloy scrapes. |
+
+## Source switches
+
+Each source has `*_ENABLED` (run its scheduled job at all) and `*_DELIVER` (mark its ingested
+jobs as deliverable). **Both default OFF.** A source can run ingest-only (`*_ENABLED=1`,
+`*_DELIVER=0`) to build the corpus without pushing to users.
 
 | Source | Enable | Deliver | Notes |
 |---|---|---|---|
-| ATS (Greenhouse/Lever/Ashby/SmartRecruiters/Workable/Breezy) | `ATS_INGESTER_ENABLED` | `ATS_DELIVER` | Registry-backed; 30-min tick, real cadence from the poll scheduler. |
-| Workday | `WORKDAY_ENABLED` | `WORKDAY_DELIVER` | Registry-backed; 30-min tick. |
-| JobSpy (Indeed/Naukri/LinkedIn) | `JOBSPY_ENABLED` | `JOBSPY_DELIVER` | `JOBSPY_PROXIES` (comma-separated `user:pass@host:port`) required to unlock Naukri/LinkedIn. |
-| Niche (Unstop/Cutshort/Internshala) | `NICHE_ENABLED` | `NICHE_DELIVER` | Queue-backed like ATS/Workday: a 2-min tick drains a few listing pages from SQLite, so the load is a flat trickle rather than a burst. See [niche-adapter](./niche-adapter.md). |
-| Naukri (headed browser) | `NAUKRI_ENABLED` | `NAUKRI_DELIVER` | `NAUKRI_HEADLESS` default `0` (headless is Access-Denied); needs xvfb on server. |
-| Wellfound (headed browser) | `WELLFOUND_ENABLED` | `WELLFOUND_DELIVER` | DataDome; needs xvfb. |
-| RSS / Google-Alerts | `RSS_ENABLED` (default **`1`**) | n/a | The one source ON by default. Set `0` for a structured-only run. |
+| ATS (Greenhouse/Lever/Ashby/SmartRecruiters/Workable/Breezy/…) | `ATS_INGESTER_ENABLED` | `ATS_DELIVER` | Registry-backed; 2-min tick draining a bounded batch. |
+| Workday | `WORKDAY_ENABLED` | `WORKDAY_DELIVER` | Registry-backed; 10-min tick. |
+| Niche (Unstop/Cutshort/Internshala) | `NICHE_ENABLED` | `NICHE_DELIVER` | Queue-backed; 2-min tick. See [niche-adapter](./niche-adapter.md). |
+| JobSpy (Indeed/Naukri/LinkedIn) | `JOBSPY_ENABLED` | `JOBSPY_DELIVER` | `JOBSPY_PROXIES` required to unlock Naukri/LinkedIn. |
+| Naukri (headed browser) | `NAUKRI_ENABLED` | `NAUKRI_DELIVER` | Needs xvfb. Intended for the second server. |
+| Wellfound (headed browser) | `WELLFOUND_ENABLED` | `WELLFOUND_DELIVER` | DataDome; needs xvfb. Intended for the second server. |
+| RSS / Google-Alerts | `RSS_ENABLED` (default **`1`**) | n/a | The one source ON by default. |
 
-## Delivery
+Other switches:
 
 | Var | Default | Meaning |
 |---|---|---|
-| `DELIVERY_ENABLED` | `0` | Global kill switch for the delivery worker (the single pusher). |
-| `MAX_DELIVER_AGE_HOURS` | `24` | Freshness gate: only jobs published within this window are ever pushed. Older jobs are still stored (corpus/dedup) but never notified — so a deep backfill can't spam users. |
+| `DELIVERY_ENABLED` | `0` | Global kill switch for the delivery worker, the single component that pushes to the bot. On a multi-server split, exactly one server sets this. |
+| `FRESH_MODE` | `1` | Scheduled runs fetch shallow. Set `0` for a one-off deep backfill. |
+| `CATEGORY_LLM` | `0` | Groq fallback for titles the category rules cannot place. Off to spare shared quota. |
+| `CAPACITY_ALERT_ENABLED` | `1` | Atlas storage projection alert (admin-only). |
+| `NAUKRI_HEADLESS` | `0` | Keep `0`; headless gets Access-Denied. |
+
+## Secrets
+
+Never committed. In dev they come from `.env` (git-ignored); in prod the box self-hydrates
+from OCI Vault at boot via `load_oci_secrets()`:
+
+- `DEVELOPMENT_MODE=1` → skip Vault entirely, use local env.
+- Otherwise read `OCI_SECRET_ID`, fetch the bundle with an **Instance Principal signer** (no
+  keys on disk), base64-decode, parse as JSON **or** `KEY=VALUE`, and inject into `os.environ`.
+- On any failure it logs and **falls back to local env** rather than crashing.
+
+Each has a `*_DEV` variant selected when `DEVELOPMENT_MODE=1`:
+
+`GROQ_API_KEYS`, `GEMINI_API_KEYS`, `GEMINI_API_KEY_DIGEST`,
+`GEMINI_API_KEY_FINAL_SUMMARIZER`, `MONGO_URI`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`,
+`BOT_SERVICE_URL`, `WORKER_API_KEY`, `QDRANT_URL`, `QDRANT_API_KEY`, `PIGEON_CLAW_API_URL`,
+`PIGEON_CLAW_API_KEY`, `JOBSPY_PROXIES`.
+
+Required by `Config.validate()` at startup: `GROQ_API_KEYS`, `MONGO_URI`, `TELEGRAM_CHAT_ID`,
+`TELEGRAM_BOT_TOKEN`. Missing any of these aborts the boot.
+
+`LOKI_URL` / `LOKI_USER` / `LOKI_PASSWORD` and the `PROM_*` equivalents are read by
+[`config.alloy`](../config.alloy), not by Python, so they live in `.env` on the host.
+
+> Related: [ci-cd-and-deploy](./ci-cd-and-deploy.md) explains how `OCI_SECRET_ID` and
+> `DEVELOPMENT_MODE=0` are injected through the SSH deploy step.
+
+---
+
+# Constants
+
+Edit these in [`src/config.py`](../src/config.py) and deploy. Section numbers match the file.
+
+## 4. Delivery and freshness
+
+| Name | Value | Meaning |
+|---|---|---|
+| `MAX_DELIVER_AGE_HOURS` | `24` | Only jobs posted within this window are ever pushed. Older jobs are still stored for dedup and corpus, so a deep backfill cannot spam users. |
 | `DELIVERY_MAX_PER_RUN` | `200` | Batch cap per delivery tick. |
-| `DELIVERY_PACE_SECONDS` | `0.2` | Sleep between posts (paces the bot). |
-| `BOT_SERVICE_URL` / `BOT_SERVICE_URL_DEV` | unset | Base URL the worker POSTs to (`/api/v1/job-alert`). |
-| `WORKER_API_KEY` / `WORKER_API_KEY_DEV` | unset | Shared bearer token; must equal the bot's value. |
+| `DELIVERY_PACE_SECONDS` | `0.2` | Sleep between posts, to pace the bot. |
 
-## Fetch shaping
+## 5. Source pacing
 
-| Var | Default | Meaning |
+Every source is a **small tick** draining a **bounded batch**. Throughput is tick × batch; the
+batch also caps peak load, memory and wall-clock. **Raise the batch as a catalog grows, never
+the tick** — a longer tick collects everything that came due in that window and fires it at
+once, which is what produced the periodic CPU spikes.
+
+| Name | Value | Capacity/day |
 |---|---|---|
-| `FRESH_MODE` | `1` | Shallow newest-pages fetch (cheap hourly cycles). `0` = deep one-off backfill (more pages, larger `results_per_query`). **Does not apply to niche** — its coverage is governed by the listing queue's pace tiers, not by a per-run depth. |
-| `JOBSPY_HOURS_OLD` | `48` | JobSpy's native recency filter (only jobs newer than this). |
-| `ATS_ENUM_CAP` | `2500` | Per-host slug enumeration cap during ATS registry refresh. |
-| `WORKDAY_ENUM_CAP` | `1500` | Same for Workday. |
-| `NICHE_UNSTOP_MAX_PAGES` | `40` | Rail on how deep page-DISCOVERY may grow the Unstop queue. The API reports `last_page` (37 / 27 observed) and discovery stops there, so this is never normally reached. |
-| `NICHE_INTERNSHALA_MAX_PAGES` | `100` | Rail on page-discovery for the Internshala `/jobs/` tree (no page count is published). Five of six categories end by page ~12; `it-jobs` runs past 160, so this is what bounds it. |
-| `NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES` | `20` | Discovery rail for the Internshala `/internships/` tree — a separate, much fresher corpus (52–76% posted within 24h vs 10–12% for `/jobs/`). It *is* recency-ordered, so its deep pages earn the 24h floor on their own; the rail only has to sit above the tree's real end (~page 16) for discovery to find it. |
-| `NICHE_TICK_MINUTES` | `2` | How often the niche adapter drains its listing queue. Minutes, not hours: a 1h pace queue can only be honoured if the pump runs far more often than the queue it drains. |
-| `NICHE_MAX_TARGETS_PER_TICK` | `8` | Targets (listing pages) fetched per tick. This is what bounds a tick's wall-clock, memory and request rate — the knob that keeps the load flat instead of bursty. 8 × 720 ticks = 5,760 fetches/day of capacity against a ~4,000/day steady state. |
-| `NICHE_CUTSHORT_DETAIL_PER_TICK` | `3` | Per-tick budget for the Cutshort detail GET that resolves `datePosted`. The listing has no date at all, so without it Cutshort is 100% undeliverable. Unlike the old rotating window, it is spent ONLY on listings whose date we do not yet have. |
-| `NICHE_ZERO_NEW_ALERT_TICKS` | `120` | Consecutive ticks that read listings but find nothing new before warning (`listing_starvation_suspected`). The seen-cache's only invisible failure mode: fetches succeed, nothing errors, and the feed silently stops producing. ~4h at the default tick. |
-| `LISTING_TIER_{HOT,FAST,MEDIUM,SLOW,FLOOR}_H` | `1/2/4/8/24` | Pace queues for listing targets. A target's tier is earned from whether it produces new rows, clamped to its own floor. `FLOOR` is a hard rule: every page is fetched at least daily. |
-| `LISTING_SEEN_TTL_DAYS` | `7` | How long a processed job URL stays cached. Deliberately shorter than the 10-day Mongo retention, so a weekly re-parse is a no-op upsert that picks up edits and stops the cache drifting out of step with the collection. |
-| `LISTING_SEED_WINDOW_S` | `1800` | Cold-start spread for a freshly seeded queue, so first polls trickle rather than stampede. |
-| `CATEGORY_LLM` | `0` | Optional Groq fallback to categorize titles the rules can't place. Off by default to spare shared Groq quota; cached. |
+| `ATS_TICK_MINUTES` / `ATS_MAX_BOARDS_PER_RUN` / `ATS_FETCH_WORKERS` | `2.0` / `80` / `8` | 57,600 board-fetches against ~37,900 boards |
+| `WORKDAY_TICK_MINUTES` / `WORKDAY_MAX_BOARDS_PER_RUN` / `WORKDAY_FETCH_WORKERS` | `10.0` / `8` / `4` | 1,152 against ~76 boards |
+| `NICHE_TICK_MINUTES` / `NICHE_MAX_TARGETS_PER_TICK` | `2.0` / `8` | 5,760 listing pages |
+| `NICHE_CUTSHORT_DETAIL_PER_TICK` | `3` | Cutshort's date lives on each job's own page. |
+| `JOBSPY_TICK_MINUTES` | `60.0` | Not queue-backed yet, so still whole-run. |
+| `SOURCE_MISFIRE_GRACE_CYCLES` | `1.0` | How late a tick may start and still run, as a multiple of its interval. APScheduler's default is 1 second, which drops any run that cannot start instantly. |
 
-## Board registry & scheduler
+## 6. Listing queue and seen-URL cache
 
-See [registry-and-scheduler](./registry-and-scheduler.md) for the full model.
-
-| Var | Default | Meaning |
+| Name | Value | Meaning |
 |---|---|---|
-| `REGISTRY_DB_PATH` | `data/registry.db` | Local SQLite polling engine. **Must live on a Docker volume in prod** or a redeploy wipes it. |
-| `ATS_TICK_MINUTES` | `2` | How often the ATS tick runs. Minutes, not hours: the registry spreads *which* board is due, but a long tick collects everything due in that whole window and fires it at once, which throws the spreading away. |
-| `ATS_MAX_BOARDS_PER_RUN` | `80` | Boards per tick. This is the real capacity knob: 80 x 720 ticks = 57,600 board-fetches/day against 37,863 boards, so the 24h floor has 1.5x headroom. **Raise this, not the tick, as the catalog grows** - a longer tick brings the burst back. |
-| `WORKDAY_TICK_MINUTES` | `10` | Workday is 76 boards, not 37k. A longer tick is fine *because* the batch is small; the burst is batch x concurrency, not the interval. |
-| `WORKDAY_MAX_BOARDS_PER_RUN` | `8` | Boards per tick. 1,152/day against 76 boards. |
-| `ATS_FETCH_WORKERS` | `8` | Thread pool for per-board fetch (I/O-bound). |
-| `WORKDAY_FETCH_WORKERS` | `4` | Same for Workday. Peak concurrent requests across both sources is now ~12, down from 56. |
-| `JOBSPY_TICK_MINUTES` | `60` | JobSpy is not queue-backed yet, so it still runs whole-run. Drops to minutes once its queries become queue targets. |
-| `ATS_MAX_PAGES_PER_BOARD` | `30` | Per-board posting pagination cap. SmartRecruiters pages 100/response and Zappyhire 50; without an offset loop a big board is silently truncated. Hitting the cap logs a `status=truncated` warning — it is never silent. |
-| `ATS_SR_COUNTRY` | `in` | SmartRecruiters server-side geo scope (`&country=in`), so a big board pages ~670 postings instead of ~5,700. Set to `""` to fetch unscoped and let `is_india()` filter client-side (complete, incl. global-remote, but far more requests). |
-| `ATS_SR_MAX_DETAIL_FETCHES` | `40` | Per-board budget for the SmartRecruiters per-posting JD detail GET (the N+1, serial + 0.2–0.6 s jitter). Pagination raised India yield per board from ~3 to ~170, so this stops one board dominating a run. Over-budget postings keep their structured `experienceLevel`, just no JD fallback. |
-| `POLL_FAST_H` | `3` | HPS 4–5 queue cadence (hours). |
-| `POLL_MEDIUM_H` | `6` | HPS 3 queue. |
-| `POLL_SLOW_H` | `12` | HPS 2 queue. |
-| `POLL_FLOOR_H` | `24` | HPS 1 floor queue. |
-| `POLL_NEW_H` | `3` | Probation ("new") board cadence. |
-| `POLL_DORMANT_H` | `168` (7d) | Dormant (alive but dead-for-India) re-check cadence. |
-| `POLL_PROBATION_CHECKS` | `3` | Empty-India checks before a probation board goes dormant. |
-| `POLL_MAX_BOARD_FAILURES` | `8` | Consecutive fetch errors → deactivate the board. |
-| `REGISTRY_RECONCILE_H` | `6` | How often the SQLite engine reconciles from the Mongo catalog. |
-| `REGISTRY_SEED_SPREAD_H` | `48` | Window over which a bulk catalog add is spread so it doesn't all come due at once. |
+| `LISTING_TIER_{HOT,FAST,MEDIUM,SLOW,FLOOR}_H` | `1 / 2 / 4 / 8 / 24` | Pace queues in hours. A target's tier is earned from whether it produces new rows, clamped to its own floor. `FLOOR` is a hard rule: every page is fetched at least daily. |
+| `LISTING_SEED_WINDOW_S` | `1800` | Cold-start spread, so a freshly seeded queue does not all come due at once. |
+| `LISTING_SEEN_TTL_DAYS` | `7` | Deliberately shorter than the 10-day job retention, so a weekly re-parse picks up edits and the cache cannot drift out of step. |
+| `LISTING_MAX_RESOLVE_ATTEMPTS` | `3` | Failed second-step fetches before a row is retired. Without a cap, an unresolvable row crowds every new job out of the detail budget. |
+| `NICHE_ZERO_NEW_ALERT_TICKS` | `120` | Consecutive ticks reading listings but finding nothing new before warning (~4h). The seen-cache can only fail invisibly. |
 
-## Dedup / repost ledger
+## 7. Board registry polling
 
-| Var | Default | Meaning |
+| Name | Value | Meaning |
 |---|---|---|
-| `LEDGER_GAP_DAYS` | `21` | A `dedup_key` seen again within this window = continuous repost → dropped. Seen again after a longer gap = new hiring cycle → re-delivered fresh. |
-| `SEEN_TTL_DAYS` | `60` | `seen_jobs` ledger TTL: forget a key not seen for this long (its next appearance counts as new). |
+| `POLL_{FAST,MEDIUM,SLOW,FLOOR}_H` | `3 / 6 / 12 / 24` | Hybrid Priority Scheduler pace queues, in hours. |
+| `POLL_NEW_H` | `3` | Probation, before a board has been judged. |
+| `POLL_DORMANT_H` | `168` | 7d: alive but never yields India jobs. |
+| `POLL_PROBATION_CHECKS` | `3` | Empty-India checks before a board goes dormant. |
+| `POLL_MAX_BOARD_FAILURES` | `8` | Consecutive errors before a board is deactivated. |
+| `REGISTRY_RECONCILE_H` | `6` | Fingerprint-gated sync of SQLite from the Mongo catalog. |
+| `REGISTRY_SEED_SPREAD_H` | `48` | First poll of a bulk seed, spread over this window. |
 
-## Circuit breaker
+## 8. Adapter tuning
 
-| Var | Default | Meaning |
+| Name | Value | Meaning |
+|---|---|---|
+| `ATS_ENUM_CAP` / `WORKDAY_ENUM_CAP` | `2500` / `1500` | Slugs enumerated per host from Common Crawl during registry refresh. |
+| `ATS_MAX_PAGES_PER_BOARD` | `30` | Several ATS APIs cap a response, so without an offset loop a big board is silently truncated. |
+| `ATS_SR_COUNTRY` | `"in"` | SmartRecruiters server-side India scope: pages ~670 instead of ~5,700 on a big board. |
+| `ATS_SR_MAX_DETAIL_FETCHES` | `40` | Caps the SmartRecruiters per-posting JD fetch (an N+1). |
+| `JOBSPY_HOURS_OLD` | `48` | JobSpy's own recency filter. |
+| `NICHE_UNSTOP_MAX_PAGES` | `40` | Page-discovery rails. Not coverage settings — the tier policy keeps deep pages cheap; these only stop discovery growing without bound. |
+| `NICHE_INTERNSHALA_MAX_PAGES` | `100` | |
+| `NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES` | `20` | |
+
+## 9. Dedup ledger
+
+| Name | Value | Meaning |
+|---|---|---|
+| `LEDGER_GAP_DAYS` | `21` | A key seen again within this gap is a continuous repost and is dropped. Seen after a longer gap, it is a new hiring cycle and is delivered as fresh. |
+| `SEEN_TTL_DAYS` | `60` | Forget a key not seen for this long. |
+
+## 10. Reliability and capacity
+
+| Name | Value | Meaning |
 |---|---|---|
 | `CIRCUIT_FAIL_THRESHOLD` | `3` | Consecutive failing runs before a source's breaker opens. |
-| `CIRCUIT_COOLDOWN_MINUTES` | `60` | How long the breaker stays open (source is skipped). |
-| `SOURCE_MISFIRE_GRACE_CYCLES` | `1.0` | How late a source run may start and still run, as a multiple of its own cadence. APScheduler's default is **1 second**, which silently drops a run whenever the 3-worker blocking pool is busy. Harmless for the registry-backed sources (their tick is just a "who is due?" pump), but for the registry-less ones the tick *is* the fetch, so a dropped tick loses the whole window. `coalesce=True` collapses a backlog into one run. |
-
-## Secrets & environment
-
-Credentials are **never** committed. In dev they come from `.env` (git-ignored); in prod the
-box self-hydrates from OCI Vault at boot via `load_oci_secrets()`:
-
-- If `DEVELOPMENT_MODE=1` → skip Vault entirely, use local env.
-- Else read `OCI_SECRET_ID`, fetch the bundle with an **Instance Principal signer** (no keys
-  on disk), base64-decode, parse as JSON **or** `KEY=VALUE` `.env` format, and inject each
-  key into `os.environ`.
-- On any failure it logs and **falls back to local env** (fail-open) rather than crashing.
-
-Required by `Config.validate()` at startup: `GROQ_API_KEYS`, `MONGO_URI`,
-`TELEGRAM_CHAT_ID`, `TELEGRAM_BOT_TOKEN`. Missing any of these aborts the boot.
-
-> Related: [ci-cd-and-deploy](./ci-cd-and-deploy.md) explains how `OCI_SECRET_ID` +
-> `DEVELOPMENT_MODE=0` are injected through the SSH deploy step.
+| `CIRCUIT_COOLDOWN_MINUTES` | `60` | How long the breaker stays open. |
+| `CAPACITY_LIMIT_MB` | `512` | Atlas M0 free tier. |
+| `CAPACITY_ALERT_JOBS_PER_DAY` | `15000` | Alert fires on a projection, not today's disk: every job has a 10-day TTL, so steady state is retention × daily ingest. ~2.6 KB/job on disk gives ~19.7k/day at the limit; 15k leaves ~25% headroom. |
+| `CAPACITY_ALERT_PROJECTED_PCT` | `75` | Projected-usage threshold that triggers the alert. |
+| `CAPACITY_CHECK_H` | `24` | Once a day is plenty. |

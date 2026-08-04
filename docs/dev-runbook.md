@@ -79,7 +79,8 @@ WORKER_API_KEY=<dev key> \
 
 `25` = India boards per source this run (raise for a bigger batch). The script defaults its
 delivery **freshness window to 720h (30 days)** so you actually see deliveries (most ATS jobs are
-older than the 24h prod window); override with `MAX_DELIVER_AGE_HOURS`.
+older than the 24h prod window). Change `DEV_FRESHNESS_HOURS` at the top of the script — it sets
+`Config.MAX_DELIVER_AGE_HOURS` directly, because tuning values are constants now, not env vars.
 
 > The script's docstring still calls itself `dev_ats_once.py` (a stale name) and describes it as
 > ATS-only — the actual file is `dev_run_once.py` and it runs **both** ATS and Workday. Trust the
@@ -88,8 +89,9 @@ older than the 24h prod window); override with `MAX_DELIVER_AGE_HOURS`.
 ### Option B — the real worker
 
 `./.venv/Scripts/python.exe main.py` with the env above. Structured sources fire on their
-interval (ATS/Workday every 30 min, gated further by each board's `next_poll_at`) and delivery
-every 15 min — good for watching steady-state, slow for a first look.
+interval (ATS every 2 min and Workday every 10 min, each draining a bounded batch and gated
+further by every board's `next_poll_at`) and delivery every 15 min — good for watching
+steady-state, slow for a first look.
 
 ---
 
@@ -97,7 +99,7 @@ every 15 min — good for watching steady-state, slow for a first look.
 
 | | Prod | Dev one-shot |
 |---|---|---|
-| `MAX_DELIVER_AGE_HOURS` | **24h** | **720h** (30 days, script default) |
+| `Config.MAX_DELIVER_AGE_HOURS` | **24h** | **720h** (30 days, set by the script) |
 
 The freshness gate is why you may see "ingested N, delivered few": delivery only pushes jobs
 published within the window. Many ATS jobs are older than 24h → skipped in prod; the 720h dev
