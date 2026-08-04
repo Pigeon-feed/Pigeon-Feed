@@ -30,14 +30,13 @@ import sys
 import time
 
 # ============================== CONFIG (flip these) ==============================
-# Which sources to run this session. ATS, Workday and Niche are hardened (per-item crash
-# guard + empty-vs-unreachable health verdicts). The rest are WORK-IN-PROGRESS (jobspy =
-# Indeed/LinkedIn scraping; naukri/wellfound = headed Chromium) and still need the same
-# treatment -- leave them False until each is finished.
+# Which sources to run this session. ATS, Workday, Niche and JobSpy are hardened (per-item
+# crash guard + empty-vs-unreachable health verdicts). The headed-browser ones are still
+# WORK-IN-PROGRESS and need the same treatment -- leave them False until each is finished.
 RUN = {
     "ats":       False,
     "workday":   False,
-    "jobspy":    False,   # WIP - not finished / not hardened
+    "jobspy":    False,   # queue-backed; see docs/jobspy-adapter-design.md
     "niche":     True,    # queue-backed; see docs/niche-adapter.md
     "naukri":    False,   # WIP - headed browser, not finished
     "wellfound": False,   # WIP - headed browser, not finished
@@ -56,6 +55,21 @@ NICHE_MAX_TICKS     = 400    # safety rail on the drain loop
 # The seen-URL cache is DURABLE, which is the whole point of it -- so a second harness run
 # would correctly find nothing new and deliver nothing. Clear it so each E2E run starts cold.
 NICHE_RESET_CACHE   = True
+
+# --- JobSpy: also QUEUE-backed, but a full sweep is 792 targets x seconds each, so it is NOT
+# drained. It runs a fixed number of ticks with a bigger budget, which is enough to prove the
+# chain end to end and to sample every site.
+JOBSPY_TICKS        = 3      # ticks to run
+JOBSPY_PER_TICK     = 4      # non-proxied (indeed) targets per tick
+JOBSPY_PROXIED_TICK = 4      # linkedin + naukri targets per tick
+JOBSPY_HOURS        = 72     # widen the recency filter (prod is 6h) so a dev run finds rows
+# Rows per query is deliberately NOT a knob here: it is per-site (js.RESULTS_PER_QUERY), because
+# depth is free on Indeed and ~0.55s/row on LinkedIn. A single number would be wrong for both.
+# The phones are the ONLY way LinkedIn/Naukri run in prod -- the server IP is fixed and would
+# stay flagged. On a dev laptop the outbound IP is a mobile hotspot, already dynamic, so this
+# lets the two boards be tested when Proxidize is offline. Never set this on the server.
+JOBSPY_ALLOW_DIRECT = True
+JOBSPY_RESET_CACHE  = True   # durable by design; clear it so each E2E run starts cold
 EMBED               = True   # run the embedding sweep after ingest
 # deliver to the LIVE bot (needs the bot running -- pre-checked). Set DEV_NO_DELIVER=1 to
 # validate the ingest half (fetch -> pipeline -> write -> embed) without starting the bot.
@@ -111,6 +125,13 @@ from src.config import Config
 Config.NICHE_MAX_TARGETS_PER_TICK = NICHE_PER_TICK
 Config.NICHE_CUTSHORT_DETAIL_PER_TICK = NICHE_DETAIL_TICK
 Config.MAX_DELIVER_AGE_HOURS = DEV_FRESHNESS_HOURS
+Config.JOBSPY_MAX_TARGETS_PER_TICK = JOBSPY_PER_TICK
+Config.JOBSPY_PROXIED_PER_TICK = JOBSPY_PROXIED_TICK
+Config.JOBSPY_HOURS_OLD = JOBSPY_HOURS
+Config.JOBSPY_ALLOW_DIRECT = JOBSPY_ALLOW_DIRECT
+# The throttle starts at half budget to find the phones' ceiling safely. A 3-tick dev run has no
+# time to ramp, and here we want to exercise the full budget, so start it open.
+Config.PROXY_THROTTLE_START = 1.0
 
 from src.database.db import Database
 from src.registry import boards as registry, db as rdb
@@ -232,6 +253,71 @@ def _force_due_niche():
     return total
 
 
+def _force_due_jobspy():
+    """Seed the JobSpy listing queue and force every target due.
+
+    Same shape as the niche seeding, with one deliberate difference: the queue is NOT drained.
+    A full sweep is ~1,000 targets at seconds apiece, which is hours of work, and the point of an
+    E2E run is to prove the chain rather than to sweep the matrix.
+    """
+    from src.registry import listings
+    from src.sources import jobspy as js
+    specs = js.seed_specs()
+    seeded = listings.seed_targets(specs)
+    conn = rdb.connect()
+    if JOBSPY_RESET_CACHE:
+        wiped = conn.execute("DELETE FROM seen_listings WHERE source='jobspy'").rowcount
+        conn.execute("UPDATE listing_targets SET rows_seen=0, new_rows=0, total_new=0, visits=0 "
+                     "WHERE source='jobspy'")
+        print(f"[jobspy] cleared {wiped} seen-URL cache row(s) so this run starts cold")
+    # Interleave the sites. get_due_targets orders by next_poll_at, and the seed inserts EVERY
+    # Indeed target before the first LinkedIn one -- so forcing every row to 0 leaves the tie
+    # broken by insertion order, _claim's over-fetch window sees nothing but Indeed, and a short
+    # run would report LinkedIn and Naukri as "not due" rather than as tested. Ranking each site
+    # separately (1st indeed, 1st linkedin, 1st naukri, 2nd indeed, ...) samples all three.
+    # Country-wide targets first. Ordering by id alone starts the run at the alphabetically
+    # first slug -- "android developer|Ahmedabad, India" -- and a handful of those in a row is a
+    # genuinely near-empty corner of the matrix, so the run looks broken when it is working. The
+    # "|India" queries are the highest-yield ones and prove the chain much faster.
+    rows = conn.execute(
+        "SELECT id, kind, slug FROM listing_targets WHERE source='jobspy' AND is_active=1 "
+        "ORDER BY CASE WHEN slug LIKE '%|India' THEN 0 ELSE 1 END, id").fetchall()
+    by_site, ranked = {}, {}
+    for tid, kind, _slug in rows:
+        ranked[tid] = by_site[kind] = by_site.get(kind, 0) + 1
+    conn.executemany("UPDATE listing_targets SET next_poll_at=? WHERE id=?",
+                     [(rank, tid) for tid, rank in ranked.items()])
+    conn.commit()
+    print(f"[jobspy] queue: seeded {seeded} new, {sum(by_site.values())} target(s) "
+          f"forced due now -- {by_site}")
+    return sum(by_site.values())
+
+
+def _run_jobspy(db):
+    """A fixed number of real ticks. Each is a full run_source call, so the proxy pool, the
+    throttle, the commit hook and the tier updates all go through the production path."""
+    from src.registry import listings
+    from src.sources.proxy_pool import get_pool, get_throttle
+    spec = SOURCES_BY_NAME["jobspy"]
+    pool = get_pool()
+    print(f"[jobspy] proxies configured={len(pool)}  allow_direct={JOBSPY_ALLOW_DIRECT}")
+    all_stats = []
+    for tick in range(1, JOBSPY_TICKS + 1):
+        if not listings.get_due_targets(1, source="jobspy"):
+            print(f"[jobspy] queue empty after {tick - 1} tick(s)")
+            break
+        t0 = time.time()
+        stats = run_source(spec, db=db)
+        if stats:
+            all_stats.append(stats)
+        print(f"  [jobspy tick {tick}] {int((time.time()-t0)*1000):>6}ms  "
+              f"fetched={(stats or {}).get('fetched', 0)} "
+              f"written={(stats or {}).get('written', 0)}  "
+              f"throttle={get_throttle().stats()}")
+    print(f"[jobspy] proxy health: {pool.stats()}")
+    return all_stats
+
+
 def _drain_niche(db):
     """Run the niche tick until the queue is empty -- 'all the pages' in one shot.
 
@@ -305,6 +391,8 @@ def main():
                 continue
         elif name == "niche":
             _force_due_niche()
+        elif name == "jobspy":
+            _force_due_jobspy()
         else:
             print(f"[note] {name}: direct (non-registry) source, WIP -- running once as-is")
 
@@ -312,7 +400,12 @@ def main():
         t0 = time.time()
         # Niche is queue-backed: one tick is a bounded slice, so drain the whole queue to get
         # the equivalent of the old walk-everything run.
-        runs = _drain_niche(db) if name == "niche" else [run_source(SOURCES_BY_NAME[name], db=db)]
+        if name == "niche":
+            runs = _drain_niche(db)
+        elif name == "jobspy":
+            runs = _run_jobspy(db)
+        else:
+            runs = [run_source(SOURCES_BY_NAME[name], db=db)]
         runs = [s for s in runs if s]
         ms = int((time.time() - t0) * 1000)
         if not runs:

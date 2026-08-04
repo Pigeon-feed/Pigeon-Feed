@@ -238,8 +238,10 @@ class Config:
     #   proxied: 528 targets @ 2h = 6,336/day; 8/tick x 720 = 5,760/day at full throttle,
     #            i.e. a ~2.5h sweep when the phones allow it.
     JOBSPY_TICK_MINUTES = 2.0
-    JOBSPY_MAX_TARGETS_PER_TICK = 5          # non-proxied (indeed), ~1.6s per call
-    JOBSPY_PROXIED_PER_TICK = 8              # linkedin + naukri ceiling, ~8s+ per call
+    # Indeed costs ~1.6s per call at ANY depth, so 8 of them is 13s of a 120s tick -- the limit
+    # here is the queue, not the clock. Sized to sweep the 348 Indeed targets in ~1.5h.
+    JOBSPY_MAX_TARGETS_PER_TICK = 8          # non-proxied (indeed)
+    JOBSPY_PROXIED_PER_TICK = 8              # linkedin + naukri ceiling, ~8s per call at 15 rows
 
     # How late a tick may start and still run, as a multiple of its own interval.
     # APScheduler's default is 1 second, which drops any run that cannot start instantly.
@@ -315,7 +317,16 @@ class Config:
     # Seconds to wait between requests through the SAME proxy. A mobile proxy is one IP, so
     # parallel or rapid requests look like a burst from one phone.
     JOBSPY_PROXY_PACE_SECONDS = 2.0
-    JOBSPY_REQUEST_TIMEOUT = 60          # mobile links are slow; a short timeout invents failures
+    # NOTE: there is no request-timeout setting here on purpose. `scrape_jobs` takes no timeout
+    # argument, so a JOBSPY_REQUEST_TIMEOUT constant used to sit here reading as if it were doing
+    # something while nothing ever read it. jobspy uses its own 10s connect timeout with internal
+    # retries, which is why ONE call to a dead phone was measured taking ~65s. That is also why
+    # the tick's wall-clock guard exists, and why non-proxied work is fetched first.
+    # Let LinkedIn and Naukri run on the plain outbound IP when no proxy is usable. OFF in prod:
+    # the server IP is a fixed datacenter address, and getting it flagged costs us the source with
+    # no way to rotate. Turned on only for measurement from a residential/mobile line, where the
+    # IP is already dynamic -- which is how the dev harness tests these two boards.
+    JOBSPY_ALLOW_DIRECT = False
 
     # --- Proxy health (src/sources/proxy_pool.py) ---
     # Consecutive failures before a proxy is benched, and how long it sits out. A block earns a

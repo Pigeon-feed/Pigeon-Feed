@@ -100,6 +100,54 @@ class TestBlockedIsNotEmpty:
         assert meta["verdict"] == js.BLOCKED and rows == []
 
 
+class TestADeadPhoneIsNotABrokenScraper:
+    """Found by a live run on 2026-08-05 with both Proxidize phones offline.
+
+    jobspy catches transport failures internally and only LOGS them -- the same swallowing that
+    hides a block. So a dead proxy arrived as an empty DataFrame with no exception, matched no
+    block marker, and fell through to BROKEN. That single misclassification broke the whole
+    degradation chain: the adapter reported the dead phone to the pool as `ok`, so it was never
+    benched, never failed over to the second phone and never degraded to Indeed-only; it raised a
+    "scraper broken" alert naming the wrong problem; and the throttle recorded a clean tick.
+    """
+
+    PROXY_DEAD = ("LinkedIn: HTTPSConnectionPool(host='www.linkedin.com', port=443): Max retries "
+                  "exceeded with url: /jobs-guest/jobs/api/seeMoreJobPostings/search (Caused by "
+                  "ProxyError('Unable to connect to proxy', ConnectTimeoutError(<HTTPSConnection("
+                  "host='asc1.proxi.es', port=2197)>, 'Connection to asc1.proxi.es timed out.')))")
+
+    def test_the_exact_live_message_is_a_proxy_error(self):
+        _r, meta = js.fetch_target(
+            _target("linkedin"), ALL_NEW,
+            scrape=_scraper(rows=[], log=self.PROXY_DEAD, site="LinkedIn"))
+        assert meta["verdict"] == js.PROXY_ERROR, "a dead phone is not our bug to fix"
+
+    @pytest.mark.parametrize("msg", [
+        "Naukri API request failed: Max retries exceeded (Caused by ProxyError(...))",
+        "HTTPSConnectionPool: Read timed out",
+        "Connection refused",
+        "NewConnectionError: Failed to establish a new connection",
+        "SSLError: certificate verify failed",
+    ])
+    def test_other_transport_failures_too(self, msg):
+        _r, meta = js.fetch_target(_target(), ALL_NEW, scrape=_scraper(rows=[], log=msg))
+        assert meta["verdict"] == js.PROXY_ERROR
+
+    def test_a_refusal_still_wins_over_retry_noise(self):
+        """A real 429 can arrive wrapped in urllib3's retry text. Reading that as a transport
+        fault would keep hammering a board that has already said no."""
+        _r, meta = js.fetch_target(
+            _target(), ALL_NEW,
+            scrape=_scraper(rows=[], log="Max retries exceeded: 429 Too Many Requests"))
+        assert meta["verdict"] == js.BLOCKED
+
+    def test_a_shape_change_is_still_broken(self):
+        """The BROKEN verdict must keep its meaning: our code or the library is wrong."""
+        _r, meta = js.fetch_target(
+            _target(), ALL_NEW, scrape=_scraper(rows=[], log="KeyError parsing job card"))
+        assert meta["verdict"] == js.BROKEN
+
+
 class TestExceptionsAreClassified:
     def test_a_proxy_error_is_its_own_verdict(self):
         """A dead phone is not a block: the fix is the other proxy, not a new IP."""
@@ -207,6 +255,32 @@ class TestSearchMatrix:
     def test_every_site_holds_the_same_freshness_floor(self, site):
         """The proxied boards matter MORE than Indeed, so they do not get a slower floor."""
         assert js.floor_tier_for(site) == "fast"
+
+    def test_depth_is_per_site_because_it_costs_differently(self):
+        """Measured 2026-08-05, "software engineer" @ India:
+
+            indeed    20 rows 1.5s | 50 rows 1.4s | 100 rows 1.6s   FLAT
+            linkedin  20 rows 6.5s | 50 rows 28s  | 100 rows 55s    LINEAR (~0.55s/row)
+
+        Indeed reads a GraphQL endpoint that returns a page at a time, so depth is free there
+        and the old global 20 was discarding 80% of the answer for no saving. LinkedIn pages 10
+        at a time over separate requests, so the same number would blow the tick budget.
+        """
+        assert js.results_for("indeed") == 100
+        assert js.results_for("linkedin") <= 30
+        assert js.results_for("indeed") > js.results_for("linkedin")
+
+    def test_an_unknown_site_falls_back_to_the_config_default(self):
+        from src.config import Config
+        assert js.results_for("glassdoor") == Config.JOBSPY_RESULTS_PER_QUERY
+
+    def test_linkedin_depth_fits_the_tick(self):
+        """At ~0.55s/row the configured depth has to leave room for a whole tick's worth of
+        proxied calls, or the wall-clock guard truncates the budget every time."""
+        from src.config import Config as C
+        per_call = js.results_for("linkedin") * 0.55
+        usable = C.JOBSPY_TICK_MINUTES * 60 * 0.75
+        assert per_call * 2 <= usable, "at least two proxied calls must fit in a tick"
 
     def test_the_matrix_is_wider_than_one_term_per_category(self):
         """Measured coverage: city queries were 80-93% marginal and terms 57-100%, so the old

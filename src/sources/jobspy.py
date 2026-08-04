@@ -45,20 +45,44 @@ NO_PROXY_SITES = {"indeed"}
 OK = "ok"                   # rows came back
 EMPTY = "empty"             # a real, healthy "nothing new"
 BLOCKED = "blocked"         # 406 / 429 / recaptcha -- the IP or the pattern was refused
-PROXY_ERROR = "proxy_error"  # the phone was unreachable
+PROXY_ERROR = "proxy_error"  # never reached the board: dead phone, dropped link, DNS, TLS
 BROKEN = "broken"           # bad config, or the library/site shape changed
 
 # Search terms. One per category was the old design; measured coverage says the matrix is
-# nowhere near saturated (city queries were 80-93% marginal, terms 57-100%), so this is
-# deliberately wider than the eight categories. Results are re-classified from the real title,
-# so a term is only a query seed and does not decide the category.
+# nowhere near saturated, so this is deliberately wider than the eight categories. Results are
+# re-classified from the real title, so a term is only a query seed and does not decide the
+# category.
+#
+# Measured term overlap 2026-08-05 (@ India, 50 rows, the CLOSEST pairs we could think of):
+#
+#   indeed    "software engineer"  vs "backend developer"  -> 58% of the second was new
+#   indeed    "frontend developer" vs "react developer"    -> 68% new
+#   indeed    "software engineer"  vs "security engineer"  -> 84% new
+#   linkedin  "software engineer"  vs "backend developer"  -> 88% new
+#
+# Even near-synonyms return mostly-different jobs, and LinkedIn overlaps LESS than Indeed -- its
+# search is more literal. So no term here is redundant, and trimming the list to "save" requests
+# would just lose jobs.
+#
+# The allocation is weighted toward the buckets prod says are STARVED, not toward the biggest
+# ones. Measured 2026-08-05 against the live feed and its subscribers:
+#
+#   bucket                supply (30d)   subscribers wanting it
+#   cybersecurity              2.6%              37.0%     <- worst gap
+#   it support                 1.7%              25.9%     <- second worst
+#   software engineering      64.0%              55.6%     <- already saturated
+#
+# A ninth software-engineering term would add jobs to the bucket that is already two thirds of
+# the feed. A first real cybersecurity term adds them where a third of subscribers are waiting.
 CATEGORY_TERMS = [
     "software engineer", "backend developer", "frontend developer", "full stack developer",
     "python developer", "java developer", "android developer", "react developer",
     "data scientist", "data analyst", "data engineer", "machine learning engineer",
-    "devops engineer", "cloud engineer", "site reliability engineer",
-    "security engineer", "qa engineer", "test automation engineer",
-    "ui ux designer", "product manager", "business analyst", "it support",
+    "devops engineer", "cloud engineer", "site reliability engineer", "network engineer",
+    "security engineer", "security analyst", "soc analyst", "penetration tester",
+    "qa engineer", "test automation engineer",
+    "ui ux designer", "product designer", "product manager", "business analyst",
+    "it support", "technical support engineer", "system administrator",
 ]
 
 # Indian tech hubs. Each city returned mostly-different jobs from the country-wide query
@@ -69,9 +93,46 @@ DEFAULT_LOCATIONS = ["India", "Bengaluru, India", "Hyderabad, India", "Pune, Ind
 
 DEFAULT_SITES = ["indeed", "linkedin", "naukri"]
 
+# Rows to ask for, per site. Measured 2026-08-05 on "software engineer" @ India:
+#
+#   indeed     20 rows 1.5s | 50 rows 1.4s | 100 rows 1.6s   <- FLAT
+#   linkedin   20 rows 6.5s | 50 rows 28s  | 100 rows 55s    <- LINEAR, ~0.55s/row
+#
+# Indeed's scraper reads a GraphQL endpoint that returns a full page at a time, so depth there
+# is free and asking for 20 was throwing away 80% of the answer for nothing. LinkedIn pages 10
+# at a time over separate requests, so depth costs both wall-clock and block risk -- it stays
+# shallow and gets its coverage from the width of the matrix instead.
+# Naukri has never answered us (406 from every IP tried), so its number is a placeholder.
+#
+# LinkedIn's 15 is chosen so a FULL proxied budget still fits the tick's wall-clock guard:
+# 8 calls x 15 rows x 0.55s = 66s, inside the 90s a 2-minute tick allows. At 25 rows the guard
+# would truncate the budget every tick, which would quietly turn the configured number into a
+# lie and make `proxied_deferred` mean two different things. Spending LinkedIn's fixed ~0.55s/row
+# on BREADTH rather than depth is also the better trade: a new term is 88% new jobs, while rows
+# 16-25 of a query we already ran are the tail of one search.
+RESULTS_PER_QUERY = {"indeed": 100, "linkedin": 15, "naukri": 50}
+
 # Substrings that mean "refused", not "broken". Read out of the site's own log line.
 _BLOCK_MARKERS = ("recaptcha", "429", "too many requests", "403", "406", "captcha",
                   "blocked", "rate limit", "forbidden")
+
+# Substrings that mean "the request never reached the board" -- a dead phone, a dropped mobile
+# link, DNS, TLS. jobspy catches these internally and only LOGS them, exactly like it does with a
+# block, so they arrive as an empty DataFrame with no exception raised.
+#
+# Measured 2026-08-05, and this is why the list exists: with both Proxidize phones offline, every
+# proxied target produced "Max retries exceeded ... ProxyError('Unable to connect to proxy',
+# ConnectTimeoutError(...))". None of that matches a block marker, so the verdict fell through to
+# BROKEN -- and BROKEN is the one verdict that means "our code is wrong". The consequences ran all
+# the way down: the adapter reported the dead proxy to the pool as `ok` (a live run showed
+# requests=3, errors=0 on a phone that answered nothing), so it was never benched, never fell back
+# to the second phone and never degraded to Indeed-only; it raised a "scraper broken" admin alert
+# asking someone to fix a scraper that was fine; and the throttle counted a clean tick and stayed
+# at full rate. A dead phone must look like a dead phone.
+_TRANSPORT_MARKERS = ("proxyerror", "unable to connect to proxy", "tunnel connection failed",
+                      "max retries exceeded", "connecttimeout", "readtimeout", "timed out",
+                      "connection refused", "connection aborted", "connection reset",
+                      "newconnectionerror", "nameresolutionerror", "sslerror")
 
 
 def _cfg(name, default):
@@ -156,14 +217,23 @@ def _capture_site_errors(site):
 
 
 def _verdict_from(messages, rows):
-    """Turn captured log lines + a row count into a verdict."""
+    """Turn captured log lines + a row count into a verdict.
+
+    Order matters. A refusal is checked first because a real 429 can arrive wrapped in retry
+    noise, and mistaking it for a transport fault would keep hammering a board that has already
+    said no. A transport fault is checked next, because it is the difference between "the phone is
+    dead" and "our scraper is broken" -- two problems with opposite fixes.
+    """
     blob = " ".join(messages).lower()
     if any(m in blob for m in _BLOCK_MARKERS):
         return BLOCKED
+    if any(m in blob for m in _TRANSPORT_MARKERS):
+        return PROXY_ERROR
     if rows:
         return OK
     if blob:
-        # It complained about something that is not a refusal -- a shape change, most likely.
+        # It complained about something that is neither a refusal nor a failure to connect --
+        # a shape change, most likely. This is the verdict that means "our problem".
         return BROKEN
     return EMPTY
 
@@ -188,7 +258,7 @@ def _row_to_dict(r, site, location):
     }
 
 
-def fetch_target(target, filter_new, proxy_url=None, scrape=None):
+def fetch_target(target, filter_new, proxy_url=None, scrape=None, results=None, hours=None):
     """Fetch ONE (term x location x site) -> (rows, meta).
 
     `filter_new(url_hashes) -> set of hashes not processed before` is injected, so this module
@@ -199,8 +269,8 @@ def fetch_target(target, filter_new, proxy_url=None, scrape=None):
     """
     site = target["kind"]
     term, location = _split_slug(target.get("slug", ""))
-    results = int(_cfg("JOBSPY_RESULTS_PER_QUERY", 20))
-    hours = int(_cfg("JOBSPY_HOURS_OLD", 6))
+    results = int(results if results is not None else results_for(site))
+    hours = int(hours if hours is not None else _cfg("JOBSPY_HOURS_OLD", 6))
 
     if scrape is None:
         from jobspy import scrape_jobs as scrape           # lazy: heavy dependency
@@ -289,6 +359,16 @@ def floor_tier_for(site):
     it, the throttle backs the RATE off rather than the coverage, and says so in the logs.
     """
     return "fast"
+
+
+def results_for(site):
+    """How deep to page THIS site. See RESULTS_PER_QUERY for the measurements.
+
+    A single global number was wrong in both directions at once: it starved Indeed, where depth
+    is free, and it would overrun the tick on LinkedIn, where depth is the expensive axis.
+    """
+    default = int(_cfg("JOBSPY_RESULTS_PER_QUERY", 20))
+    return int(RESULTS_PER_QUERY.get(site, default))
 
 
 def max_pages_for(site):

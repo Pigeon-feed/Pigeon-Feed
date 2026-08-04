@@ -134,6 +134,45 @@ class TestDegradation:
         assert [c["site"] for c in calls] == ["indeed"]
         assert len(jobs) == 1
 
+    def test_direct_mode_is_off_by_default(self):
+        """The production default. The server's outbound IP is fixed, so a flag on it cannot be
+        rotated away -- LinkedIn and Naukri simply do not run without a phone."""
+        assert Config.JOBSPY_ALLOW_DIRECT is False
+
+    def test_direct_mode_runs_the_proxied_boards_with_no_proxy(self, monkeypatch):
+        """Opt-in escape hatch for measuring from a residential/mobile line, where the IP is
+        already dynamic. Without it the two highest-value boards cannot be tested at all when
+        Proxidize is offline."""
+        from src.sources.proxy_pool import get_pool, BLOCKED
+        monkeypatch.setattr(Config, "JOBSPY_ALLOW_DIRECT", True, raising=False)
+        pool = get_pool()
+        pool.report("proxy_1", BLOCKED)
+        pool.report("proxy_2", BLOCKED)
+        targets = [_target("linkedin"), _target("naukri")]
+        _a, _j, calls = _run(targets, [([], _meta(js.EMPTY, 0, 0))],
+                             max_targets=0, proxied_per_tick=5)
+        assert [c["site"] for c in calls] == ["linkedin", "naukri"]
+        assert all(c["proxy"] is None for c in calls), "direct means no proxy url"
+
+    def test_direct_mode_still_prefers_a_healthy_phone(self, monkeypatch):
+        """It is a fallback, not a replacement: a working proxy must still be used."""
+        monkeypatch.setattr(Config, "JOBSPY_ALLOW_DIRECT", True, raising=False)
+        _a, _j, calls = _run([_target("linkedin")], [([_row(1, "linkedin")], _meta())],
+                             max_targets=0, proxied_per_tick=1)
+        assert calls[0]["proxy"] == "http://u:p@phone1:1"
+
+    def test_a_direct_call_is_not_retried_on_a_phone(self, monkeypatch):
+        """The retry exists to change IP. With no phone there is no other IP to move to, so a
+        second identical call would just double the load on a blocked board."""
+        from src.sources.proxy_pool import get_pool, BLOCKED
+        monkeypatch.setattr(Config, "JOBSPY_ALLOW_DIRECT", True, raising=False)
+        pool = get_pool()
+        pool.report("proxy_1", BLOCKED)
+        pool.report("proxy_2", BLOCKED)
+        _a, _j, calls = _run([_target("linkedin")], [([], _meta(js.BLOCKED, 0, 0, "429"))],
+                             max_targets=0, proxied_per_tick=1)
+        assert len(calls) == 1
+
     def test_a_blocked_site_is_rested_rather_than_retried_every_tick(self):
         """Both phones failing the same query means it is not an IP problem, so we stop asking
         that board for a while instead of burning both devices."""
@@ -149,6 +188,57 @@ class TestDegradation:
         _a, jobs, _c = _run([_target("naukri")], [([], _meta(js.BLOCKED, 0, 0, "429"))],
                             max_targets=0, proxied_per_tick=1)
         assert jobs == []          # no exception
+
+
+class TestADeadPhoneBenchesItself:
+    """The degradation chain, end to end. A live run on 2026-08-05 had both phones offline and
+    the pool still reported them healthy with zero errors, because the source misread the
+    transport failure as a broken scraper (see the source-level tests). These pin the behaviour
+    the adapter depends on."""
+
+    def test_a_proxy_error_is_reported_as_a_failure_not_a_success(self):
+        from src.sources.proxy_pool import get_pool
+        _a, _j, _c = _run([_target("linkedin")], [([], _meta(js.PROXY_ERROR, 0, 0, "timed out"))],
+                          max_targets=0, proxied_per_tick=1)
+        s = {x["proxy"]: x for x in get_pool().stats()}
+        assert s["proxy_1"]["errors"] >= 1, "a phone that answered nothing is not a success"
+
+    def test_repeated_proxy_errors_bench_the_phone(self):
+        """Without this the adapter retries a dead phone on every target, forever, paying a
+        connect timeout each time."""
+        from src.sources.proxy_pool import get_pool
+        targets = [_target("linkedin", f"t{i}") for i in range(Config.PROXY_MAX_FAILURES + 2)]
+        _a, _j, _c = _run(targets, [([], _meta(js.PROXY_ERROR, 0, 0, "timed out"))],
+                          max_targets=0, proxied_per_tick=10)
+        assert get_pool().all_benched() is True
+
+    def test_a_dead_phone_does_not_raise_a_broken_scraper_alert(self):
+        """Two problems with opposite fixes: one wants a phone rebooted, the other wants code
+        changed. Sending the wrong alert sends the founder after the wrong thing."""
+        with patch("src.adapters.jobspy.try_admin_alert") as alert:
+            _run([_target("linkedin")], [([], _meta(js.PROXY_ERROR, 0, 0, "timed out"))],
+                 max_targets=0, proxied_per_tick=1)
+        assert not alert.called
+
+    def test_indeed_is_fetched_before_the_proxied_boards(self):
+        """A call to an unreachable phone was measured at ~65s (jobspy retries internally on a
+        10s connect timeout, then we try the second phone). In queue order one of those sits in
+        front of the Indeed work and pushes it past the tick's wall-clock guard -- so a dead
+        phone would silently cost us the one board that never needed a phone."""
+        targets = [_target("linkedin", "a"), _target("indeed", "b"),
+                   _target("naukri", "c"), _target("indeed", "d")]
+        _a, _j, calls = _run(targets, [([], _meta(js.EMPTY, 0, 0))],
+                             max_targets=5, proxied_per_tick=5)
+        sites = [c["site"] for c in calls]
+        assert sites[:2] == ["indeed", "indeed"], f"indeed must lead, got {sites}"
+
+    def test_a_tick_of_only_dead_phones_does_not_fail_the_run(self):
+        """Proxy exhaustion must not trip the breaker -- that would pause Indeed too, and Indeed
+        needs no phone at all."""
+        _a, jobs, _c = _run([_target("linkedin"), _target("naukri")],
+                            [([], _meta(js.PROXY_ERROR, 0, 0, "timed out"))],
+                            max_targets=0, proxied_per_tick=5)
+        assert jobs == []
 
 
 class TestAlerting:

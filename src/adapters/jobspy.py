@@ -179,7 +179,10 @@ class JobSpyAdapter:
         due = listings.get_due_targets(want, source="jobspy")
         free_budget = self.max_targets
         prox_budget = throttle.budget(self.proxied_per_tick)
-        proxies_up = pool.configured and not pool.all_benched()
+        # JOBSPY_ALLOW_DIRECT is off in prod, so no usable phone means the proxied boards simply
+        # do not run. See the config note: the server's IP is fixed, and we cannot rotate it back.
+        allow_direct = bool(_cfg("JOBSPY_ALLOW_DIRECT", False))
+        proxies_up = (pool.configured and not pool.all_benched()) or allow_direct
         picked, deferred_prox = [], 0
         for t in due:
             if js.needs_proxy(t["kind"]):
@@ -200,6 +203,13 @@ class JobSpyAdapter:
             logger.warning("All proxies benched; running unproxied boards only", extra={
                 "event": "jobspy_degraded", "service": "JobSpy", "proxies": pool.stats()})
         self._deferred_proxied = deferred_prox
+        # Cheap, reliable work first. Measured 2026-08-05: ONE call to an unreachable phone takes
+        # ~65s, because jobspy retries internally on a 10s connect timeout and we then try the
+        # second phone. In queue order a single such target sits in front of the Indeed work and
+        # pushes it past the tick's wall-clock guard -- so a dead phone would quietly cost us the
+        # board that never needed one. Indeed costs ~1.6s a call and cannot block, so it goes
+        # first and the proxied boards get whatever time is left.
+        picked.sort(key=lambda t: js.needs_proxy(t["kind"]))
         return picked
 
     def _site_cooling(self, site, now=None):
@@ -216,14 +226,22 @@ class JobSpyAdapter:
             if needs:
                 label, url = pool.choose(exclude=tried)
                 if not url:
-                    return [], {"verdict": js.PROXY_ERROR, "rows_seen": 0, "new_rows": 0,
-                                "blocked_reason": "no healthy proxy"}, None
-                pool.pace(label)
+                    # With JOBSPY_ALLOW_DIRECT the caller has accepted using the plain IP for
+                    # these boards, so a missing phone degrades to direct instead of failing.
+                    if not _cfg("JOBSPY_ALLOW_DIRECT", False):
+                        return [], {"verdict": js.PROXY_ERROR, "rows_seen": 0, "new_rows": 0,
+                                    "blocked_reason": "no healthy proxy"}, None
+                    label = None
+                else:
+                    pool.pace(label)
 
             t0 = time.perf_counter()
             try:
+                # Both overrides default to None, which lets the source pick per site --
+                # Indeed pages deep for free, LinkedIn does not. See js.results_for.
                 rows, meta = js.fetch_target(
-                    target, lambda hs: listings.filter_new("jobspy", hs), proxy_url=url)
+                    target, lambda hs: listings.filter_new("jobspy", hs), proxy_url=url,
+                    results=self.results_per_query, hours=self.hours_old)
             except Exception as e:
                 logger.exception("JobSpy target raised", extra={
                     "event": "jobspy_target_failed", "service": "JobSpy", "site": site,
@@ -237,8 +255,10 @@ class JobSpyAdapter:
                 pool.report(label, "blocked" if v == js.BLOCKED
                             else "error" if v == js.PROXY_ERROR else "ok")
 
-            # Retry once on the other phone, but only for failures an IP change could fix.
-            if needs and attempt == 1 and meta.get("verdict") in (js.BLOCKED, js.PROXY_ERROR):
+            # Retry once on the other phone, but only for failures an IP change could fix --
+            # and only if we were on a phone at all. Retrying a direct call just repeats it.
+            if needs and label and attempt == 1 and meta.get("verdict") in (js.BLOCKED,
+                                                                           js.PROXY_ERROR):
                 tried = label
                 continue
             return rows, meta, label

@@ -134,8 +134,70 @@ slugs produced zero new listings and coverage was saturated. Here almost nothing
 city and every term returns mostly-different jobs. The current 8 × 8 matrix is sampling a small
 corner, and widening it should keep paying.
 
+Re-measured 2026-08-05 at 50 rows, deliberately picking the pairs most likely to be redundant:
+
+| pair (@ India) | indeed marginal | linkedin marginal |
+|---|---|---|
+| `software engineer` → `backend developer` | 58% new | 88% new |
+| `frontend developer` → `react developer` | 68% new | 80% new |
+| `software engineer` → `security engineer` | 84% new | **98% new** |
+| `India` → `Bengaluru, India` | 74% new | 94% new |
+| `India` → `Hyderabad, India` | 86% new | 90% new |
+
+Two things follow. First, **there is no redundancy to trim** — even deliberate near-synonyms
+return mostly-different jobs, so no term in the list is wasted. Second, **LinkedIn overlaps far
+less than Indeed**, because its search is more literal: `security engineer` and `software
+engineer` share one job in fifty. That makes breadth worth more on LinkedIn than on Indeed, which
+is the opposite of what the per-request cost would suggest, and it is why LinkedIn spends its
+fixed ~0.55s/row budget on more queries rather than deeper ones.
+
 This creates the one real tension in the design: **coverage wants a wider matrix; the proxy wants
 fewer requests.**
+
+### 3.5a Pagination depth costs nothing on Indeed and a lot on LinkedIn
+
+Measured 2026-08-05 from a Jio mobile IP, `"software engineer" @ India`, `hours_old=72`:
+
+| site | 20 rows | 50 rows | 100 rows | shape |
+|---|---|---|---|---|
+| indeed | 1.5s | 1.4s | 1.6s | **flat** |
+| linkedin | 6.5s | 28.0s | 55.5s | **linear, ~0.55s/row** |
+| naukri | 0 rows, 0.4s | 0 rows, 0.4s | 0 rows, 0.4s | refused |
+
+Indeed's scraper reads a GraphQL endpoint that returns a whole page at once, so the row count is
+free. LinkedIn pages 10 at a time over separate requests, so each extra row is another slice of
+wall-clock and another chance to be flagged.
+
+`JOBSPY_RESULTS_PER_QUERY = 20` was therefore wrong in both directions at once. On Indeed it threw
+away 80% of the available answer and saved nothing. On LinkedIn the same number, raised, would
+overrun the whole tick. Depth is now per site (`js.RESULTS_PER_QUERY`): Indeed 100, LinkedIn 25,
+Naukri 50 (a placeholder — see below).
+
+**Indeed never saturated.** It returned the full 100 at `hours_old=3` as easily as at 72, so the
+true depth of one query is somewhere past 100 and this measurement did not find the ceiling.
+
+**How much is actually there.** LinkedIn is the only board that gave an honest depth reading,
+because it stopped before the ceiling:
+
+```
+linkedin "software engineer" @ India:  3h -> 66 rows   6h -> 96   24h -> 96   72h -> 100
+```
+
+So one LinkedIn query has roughly 66 fresh jobs in 3 hours. At a 2h pace tier the 6h recency
+window (`JOBSPY_HOURS_OLD`) is a 3x safety factor, which is right — a missed tick still catches up.
+
+**Naukri answers nothing, from any IP.** Zero rows in 0.4s, every window, every depth. Running it
+through the production path confirms the hardening works on a live board:
+
+```
+naukri   verdict=blocked  rows_seen=0  reason: Naukri API response status code 406 -
+                                              {"message":"recaptcha required",...}
+indeed   verdict=ok       rows_seen=100
+```
+
+This is exactly the silent failure the module was built for. Before the verdict logic, that 0.4s
+zero was indistinguishable from "no new jobs" and Naukri would have sat in the queue looking
+healthy forever. Its 50-row setting is untested and stays a placeholder until a request succeeds.
 
 ---
 
@@ -235,20 +297,31 @@ guess about what one phone could take. That was wrong twice over. LinkedIn and N
 70-80% of Indian companies post, so they are the last place to cut coverage — and pre-shrinking
 the matrix guarantees the real capacity can never be learned, because the system never tries.
 
-So the full matrix runs on every site: **22 terms x 12 locations x 3 sites = 792 targets**
-(264 Indeed, 528 proxied), all on a 2h floor. What adapts is the per-tick proxied budget, via
-the throttle in `proxy_pool.py`. Measured call latency: Indeed ~1.6 s, LinkedIn ~7.9 s
-unproxied and slower through a phone — which is why a tick also carries a wall-clock guard and
-stops claiming work at 75% of the interval.
+So the full matrix runs on every site: **29 terms x 12 locations x 3 sites = 1,044 targets**
+(348 Indeed, 696 proxied), all on a 2h floor. What adapts is the per-tick proxied budget, via
+the throttle in `proxy_pool.py`. Measured call latency: Indeed ~1.6 s at any depth, LinkedIn
+~0.55 s per row and slower through a phone — which is why a tick also carries a wall-clock guard
+and stops claiming work at 75% of the interval.
 
-Sweep time for the 528 proxied targets as the throttle ramps, at a 2-minute tick:
+Sweep time for the 696 proxied targets as the throttle ramps, at a 2-minute tick:
 
-| Throttle | Calls/tick | Rate | Full sweep | Phone duty @10s/call |
+| Throttle | Calls/tick | Rate | Full sweep | Phone duty @8s/call |
 |---|---|---|---|---|
-| 0.15 (floor) | 1 | 0.5/min | 17.6 h | 8% |
-| 0.50 (start) | 4 | 2.0/min | 4.4 h | 33% |
-| 0.75 | 6 | 3.0/min | 2.9 h | 50% |
-| 1.00 (ceiling) | 8 | 4.0/min | 2.2 h | 67% |
+| 0.15 (floor) | 1 | 0.5/min | 23.2 h | 7% |
+| 0.50 (start) | 4 | 2.0/min | 5.8 h | 27% |
+| 0.75 | 6 | 3.0/min | 3.9 h | 40% |
+| 1.00 (ceiling) | 8 | 4.0/min | 2.9 h | 53% |
+
+**Be honest about the gap: 2.9 h at full throttle does not meet the 2 h floor.** The proxied half
+of the queue is about 45% oversubscribed, so `proxied_deferred` will be non-zero even when
+nothing is blocked. That is a deliberate choice, not an oversight — the alternative was cutting
+terms out of the two boards where 70-80% of Indian companies post, and the measurements above say
+every term is pulling its weight. The queue simply serves the oldest targets first and the tail
+runs slightly late. If the phones prove they tolerate the full rate, raising
+`JOBSPY_PROXIED_PER_TICK` to 12 brings the sweep to 1.9 h and closes it.
+
+Indeed has no such problem: 348 targets at 8 calls/tick sweeps in **1.5 h**, comfortably inside
+the floor, because depth there is free.
 
 It starts at 0.5 and climbs while nothing blocks. Starting low is deliberate: overshooting
 flags a personal phone's IP for an hour, undershooting only means a slower sweep. **Where it
@@ -258,6 +331,44 @@ still high, the ceiling itself is the limit and `JOBSPY_PROXIED_PER_TICK` should
 
 Seeding is `terms × locations × sites`. Depth discovery does not apply: `results_wanted` controls
 depth inside one call, so a target is a single unit of work.
+
+### 6.1b Which terms — weighted by the gap, not by the bucket size
+
+All 8 delivery categories are reachable from the search terms, and always were. The question
+worth asking is not "is every bucket covered?" but "is the effort going where the feed is thin?"
+
+Measured 2026-08-05 against prod: job supply is the last 30 days of ingested jobs by category;
+demand is how many of the 27 active subscribers asked for that category.
+
+| bucket | supply | demand | terms before | terms now |
+|---|---|---|---|---|
+| cybersecurity and infosec | 2.6% | **37.0%** | 1 | **4** |
+| it support and administration | 1.7% | **25.9%** | 1 | **3** |
+| cloud, devops and infrastructure | 5.6% | 25.9% | 3 | 4 |
+| ui/ux and product design | 2.9% | 14.8% | 1 | 2 |
+| data science and ai | 10.9% | 44.4% | 5 | 5 |
+| qa and testing | 5.8% | 14.8% | 2 | 2 |
+| product and project management | 6.5% | 18.5% | 1 | 1 |
+| software engineering and development | **64.0%** | 55.6% | 8 | 8 |
+
+The two worst gaps are cybersecurity (14× more wanted than supplied) and IT support (15×). Both
+had a single search term. Software engineering, already two thirds of everything the feed ingests,
+had eight.
+
+So the fix is **expansion, not rebalancing**. Nothing was removed, because the overlap table in
+§3.5 shows no term is redundant — a ninth software-engineering term would still find mostly-new
+jobs. It would just find them in the one bucket that is already saturated, while a third of
+subscribers wait on a bucket with one query. Seven terms were added: `security analyst`,
+`soc analyst`, `penetration tester`, `technical support engineer`, `system administrator`,
+`network engineer`, `product designer`.
+
+Two caveats worth keeping in mind. The supply figures come from the ATS/Workday tier, which is a
+different population from these boards, so they describe the feed as subscribers see it today
+rather than what LinkedIn holds. And 27 subscribers is a small sample — this is the best evidence
+available now, not a settled answer, and it should be re-run as the base grows.
+
+A search term is only a query seed: every result is re-classified from its real title, so a term
+never decides the bucket its jobs land in.
 
 ### 6.2 Pace tiers, learned not guessed
 
@@ -378,6 +489,55 @@ and `karnataka` into bangalore. Verified end to end: that Chennai user now score
 
 The expansion only fires when the string carried an India marker, since a bare `"TN"` is as
 likely to be Tennessee.
+
+---
+
+## 6.10 Found by the first end-to-end run: a dead phone read as a broken scraper
+
+Run 2026-08-05 via `tests/manual_tests/dev_run_once.py jobspy`, with both Proxidize phones
+offline. The chain worked, but the run surfaced the same failure class this module exists to
+prevent, one level further down.
+
+**`jobspy` swallows transport failures into its logs, exactly like it swallows a block.** A dead
+proxy came back as an empty DataFrame with no exception, carrying only a log line:
+
+```
+Max retries exceeded ... (Caused by ProxyError('Unable to connect to proxy',
+                          ConnectTimeoutError(... 'Connection to asc1.proxi.es timed out')))
+```
+
+That matched no block marker, so `_verdict_from` fell through to `BROKEN` — the one verdict that
+means *our code is wrong*. Everything downstream then did the wrong thing:
+
+| what happened | what should happen |
+|---|---|
+| pool recorded the dead phone as `ok` (`requests=3, errors=0`) | recorded as an error |
+| never benched, so every target paid the timeout again | benched after 3 failures |
+| never failed over to the second phone | retry on the other phone |
+| never degraded to Indeed-only | degrade and keep producing |
+| raised a "scraper broken" admin alert | no alert; a phone is not a code bug |
+| throttle counted a clean tick and held full rate | no evidence either way |
+
+Fixed with `_TRANSPORT_MARKERS`, checked after the block markers so a real 429 wrapped in retry
+noise is still read as a refusal. After the fix the same run benched both phones correctly
+(`errors: 3` each) and fell back as designed.
+
+**Second finding: queue order let a dead phone starve the healthy board.** One unreachable-phone
+call takes ~65 s (jobspy retries internally on a 10 s connect timeout, then we try the second
+phone). Because `_claim` returned targets in queue order, one such target sat in front of the
+Indeed work and pushed it past the tick's wall-clock guard. So a dead phone silently cost us the
+one board that never needed a phone. `_claim` now sorts non-proxied work first.
+
+Measured effect of the two fixes on the same 3-tick harness run:
+
+```
+before   fetched 199    written 169    6 of 8 categories
+after    fetched 950    written 490    8 of 8 categories
+```
+
+**Third finding: `JOBSPY_REQUEST_TIMEOUT` was dead config.** It was declared with a comment
+explaining its purpose and never read by anything, and `scrape_jobs` accepts no timeout argument
+to plumb it into. Removed rather than left looking load-bearing.
 
 ---
 
