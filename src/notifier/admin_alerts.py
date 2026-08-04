@@ -87,6 +87,29 @@ class BotApiClient:
         return self.send_admin_alert(message)
 
 
+    def send_listing_starvation_alert(self, ticks: int, rows_seen: int, hours: float) -> bool:
+        """The listing tier is READING pages but never finding anything new.
+
+        This needs its own alert because it is the one failure that looks completely healthy
+        from every other angle: the seen-URL cache wrongly answers "already processed", so
+        every fetch still returns 200, no exception is raised, no circuit breaker trips, and
+        `source_zero_fetch` stays quiet because rows genuinely ARE being fetched. The only
+        visible symptom is that the feed silently stops producing jobs.
+
+        Fired once, when the streak crosses the threshold — not on every subsequent tick.
+        """
+        message = (
+            f"<b>🟠 LISTING TIER PRODUCING NOTHING 🟠</b>\n\n"
+            f"<b>{ticks}</b> consecutive ticks (~{hours:.1f}h) read listings but found "
+            f"<b>0</b> new jobs.\n"
+            f"Last tick still read <b>{rows_seen}</b> rows, so fetching is fine.\n\n"
+            f"<b>Likely cause:</b> the seen-URL cache is wrongly reporting everything as "
+            f"already processed.\n"
+            f"<b>CHECK:</b> <code>seen_listings</code> in the registry DB, and the "
+            f"<code>feed_listing_rows_new_total</code> metric per source."
+        )
+        return self.send_admin_alert(message)
+
     def send_capacity_alert(self, reason: str, ingest_24h: int, used_mb: float,
                             pct: float, projected_mb: float, retention_days: int) -> bool:
         """Atlas M0 capacity warning. Admin-only (same `admin-alert` endpoint as every other

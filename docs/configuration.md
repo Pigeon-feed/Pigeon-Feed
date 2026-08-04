@@ -32,7 +32,7 @@ run ingest-only (`*_ENABLED=1`, `*_DELIVER=0`) to build the corpus without pushi
 | ATS (Greenhouse/Lever/Ashby/SmartRecruiters/Workable/Breezy) | `ATS_INGESTER_ENABLED` | `ATS_DELIVER` | Registry-backed; 30-min tick, real cadence from the poll scheduler. |
 | Workday | `WORKDAY_ENABLED` | `WORKDAY_DELIVER` | Registry-backed; 30-min tick. |
 | JobSpy (Indeed/Naukri/LinkedIn) | `JOBSPY_ENABLED` | `JOBSPY_DELIVER` | `JOBSPY_PROXIES` (comma-separated `user:pass@host:port`) required to unlock Naukri/LinkedIn. |
-| Niche (Unstop/Cutshort/Internshala) | `NICHE_ENABLED` | `NICHE_DELIVER` | 2h tick; walks each listing to exhaustion (~4 min/run). See [niche-adapter](./niche-adapter.md). |
+| Niche (Unstop/Cutshort/Internshala) | `NICHE_ENABLED` | `NICHE_DELIVER` | Queue-backed like ATS/Workday: a 2-min tick drains a few listing pages from SQLite, so the load is a flat trickle rather than a burst. See [niche-adapter](./niche-adapter.md). |
 | Naukri (headed browser) | `NAUKRI_ENABLED` | `NAUKRI_DELIVER` | `NAUKRI_HEADLESS` default `0` (headless is Access-Denied); needs xvfb on server. |
 | Wellfound (headed browser) | `WELLFOUND_ENABLED` | `WELLFOUND_DELIVER` | DataDome; needs xvfb. |
 | RSS / Google-Alerts | `RSS_ENABLED` (default **`1`**) | n/a | The one source ON by default. Set `0` for a structured-only run. |
@@ -52,13 +52,20 @@ run ingest-only (`*_ENABLED=1`, `*_DELIVER=0`) to build the corpus without pushi
 
 | Var | Default | Meaning |
 |---|---|---|
-| `FRESH_MODE` | `1` | Shallow newest-pages fetch (cheap hourly cycles). `0` = deep one-off backfill (more pages, larger `results_per_query`). **Does not apply to niche** — its listings aren't recency-ordered, so a shallow read sees nothing new; there it only zeroes the Cutshort date budget. |
+| `FRESH_MODE` | `1` | Shallow newest-pages fetch (cheap hourly cycles). `0` = deep one-off backfill (more pages, larger `results_per_query`). **Does not apply to niche** — its coverage is governed by the listing queue's pace tiers, not by a per-run depth. |
 | `JOBSPY_HOURS_OLD` | `48` | JobSpy's native recency filter (only jobs newer than this). |
 | `ATS_ENUM_CAP` | `2500` | Per-host slug enumeration cap during ATS registry refresh. |
 | `WORKDAY_ENUM_CAP` | `1500` | Same for Workday. |
-| `NICHE_UNSTOP_MAX_PAGES` | `40` | Safety rail on the Unstop walk. It reports `last_page` (34 / 26) and stops there, so this is never normally reached. |
-| `NICHE_INTERNSHALA_MAX_PAGES` | `100` | What actually bounds the Internshala walk (no page count is published). 5 of 6 categories end by page 15; `it-jobs` runs past 120 but its far tail is stale. Hitting it logs `niche_truncated` (INFO — expected for `it-jobs`). |
-| `NICHE_CUTSHORT_DETAIL_BUDGET` | `80` | Per-run budget for the Cutshort per-job detail GET that resolves `datePosted`. The listing has no date at all, so without this Cutshort is 100% undeliverable. Window rotates per run so successive runs sweep the corpus. |
+| `NICHE_UNSTOP_MAX_PAGES` | `40` | Rail on how deep page-DISCOVERY may grow the Unstop queue. The API reports `last_page` (37 / 27 observed) and discovery stops there, so this is never normally reached. |
+| `NICHE_INTERNSHALA_MAX_PAGES` | `100` | Rail on page-discovery for the Internshala `/jobs/` tree (no page count is published). Five of six categories end by page ~12; `it-jobs` runs past 160, so this is what bounds it. |
+| `NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES` | `20` | Discovery rail for the Internshala `/internships/` tree — a separate, much fresher corpus (52–76% posted within 24h vs 10–12% for `/jobs/`). It *is* recency-ordered, so its deep pages earn the 24h floor on their own; the rail only has to sit above the tree's real end (~page 16) for discovery to find it. |
+| `NICHE_TICK_MINUTES` | `2` | How often the niche adapter drains its listing queue. Minutes, not hours: a 1h pace queue can only be honoured if the pump runs far more often than the queue it drains. |
+| `NICHE_MAX_TARGETS_PER_TICK` | `8` | Targets (listing pages) fetched per tick. This is what bounds a tick's wall-clock, memory and request rate — the knob that keeps the load flat instead of bursty. 8 × 720 ticks = 5,760 fetches/day of capacity against a ~4,000/day steady state. |
+| `NICHE_CUTSHORT_DETAIL_PER_TICK` | `3` | Per-tick budget for the Cutshort detail GET that resolves `datePosted`. The listing has no date at all, so without it Cutshort is 100% undeliverable. Unlike the old rotating window, it is spent ONLY on listings whose date we do not yet have. |
+| `NICHE_ZERO_NEW_ALERT_TICKS` | `120` | Consecutive ticks that read listings but find nothing new before warning (`listing_starvation_suspected`). The seen-cache's only invisible failure mode: fetches succeed, nothing errors, and the feed silently stops producing. ~4h at the default tick. |
+| `LISTING_TIER_{HOT,FAST,MEDIUM,SLOW,FLOOR}_H` | `1/2/4/8/24` | Pace queues for listing targets. A target's tier is earned from whether it produces new rows, clamped to its own floor. `FLOOR` is a hard rule: every page is fetched at least daily. |
+| `LISTING_SEEN_TTL_DAYS` | `7` | How long a processed job URL stays cached. Deliberately shorter than the 10-day Mongo retention, so a weekly re-parse is a no-op upsert that picks up edits and stops the cache drifting out of step with the collection. |
+| `LISTING_SEED_WINDOW_S` | `1800` | Cold-start spread for a freshly seeded queue, so first polls trickle rather than stampede. |
 | `CATEGORY_LLM` | `0` | Optional Groq fallback to categorize titles the rules can't place. Off by default to spare shared Groq quota; cached. |
 
 ## Board registry & scheduler
@@ -68,10 +75,13 @@ See [registry-and-scheduler](./registry-and-scheduler.md) for the full model.
 | Var | Default | Meaning |
 |---|---|---|
 | `REGISTRY_DB_PATH` | `data/registry.db` | Local SQLite polling engine. **Must live on a Docker volume in prod** or a redeploy wipes it. |
-| `ATS_MAX_BOARDS_PER_RUN` | `800` | Per-run due-board cap (bounds wall-clock + memory). |
-| `WORKDAY_MAX_BOARDS_PER_RUN` | `800` | Same for Workday. |
-| `ATS_FETCH_WORKERS` | `32` | Thread pool for per-board fetch (I/O-bound). |
-| `WORKDAY_FETCH_WORKERS` | `24` | Same for Workday. |
+| `ATS_TICK_MINUTES` | `2` | How often the ATS tick runs. Minutes, not hours: the registry spreads *which* board is due, but a long tick collects everything due in that whole window and fires it at once, which throws the spreading away. |
+| `ATS_MAX_BOARDS_PER_RUN` | `80` | Boards per tick. This is the real capacity knob: 80 x 720 ticks = 57,600 board-fetches/day against 37,863 boards, so the 24h floor has 1.5x headroom. **Raise this, not the tick, as the catalog grows** - a longer tick brings the burst back. |
+| `WORKDAY_TICK_MINUTES` | `10` | Workday is 76 boards, not 37k. A longer tick is fine *because* the batch is small; the burst is batch x concurrency, not the interval. |
+| `WORKDAY_MAX_BOARDS_PER_RUN` | `8` | Boards per tick. 1,152/day against 76 boards. |
+| `ATS_FETCH_WORKERS` | `8` | Thread pool for per-board fetch (I/O-bound). |
+| `WORKDAY_FETCH_WORKERS` | `4` | Same for Workday. Peak concurrent requests across both sources is now ~12, down from 56. |
+| `JOBSPY_TICK_MINUTES` | `60` | JobSpy is not queue-backed yet, so it still runs whole-run. Drops to minutes once its queries become queue targets. |
 | `ATS_MAX_PAGES_PER_BOARD` | `30` | Per-board posting pagination cap. SmartRecruiters pages 100/response and Zappyhire 50; without an offset loop a big board is silently truncated. Hitting the cap logs a `status=truncated` warning — it is never silent. |
 | `ATS_SR_COUNTRY` | `in` | SmartRecruiters server-side geo scope (`&country=in`), so a big board pages ~670 postings instead of ~5,700. Set to `""` to fetch unscoped and let `is_india()` filter client-side (complete, incl. global-remote, but far more requests). |
 | `ATS_SR_MAX_DETAIL_FETCHES` | `40` | Per-board budget for the SmartRecruiters per-posting JD detail GET (the N+1, serial + 0.2–0.6 s jitter). Pagination raised India yield per board from ~3 to ~170, so this stops one board dominating a run. Over-budget postings keep their structured `experienceLevel`, just no JD fallback. |

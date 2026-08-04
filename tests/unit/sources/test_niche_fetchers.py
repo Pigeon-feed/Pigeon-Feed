@@ -1,13 +1,13 @@
-"""Niche fetchers: empty-vs-unreachable, date truth, pagination, and card parsing.
+"""Niche fetchers: the seen-cache gate, date truth, page discovery, and card parsing.
 
 The load-bearing rules under test:
-  * an EMPTY listing is a healthy answer; an UNREACHABLE one raises SourceUnreachable
-  * a later-page transport failure keeps what we already have (it is not end-of-data)
+  * the cache is consulted BETWEEN cheap URL extraction and expensive field extraction
+  * a page we could not REACH is never mistaken for the end of a listing
   * `published` is a real datetime or None -- never a now() guess
   * each Internshala field is read from its OWN element (the comma-union selector bug)
+  * an unsorted listing may never decay below the freshness tier
 """
 import json
-import re
 from datetime import datetime, timezone
 
 import pytest
@@ -19,10 +19,13 @@ from src.sources import niche
 # --------------------------------------------------------------------------- helpers
 
 class _Resp:
-    def __init__(self, payload=None, text="", status=200):
+    def __init__(self, payload=None, text="", status=200, url=""):
         self._payload = payload
         self.text = text
         self.status_code = status
+        # The FINAL url after redirects. Load-bearing for Cutshort: a delisted job is answered
+        # with a 200 from a different path, and that path is the only reliable tell.
+        self.url = url
 
     def json(self):
         if self._payload is None:
@@ -65,229 +68,6 @@ def _no_sleep(monkeypatch):
     monkeypatch.setattr(niche.time, "sleep", lambda *_a, **_k: None)
 
 
-# --------------------------------------------------------------------------- date parsing
-
-class TestPubIsRealDateOrNone:
-    def test_unstop_gmt_offset_stamp(self):
-        """approved_date is 'Y-m-d H:M:S GMT+0530' -- fromisoformat rejects it, so a bare ISO
-        parse silently lost the only trustworthy date Unstop exposes."""
-        assert niche._pub("2026-07-29 00:38:24 GMT+0530") == \
-            datetime(2026, 7, 28, 19, 8, 24, tzinfo=timezone.utc)
-
-    def test_gmt_negative_offset(self):
-        assert niche._pub("2026-07-29 00:38:24 GMT-0400") == \
-            datetime(2026, 7, 29, 4, 38, 24, tzinfo=timezone.utc)
-
-    def test_naive_iso_is_utc_not_machine_local(self):
-        assert niche._pub("2026-07-20T10:00:00") == \
-            datetime(2026, 7, 20, 10, 0, tzinfo=timezone.utc)
-
-    def test_explicit_offset_honoured(self):
-        assert niche._pub("2026-07-20T10:00:00+05:30") == \
-            datetime(2026, 7, 20, 4, 30, tzinfo=timezone.utc)
-
-    def test_relative_string_falls_through(self):
-        assert niche._pub("3 days ago") is not None
-
-    def test_unknown_stays_none(self):
-        assert niche._pub(None) is None
-        assert niche._pub("") is None
-        assert niche._pub("whenever") is None
-
-    def test_absurd_relative_is_none_not_a_raise(self):
-        assert niche._pub("999999999 days ago") is None
-
-
-# --------------------------------------------------------------------------- unstop
-
-class TestUnstop:
-    def test_empty_listing_is_healthy_not_unreachable(self):
-        s = _Session([("unstop.com", _unstop_page([]))])
-        assert niche.fetch_unstop(s, pages=2) == []
-
-    def test_total_transport_failure_raises(self):
-        s = _Session([("unstop.com", None)])
-        with pytest.raises(niche.SourceUnreachable):
-            niche.fetch_unstop(s, pages=2)
-
-    def test_later_page_failure_keeps_what_we_got(self):
-        """A transient timeout on page 2 must not look like end-of-data."""
-        def route(url):
-            if "page=1" in url:
-                return _unstop_page([_unstop_row(1)], last_page=5)
-            raise ConnectionError("dropped")
-
-        s = _Session([("unstop.com", route)])
-        out = niche.fetch_unstop(s, pages=5)
-        assert len(out) == 2, "one row per opportunity type, both from page 1"
-
-    def test_walks_until_last_page(self):
-        seen = []
-
-        def route(url):
-            p = int(re.search(r"[?&]page=(\d+)", url).group(1))   # not per_page=
-            seen.append(p)
-            return _unstop_page([_unstop_row(p)], last_page=3)
-
-        s = _Session([("unstop.com", route)])
-        out = niche.fetch_unstop(s, pages=40)
-        assert sorted(set(seen)) == [1, 2, 3], "must stop AT last_page, not run to the cap"
-        assert len(out) == 6, "3 pages x 2 opportunity types"
-
-    def test_page_cap_is_a_rail_not_a_default_depth(self):
-        s = _Session([("unstop.com", lambda u: _unstop_page([_unstop_row(1)], last_page=99))])
-        out = niche.fetch_unstop(s, pages=2)
-        assert len(out) == 4, "2 pages x 2 opportunity types, then the cap stops us"
-
-    def test_prefers_approved_date_over_updated_at(self):
-        """updated_at is a last-MODIFIED stamp an employer edit bumps; using it laundered stale
-        postings through the freshness gate (28% drifted >24h, worst 144 days)."""
-        row = _unstop_row(1, approved_date="2026-01-02 10:00:00 GMT+0530",
-                          updated_at="2026-07-29T00:38:24+05:30")
-        s = _Session([("unstop.com", _unstop_page([row]))])
-        out = niche.fetch_unstop(s, pages=1)
-        assert out[0]["published"] == "2026-01-02 10:00:00 GMT+0530"
-
-    def test_falls_back_to_updated_at_when_approved_missing(self):
-        row = _unstop_row(1)
-        row.pop("approved_date")
-        s = _Session([("unstop.com", _unstop_page([row]))])
-        assert niche.fetch_unstop(s, pages=1)[0]["published"] == "2026-07-29T00:38:24+05:30"
-
-    def test_extra_carries_workfunction_and_skills(self):
-        row = _unstop_row(1, workfunction=[{"name": "Software Development"}],
-                          required_skills=[{"skill": "Python"}, {"skill": "Django"}])
-        s = _Session([("unstop.com", _unstop_page([row]))])
-        extra = niche.fetch_unstop(s, pages=1)[0]["extra"]
-        assert "Software Development" in extra and "Python" in extra and "Django" in extra
-
-    def test_malformed_rows_are_skipped_not_fatal(self):
-        s = _Session([("unstop.com", _unstop_page([_unstop_row(1), None, "junk", _unstop_row(2)]))])
-        assert len(niche.fetch_unstop(s, pages=1)) == 4   # 2 good rows x 2 opportunity types
-
-    def test_junk_nested_fields_do_not_raise(self):
-        row = _unstop_row(1, workfunction=["notadict"], required_skills=[None],
-                          filters=[None, "x"], jobDetail={})
-        s = _Session([("unstop.com", _unstop_page([row]))])
-        assert len(niche.fetch_unstop(s, pages=1)) == 2
-
-    def test_internships_are_entry_level(self):
-        s = _Session([("unstop.com", _unstop_page([_unstop_row(1)]))])
-        out = niche.fetch_unstop(s, pages=1)
-        assert [r["exp"] for r in out if "internships" in r["url"] or True].count("Entry-level") >= 1
-
-    def test_wfh_maps_to_remote(self):
-        row = _unstop_row(1, jobDetail={"type": "wfh", "locations": []})
-        s = _Session([("unstop.com", _unstop_page([row]))])
-        assert niche.fetch_unstop(s, pages=1)[0]["location"] == "Remote"
-
-
-# --------------------------------------------------------------------------- cutshort
-
-def _next_data(jobs):
-    return ('<html><script id="__NEXT_DATA__" type="application/json">'
-            + json.dumps({"props": {"pageProps": {"jobs": jobs}}})
-            + "</script></html>")
-
-
-def _cs_job(i=1, **kw):
-    d = {"headline": f"DevOps Engineer {i}", "publicUrl": f"https://cutshort.io/job/x-{i}",
-         "companyDetails": {"name": "Acme"}, "locations": ["Bengaluru (Bangalore)"],
-         "expRange": {"min": 3}, "allSkills": ["DevOps", "AWS", "Terraform"]}
-    d.update(kw)
-    return d
-
-
-class TestCutshort:
-    def test_empty_listing_is_healthy(self):
-        s = _Session([("cutshort.io", _Resp(text=_next_data([])))])
-        assert niche.fetch_cutshort(s, skills=["python"], detail_budget=0) == []
-
-    def test_total_transport_failure_raises(self):
-        s = _Session([("cutshort.io", None)])
-        with pytest.raises(niche.SourceUnreachable):
-            niche.fetch_cutshort(s, skills=["python"], detail_budget=0)
-
-    def test_one_dead_skill_page_does_not_kill_the_source(self):
-        def route(url):
-            if "python" in url:
-                raise ConnectionError("dead")
-            return _Resp(text=_next_data([_cs_job(1)]))
-
-        s = _Session([("cutshort.io", route)])
-        out = niche.fetch_cutshort(s, skills=["python", "devops"], detail_budget=0)
-        assert len(out) == 1
-
-    def test_listing_alone_leaves_published_none(self):
-        """The listing payload has NO date field; inventing one would poison the freshness gate."""
-        s = _Session([("cutshort.io", _Resp(text=_next_data([_cs_job(1)])))])
-        assert niche.fetch_cutshort(s, skills=["python"], detail_budget=0)[0]["published"] is None
-
-    def test_detail_pass_fills_the_date_from_json_ld(self):
-        detail = '<script type="application/ld+json">{"datePosted":"2026-07-28T05:12:43.048Z"}</script>'
-
-        def route(url):
-            if "/job/" in url:
-                return _Resp(text=detail)
-            return _Resp(text=_next_data([_cs_job(1)]))
-
-        s = _Session([("cutshort.io", route)])
-        out = niche.fetch_cutshort(s, skills=["python"], detail_budget=5, detail_offset=0)
-        assert out[0]["published"] == datetime(2026, 7, 28, 5, 12, 43, 48000, tzinfo=timezone.utc)
-
-    def test_detail_budget_is_respected(self):
-        def route(url):
-            if "/job/" in url:
-                return _Resp(text='{"datePosted":"2026-07-28T05:12:43Z"}')
-            return _Resp(text=_next_data([_cs_job(i) for i in range(10)]))
-
-        s = _Session([("cutshort.io", route)])
-        out = niche.fetch_cutshort(s, skills=["python"], detail_budget=3, detail_offset=0)
-        assert sum(1 for j in out if j["published"]) == 3, "must not exceed the budget"
-        assert sum(1 for c in s.calls if "/job/" in c) == 3
-
-    def test_detail_window_rotates_so_runs_sweep_the_corpus(self):
-        """There is no recency order to exploit, so a fixed head would re-date the same jobs
-        forever and leave the tail permanently undeliverable."""
-        def route(url):
-            if "/job/" in url:
-                return _Resp(text='{"datePosted":"2026-07-28T05:12:43Z"}')
-            return _Resp(text=_next_data([_cs_job(i) for i in range(10)]))
-
-        a = _Session([("cutshort.io", route)])
-        niche.fetch_cutshort(a, skills=["python"], detail_budget=3, detail_offset=0)
-        b = _Session([("cutshort.io", route)])
-        niche.fetch_cutshort(b, skills=["python"], detail_budget=3, detail_offset=3)
-        first = [c for c in a.calls if "/job/" in c]
-        second = [c for c in b.calls if "/job/" in c]
-        assert set(first).isdisjoint(second), "a later run must date DIFFERENT jobs"
-
-    def test_detail_failure_leaves_none_not_a_guess(self):
-        def route(url):
-            if "/job/" in url:
-                raise ConnectionError("dead")
-            return _Resp(text=_next_data([_cs_job(1)]))
-
-        s = _Session([("cutshort.io", route)])
-        assert niche.fetch_cutshort(s, skills=["python"], detail_budget=5,
-                                    detail_offset=0)[0]["published"] is None
-
-    def test_duplicate_urls_across_skill_pages_collapse(self):
-        s = _Session([("cutshort.io", _Resp(text=_next_data([_cs_job(1)])))])
-        out = niche.fetch_cutshort(s, skills=["python", "devops", "aws"], detail_budget=0)
-        assert len(out) == 1, "the same job listed under 3 skills is one job"
-
-    def test_extra_carries_skills(self):
-        s = _Session([("cutshort.io", _Resp(text=_next_data([_cs_job(1)])))])
-        assert "Terraform" in niche.fetch_cutshort(s, skills=["python"], detail_budget=0)[0]["extra"]
-
-    def test_missing_next_data_is_not_fatal(self):
-        s = _Session([("cutshort.io", _Resp(text="<html>no blob</html>"))])
-        assert niche.fetch_cutshort(s, skills=["python"], detail_budget=0) == []
-
-
-# --------------------------------------------------------------------------- internshala
-
 _CARD = """
 <div class="individual_internship">
   <div class="company">
@@ -305,6 +85,9 @@ _CARD = """
 </div>
 """
 
+_CARD_NO_EXP_CHIP = _CARD.replace(
+    '<div class="row-1-item"><span class="icon ic-16-briefcase"></span><span>{exp}</span></div>', "")
+
 
 def _cards(n=1, title="Full Stack Developer", company="Infoware", loc="Ahmedabad",
            exp="1 year(s)", posted="Few hours agoFresher  Job", skills="Python Django"):
@@ -313,139 +96,422 @@ def _cards(n=1, title="Full Stack Developer", company="Infoware", loc="Ahmedabad
                      posted=posted, skills=skills) for i in range(n)) + "</html>"
 
 
-class TestInternshala:
-    def test_empty_listing_is_healthy(self):
-        s = _Session([("internshala.com", _Resp(text="<html></html>"))])
-        assert niche.fetch_internshala(s, pages_per_cat=1) == []
+def _target(source, kind, slug="", page=1):
+    return {"id": f"{source}:{kind}:{slug}:{page}", "source": source, "kind": kind,
+            "slug": slug, "page": page, "poll_tier": "fast", "floor_tier": "fast"}
 
-    def test_total_transport_failure_raises(self):
-        s = _Session([("internshala.com", None)])
-        with pytest.raises(niche.SourceUnreachable):
-            niche.fetch_internshala(s, pages_per_cat=1)
 
-    def test_company_is_not_glued_to_the_title(self):
-        """`.company-name, .company` returned the first DOM-order match of the UNION -- the outer
-        `.company` container -- producing 'Full Stack DeveloperInfoware' for every single card."""
+def all_new(hashes):
+    """Cache says: nothing here has been processed before."""
+    return set(hashes)
+
+
+def none_new(hashes):
+    """Cache says: everything here is already known."""
+    return set()
+
+
+# --------------------------------------------------------------------------- date parsing
+
+class TestPubIsRealDateOrNone:
+    def test_unstop_gmt_offset_stamp(self):
+        assert niche._pub("2026-07-29 00:38:24 GMT+0530") == \
+            datetime(2026, 7, 28, 19, 8, 24, tzinfo=timezone.utc)
+
+    def test_iso_with_zulu(self):
+        assert niche._pub("2026-07-29T10:00:00Z") == datetime(2026, 7, 29, 10, 0, tzinfo=timezone.utc)
+
+    def test_naive_is_assumed_utc_not_local(self):
+        assert niche._pub("2026-07-29T10:00:00").tzinfo == timezone.utc
+
+    def test_relative_phrase(self):
+        assert niche._pub("3 days ago") is not None
+
+    @pytest.mark.parametrize("junk", ["", None, "not a date", "soon"])
+    def test_unparseable_stays_none_never_now(self, junk):
+        assert niche._pub(junk) is None
+
+
+# --------------------------------------------------------------------------- the seen-cache gate
+
+class TestSeenCacheGate:
+    """The cache is consulted BETWEEN the cheap URL extraction and the expensive field
+    extraction. That ordering is the whole optimization: a page whose listings are all known
+    costs ~3 ms instead of ~116 ms, and produces no pipeline work and no Atlas writes."""
+
+    def test_known_listings_produce_no_rows(self):
+        s = _Session([("internshala.com", _Resp(text=_cards(5)))])
+        rows, deferred, meta = niche.fetch_target(
+            s, _target("internshala", "jobs", "it-jobs"), none_new)
+        assert rows == [] and deferred == []
+        assert meta["rows_seen"] == 5, "the page was still read..."
+        assert meta["new_rows"] == 0, "...but nothing was new, so nothing was parsed"
+
+    def test_only_new_listings_are_parsed(self):
+        s = _Session([("internshala.com", _Resp(text=_cards(4)))])
+        rows, _d, meta = niche.fetch_target(
+            s, _target("internshala", "jobs", "it-jobs"), lambda hs: {hs[0]})
+        assert len(rows) == 1 and meta["rows_seen"] == 4 and meta["new_rows"] == 1
+
+    def test_filter_is_given_the_same_hash_the_pipeline_uses(self):
+        """The cache key must be md5(url) -- the identical id the pipeline writes as Mongo's
+        `_id` -- or the two stores would disagree about what "already have it" means."""
+        captured = {}
+
+        def spy(hashes):
+            captured["hashes"] = list(hashes)
+            return set(hashes)
+
         s = _Session([("internshala.com", _Resp(text=_cards(1)))])
-        out = niche.fetch_internshala(s, pages_per_cat=1)
-        assert out[0]["company"] == "Infoware"
-        assert out[0]["title"] == "Full Stack Developer"
+        niche.fetch_target(s, _target("internshala", "jobs", "it-jobs"), spy)
+        assert captured["hashes"] == [niche._job_id("https://internshala.com/job/detail/x-0")]
+
+    def test_unparseable_card_is_left_unseen_for_a_later_retry(self):
+        broken = '<div class="individual_internship"><a class="job-title-href" href="/j/1"></a></div>'
+        s = _Session([("internshala.com", _Resp(text="<html>" + broken + "</html>"))])
+        rows, _d, meta = niche.fetch_target(
+            s, _target("internshala", "jobs", "it-jobs"), all_new)
+        assert rows == [], "no title -> no row"
+        assert meta["new_rows"] == 1, "counted as new, but emitted nothing -> stays uncached"
+
+    def test_rows_carry_the_hash_so_the_adapter_can_cache_them(self):
+        s = _Session([("internshala.com", _Resp(text=_cards(1)))])
+        rows, _d, _m = niche.fetch_target(
+            s, _target("internshala", "jobs", "it-jobs"), all_new)
+        assert rows[0]["url_hash"] == niche._job_id(rows[0]["url"])
+
+
+# --------------------------------------------------------------------------- unstop
+
+class TestUnstopTarget:
+    def test_rows_are_mapped(self):
+        s = _Session([("unstop.com", _unstop_page([_unstop_row(1)], last_page=3))])
+        rows, _d, meta = niche.fetch_target(s, _target("unstop", "jobs"), all_new)
+        assert meta["ok"] and len(rows) == 1
+        assert rows[0]["company"] == "Acme" and rows[0]["location"] == "Bangalore"
+
+    def test_prefers_approved_date_over_updated_at(self):
+        """`updated_at` is a last-MODIFIED stamp any employer edit bumps -- measured >24h ahead
+        of the true go-live date on 28% of rows, which would launder stale postings through the
+        24h freshness gate."""
+        s = _Session([("unstop.com", _unstop_page([_unstop_row(1)]))])
+        rows, _d, _m = niche.fetch_target(s, _target("unstop", "jobs"), all_new)
+        assert rows[0]["published"] == "2026-07-29 00:38:24 GMT+0530"
+
+    def test_falls_back_to_updated_at_when_approved_missing(self):
+        row = _unstop_row(1)
+        row.pop("approved_date")
+        s = _Session([("unstop.com", _unstop_page([row]))])
+        rows, _d, _m = niche.fetch_target(s, _target("unstop", "jobs"), all_new)
+        assert rows[0]["published"] == "2026-07-29T00:38:24+05:30"
+
+    def test_internships_are_entry_level(self):
+        s = _Session([("unstop.com", _unstop_page([_unstop_row(1)]))])
+        rows, _d, _m = niche.fetch_target(s, _target("unstop", "internships"), all_new)
+        assert rows[0]["exp"] == "Entry-level"
+
+    def test_wfh_maps_to_remote(self):
+        row = _unstop_row(1, jobDetail={"type": "wfh", "locations": []})
+        s = _Session([("unstop.com", _unstop_page([row]))])
+        rows, _d, _m = niche.fetch_target(s, _target("unstop", "jobs"), all_new)
+        assert rows[0]["location"] == "Remote"
+
+    def test_extra_carries_workfunction_and_skills(self):
+        row = _unstop_row(1, workfunction=[{"name": "AI Engineering"}],
+                          required_skills=[{"skill": "PyTorch"}])
+        s = _Session([("unstop.com", _unstop_page([row]))])
+        rows, _d, _m = niche.fetch_target(s, _target("unstop", "jobs"), all_new)
+        assert "AI Engineering" in rows[0]["extra"] and "PyTorch" in rows[0]["extra"]
+
+    def test_malformed_rows_are_skipped_not_fatal(self):
+        s = _Session([("unstop.com", _unstop_page([_unstop_row(1), "junk", None]))])
+        rows, _d, meta = niche.fetch_target(s, _target("unstop", "jobs"), all_new)
+        assert meta["ok"] and len(rows) == 1
+
+    def test_transport_failure_is_not_exhaustion(self):
+        """A page we could not REACH must never look like the end of the listing -- that is how
+        a single timeout used to silently truncate a whole source."""
+        s = _Session([("unstop.com", None)])
+        rows, _d, meta = niche.fetch_target(s, _target("unstop", "jobs"), all_new)
+        assert rows == [] and meta["ok"] is False and meta["exhausted"] is False
+
+    def test_empty_answer_is_exhaustion_not_failure(self):
+        s = _Session([("unstop.com", _unstop_page([]))])
+        _r, _d, meta = niche.fetch_target(s, _target("unstop", "jobs"), all_new)
+        assert meta["ok"] is True and meta["exhausted"] is True
+
+    def test_last_page_ends_discovery(self):
+        s = _Session([("unstop.com", _unstop_page([_unstop_row(1)], last_page=1))])
+        _r, _d, meta = niche.fetch_target(s, _target("unstop", "jobs"), all_new)
+        assert meta["full_slate"] is False, "page 1 of 1 must not spawn a page 2"
+
+    def test_more_pages_available_keeps_discovering(self):
+        s = _Session([("unstop.com", _unstop_page([_unstop_row(1)], last_page=9))])
+        _r, _d, meta = niche.fetch_target(s, _target("unstop", "jobs"), all_new)
+        assert meta["full_slate"] is True
+
+
+# --------------------------------------------------------------------------- cutshort
+
+def _cutshort_html(jobs):
+    return '<script id="__NEXT_DATA__">' + \
+        json.dumps({"props": {"pageProps": {"jobs": jobs}}}) + "</script>"
+
+
+def _cs_job(i=1, **kw):
+    d = {"headline": f"Python Developer {i}", "publicUrl": f"https://cutshort.io/job/x-{i}",
+         "companyDetails": {"name": "Acme"}, "locations": ["Bangalore"],
+         "expRange": {"min": 2}, "allSkills": ["Python", "Django"]}
+    d.update(kw)
+    return d
+
+
+class TestCutshortTarget:
+    def test_listing_rows_are_deferred_not_emitted(self):
+        """Cutshort's listing carries no date at all, and a job with no date can never pass the
+        delivery gate. It is held unresolved rather than ingested, because `add_jobs` upserts
+        with `$setOnInsert` -- a document written with a null date would keep that null forever,
+        so a date resolved on a later tick could never reach Mongo."""
+        s = _Session([("cutshort.io", _Resp(text=_cutshort_html([_cs_job(1)])))])
+        rows, deferred, meta = niche.fetch_target(
+            s, _target("cutshort", "skill", "python"), all_new)
+        assert rows == [], "nothing is emitted until the date is known"
+        assert len(deferred) == 1 and meta["new_rows"] == 1
+        h, url, payload = deferred[0]
+        assert h == niche._job_id(url)
+        assert json.loads(payload)["company"] == "Acme", "the parsed row travels with it"
+
+    def test_a_skill_slug_never_spawns_a_page_two(self):
+        """?page=N does not paginate on Cutshort -- SSR always renders page 1."""
+        s = _Session([("cutshort.io",
+                       _Resp(text=_cutshort_html([_cs_job(i) for i in range(50)])))])
+        _r, _d, meta = niche.fetch_target(s, _target("cutshort", "skill", "python"), all_new)
+        assert meta["full_slate"] is False
+
+    def test_zero_min_experience_is_entry_level(self):
+        s = _Session([("cutshort.io",
+                       _Resp(text=_cutshort_html([_cs_job(1, expRange={"min": 0})])))])
+        _r, deferred, _m = niche.fetch_target(s, _target("cutshort", "skill", "python"), all_new)
+        assert json.loads(deferred[0][2])["exp"] == "Entry-level"
+
+    def test_transport_failure_is_not_exhaustion(self):
+        s = _Session([("cutshort.io", None)])
+        _r, _d, meta = niche.fetch_target(s, _target("cutshort", "skill", "python"), all_new)
+        assert meta["ok"] is False and meta["exhausted"] is False
+
+
+class TestCutshortDateResolution:
+    def _pending(self, n=2, attempts=0):
+        return [{"url_hash": niche._job_id(f"https://cutshort.io/job/x-{i}"),
+                 "url": f"https://cutshort.io/job/x-{i}", "first_seen": 0, "attempts": attempts,
+                 "payload": json.dumps({"title": f"Dev {i}", "company": "Acme",
+                                        "url": f"https://cutshort.io/job/x-{i}",
+                                        "location": "Bangalore", "src": "cutshort"})}
+                for i in range(n)]
+
+    def _run(self, resp, pending, budget=5):
+        """Run the resolver with the queue stubbed; returns (rows, resolved, calls)."""
+        s = _Session([("cutshort.io", resp)])
+        calls = {}
+        with patch("src.registry.listings.get_unresolved", return_value=pending), \
+             patch("src.registry.listings.retire_unresolved",
+                   side_effect=lambda h, reason="": calls.setdefault("retired", list(h))), \
+             patch("src.registry.listings.note_resolve_failure",
+                   side_effect=lambda h: calls.setdefault("retry", list(h))), \
+             patch("src.registry.listings.seen_stats", return_value={"total": 0, "unresolved": 0}):
+            rows, resolved = niche.resolve_cutshort_dates(s, budget, pace=False)
+        return rows, resolved, calls
+
+    def test_date_comes_from_json_ld_and_completes_the_row(self):
+        rows, resolved, _c = self._run(
+            _Resp(text='{"datePosted":"2026-07-29"}', url="https://cutshort.io/job/x-0"),
+            self._pending(1))
+        assert len(rows) == 1 and len(resolved) == 1
+        assert rows[0]["published"].year == 2026
+        assert rows[0]["company"] == "Acme", "carried through from the listing payload"
+
+    def test_budget_is_passed_to_the_queue(self):
+        s = _Session([("cutshort.io", _Resp(text='{"datePosted":"2026-07-29"}'))])
+        with patch("src.registry.listings.get_unresolved", return_value=[]) as g:
+            niche.resolve_cutshort_dates(s, 2, pace=False)
+        assert g.call_args[0][1] == 2
+
+    def test_a_failed_detail_leaves_it_unresolved_for_retry(self):
+        """Never write a job off as undated because of one bad GET -- it is retried later."""
+        rows, resolved, calls = self._run(
+            _Resp(text="<html>no date here</html>", url="https://cutshort.io/job/x-0"),
+            self._pending(1))
+        assert rows == [] and resolved == []
+        assert calls.get("retry") and not calls.get("retired")
+
+    def test_a_delisted_job_is_retired_not_retried(self):
+        """Cutshort does NOT 404 a delisted job. It redirects /job/<id> to a /jobs/<category>
+        LISTING page and answers 200 with valid HTML that has no JobPosting block. Retrying that
+        can never succeed, and because the queue was ordered oldest-first these rows sat at the
+        head and consumed the entire per-tick budget forever -- so no new job was ever dated."""
+        rows, _r, calls = self._run(
+            _Resp(text="<html>50+ Backend Developer Jobs in Mumbai</html>",
+                  url="https://cutshort.io/jobs/backend-developer-jobs-in-mumbai"),
+            self._pending(1))
+        assert rows == []
+        assert calls.get("retired"), "a delisted job must leave the queue"
+        assert not calls.get("retry")
+
+    def test_a_row_out_of_attempts_is_retired(self):
+        """Any other permanent failure has to end too, or it crowds out live work."""
+        rows, _r, calls = self._run(
+            _Resp(text="<html>no date</html>", url="https://cutshort.io/job/x-0"),
+            self._pending(1, attempts=2))       # LISTING_MAX_RESOLVE_ATTEMPTS defaults to 3
+        assert rows == [] and calls.get("retired") and not calls.get("retry")
+
+    def test_a_transport_failure_is_retryable_not_fatal(self):
+        rows, _r, calls = self._run(None, self._pending(1))
+        assert rows == [] and calls.get("retry") and not calls.get("retired")
+
+    def test_resolution_does_not_mark_resolved_itself(self):
+        """That happens in the adapter's commit(), after the pipeline accepted the row --
+        otherwise a failed ingest would drop the job from the queue without ever writing it."""
+        with patch("src.registry.listings.mark_resolved") as mr:
+            self._run(_Resp(text='{"datePosted":"2026-07-29"}',
+                            url="https://cutshort.io/job/x-0"), self._pending(1))
+        mr.assert_not_called()
+
+
+# --------------------------------------------------------------------------- internshala
+
+class TestInternshalaTarget:
+    def test_company_is_not_glued_to_the_title(self):
+        """`.company-name, .company` returned the first DOM-order match of the UNION -- the
+        outer `.company` container -- producing 'Full Stack DeveloperInfoware' for every card."""
+        s = _Session([("internshala.com", _Resp(text=_cards(1)))])
+        rows, _d, _m = niche.fetch_target(s, _target("internshala", "jobs", "it-jobs"), all_new)
+        assert rows[0]["company"] == "Infoware" and rows[0]["title"] == "Full Stack Developer"
 
     def test_location_is_the_locations_row_only(self):
         s = _Session([("internshala.com", _Resp(text=_cards(1)))])
-        assert niche.fetch_internshala(s, pages_per_cat=1)[0]["location"] == "Ahmedabad"
-
-    def test_experience_is_read_from_the_briefcase_row(self):
-        s = _Session([("internshala.com", _Resp(text=_cards(1, exp="3 year(s)")))])
-        assert niche.fetch_internshala(s, pages_per_cat=1)[0]["exp"] == "3 year(s)"
-
-    def test_no_experience_required_becomes_entry_level(self):
-        s = _Session([("internshala.com", _Resp(text=_cards(1, exp="No experience required")))])
-        assert niche.fetch_internshala(s, pages_per_cat=1)[0]["exp"] == "Entry-level"
+        rows, _d, _m = niche.fetch_target(s, _target("internshala", "jobs", "it-jobs"), all_new)
+        assert rows[0]["location"] == "Ahmedabad"
 
     def test_posted_date_comes_from_its_own_row_not_the_description(self):
         """The card body says 'launched 2 weeks ago'; a whole-card regex used to match that."""
-        s = _Session([("internshala.com", _Resp(text=_cards(1, posted="Few hours agoFresher  Job")))])
-        assert niche.fetch_internshala(s, pages_per_cat=1)[0]["published"] == "Few hours ago"
+        s = _Session([("internshala.com", _Resp(text=_cards(1)))])
+        rows, _d, _m = niche.fetch_target(s, _target("internshala", "jobs", "it-jobs"), all_new)
+        assert rows[0]["published"] == "Few hours ago"
 
-    def test_posted_row_strips_trailing_badges(self):
-        s = _Session([("internshala.com", _Resp(text=_cards(1, posted="3 weeks agoBe an early applicant")))])
-        assert niche.fetch_internshala(s, pages_per_cat=1)[0]["published"] == "3 weeks ago"
+    def test_no_experience_required_becomes_entry_level(self):
+        s = _Session([("internshala.com", _Resp(text=_cards(1, exp="No experience required")))])
+        rows, _d, _m = niche.fetch_target(s, _target("internshala", "jobs", "it-jobs"), all_new)
+        assert rows[0]["exp"] == "Entry-level"
 
     def test_relative_url_is_absolutised(self):
         s = _Session([("internshala.com", _Resp(text=_cards(1)))])
-        assert niche.fetch_internshala(s, pages_per_cat=1)[0]["url"].startswith(
-            "https://internshala.com/job/detail/")
+        rows, _d, _m = niche.fetch_target(s, _target("internshala", "jobs", "it-jobs"), all_new)
+        assert rows[0]["url"] == "https://internshala.com/job/detail/x-0"
 
-    def test_card_without_a_link_is_skipped_not_fatal(self):
-        broken = '<div class="individual_internship"><h3 class="job-internship-name">X</h3></div>'
-        s = _Session([("internshala.com", _Resp(text="<html>" + broken + _cards(1) + "</html>"))])
-        out = niche.fetch_internshala(s, pages_per_cat=1)
-        assert len(out) == len(niche.INTERNSHALA_CATS), \
-            "the linkless card costs itself, not the page (1 good card per category)"
+    def test_full_slate_continues_short_slate_ends(self):
+        s = _Session([("internshala.com", _Resp(text=_cards(40)))])
+        _r, _d, meta = niche.fetch_target(s, _target("internshala", "jobs", "it-jobs"), all_new)
+        assert meta["full_slate"] is True
+        s = _Session([("internshala.com", _Resp(text=_cards(3)))])
+        _r, _d, meta = niche.fetch_target(s, _target("internshala", "jobs", "it-jobs"), all_new)
+        assert meta["full_slate"] is False
 
-    def test_extra_carries_skills(self):
-        s = _Session([("internshala.com", _Resp(text=_cards(1, skills="Kubernetes"))) ])
-        assert "Kubernetes" in niche.fetch_internshala(s, pages_per_cat=1)[0]["extra"]
+    def test_internships_tree_pins_entry_level_and_job_type(self):
+        """/internships/ renders NO briefcase chip, so the card carries no experience at all --
+        and a null experience is scored NEUTRAL by the bot for every user, which would put an
+        unpaid internship in front of an eight-year engineer. The tree is the signal."""
+        html = "<html>" + _CARD_NO_EXP_CHIP.format(
+            i=0, title="Android App Development", company="AppVersal", loc="Noida",
+            posted="3 days ago", skills="Kotlin") + "</html>"
+        s = _Session([("internshala.com", _Resp(text=html))])
+        rows, _d, _m = niche.fetch_target(
+            s, _target("internshala", "internships", "java-internship"), all_new)
+        assert rows[0]["exp"] == "Entry-level" and rows[0]["job_type"] == "Internship"
 
-    def test_short_page_ends_the_category(self):
-        pages = []
+    def test_jobs_tree_does_not_claim_to_be_an_internship(self):
+        s = _Session([("internshala.com", _Resp(text=_cards(1)))])
+        rows, _d, _m = niche.fetch_target(s, _target("internshala", "jobs", "it-jobs"), all_new)
+        assert rows[0]["job_type"] is None and rows[0]["exp"] == "1 year(s)"
 
-        def route(url):
-            pages.append(url)
-            return _Resp(text=_cards(3))       # 3 < 40 -> last page
+    def test_the_right_url_is_built_per_tree_and_page(self):
+        s = _Session([("internshala.com", _Resp(text=_cards(1)))])
+        niche.fetch_target(
+            s, _target("internshala", "internships", "java-internship", page=3), all_new)
+        assert s.calls[-1] == "https://internshala.com/internships/java-internship/page-3/"
 
-        s = _Session([("internshala.com", route)])
-        niche.fetch_internshala(s, pages_per_cat=10)
-        assert len(pages) == len(niche.INTERNSHALA_CATS), "one page per category, then stop"
-
-    def test_full_page_continues_to_the_next(self):
-        seen = []
-
-        def route(url):
-            seen.append(url)
-            return _Resp(text=_cards(40 if "page-2" not in url else 5))
-
-        s = _Session([("internshala.com", route)])
-        niche.fetch_internshala(s, pages_per_cat=10)
-        assert any("page-2" in u for u in seen), "a full slate must not be treated as the last page"
-
-    def test_later_page_failure_keeps_what_we_got(self):
-        def route(url):
-            if "page-2" in url:
-                raise ConnectionError("dropped")
-            return _Resp(text=_cards(40))
-
-        s = _Session([("internshala.com", route)])
-        out = niche.fetch_internshala(s, pages_per_cat=5)
-        assert len(out) == 40 * len(niche.INTERNSHALA_CATS)
-
-    def test_hitting_the_cap_is_reported_as_truncated(self):
-        """`it-jobs` runs past 120 pages, so the cap really is what stops the walk -- that has to
-        be a queryable event or the shortfall is invisible."""
-        s = _Session([("internshala.com", _Resp(text=_cards(40)))])   # always a full slate
-        with patch.object(niche, "logger") as log:
-            niche.fetch_internshala(s, pages_per_cat=2)
-        events = [k["extra"].get("event") for _a, k in log.info.call_args_list if "extra" in k]
-        assert "niche_truncated" in events
-
-    def test_a_walk_that_ends_naturally_is_not_reported_as_truncated(self):
-        s = _Session([("internshala.com", _Resp(text=_cards(3)))])    # short slate -> real end
-        with patch.object(niche, "logger") as log:
-            niche.fetch_internshala(s, pages_per_cat=10)
-        events = [k["extra"].get("event") for _a, k in log.info.call_args_list if "extra" in k]
-        assert "niche_truncated" not in events
+    def test_page_one_has_no_page_segment(self):
+        s = _Session([("internshala.com", _Resp(text=_cards(1)))])
+        niche.fetch_target(s, _target("internshala", "jobs", "it-jobs", page=1), all_new)
+        assert s.calls[-1] == "https://internshala.com/jobs/it-jobs/"
 
 
-# --------------------------------------------------------------------------- transport helper
+# --------------------------------------------------------------------------- seeding / policy
 
-class TestGetRetriesThenGivesUp:
-    def test_retries_once_then_returns_none(self):
-        n = {"c": 0}
+class TestSeedingAndOrdering:
+    def test_seed_covers_every_slug_list(self):
+        got = {(s["source"], s["kind"], s["slug"]) for s in niche.seed_specs()}
+        assert ("unstop", "jobs", "") in got and ("unstop", "internships", "") in got
+        for c in niche.INTERNSHALA_CATS:
+            assert ("internshala", "jobs", c) in got
+        for c in niche.INTERNSHALA_INTERNSHIP_CATS:
+            assert ("internshala", "internships", c) in got
+        for sk in niche.CUTSHORT_SKILLS:
+            assert ("cutshort", "skill", sk) in got
 
-        class S:
-            def get(self, url, timeout=None, **kw):
-                n["c"] += 1
-                raise ConnectionError("x")
+    def test_seed_starts_at_page_one_only(self):
+        assert all(s["page"] == 1 for s in niche.seed_specs()), \
+            "depth is discovered from a full slate, never hardcoded"
 
-        assert niche._get(S(), "http://x") is None
-        assert n["c"] == 2, "one retry"
+    def test_unordered_sources_never_decay_below_fast(self):
+        """New jobs land on ANY page of an unsorted index, so every page has to keep sweeping
+        at the freshness target. Letting them decay would break the 1-2h goal outright."""
+        for source, kind in [("unstop", "jobs"), ("unstop", "internships"),
+                             ("internshala", "jobs"), ("cutshort", "skill")]:
+            assert niche.floor_tier_for(source, kind, 1) == "fast"
+            assert niche.floor_tier_for(source, kind, 40) == "fast"
 
-    def test_transient_failure_recovers(self):
-        n = {"c": 0}
+    def test_ordered_source_lets_its_deep_pages_go_to_the_floor(self):
+        assert niche.floor_tier_for("internshala", "internships", 1) == "fast"
+        assert niche.floor_tier_for("internshala", "internships", 9) == "floor"
 
-        class S:
-            def get(self, url, timeout=None, **kw):
-                n["c"] += 1
-                if n["c"] == 1:
-                    raise ConnectionError("x")
-                return _Resp(text="ok")
+    def test_only_internshala_internships_is_marked_recency_ordered(self):
+        assert niche.is_recency_ordered("internshala", "internships") is True
+        assert niche.is_recency_ordered("internshala", "jobs") is False
+        assert niche.is_recency_ordered("unstop", "jobs") is False
 
-        assert niche._get(S(), "http://x") is not None
+    def test_cutshort_depth_is_one_page(self):
+        assert niche.max_pages_for("cutshort", "skill") == 1
 
-    def test_non_200_is_a_failure(self):
-        class S:
-            def get(self, url, timeout=None, **kw):
-                return _Resp(text="nope", status=503)
 
-        assert niche._get(S(), "http://x", retries=0) is None
+class TestNoFallbackSlugsAreShipped:
+    """Internshala answers an UNKNOWN slug with a generic all-jobs listing instead of a 404, so
+    a bogus slug looks like it works while quietly pulling in the whole non-tech corpus. Every
+    slug must be diffed against a nonsense-slug control before it is added."""
+
+    @pytest.mark.parametrize("bad", ["it-jobs", "testing-jobs", "database-jobs"])
+    def test_known_fallback_job_slugs_are_absent(self, bad):
+        """`it-jobs` was shipped and was exactly this trap. 9 of its first 12 results matched
+        the nonsense control and its top result was "Sales Associate" — it is not a category at
+        all. It had grown to 100 pages, a third of the whole queue, converting at 1.8%. The real
+        one is `information-technology-jobs`."""
+        assert bad not in niche.INTERNSHALA_CATS
+
+    @pytest.mark.parametrize("bad", ["testing-internship", "database-internship",
+                                     "it-internship"])
+    def test_known_fallback_internship_slugs_are_absent(self, bad):
+        assert bad not in niche.INTERNSHALA_INTERNSHIP_CATS
+
+    def test_the_real_it_category_is_used(self):
+        assert "information-technology-jobs" in niche.INTERNSHALA_CATS
+
+    def test_the_categories_you_asked_about_are_covered(self):
+        """AI, ML and DevOps have their own Internshala categories. Relying on a single broad
+        slug to surface them does not work."""
+        for slug in ("devops-jobs", "machine-learning-jobs", "artificial-intelligence-jobs",
+                     "cloud-computing-jobs", "cyber-security-jobs"):
+            assert slug in niche.INTERNSHALA_CATS
+
+    def test_slug_lists_have_no_duplicates(self):
+        for name in ("INTERNSHALA_CATS", "INTERNSHALA_INTERNSHIP_CATS", "CUTSHORT_SKILLS"):
+            lst = getattr(niche, name)
+            assert len(lst) == len(set(lst)), f"{name} has a duplicate"

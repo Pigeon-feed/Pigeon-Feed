@@ -48,6 +48,8 @@ class WorkdayAdapter:
         limit = (self.max_boards if self.max_boards is not None
                  else getattr(Config, "WORKDAY_MAX_BOARDS_PER_RUN", 800))
         due = registry.get_due_boards("workday", limit=limit)
+        from src.adapters.ats import _log_backlog
+        _log_backlog("workday", registry, limit, len(due), logger)
         if not due:
             return []
 

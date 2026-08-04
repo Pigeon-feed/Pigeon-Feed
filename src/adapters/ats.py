@@ -15,6 +15,31 @@ from typing import List, Optional
 from src.adapters.base import RawJob
 
 
+def _log_backlog(kind, registry, batch, taken, logger):
+    """Report how much work was due against how much this tick could take.
+
+    Without this line a saturated queue is invisible. `get_due_boards` caps its result at the
+    batch size, so "exactly enough work" and "eight times more work than we can do" look
+    identical to the caller. The ATS queue really was ~8x oversubscribed -- 37,863 boards
+    seeded on the 3h `new` tier against a tick that could do 1,600/hour -- which is why every
+    tick took a full batch and produced a CPU spike, and nothing in the logs said so.
+
+    Best-effort: an observability line must never be able to fail a run.
+    """
+    try:
+        total_due = registry.count_due_boards(kind)
+    except Exception:
+        return
+    behind = total_due > batch
+    logger.log(
+        30 if behind else 20,                       # WARNING when behind, else INFO
+        "Board tick backlog" if behind else "Board tick",
+        extra={"event": "board_tick_backlog", "service": "Registry", "kind": kind,
+               "due_total": total_due, "batch": batch, "taken": taken,
+               "backlog": max(0, total_due - batch),
+               "status": "behind" if behind else "keeping_up"})
+
+
 class AtsAdapter:
     name = "ats"
     needs_enrichment = False
@@ -34,6 +59,7 @@ class AtsAdapter:
         limit = (self.max_boards if self.max_boards is not None
                  else getattr(Config, "ATS_MAX_BOARDS_PER_RUN", 800))
         due = registry.get_due_boards("ats", limit=limit)
+        _log_backlog("ats", registry, limit, len(due), logger)
         if not due:
             return []
 

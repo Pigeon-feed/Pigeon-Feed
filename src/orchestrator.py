@@ -29,11 +29,38 @@ def _fresh() -> bool:
     return bool(getattr(Config, "FRESH_MODE", True))
 
 
+def _cfg(name, default):
+    return getattr(Config, name, default)
+
+
 @dataclass
 class SourceSpec:
+    """How one source is scheduled.
+
+    Every source is the same shape: a SMALL tick that drains a BOUNDED batch from a durable
+    queue. That shape is the whole point, and it replaced an interval measured in hours.
+
+    Why it changed. The ATS queue is oversubscribed. `bootstrap_from_mongo` inserts each board
+    on the `new` tier (POLL_NEW_H = 3h), so 37,863 boards ask for ~12,600 fetches an hour while
+    a 30-minute tick capped at 800 could deliver 1,600. `get_due_boards` therefore never
+    returned a partial batch: every tick took the full 800 and pushed them through 32 threads
+    at once. It did not occasionally spike -- it spiked at maximum, twice an hour, by
+    construction, and Workday did the same on its own offset. That is the 15-20 minute CPU
+    pattern on the server, and on a burstable shape the hypervisor answers a burst with steal
+    time, so bursting also gets less work done.
+
+    Shrinking the tick does not change throughput. 800 boards per 30 minutes and 80 per 2
+    minutes are the same rate; only the peak differs. Peak concurrent requests drop from 56
+    (32 ATS + 24 Workday) to about 12.
+
+    `batch` is passed to the adapter, so there is ONE place that says how much work a tick
+    does. `offset_seconds` staggers the sources so their ticks never land together.
+    """
     name: str
-    factory: Callable[[], object]   # returns a fresh adapter instance
-    cadence_h: float                # scheduler interval (hours) at cutover
+    factory: Callable[[Optional[int]], object]   # batch -> a fresh adapter instance
+    tick_minutes: float             # scheduler interval
+    batch: Optional[int]            # work units per tick (boards / pages / queries)
+    offset_seconds: int             # stagger, so two sources never fire on the same second
     enabled_flag: str               # Config attribute that gates this source
     deliver_flag: str               # Config attribute that gates DELIVERY of this source
 
@@ -45,17 +72,40 @@ class SourceSpec:
     def deliver(self) -> bool:
         return bool(getattr(Config, self.deliver_flag, False))
 
+    @property
+    def cadence_h(self) -> float:
+        return self.tick_minutes / 60.0
+
 
 # The single source registry. All ingestion + delivery gated OFF by default (Config flags).
+#
+# Capacity check for the two that matter, at the defaults below:
+#   ats   80 boards x 720 ticks/day = 57,600/day  vs  37,863 boards (24h floor) -> 1.5x headroom
+#   niche  8 pages  x 720 ticks/day =  5,760/day  vs  ~4,000/day of tiered demand
+# Raise the batch, not the tick, if the registry grows -- a longer tick brings the burst back.
 SOURCES: List[SourceSpec] = [
-    SourceSpec("ats", lambda: AtsAdapter(), 0.5, "ATS_INGESTER_ENABLED", "ATS_DELIVER"),  # 30-min tick; next_poll_at gates real per-board cadence
-    SourceSpec("jobspy", lambda: JobSpyAdapter(
+    SourceSpec("ats", lambda b: AtsAdapter(max_boards=b),
+               _cfg("ATS_TICK_MINUTES", 2.0), _cfg("ATS_MAX_BOARDS_PER_RUN", 80), 0,
+               "ATS_INGESTER_ENABLED", "ATS_DELIVER"),
+    SourceSpec("niche", lambda b: NicheAdapter(fresh=_fresh(), max_targets=b),
+               _cfg("NICHE_TICK_MINUTES", 2.0), _cfg("NICHE_MAX_TARGETS_PER_TICK", 8), 20,
+               "NICHE_ENABLED", "NICHE_DELIVER"),
+    # Only 76 boards, so this needs a fraction of the ATS rate. A longer tick is fine here
+    # BECAUSE the batch is small -- the burst risk is batch x concurrency, not the interval.
+    SourceSpec("workday", lambda b: WorkdayAdapter(max_boards=b),
+               _cfg("WORKDAY_TICK_MINUTES", 10.0), _cfg("WORKDAY_MAX_BOARDS_PER_RUN", 8), 40,
+               "WORKDAY_ENABLED", "WORKDAY_DELIVER"),
+    # WIP sources. They keep their old whole-run cadence until each is hardened and moved onto
+    # a queue (for JobSpy a target is one term x location query; for the browser sources it is
+    # one listing page). `batch=None` means "adapter default" until then.
+    SourceSpec("jobspy", lambda b: JobSpyAdapter(
         hours_old=(getattr(Config, "JOBSPY_HOURS_OLD", 48) if _fresh() else 336),
-        results_per_query=(40 if _fresh() else 100)), 1, "JOBSPY_ENABLED", "JOBSPY_DELIVER"),
-    SourceSpec("niche", lambda: NicheAdapter(fresh=_fresh()), 2, "NICHE_ENABLED", "NICHE_DELIVER"),
-    SourceSpec("naukri", lambda: NaukriAdapter(pages=(3 if _fresh() else 8)), 3, "NAUKRI_ENABLED", "NAUKRI_DELIVER"),
-    SourceSpec("workday", lambda: WorkdayAdapter(), 0.5, "WORKDAY_ENABLED", "WORKDAY_DELIVER"),  # 30-min tick; backoff polling gates real cadence
-    SourceSpec("wellfound", lambda: WellfoundAdapter(), 3, "WELLFOUND_ENABLED", "WELLFOUND_DELIVER"),
+        results_per_query=(40 if _fresh() else 100)),
+        _cfg("JOBSPY_TICK_MINUTES", 60.0), None, 60, "JOBSPY_ENABLED", "JOBSPY_DELIVER"),
+    SourceSpec("naukri", lambda b: NaukriAdapter(pages=(3 if _fresh() else 8)),
+               180.0, None, 80, "NAUKRI_ENABLED", "NAUKRI_DELIVER"),
+    SourceSpec("wellfound", lambda b: WellfoundAdapter(),
+               180.0, None, 100, "WELLFOUND_ENABLED", "WELLFOUND_DELIVER"),
 ]
 
 SOURCES_BY_NAME: Dict[str, SourceSpec] = {s.name: s for s in SOURCES}
@@ -74,9 +124,13 @@ def misfire_grace_seconds(spec: SourceSpec) -> int:
     `next_poll_at` is the durable schedule, so due boards roll to the next tick) but not for the
     sources with no per-item poll state, where the tick IS the fetch and a dropped tick loses
     that window entirely. One full cadence by default: start late, never skip.
+
+    Niche has since moved to the registry-backed shape too (its SQLite listing queue holds
+    `next_poll_at`), so a dropped tick there is now equally harmless -- but the grace is
+    harmless in turn, and the rule stays uniform for the sources that still need it.
     """
     cycles = float(getattr(Config, "SOURCE_MISFIRE_GRACE_CYCLES", 1.0))
-    return max(1, int(spec.cadence_h * 3600 * cycles))
+    return max(1, int(spec.tick_minutes * 60 * cycles))
 
 
 def _breaker_kwargs() -> dict:
@@ -99,7 +153,7 @@ def run_source(spec: SourceSpec, db=None) -> Optional[dict]:
 
         t0 = time.perf_counter()
         try:
-            adapter = spec.factory()
+            adapter = spec.factory(spec.batch)
             raws = adapter.fetch()
             fetch_ms = int((time.perf_counter() - t0) * 1000)
             per_platform = dict(Counter(getattr(r, "source", "?") for r in raws))
@@ -113,6 +167,16 @@ def run_source(spec: SourceSpec, db=None) -> Optional[dict]:
                 db=db,
             )
             pipeline_ms = int((time.perf_counter() - t1) * 1000)
+
+            # Post-ingest commit hook. A queue-backed adapter (niche) holds its "I have
+            # processed this URL" and "this target is done" writes until the pipeline has
+            # actually accepted the batch -- otherwise a failed ingest would leave those jobs
+            # marked seen forever without having been written anywhere. Adapters that keep no
+            # durable state simply don't define it.
+            commit = getattr(adapter, "commit", None)
+            if callable(commit):
+                commit(stats)
+
             db.record_source_health(spec.name, ok=True, counts=stats, **_breaker_kwargs())
             metrics.record_ingest(spec.name, stats)
             metrics.record_source_run(spec.name, ok=True, duration_seconds=time.perf_counter() - t0)

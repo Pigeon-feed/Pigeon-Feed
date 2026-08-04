@@ -34,10 +34,30 @@ _CITY_CANON = {
     "jaipur": "Jaipur", "indore": "Indore", "chandigarh": "Chandigarh", "nagpur": "Nagpur",
 }
 
+# How many cities a multi-city posting keeps. Unstop lists up to 8; past a handful the display
+# is unreadable and the tail entries are rarely the role's real base.
+_MAX_CITIES = 6
+
+# What can be LEFT OVER once a trailing "India" is stripped, when the remainder was never a
+# place: "Across India" -> "across", "Pan India" -> "pan". Title-casing those produced display
+# values like "Across" that mean nothing to a reader and match no user's city.
+_INDIA_FILLER = {"", "in", "ind", "india", "across", "all", "all over", "pan", "anywhere",
+                 "throughout", "within", "entire", "whole", "any", "various"}
+
 
 def normalize_location(raw) -> str:
     """Canonicalize a location string to a clean display value.
-    Known city > 'Remote' > 'Hybrid' > cleaned raw > 'India'."""
+    Known cities > 'Remote' > 'Hybrid' > cleaned raw > 'India'.
+
+    A multi-city posting keeps EVERY city it names, in the order the SOURCE named them:
+    "Bangalore, Mumbai" stays "Bangalore, Mumbai". This used to collapse to one city chosen by
+    `_CITY_CANON`'s dict order rather than by position in the string, so "Bangalore, Mumbai"
+    became "Mumbai" and "Coimbatore, Bangalore" became "Bangalore" -- whichever variant the dict
+    happened to list first won. The surviving city was therefore arbitrary with respect to the
+    posting, and the discarded ones were unrecoverable: a Bangalore user scored 0.4 on a job
+    posted for Bangalore. Multi-city is not an edge case here -- Internshala renders
+    "Gurgaon , Delhi", Unstop returns up to 8 in `jobDetail.locations`.
+    """
     s = (raw or "").strip()
     if not s:
         return "India"
@@ -45,34 +65,73 @@ def normalize_location(raw) -> str:
     remote = bool(_REMOTE_RE.search(low))
     hybrid = bool(_HYBRID_RE.search(low))
 
-    city = None
+    # Collect every known city WITH the offset it appeared at, so the output follows the
+    # source's order instead of the dict's. A canonical name is kept once, at its earliest
+    # mention ("Navi Mumbai" and "Mumbai" both canonicalize to Mumbai).
+    hits = []
     for variant, canon in _CITY_CANON.items():
-        if re.search(rf"\b{re.escape(variant)}\b", low):
-            city = canon
-            break
+        m = re.search(rf"\b{re.escape(variant)}\b", low)
+        if m:
+            hits.append((m.start(), canon))
+    cities = []
+    for _, canon in sorted(hits, key=lambda h: h[0]):
+        if canon not in cities:
+            cities.append(canon)
 
-    if city:
-        return f"{city} (Hybrid)" if hybrid else city
+    if cities:
+        joined = ", ".join(cities[:_MAX_CITIES])
+        return f"{joined} (Hybrid)" if hybrid else joined
     if remote:
         return "Remote"
     if hybrid:
         return "Hybrid"
-    # strip trailing ", India" noise; title-case the remainder
-    cleaned = re.sub(r"[,\s]+india\b", "", low).strip(" ,-")
-    if not cleaned or cleaned in ("in", "ind"):
+    # strip trailing ", India" noise; title-case the remainder. The hyphen is in the separator
+    # class for "Pan-India", which otherwise kept its country and displayed as "Pan-India".
+    cleaned = re.sub(r"[,\s-]+india\b", "", low).strip(" ,-")
+    if cleaned in _INDIA_FILLER:
         return "India"
     return cleaned.title()[:60]
 
 
 # ---------------- experience ----------------
+#
+# CONTRACT: the strings emitted here are read back by the BOT, which parses them into a
+# (min_years, max_years) range to score against a user's own experience band. The two services
+# therefore share this vocabulary across a repo boundary with nothing but tests holding it
+# together -- see tests/unit/pipeline/test_experience_contract.py here, and the mirror test in
+# the bot repo. Adding a new output shape means changing both.
+#
+#   "Entry-level"      -> (0, 1)
+#   "Senior-level"     -> (5, 100)
+#   "<lo>-<hi> years"  -> (lo, hi)
+#   "<n>+ years"       -> (n, 100)      n >= 1 ONLY; see _plus_band
+#
+CANONICAL_EXPERIENCE_RE = re.compile(r"^(Entry-level|Senior-level|\d+-\d+ years|\d+\+ years)$")
+
 _NULLISH = ("", "null", "none", "n/a", "na", "not specified", "not disclosed", "not mentioned")
-# plural-tolerant, but intern(?:ship|s)? still won't fire on "internal"/"international"
+# plural-tolerant, but intern(?:ship|s)? still won't fire on "internal"/"international".
+# "no experience [required]" is Internshala's fresher marker and shows up verbatim on 29 of the
+# 50 cards of a typical jobs page. It was previously special-cased inside the Internshala card
+# parser, which meant the identical phrasing from any OTHER source fell through to the free-text
+# fallback and was stored as the raw sentence -- a string the bot reads as "any experience".
+# The rule belongs here, where every source passes through it.
 _ENTRY_RE = re.compile(r"\b(freshers?|entry[\s-]*level|intern(?:ship|s)?|graduates?|"
-                       r"trainees?|new[\s-]?grad|campus)\b", re.I)
+                       r"trainees?|new[\s-]?grad|campus|no\s+(?:prior\s+|work\s+)?experience)\b", re.I)
 _SENIOR_RE = re.compile(r"\b(senior|lead|principal|staff|head|director)\b", re.I)
 _RANGE_RE = re.compile(r"(\d+)\s*(?:-|to|–)\s*(\d+)\s*\+?\s*(?:yrs?|years?)?", re.I)
 _PLUS_RE = re.compile(r"(\d+)\s*\+\s*(?:yrs?|years?)?", re.I)
 _SINGLE_RE = re.compile(r"(\d+)\s*(?:yrs?|years?)", re.I)
+
+
+def _plus_band(n: int) -> str:
+    """Render an open-ended "n or more years" band -- except at ZERO, which is the fresher band.
+
+    "0+ years" literally reads as "zero or more", and that is exactly how the bot's parser takes
+    it: (0, 100), i.e. "any experience", which scores a perfect match for every user including an
+    8-year senior. Internshala renders a fresher role's chip as "0 year(s)", so this was the
+    single most common way a fresher job lost its fresher-ness on the way to the matcher.
+    """
+    return "Entry-level" if n <= 0 else f"{n}+ years"
 
 
 def normalize_experience(raw_exp, title: str = "") -> str:
@@ -90,13 +149,15 @@ def normalize_experience(raw_exp, title: str = "") -> str:
         lo, hi = int(m.group(1)), int(m.group(2))
         if hi < lo:
             lo, hi = hi, lo
+        if hi <= 0:                      # "0-0 years" is not a range, it's a fresher role
+            return "Entry-level"
         return f"{lo}-{hi} years"
     m = _PLUS_RE.search(low)
     if m:
-        return f"{int(m.group(1))}+ years"
+        return _plus_band(int(m.group(1)))
     m = _SINGLE_RE.search(low)
     if m:
-        return f"{int(m.group(1))}+ years"
+        return _plus_band(int(m.group(1)))
 
     if _SENIOR_RE.search(low):
         return "Senior-level"

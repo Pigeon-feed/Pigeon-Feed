@@ -11,7 +11,8 @@ Files: [`src/adapters/niche.py`](../src/adapters/niche.py) (the `SourceAdapter` 
 |---|---|---|---|
 | Unstop | public JSON API (`/api/public/opportunity/search-result`) | ~1,000 jobs + ~770 internships | `approved_date` |
 | Cutshort | `__NEXT_DATA__` blob scraped from the SSR HTML | ~470 unique across 18 skill slugs | detail-page JSON-LD `datePosted` |
-| Internshala | server-rendered HTML, per tech-category slug | ~4,400 unique across 6 categories | `.detail-row-2` relative date |
+| Internshala `/jobs/` | server-rendered HTML, per tech-category slug | ~4,400 unique across 6 categories | `.detail-row-2` relative date |
+| Internshala `/internships/` | same markup, different tree | ~900+ across 24 slugs (page 1 alone) | `.detail-row-2` relative date |
 
 All three are India-native, so the `is_india` gate is deliberately **not** applied — their
 "Remote" means India-remote and re-filtering would drop real jobs. See
@@ -21,38 +22,65 @@ All three are India-native, so the `is_india` gate is deliberately **not** appli
 
 ## Depth, not cadence: why the fetchers walk everything
 
-**None of the three listings is ordered by recency, and none accepts a sort parameter.** This is
-the single fact that shapes the whole adapter, and it was verified against the live services:
+**Three of the four listings are not ordered by recency, and none accepts a sort parameter.**
+This is the single fact that shapes most of the adapter, and it was verified against the live
+services:
 
 - Unstop returns the identical page-1 payload for `sort_by=latest`, `sort_by=recent`,
   `sort=latest` and a JSON `filters` sort. Its pages interleave freely — page 5 held rows four
   days older than page 17.
-- Internshala ignores `sort`, `sort_by` and `filter`. Sampling `it-jobs` by depth found postings
-  from the last 24h spread evenly down the listing (p1: 5, p40: 5, p80: 4 of 40 cards) rather
-  than clustered at the front.
+- Internshala's **`/jobs/`** tree ignores `sort`, `sort_by` and `filter`. Sampling `it-jobs` by
+  depth found postings from the last 24h spread evenly down the listing (p1: 6, p60: 9, p80: 8,
+  p120: 2 of 40 cards) rather than clustered at the front.
 - Cutshort's listing has no date field at all, so the question doesn't arise.
 
-The consequence: a **shallow read cannot see a new posting at all** — it is invisible, not merely
-late — and polling more often does not help. Depth is the only lever, so each fetcher walks its
-listing to exhaustion and lets the `seen_jobs` ledger absorb the repeats.
+The consequence for those three: a **shallow read cannot see a new posting at all** — it is
+invisible, not merely late — and polling more often does not help. Depth is the only lever, so
+each fetcher walks its listing to exhaustion and lets the `seen_jobs` ledger absorb the repeats.
 
-`FRESH_MODE` therefore does *not* shorten the walk for this adapter (it does for JobSpy/Naukri,
-whose sources *are* recency-ordered). It only zeroes Cutshort's detail-date budget, which is the
-one genuinely expensive part of a run.
+**Internshala's `/internships/` tree is the exception, and it needs the opposite strategy.**
+It *is* recency-ordered, so its first pages already hold everything the 24h delivery gate can
+use and depth buys only stale corpus. Measured the same day:
+
+| Tree | page 1 | page 5 | page 10 | page 20 |
+|---|---|---|---|---|
+| `/jobs/it-jobs` | median age 14d | 21d | 14d | 14d (still going at p120) |
+| `/internships/computer-science` | median age **1d** | 6d | 14d | exhausted |
+
+It is also far fresher in absolute terms — 52–76% of its cards were posted within 24h, against
+10–12% for the `/jobs/` tree — which is why it is fetched at all. Same markup, same selectors,
+so it costs a slug list and a page cap and no new parsing.
+
+`FRESH_MODE` does *not* shorten the walk for this adapter (it does for JobSpy/Naukri, whose
+sources *are* recency-ordered). It only zeroes Cutshort's detail-date budget, which is the one
+genuinely expensive part of a run.
 
 Bounds live in config as safety rails, not as coverage tuning:
 
 | Knob | Default | Note |
 |---|---|---|
 | `NICHE_UNSTOP_MAX_PAGES` | 40 | Unstop reports `last_page` (34 / 26) and stops there; the rail is never normally reached. |
-| `NICHE_INTERNSHALA_MAX_PAGES` | 100 | Internshala reports no page count, so this is what actually bounds the walk. |
+| `NICHE_INTERNSHALA_MAX_PAGES` | 100 | What actually bounds the `/jobs/` walk (no page count is published). |
+| `NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES` | 6 | The `/internships/` tree is recency-ordered, so this is a *coverage* setting, not a rail — page 5 is already a week old. |
 | `NICHE_CUTSHORT_DETAIL_BUDGET` | 80 | Detail GETs per run for date resolution. |
 
-Five of Internshala's six tech categories end by page 15. `it-jobs` is a broad bucket that runs
-past 120 pages (4,800+ postings) whose far tail is stale, so 100 covers every category in full
-plus the fresh-bearing part of `it-jobs`. Hitting the rail logs `niche_truncated`
-(`status=truncated`, INFO) — expected on every healthy run for `it-jobs`, so it is a queryable
-event rather than an alert.
+Either page cap set to **0** skips that tree entirely — the supported way to run one without the
+other.
+
+Five of Internshala's six `/jobs/` categories end by page 15. `it-jobs` is a broad bucket that
+runs past 120 pages (4,800+ postings) whose far tail is stale, so 100 covers every category in
+full plus the fresh-bearing part of `it-jobs`. Hitting a rail logs `niche_truncated`
+(`status=truncated`, plus a `tree` field, INFO) — expected on every healthy run for `it-jobs`, so
+it is a queryable event rather than an alert.
+
+### Adding an Internshala slug
+
+Internshala does **not** 404 an unknown slug — it silently serves a generic all-categories
+listing. `testing-internship`, `database-internship` and `it-internship` all read like valid tech
+slugs and are exactly that: each returns 50 cards of video editing and graphic design. Before
+adding a slug, fetch it and diff the titles against a nonsense-slug control; if they match, it is
+a fallback, not a category. `test_no_known_fallback_slugs_are_shipped` guards the three known
+traps.
 
 ---
 
@@ -138,9 +166,16 @@ selectors are:
 | skills | `.job_skills .job_skill` |
 | url | `a.job-title-href`, absolutised |
 
-`"No experience required"` is Internshala's fresher marker and is mapped to `Entry-level`;
-`normalize_experience` has no pattern for the raw sentence and would pass it through as a display
-string. A card with no usable title/URL is skipped — it costs itself, not the page.
+`"No experience required"` is Internshala's fresher marker and maps to `Entry-level`. That rule
+now lives in `normalize_experience`'s `_ENTRY_RE`, not in the card parser, so the same phrasing
+from any other source gets the same treatment. A card with no usable title/URL is skipped — it
+costs itself, not the page.
+
+**The `/internships/` tree renders no experience chip at all** — the briefcase `.row-1-item` is
+simply absent — so `_internshala_card` pins `Entry-level` and `job_type="Internship"` from the
+URL tree instead. This is not cosmetic: a null experience is scored *neutral* by the bot for
+every user, so an unpaid internship would reach an eight-year engineer at the same weight as a
+fresher. The tree the card came from is the only experience signal available, so it is used.
 
 ---
 
@@ -164,17 +199,121 @@ Feeding `extra` instead lets the classifier judge each job on real signal. Measu
 | cutshort (100) | 100 | 97 | **97** |
 | internshala (100) | 72 | 48 | **50** |
 
-`extra` is what recovers the real tech that a bare un-scope would lose (VLSI, robotics,
+`extra` is what recovers the real tech that a bare un-scope would lose (robotics,
 application-development, data-governance roles), while sales/telecalling/personal-assistant roles
 drop on their own merits. The tech-scoped platforms barely move, which is the expected shape.
+
+`extra` also decides **which** bucket a job lands in, not just whether it is kept. It did not
+originally: the bucket rules ran over the title alone, so a vague title — which is most of what a
+fresher-focused source carries — fell to the software-engineering default regardless of what the
+source said the role was. The rules now run a second pass over `extra`, so `"Associate"` with
+data-science skills is filed under data science and `"Trainee"` with QA skills under QA. That
+pass sits **after** the non-tech drop on purpose: Unstop's `extra` is a candidate-facing blob and
+a sales role there really does list `"C, C++, JAVA, PYTHON"`, so the work-function keeps its veto.
+
+Two vocabulary gaps were closed at the same time, both of which sent jobs to the wrong place:
+
+- **Silicon and robotics were dropped, not kept.** Nothing in the rules knew `vlsi`, `verilog`,
+  `rtl`, `fpga` or `semiconductor`, so `"VLSI Design Intern"` matched no bucket, no non-tech
+  pattern and no broad signal, and fell to the (default-off) LLM branch — i.e. it was discarded.
+  This section previously claimed `extra` already rescued VLSI; it did not until that vocabulary
+  existed. (`"Physical Design Engineer"` still drops — `NON_TECH_RE` lists `"design engineer"` to
+  catch mechanical roles. Documented in the tests as a known boundary.)
+- **Campus "engineer" titles were kept as software regardless of discipline.** `"Graduate Engineer
+  Trainee"` carries no domain word, so `BROAD_TECH_RE` saw the bare `"engineer"` and defaulted it
+  to software. Mechanical/civil CAD tooling (`autocad`, `solidworks`, `catia`, `ansys`) is now
+  non-tech vocabulary, so the same title splits on its skills: AutoCAD drops, Spring Boot stays.
 
 ---
 
 ## Scheduling
 
-Registered in the [orchestrator](../src/orchestrator.py) `SOURCES` registry with
-`cadence_h = 2`, gated by `NICHE_ENABLED` / `NICHE_DELIVER` (both default off). A full run takes
-**~4 minutes** and issues roughly 350 requests across the three hosts.
+The adapter does **not** walk the listings. It drains a bounded slice of a durable SQLite
+queue every couple of minutes, which is what turns the same coverage from a burst into a
+trickle. Two tables in the board-registry database
+([`src/registry/listings.py`](../src/registry/listings.py)):
+
+- **`listing_targets`** — one row per unit of work (a listing page, a skill slug). `next_poll_at`
+  is the schedule, so a dropped scheduler tick costs nothing; the target is simply picked up by
+  the next one.
+- **`seen_listings`** — one row per job URL already processed, keyed on `md5(url)`, the same id
+  the pipeline writes as Mongo's `_id`.
+
+Both are deliberately source-agnostic: an aggregator always has the same shape (some fetch
+returns a set of job URLs, most already known), so JobSpy — where a target is one
+term × location query — and the headed-browser sources fit without a schema change.
+
+### Why this replaced the 2-hour walk
+
+| | before | after |
+|---|---|---|
+| shape | ~400 requests in a ~4-min burst, 12×/day | ~2.8 requests/minute, continuous |
+| CPU per sweep | 86 s of HTML parsing | ~2 s + full parse of new rows only |
+| Atlas writes | ~35k/sweep, nearly all no-ops | new listings only |
+| peak RAM | whole corpus held in one list | a few hundred rows per tick |
+| a dropped tick | loses that 2h window entirely | costs nothing |
+
+The CPU figure is the load-bearing one. Measured on a real 50-card Internshala page: full field
+extraction 115.6 ms, URL-only extraction 3.1 ms. Checking the cache **between** those two steps
+is the whole optimization, so a page whose listings are all known costs ~3% of what it used to.
+The Atlas figure follows from `add_jobs` upserting with `$setOnInsert` — re-ingesting a known
+job was always a write that changed nothing.
+
+Verified live: two consecutive ticks over the *same* pages read 260 rows each; the first found
+237 new, the second found 3, and wall-clock fell from 7.5 s to 2.3 s.
+
+### Pace queues
+
+A target's cadence is **earned**, not configured:
+
+| Tier | Interval | Visits/day |
+|---|---|---|
+| hot | 1h | 24 |
+| fast | 2h | 12 |
+| medium | 4h | 6 |
+| slow | 8h | 3 |
+| floor | 24h | 1 |
+
+Produced something → one step faster. Produced nothing → one step slower. The hysteresis stops
+a single quiet visit from crashing a good page to the floor.
+
+**The floor is a hard rule**: every page is fetched at least once a day whatever its history.
+That is a product requirement, and it doubles as the backstop under the seen-cache — even a
+wedged cache cannot hide a page for more than 24 hours.
+
+**Each target also carries its own floor**, and this is the subtle part. "New rows per visit" is
+the obvious signal and it is actively wrong for an unordered listing: new jobs land on a random
+page, so visiting more often mechanically lowers new-rows-per-visit, which demotes the page,
+which is the opposite of what freshness wants — the loop fights itself. So ordering is recorded
+per source:
+
+- **Unordered** (Unstop, Internshala `/jobs/`, Cutshort) — seeded `floor_tier="fast"` and never
+  decay past 2h. Every page must keep sweeping. That is simply what an unsorted index costs.
+- **Recency-ordered** (Internshala `/internships/`) — page 1 earns `hot`; deep pages are allowed
+  to fall to the 24h floor because they genuinely have nothing to offer.
+
+Steady state is roughly **4,000 fetches/day**, against a configured capacity of 5,760
+(`NICHE_MAX_TARGETS_PER_TICK` × ticks/day).
+
+### Depth is discovered, not configured
+
+Seeding creates page 1 of each slug. A full slate creates page N+1; an empty page deactivates
+itself, and is re-activated automatically if the page before it comes back full. So the queue
+tracks each listing's real shape in both directions — which matters, because those shapes are
+nothing alike: five Internshala job categories end by page ~12 while `it-jobs` runs past 160.
+`NICHE_*_MAX_PAGES` are rails on that discovery, not coverage settings.
+
+### Cutshort's two-step
+
+Cutshort's listing carries no date at all, and a job with no date can never pass the delivery
+gate. Such a row is therefore held in `seen_listings` as **seen-but-unresolved, without being
+ingested**, with its parsed fields in `payload`, until a detail GET supplies `datePosted`.
+
+It has to be held rather than ingested-then-patched: `add_jobs` upserts with `$setOnInsert`, so
+a document written with a null date would keep that null forever and a date resolved on a later
+tick could never reach Mongo. A failed GET leaves the row unresolved for a later retry rather
+than writing the job off as undated. This also fixes what the old rotating detail window did —
+it re-dated jobs it had already dated, because nothing remembered which were done.
 
 **Misfire tolerance matters here in a way it does not for ATS/Workday.** APScheduler's default
 `misfire_grace_time` is one second, so a run that cannot be dispatched immediately — the blocking

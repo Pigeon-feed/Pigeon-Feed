@@ -48,6 +48,13 @@ jobs_written_category = Counter("feed_jobs_written_category_total", "Jobs writte
 jobs_written_experience = Counter("feed_jobs_written_experience_total", "Jobs written by experience band", ["source", "experience_band"])
 reposts_total = Counter("feed_reposts_total", "Repost (age-laundering) hits", ["source"])
 source_runs = Counter("feed_source_runs_total", "Per-source run outcomes", ["source", "status"])
+# Listing-source (aggregator) throughput. `new` is the load-bearing one: it is what the tier
+# policy reacts to AND the only way to see the seen-cache failing. A cache that wrongly
+# reports "already seen" produces a perfectly healthy-looking run -- fetches succeed, no
+# errors, zero jobs -- so `rows_seen` high with `rows_new` flat at zero across every source is
+# the signature to alert on.
+listing_rows_seen = Counter("feed_listing_rows_seen_total", "Listing rows encountered", ["source"])
+listing_rows_new = Counter("feed_listing_rows_new_total", "Listing rows not previously seen", ["source"])
 jobs_delivered = Counter("feed_jobs_delivered_total", "Delivery outcomes", ["status"])
 errors_total = Counter("feed_errors_total", "Errors by component", ["service", "kind"])
 
