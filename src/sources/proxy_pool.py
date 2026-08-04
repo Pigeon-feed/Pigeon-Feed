@@ -159,7 +159,68 @@ class ProxyPool:
         return wait
 
 
+class Throttle:
+    """Finds how much the phones can actually take, instead of us guessing it.
+
+    The coverage matrix is set by the product requirement, so this is the only thing that
+    adapts to capacity. Classic AIMD: a block halves the per-tick proxied budget, a clean tick
+    nudges it back up. It settles just under whatever rate the boards tolerate, and -- the point
+    of the exercise -- it LOGS where it settled, which is the number nobody has today.
+
+    Multiplicative down, additive up, because being wrong in the two directions costs very
+    differently: overshooting gets a personal phone's IP flagged for an hour, while
+    undershooting just means a slightly slower sweep.
+    """
+
+    def __init__(self, start=None, floor=None):
+        self.factor = float(start if start is not None else _cfg("PROXY_THROTTLE_START", 0.5))
+        self.floor = float(floor if floor is not None else _cfg("PROXY_THROTTLE_FLOOR", 0.15))
+        self.clean_ticks = 0
+        self.best_seen = self.factor
+        self._lock = threading.RLock()
+
+    def budget(self, configured):
+        """The number of proxied targets this tick may claim."""
+        with self._lock:
+            return max(1, int(round(float(configured) * self.factor)))
+
+    def note_block(self):
+        with self._lock:
+            before = self.factor
+            self.factor = max(self.floor, self.factor * 0.5)
+            self.clean_ticks = 0
+            if self.factor != before:
+                logger.warning("Proxy throttle backed off", extra={
+                    "event": "proxy_throttle_down", "service": "ProxyPool",
+                    "from": round(before, 3), "to": round(self.factor, 3)})
+
+    def note_clean_tick(self, did_work):
+        """A tick that used the proxies and saw no block. Ramps up slowly, and only after a few
+        clean ticks in a row, so one lucky request cannot undo a real backoff."""
+        if not did_work:
+            return
+        with self._lock:
+            self.clean_ticks += 1
+            need = int(_cfg("PROXY_THROTTLE_RAMP_TICKS", 5))
+            if self.clean_ticks < need or self.factor >= 1.0:
+                return
+            before = self.factor
+            self.factor = min(1.0, self.factor + 0.1)
+            self.clean_ticks = 0
+            self.best_seen = max(self.best_seen, self.factor)
+            logger.info("Proxy throttle ramped up", extra={
+                "event": "proxy_throttle_up", "service": "ProxyPool",
+                "from": round(before, 3), "to": round(self.factor, 3),
+                "best_seen": round(self.best_seen, 3)})
+
+    def stats(self):
+        with self._lock:
+            return {"factor": round(self.factor, 3), "best_seen": round(self.best_seen, 3),
+                    "clean_ticks": self.clean_ticks}
+
+
 _pool = None
+_throttle = None
 _pool_lock = threading.Lock()
 
 
@@ -176,8 +237,19 @@ def get_pool():
         return _pool
 
 
+def get_throttle():
+    """Process-wide throttle. Like proxy health, it has to survive across ticks -- a per-tick
+    throttle would forget every block and re-discover the ceiling from scratch each time."""
+    global _throttle
+    with _pool_lock:
+        if _throttle is None:
+            _throttle = Throttle()
+        return _throttle
+
+
 def reset_pool():
-    """Test hook: drop the cached pool so the next get_pool() re-reads config."""
-    global _pool
+    """Test hook: drop the cached pool + throttle so the next get_pool() re-reads config."""
+    global _pool, _throttle
     with _pool_lock:
         _pool = None
+        _throttle = None

@@ -67,15 +67,6 @@ DEFAULT_LOCATIONS = ["India", "Bengaluru, India", "Hyderabad, India", "Pune, Ind
                      "Mumbai, India", "Delhi, India", "Chennai, India", "Gurgaon, India",
                      "Noida, India", "Kolkata, India", "Ahmedabad, India", "Kochi, India"]
 
-# The proxied boards get a SHORTER location list, and this is the one place the design trades
-# coverage away. It is a capacity fact, not a preference: those requests go through a single
-# phone, serially. The full 22 x 12 matrix on three sites is 792 targets, which at a 2h floor
-# would want ~9,500 fetches/day -- far past what one mobile IP can serve without being flagged,
-# and it would leave the queue permanently oversubscribed (the same fault the ATS tick had).
-# The country-wide query plus the five largest hubs keeps the highest-yield slice.
-PROXIED_LOCATIONS = ["India", "Bengaluru, India", "Hyderabad, India", "Pune, India",
-                     "Mumbai, India", "Delhi, India"]
-
 DEFAULT_SITES = ["indeed", "linkedin", "naukri"]
 
 # Substrings that mean "refused", not "broken". Read out of the site's own log line.
@@ -276,22 +267,28 @@ def needs_proxy(site):
 
 
 def locations_for(site):
-    return PROXIED_LOCATIONS if needs_proxy(site) else DEFAULT_LOCATIONS
+    """Every site gets the FULL location list.
+
+    An earlier version gave the proxied boards a shorter list, sized to a guess about what one
+    phone could take. That was backwards twice over: LinkedIn and Naukri are where 70-80% of
+    Indian companies post, so they are the last place to cut coverage -- and pre-shrinking the
+    matrix to a guessed capacity guarantees we never learn the real one.
+
+    Coverage is now set by the product requirement. The phone's actual ceiling is discovered by
+    the adaptive throttle in proxy_pool (blocks halve the per-tick budget, clean ticks ramp it
+    back), which also reports what it settled on. That is the number we currently do not have.
+    """
+    return DEFAULT_LOCATIONS
 
 
 def floor_tier_for(site):
-    """The slowest tier a target may decay to.
+    """The slowest tier a target may decay to -- 2h for every site.
 
-    Indeed costs nothing but time, so it holds a 2h floor. The proxied boards hold 4h, which is
-    a capacity statement rather than a judgement about their value -- they matter MORE, but they
-    share one phone. A 2h floor there would make the queue permanently oversubscribed, and an
-    oversubscribed queue does not go faster; it just guarantees every tick is a full batch.
-
-    The tier policy still does the useful part: a query that keeps producing is promoted toward
-    1h, so the scarce proxy capacity concentrates on the searches that actually return jobs
-    instead of sweeping all of them uniformly.
+    The proxied boards used to sit at 4h purely because of assumed capacity. They matter more
+    than Indeed, not less, so they get the same freshness target; if the phones cannot sustain
+    it, the throttle backs the RATE off rather than the coverage, and says so in the logs.
     """
-    return "medium" if needs_proxy(site) else "fast"
+    return "fast"
 
 
 def max_pages_for(site):

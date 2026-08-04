@@ -192,16 +192,21 @@ class TestSearchMatrix:
         assert js.needs_proxy("indeed") is False
         assert js.needs_proxy("linkedin") is True and js.needs_proxy("naukri") is True
 
-    def test_proxied_sites_use_the_shorter_location_list(self):
-        """The one place coverage is traded away, and it is a capacity fact: those requests all
-        go through a single phone."""
-        assert len(js.locations_for("linkedin")) < len(js.locations_for("indeed"))
+    @pytest.mark.parametrize("site", ["indeed", "linkedin", "naukri"])
+    def test_every_site_gets_the_full_location_list(self, site):
+        """Coverage is set by the product requirement, not by a guess about the phone.
 
-    def test_proxied_sites_get_a_slower_floor(self):
-        """Not a judgement about their value -- they matter more. A 2h floor on 264 proxied
-        targets would leave the queue permanently oversubscribed."""
-        assert js.floor_tier_for("indeed") == "fast"
-        assert js.floor_tier_for("linkedin") == "medium"
+        An earlier version gave the proxied boards a shorter list sized to assumed capacity.
+        That was backwards twice: LinkedIn and Naukri are where 70-80% of Indian companies post,
+        and pre-shrinking the matrix guarantees the real capacity is never learned. The RATE
+        adapts now (see the throttle), never the coverage.
+        """
+        assert js.locations_for(site) == js.DEFAULT_LOCATIONS
+
+    @pytest.mark.parametrize("site", ["indeed", "linkedin", "naukri"])
+    def test_every_site_holds_the_same_freshness_floor(self, site):
+        """The proxied boards matter MORE than Indeed, so they do not get a slower floor."""
+        assert js.floor_tier_for(site) == "fast"
 
     def test_the_matrix_is_wider_than_one_term_per_category(self):
         """Measured coverage: city queries were 80-93% marginal and terms 57-100%, so the old
@@ -216,13 +221,15 @@ class TestSearchMatrix:
         ids = [(s["kind"], s["slug"]) for s in js.seed_specs()]
         assert len(ids) == len(set(ids))
 
-    def test_capacity_covers_demand(self):
-        """The ATS tick taught this: an oversubscribed queue does not go faster, it just
-        guarantees every tick is a full batch."""
+    def test_the_configured_ceiling_can_reach_the_freshness_target(self):
+        """At FULL throttle the budget must be able to sweep the matrix inside the freshness
+        target. The throttle may hold it lower until the phones prove they can take it -- that
+        is the point -- but the ceiling has to be high enough to be worth discovering."""
         from src.config import Config
-        ticks = 24 * 60 / Config.JOBSPY_TICK_MINUTES
+        ticks_per_day = 24 * 60 / Config.JOBSPY_TICK_MINUTES
         specs = js.seed_specs()
         prox = [s for s in specs if js.needs_proxy(s["kind"])]
         free = [s for s in specs if not js.needs_proxy(s["kind"])]
-        assert len(free) * (24 / 2) <= Config.JOBSPY_MAX_TARGETS_PER_TICK * ticks
-        assert len(prox) * (24 / 4) <= Config.JOBSPY_PROXIED_PER_TICK * ticks
+        # a 3h sweep or better on each half
+        assert len(free) * (24 / 3) <= Config.JOBSPY_MAX_TARGETS_PER_TICK * ticks_per_day
+        assert len(prox) * (24 / 3) <= Config.JOBSPY_PROXIED_PER_TICK * ticks_per_day

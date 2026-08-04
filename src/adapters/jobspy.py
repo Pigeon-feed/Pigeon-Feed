@@ -71,18 +71,32 @@ class JobSpyAdapter:
         from src.sources import jobspy as js
         from src.sources.proxy_pool import get_pool
 
+        from src.sources.proxy_pool import get_throttle
+
         specs = js.seed_specs()
         if listings.count_targets("jobspy") == 0:
             listings.seed_targets(specs)
-        pool = get_pool()
+        pool, throttle = get_pool(), get_throttle()
 
-        due = self._claim(listings, js, pool)
+        due = self._claim(listings, js, pool, throttle)
         out, attempted, ok_count, broken_count = [], 0, 0, 0
         per_site = {}
+        blocked_any, used_proxy = False, False
+        # A proxied call measured ~8s and can be slower through a phone, so a count alone can
+        # overrun the tick. Stop claiming new work once most of the interval is spent; the
+        # unclaimed targets are still queued and simply go next tick.
+        deadline = time.monotonic() + float(_cfg("JOBSPY_TICK_MINUTES", 2.0)) * 60 * 0.75
 
         for target in due:
+            if time.monotonic() > deadline:
+                logger.info("JobSpy tick hit its time budget", extra={
+                    "event": "jobspy_tick_timeboxed", "service": "JobSpy",
+                    "done": attempted, "left": len(due) - attempted})
+                break
             attempted += 1
             site = target["kind"]
+            if js.needs_proxy(site):
+                used_proxy = True
             rows, meta, proxy_label = self._fetch_one(target, listings, js, pool)
             agg = per_site.setdefault(site, {"targets": 0, "rows": 0, "new": 0, "blocked": 0})
             agg["targets"] += 1
@@ -95,6 +109,7 @@ class JobSpyAdapter:
                 self._note_site_ok(site)
             elif verdict == js.BLOCKED:
                 agg["blocked"] += 1
+                blocked_any = True
                 self._note_site_blocked(site, meta, proxy_label, pool)
             elif verdict == js.BROKEN:
                 broken_count += 1
@@ -119,11 +134,22 @@ class JobSpyAdapter:
             metrics.listing_rows_seen.labels(f"jobspy:{site}").inc(agg["rows"])
             metrics.listing_rows_new.labels(f"jobspy:{site}").inc(agg["new"])
 
+        # The throttle is the only thing that adapts to capacity, so it is fed once per tick
+        # from the tick's own outcome rather than per request.
+        if blocked_any:
+            throttle.note_block()
+        else:
+            throttle.note_clean_tick(used_proxy)
+
+        active = listings.count_targets("jobspy", active_only=True)
         logger.info("JobSpy tick complete", extra={
             "event": "jobspy_tick_complete", "service": "JobSpy",
             "targets_due": len(due), "targets_ok": ok_count, "emitted": len(out),
-            "per_site": per_site, "proxies": pool.stats(),
-            "queue_active": listings.count_targets("jobspy", active_only=True)})
+            "per_site": per_site, "proxies": pool.stats(), "throttle": throttle.stats(),
+            # Backlog: how much proxied work was due but did not fit. If this stays high while
+            # the throttle sits at 1.0, the budget itself is the limit and should be raised.
+            "proxied_deferred": getattr(self, "_deferred_proxied", 0),
+            "queue_active": active})
 
         # Raise ONLY when every target we tried was `broken` -- a bad site name, a schema change,
         # the library failing against a redesign. That is our problem and the breaker should
@@ -139,22 +165,30 @@ class JobSpyAdapter:
 
     # ------------------------------------------------------------------ helpers
 
-    def _claim(self, listings, js, pool):
+    def _claim(self, listings, js, pool, throttle):
         """Take the due targets, applying the two budgets separately.
 
         Proxied and non-proxied work draw on different resources, so one queue with one cap
         would let a backlog of LinkedIn targets crowd out Indeed entirely (or the reverse).
+
+        The proxied budget is the CONFIGURED maximum scaled by the throttle, which is what
+        discovers the phones' real ceiling. Coverage is never reduced to fit capacity -- the
+        rate is.
         """
         want = (self.max_targets + self.proxied_per_tick) * 4     # over-fetch, then split
         due = listings.get_due_targets(want, source="jobspy")
-        free_budget, prox_budget = self.max_targets, self.proxied_per_tick
+        free_budget = self.max_targets
+        prox_budget = throttle.budget(self.proxied_per_tick)
         proxies_up = pool.configured and not pool.all_benched()
-        picked = []
+        picked, deferred_prox = [], 0
         for t in due:
             if js.needs_proxy(t["kind"]):
                 # Degrade rather than fail: with no usable phone we simply do not schedule the
                 # proxied boards this tick, and Indeed keeps producing.
-                if not proxies_up or prox_budget <= 0 or self._site_cooling(t["kind"]):
+                if not proxies_up or self._site_cooling(t["kind"]):
+                    continue
+                if prox_budget <= 0:
+                    deferred_prox += 1
                     continue
                 prox_budget -= 1
             else:
@@ -165,6 +199,7 @@ class JobSpyAdapter:
         if pool.configured and not proxies_up:
             logger.warning("All proxies benched; running unproxied boards only", extra={
                 "event": "jobspy_degraded", "service": "JobSpy", "proxies": pool.stats()})
+        self._deferred_proxied = deferred_prox
         return picked
 
     def _site_cooling(self, site, now=None):

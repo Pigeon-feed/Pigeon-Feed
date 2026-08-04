@@ -228,12 +228,18 @@ class Config:
 
     # jobspy: one target per (term x location x site), with SEPARATE budgets because the two
     # halves consume different resources. Indeed costs only time; LinkedIn and Naukri share one
-    # phone, serially, so their budget is what keeps the IP from looking like a scraper.
-    #   indeed   264 targets @ 2h floor -> ~3,200/day  vs  5 x 720 = 3,600/day capacity
-    #   proxied  264 targets @ 4h floor -> ~1,600/day  vs  3 x 720 = 2,160/day capacity
+    # phone, serially.
+    #
+    # The full matrix is 792 targets (264 indeed + 528 proxied) at a 2h floor. Coverage is set
+    # by the product requirement, NOT by a guess about the phone -- an earlier version shrank
+    # the proxied matrix to fit an assumed capacity, which also guaranteed we could never learn
+    # the real one. PROXIED_PER_TICK is the ceiling; the throttle below scales it down on blocks
+    # and back up on clean ticks, and logs where it settles.
+    #   proxied: 528 targets @ 2h = 6,336/day; 8/tick x 720 = 5,760/day at full throttle,
+    #            i.e. a ~2.5h sweep when the phones allow it.
     JOBSPY_TICK_MINUTES = 2.0
-    JOBSPY_MAX_TARGETS_PER_TICK = 5          # non-proxied (indeed)
-    JOBSPY_PROXIED_PER_TICK = 3              # linkedin + naukri combined
+    JOBSPY_MAX_TARGETS_PER_TICK = 5          # non-proxied (indeed), ~1.6s per call
+    JOBSPY_PROXIED_PER_TICK = 8              # linkedin + naukri ceiling, ~8s+ per call
 
     # How late a tick may start and still run, as a multiple of its own interval.
     # APScheduler's default is 1 second, which drops any run that cannot start instantly.
@@ -321,6 +327,15 @@ class Config:
     # Consecutive blocked runs on one site before the admin is asked to toggle airplane mode.
     # Rotation is manual and disruptive during the day, so this must not fire lightly.
     PROXY_BLOCK_ALERT_RUNS = 5
+
+    # --- Adaptive throttle: finds what the phones actually tolerate ---
+    # Starts at half the configured proxied budget and ramps up while nothing blocks. Starting
+    # low is deliberate: overshooting flags a personal phone's IP for an hour, undershooting
+    # only means a slower sweep. `proxy_throttle_up/down` in the logs is the answer to "how much
+    # can the phones take?", which nothing measures today.
+    PROXY_THROTTLE_START = 0.5
+    PROXY_THROTTLE_FLOOR = 0.15      # never drop below ~1 proxied call per tick
+    PROXY_THROTTLE_RAMP_TICKS = 5    # clean ticks in a row before nudging the rate up
 
     # Niche page-discovery rails. Not coverage settings -- the tier policy keeps deep pages
     # cheap; these only stop discovery growing a listing without bound.

@@ -122,3 +122,77 @@ class TestSerialAccess:
     def test_pacing_can_be_switched_off(self, pool, monkeypatch):
         monkeypatch.setattr(Config, "JOBSPY_PROXY_PACE_SECONDS", 0, raising=False)
         assert pool.pace("proxy_1", now=NOW) == 0.0
+
+
+class TestThrottleFindsTheCeiling:
+    """The coverage matrix is fixed by the product requirement, so this is the only thing that
+    adapts to capacity. It exists to ANSWER "how much can the phones take?" rather than to
+    encode a guess about it -- pre-shrinking the matrix, which is what it replaced, guaranteed
+    that number could never be learned."""
+
+    def _t(self, start=1.0, floor=0.15):
+        from src.sources.proxy_pool import Throttle
+        return Throttle(start=start, floor=floor)
+
+    def test_a_block_halves_the_budget(self):
+        t = self._t()
+        assert t.budget(8) == 8
+        t.note_block()
+        assert t.budget(8) == 4
+
+    def test_repeated_blocks_keep_backing_off(self):
+        t = self._t()
+        for _ in range(3):
+            t.note_block()
+        assert t.budget(8) == 1
+
+    def test_it_never_reaches_zero(self):
+        """Dropping to nothing would stop the proxied boards permanently, and they are the
+        highest-value ones."""
+        t = self._t()
+        for _ in range(20):
+            t.note_block()
+        assert t.budget(8) >= 1
+
+    def test_clean_ticks_ramp_it_back_up(self, monkeypatch):
+        monkeypatch.setattr(Config, "PROXY_THROTTLE_RAMP_TICKS", 2, raising=False)
+        t = self._t(start=0.5)
+        before = t.factor
+        for _ in range(2):
+            t.note_clean_tick(did_work=True)
+        assert t.factor > before
+
+    def test_one_clean_tick_does_not_undo_a_backoff(self, monkeypatch):
+        """Additive up, multiplicative down: overshooting flags a personal phone's IP for an
+        hour, undershooting only means a slower sweep."""
+        monkeypatch.setattr(Config, "PROXY_THROTTLE_RAMP_TICKS", 5, raising=False)
+        t = self._t(start=1.0)
+        t.note_block()
+        after_block = t.factor
+        t.note_clean_tick(did_work=True)
+        assert t.factor == after_block
+
+    def test_a_tick_that_used_no_proxy_is_not_evidence(self):
+        """An Indeed-only tick says nothing about what the phones tolerate."""
+        t = self._t(start=0.5)
+        for _ in range(10):
+            t.note_clean_tick(did_work=False)
+        assert t.factor == 0.5
+
+    def test_it_never_exceeds_the_configured_ceiling(self, monkeypatch):
+        monkeypatch.setattr(Config, "PROXY_THROTTLE_RAMP_TICKS", 1, raising=False)
+        t = self._t(start=0.9)
+        for _ in range(20):
+            t.note_clean_tick(did_work=True)
+        assert t.budget(8) == 8, "1.0 is the cap; the ceiling is the configured budget"
+
+    def test_it_records_the_best_rate_it_sustained(self, monkeypatch):
+        """This is the number the whole mechanism exists to produce."""
+        monkeypatch.setattr(Config, "PROXY_THROTTLE_RAMP_TICKS", 1, raising=False)
+        t = self._t(start=0.5)
+        for _ in range(3):
+            t.note_clean_tick(did_work=True)
+        peak = t.stats()["best_seen"]
+        t.note_block()
+        assert t.stats()["best_seen"] == peak, "a later block does not erase what worked"
+        assert peak > 0.5

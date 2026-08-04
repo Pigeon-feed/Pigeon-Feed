@@ -228,6 +228,34 @@ page   = 1                                     -- jobspy handles its own paging
 per site is what allows per-site pacing, per-site health and per-site backoff. A blocked LinkedIn
 must not slow Indeed down.
 
+### 6.1a Coverage is fixed; the RATE adapts
+
+An earlier version of this design gave the proxied boards a shorter location list, sized to a
+guess about what one phone could take. That was wrong twice over. LinkedIn and Naukri are where
+70-80% of Indian companies post, so they are the last place to cut coverage — and pre-shrinking
+the matrix guarantees the real capacity can never be learned, because the system never tries.
+
+So the full matrix runs on every site: **22 terms x 12 locations x 3 sites = 792 targets**
+(264 Indeed, 528 proxied), all on a 2h floor. What adapts is the per-tick proxied budget, via
+the throttle in `proxy_pool.py`. Measured call latency: Indeed ~1.6 s, LinkedIn ~7.9 s
+unproxied and slower through a phone — which is why a tick also carries a wall-clock guard and
+stops claiming work at 75% of the interval.
+
+Sweep time for the 528 proxied targets as the throttle ramps, at a 2-minute tick:
+
+| Throttle | Calls/tick | Rate | Full sweep | Phone duty @10s/call |
+|---|---|---|---|---|
+| 0.15 (floor) | 1 | 0.5/min | 17.6 h | 8% |
+| 0.50 (start) | 4 | 2.0/min | 4.4 h | 33% |
+| 0.75 | 6 | 3.0/min | 2.9 h | 50% |
+| 1.00 (ceiling) | 8 | 4.0/min | 2.2 h | 67% |
+
+It starts at 0.5 and climbs while nothing blocks. Starting low is deliberate: overshooting
+flags a personal phone's IP for an hour, undershooting only means a slower sweep. **Where it
+settles is the answer to "how much can the phones take?"** — read `proxy_throttle_up` /
+`proxy_throttle_down` and `best_seen` in the logs. If it sits at 1.0 with `proxied_deferred`
+still high, the ceiling itself is the limit and `JOBSPY_PROXIED_PER_TICK` should be raised.
+
 Seeding is `terms × locations × sites`. Depth discovery does not apply: `results_wanted` controls
 depth inside one call, so a target is a single unit of work.
 
