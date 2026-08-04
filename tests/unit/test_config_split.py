@@ -1,0 +1,130 @@
+"""The environment/constant split in src/config.py.
+
+The rule: if a setting differs between one deployment and the next it is an environment
+variable; if it describes how the code behaves it is a constant.
+
+Only three kinds stay in the environment — secrets, per-host addresses, and the ON/OFF
+switches. Switches specifically, because they are how one server runs the browser sources
+while another runs everything else.
+
+Why a test guards this. Tuning values used to be env vars too, and `.env` plus the OCI Vault
+bundle pinned the old board pacing — so editing the defaults in config.py changed nothing in
+production and nothing said so. A constant cannot be silently overridden, and this test stops
+one drifting back into `os.getenv`.
+"""
+import io
+import re
+
+import pytest
+
+from src.config import Config
+
+_SRC = io.open("src/config.py", encoding="utf-8").read()
+
+# Every name config.py still reads from the environment.
+ENV_NAMES = set()
+ENV_NAMES |= set(re.findall(r'os\.getenv\(\s*"([A-Z0-9_]+)"', _SRC))
+ENV_NAMES |= set(re.findall(r'_flag\(\s*"([A-Z0-9_]+)"', _SRC))
+ENV_NAMES |= set(re.findall(r'_int_env\(\s*"([A-Z0-9_]+)"', _SRC))
+for _a, _b in re.findall(r'_secret\(\s*"([A-Z0-9_]+)"\s*,\s*"([A-Z0-9_]+)"', _SRC):
+    ENV_NAMES |= {_a, _b}
+# The conditional credential form: os.getenv("X_DEV" if _DEV else "X")
+ENV_NAMES |= set(re.findall(r'else\s+"([A-Z0-9_]+)"\s*\)', _SRC))
+
+SWITCHES = [
+    "ATS_INGESTER_ENABLED", "ATS_DELIVER", "WORKDAY_ENABLED", "WORKDAY_DELIVER",
+    "NICHE_ENABLED", "NICHE_DELIVER", "JOBSPY_ENABLED", "JOBSPY_DELIVER",
+    "NAUKRI_ENABLED", "NAUKRI_DELIVER", "WELLFOUND_ENABLED", "WELLFOUND_DELIVER",
+    "RSS_ENABLED", "DELIVERY_ENABLED", "CATEGORY_LLM", "CAPACITY_ALERT_ENABLED",
+    "FRESH_MODE", "NAUKRI_HEADLESS",
+]
+
+# Tuning values that MUST NOT be readable from the environment.
+CONSTANTS = [
+    "MAX_DELIVER_AGE_HOURS", "DELIVERY_MAX_PER_RUN", "DELIVERY_PACE_SECONDS",
+    "ATS_TICK_MINUTES", "ATS_MAX_BOARDS_PER_RUN", "ATS_FETCH_WORKERS",
+    "WORKDAY_TICK_MINUTES", "WORKDAY_MAX_BOARDS_PER_RUN", "WORKDAY_FETCH_WORKERS",
+    "NICHE_TICK_MINUTES", "NICHE_MAX_TARGETS_PER_TICK", "NICHE_CUTSHORT_DETAIL_PER_TICK",
+    "JOBSPY_TICK_MINUTES", "JOBSPY_HOURS_OLD", "SOURCE_MISFIRE_GRACE_CYCLES",
+    "LISTING_TIER_HOT_H", "LISTING_TIER_FAST_H", "LISTING_TIER_MEDIUM_H",
+    "LISTING_TIER_SLOW_H", "LISTING_TIER_FLOOR_H", "LISTING_SEED_WINDOW_S",
+    "LISTING_SEEN_TTL_DAYS", "LISTING_MAX_RESOLVE_ATTEMPTS", "NICHE_ZERO_NEW_ALERT_TICKS",
+    "POLL_FAST_H", "POLL_MEDIUM_H", "POLL_SLOW_H", "POLL_FLOOR_H", "POLL_NEW_H",
+    "POLL_DORMANT_H", "POLL_PROBATION_CHECKS", "POLL_MAX_BOARD_FAILURES",
+    "REGISTRY_RECONCILE_H", "REGISTRY_SEED_SPREAD_H",
+    "ATS_ENUM_CAP", "WORKDAY_ENUM_CAP", "ATS_MAX_PAGES_PER_BOARD", "ATS_SR_COUNTRY",
+    "ATS_SR_MAX_DETAIL_FETCHES", "NICHE_UNSTOP_MAX_PAGES", "NICHE_INTERNSHALA_MAX_PAGES",
+    "NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES", "LEDGER_GAP_DAYS", "SEEN_TTL_DAYS",
+    "CIRCUIT_FAIL_THRESHOLD", "CIRCUIT_COOLDOWN_MINUTES", "CAPACITY_LIMIT_MB",
+    "CAPACITY_ALERT_JOBS_PER_DAY", "CAPACITY_ALERT_PROJECTED_PCT", "CAPACITY_CHECK_H",
+]
+
+
+class TestTuningValuesAreConstants:
+    @pytest.mark.parametrize("name", CONSTANTS)
+    def test_not_read_from_the_environment(self, name):
+        assert name not in ENV_NAMES, (
+            f"{name} is a tuning value and must be a plain constant. An env var can be pinned "
+            f"in .env or the Vault bundle, which silently overrides the value in git.")
+
+    @pytest.mark.parametrize("name", CONSTANTS)
+    def test_still_exists_on_config(self, name):
+        assert hasattr(Config, name)
+
+    def test_an_env_var_cannot_override_a_constant(self, monkeypatch):
+        """The actual guarantee: setting the old env name changes nothing."""
+        import importlib
+        monkeypatch.setenv("ATS_MAX_BOARDS_PER_RUN", "9999")
+        monkeypatch.setenv("MAX_DELIVER_AGE_HOURS", "9999")
+        import src.config as cfg
+        importlib.reload(cfg)
+        assert cfg.Config.ATS_MAX_BOARDS_PER_RUN == 80
+        assert cfg.Config.MAX_DELIVER_AGE_HOURS == 24
+        importlib.reload(cfg)      # restore for the rest of the session
+
+
+class TestSwitchesStayInTheEnvironment:
+    @pytest.mark.parametrize("name", SWITCHES)
+    def test_switch_is_env_readable(self, name):
+        assert name in ENV_NAMES, (
+            f"{name} is a switch. Switches are how one server runs the browser sources while "
+            f"another runs everything else, so they have to stay environment-settable.")
+
+    @pytest.mark.parametrize("name", SWITCHES)
+    def test_switch_is_a_bool(self, name):
+        assert isinstance(getattr(Config, name), bool)
+
+    @pytest.mark.parametrize("name", SWITCHES)
+    def test_declared_default(self, name):
+        """A fresh boot must fetch nothing and deliver nothing until a flag is explicitly
+        flipped. Read the DECLARED default out of the source rather than reloading the module:
+        a reload re-runs load_dotenv(), which repopulates the developer's own .env and would
+        make this pass or fail depending on whose machine it ran on.
+
+        RSS_ENABLED, CAPACITY_ALERT_ENABLED and FRESH_MODE are the documented on-by-default
+        exceptions; every source switch must be off.
+        """
+        on_by_default = {"RSS_ENABLED", "CAPACITY_ALERT_ENABLED", "FRESH_MODE"}
+        m = re.search(rf'_flag\(\s*"{name}"\s*(?:,\s*"([01])")?\s*\)', _SRC)
+        assert m, f"{name} is not declared with _flag()"
+        declared_on = m.group(1) == "1"
+        assert declared_on is (name in on_by_default), (
+            f"{name} default is {'ON' if declared_on else 'OFF'}; "
+            f"every source switch must default OFF")
+
+
+class TestSecretsAndDeploymentStayInTheEnvironment:
+    @pytest.mark.parametrize("name", [
+        "MONGO_URI", "TELEGRAM_BOT_TOKEN", "WORKER_API_KEY", "BOT_SERVICE_URL",
+        "QDRANT_API_KEY", "GROQ_API_KEYS", "GEMINI_API_KEYS",
+    ])
+    def test_secret_is_env_readable(self, name):
+        assert name in ENV_NAMES, "credentials can never be constants"
+
+    @pytest.mark.parametrize("name", ["REGISTRY_DB_PATH", "METRICS_PORT"])
+    def test_per_host_setting_is_env_readable(self, name):
+        assert name in ENV_NAMES, "these genuinely differ between machines"
+
+    def test_dev_variants_exist_for_every_credential(self):
+        for prod, dev in re.findall(r'_secret\(\s*"([A-Z0-9_]+)"\s*,\s*"([A-Z0-9_]+)"', _SRC):
+            assert dev.endswith("_DEV"), f"{prod} dev variant should be *_DEV, got {dev}"
