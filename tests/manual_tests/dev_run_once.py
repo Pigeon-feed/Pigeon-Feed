@@ -217,7 +217,10 @@ def _force_due_niche():
         wiped = conn.execute("DELETE FROM seen_listings").rowcount
         conn.execute("UPDATE listing_targets SET rows_seen=0, new_rows=0, total_new=0, visits=0")
         print(f"[niche] cleared {wiped} seen-URL cache row(s) so this run starts cold")
-    conn.execute("UPDATE listing_targets SET next_poll_at=0, is_active=1")
+    # Only the ACTIVE targets are forced due. Setting is_active=1 across the board would undo
+    # the retirement that just ran (bringing every dropped slug's pages back) and would also
+    # resurrect pages already proven to be past the end of their listing.
+    conn.execute("UPDATE listing_targets SET next_poll_at=0 WHERE is_active=1")
     conn.commit()
     total = listings.count_targets()
     print(f"[niche] queue: seeded {seeded} new, {total} target(s) total, all forced due now")
