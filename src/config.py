@@ -281,13 +281,35 @@ class Config:
     # MUST live on a Docker volume in prod, else a redeploy wipes it (it re-bootstraps from
     # the Mongo catalog when empty, so that's recoverable — but re-warms the schedule).
     REGISTRY_DB_PATH = os.getenv("REGISTRY_DB_PATH", "data/registry.db")
-    # Per-run board caps: bound wall-clock + memory (we never fetch the whole 50k at once;
-    # the backoff schedule spreads the long tail across ticks).
-    ATS_MAX_BOARDS_PER_RUN = _int_env("ATS_MAX_BOARDS_PER_RUN", 800)
-    WORKDAY_MAX_BOARDS_PER_RUN = _int_env("WORKDAY_MAX_BOARDS_PER_RUN", 800)
-    # Concurrency for the per-board fetch (I/O-bound; thread stacks are tiny on the 2GB box).
-    ATS_FETCH_WORKERS = _int_env("ATS_FETCH_WORKERS", 32)
-    WORKDAY_FETCH_WORKERS = _int_env("WORKDAY_FETCH_WORKERS", 24)
+    # --- Board tick pacing ---
+    # These four values used to be 30 min / 800 boards / 32 threads, and that combination is
+    # what put the periodic CPU spikes on the server. The board registry already spreads WHICH
+    # board is due (next_poll_at + jitter), but a 30-minute tick collects everything that came
+    # due in that whole window and fires it at once, which throws the spreading away.
+    #
+    # It was also permanently saturated. bootstrap_from_mongo inserts boards on the `new` tier
+    # (POLL_NEW_H = 3h), so 37,863 boards ask for ~12,600 fetches/hour while the old tick could
+    # do 1,600. get_due_boards therefore never returned a partial batch -- every tick took the
+    # full 800. It did not occasionally spike; it spiked at maximum, twice an hour, by design.
+    #
+    # 80 per 2 minutes is the SAME throughput as 800 per 30 minutes, just spread out:
+    #   80 x 720 ticks/day = 57,600 board-fetches/day vs 37,863 boards -> 1.5x headroom on the
+    #   24h floor (the old 38,400/day left 1.4%, so the floor would have broken silently as the
+    #   registry grew). Raise the BATCH if the catalog grows; raising the tick brings the burst
+    #   back.
+    ATS_TICK_MINUTES = _float_env("ATS_TICK_MINUTES", 2.0)
+    ATS_MAX_BOARDS_PER_RUN = _int_env("ATS_MAX_BOARDS_PER_RUN", 80)
+    # Workday is 76 boards, not 37k. A longer tick is fine BECAUSE the batch is small -- the
+    # burst is batch x concurrency, not the interval.
+    WORKDAY_TICK_MINUTES = _float_env("WORKDAY_TICK_MINUTES", 10.0)
+    WORKDAY_MAX_BOARDS_PER_RUN = _int_env("WORKDAY_MAX_BOARDS_PER_RUN", 8)
+    # Concurrency for the per-board fetch (I/O-bound). Lowered with the batch: peak concurrent
+    # requests across both sources drops from 56 to about 12, which is what the server feels.
+    ATS_FETCH_WORKERS = _int_env("ATS_FETCH_WORKERS", 8)
+    WORKDAY_FETCH_WORKERS = _int_env("WORKDAY_FETCH_WORKERS", 4)
+    # Not yet queue-backed. Keeps a whole-run cadence until it is hardened and its queries
+    # become queue targets (one target per term x location).
+    JOBSPY_TICK_MINUTES = _float_env("JOBSPY_TICK_MINUTES", 60.0)
     # Per-board posting pagination. Several ATS APIs cap a single response (SmartRecruiters
     # 100/page, Zappyhire 50/page); without an offset loop a big board is silently truncated.
     # These bound the loop so one huge board can't dominate a run.

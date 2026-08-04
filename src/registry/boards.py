@@ -50,6 +50,21 @@ def get_due_boards(kind, limit, now=None):
         return [dict(r) for r in cur.fetchall()]
 
 
+def count_due_boards(kind, now=None):
+    """How many boards are due IN TOTAL, ignoring the per-tick cap.
+
+    `get_due_boards` returns at most `limit` rows, so a caller cannot tell "exactly enough work"
+    from "far more work than we can do". That difference was invisible for a long time and it
+    mattered: the ATS queue was running about 8x oversubscribed, which is why every tick took a
+    full batch and produced a spike. Log this against the batch size and a backlog is obvious.
+    """
+    now = now if now is not None else _now()
+    with rdb._lock:
+        return rdb.connect().execute(
+            f"SELECT COUNT(*) FROM {_table(kind)} WHERE is_active=1 AND next_poll_at<=?",
+            (now,)).fetchone()[0]
+
+
 def count_boards(kind):
     with rdb._lock:
         return rdb.connect().execute(f"SELECT COUNT(*) FROM {_table(kind)}").fetchone()[0]

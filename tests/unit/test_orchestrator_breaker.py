@@ -13,7 +13,9 @@ def _spec(fetch_side_effect=None, factory_probe=None):
         adapter.source_scoped = False
         adapter.needs_enrichment = False
         return adapter
-    return SourceSpec("ats", factory, 3, "ATS_INGESTER_ENABLED", "ATS_DELIVER")
+    return SourceSpec("ats", lambda _b=None: factory(), tick_minutes=2, batch=80,
+                      offset_seconds=0, enabled_flag="ATS_INGESTER_ENABLED",
+                      deliver_flag="ATS_DELIVER")
 
 
 def test_skips_fetch_when_in_cooldown():

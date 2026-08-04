@@ -1,6 +1,7 @@
 import asyncio
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from src.config import Config, logger, run_context
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.executors.pool import ThreadPoolExecutor
@@ -263,28 +264,38 @@ async def main():
     # Each runs fetch -> pipeline -> processed, fully isolated (a broken source can't
     # affect the others). All gated OFF by default (per-source *_ENABLED flags). ---
     # APScheduler's default misfire_grace_time is ONE SECOND, so a run that can't start within a
-    # second of its slot -- the blocking pool holds only 3 workers, shared with ats/workday every
-    # 30 min, delivery every 15 min and the embed sweep every 3 min -- is dropped, not deferred.
-    # For the registry-backed sources that is harmless: their tick is only a "who is due?" pump
-    # and SQLite's next_poll_at is the durable schedule, so due boards are simply picked up by the
-    # next tick. For the sources with no per-item poll state (niche/jobspy/naukri/wellfound) the
-    # tick IS the fetch, so a dropped tick silently loses that entire window with no catch-up.
-    # Grace = one full cadence: start late if we must, but never skip. coalesce collapses a
-    # backlog into a single run so a long pause can't stampede the pool on resume.
+    # second of its slot -- the blocking pool holds only 3 workers -- is dropped, not deferred.
+    # For the queue-backed sources that is harmless: their tick is only a "who is due?" pump and
+    # SQLite's next_poll_at is the durable schedule, so due work is simply picked up by the next
+    # tick. For a source with no per-item poll state the tick IS the fetch, so a dropped tick
+    # silently loses that window. Grace = one full cadence: start late if we must, never skip.
+    #
+    # `start_date` staggers the sources and `jitter` keeps them from re-converging. Without
+    # both, ats and niche (each on a 2-minute interval) would fire on the same second forever
+    # and rebuild in miniature exactly the simultaneous burst this design removes.
+    _now = datetime.now(timezone.utc)
     for spec in SOURCES:
         if spec.enabled:
             grace = misfire_grace_seconds(spec)
-            scheduler.add_job(run_source, trigger="interval", hours=spec.cadence_h,
+            jitter = max(1, int(spec.tick_minutes * 60 * 0.05))     # +/-5% of the interval
+            scheduler.add_job(run_source, trigger="interval", minutes=spec.tick_minutes,
                               id=f"src_{spec.name}", args=[spec], executor="blocking_pool",
-                              misfire_grace_time=grace, coalesce=True, max_instances=1)
+                              misfire_grace_time=grace, coalesce=True, max_instances=1,
+                              jitter=jitter,
+                              start_date=_now + timedelta(seconds=spec.offset_seconds))
             logger.info("Source scheduled", extra={"event_category": "initialization",
-                        "source": spec.name, "cadence_h": spec.cadence_h, "deliver": spec.deliver,
+                        "source": spec.name, "tick_minutes": spec.tick_minutes,
+                        "batch": spec.batch, "offset_s": spec.offset_seconds,
+                        "jitter_s": jitter, "deliver": spec.deliver,
                         "misfire_grace_s": grace})
 
     # --- Universal embedding sweep (Phase 2 L0): embed pending jobs into Mongo BinData
     # (local fastembed), best-effort + off the ingest write path. ---
+    # Jittered because this is the one periodic job that is genuinely CPU-bound (local ONNX
+    # inference), so it is the worst thing to land on top of a source tick.
     scheduler.add_job(run_embed_sweep, trigger="interval", minutes=3, id="embed_sweep_job",
-                      executor="blocking_pool")
+                      executor="blocking_pool", jitter=20,
+                      start_date=_now + timedelta(seconds=15))
 
     # --- Delivery: the single pusher. Polls processed+undelivered+fresh, posts to the
     # bot, paced. Self-gates on DELIVERY_ENABLED (default OFF). ---

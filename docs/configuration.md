@@ -75,10 +75,13 @@ See [registry-and-scheduler](./registry-and-scheduler.md) for the full model.
 | Var | Default | Meaning |
 |---|---|---|
 | `REGISTRY_DB_PATH` | `data/registry.db` | Local SQLite polling engine. **Must live on a Docker volume in prod** or a redeploy wipes it. |
-| `ATS_MAX_BOARDS_PER_RUN` | `800` | Per-run due-board cap (bounds wall-clock + memory). |
-| `WORKDAY_MAX_BOARDS_PER_RUN` | `800` | Same for Workday. |
-| `ATS_FETCH_WORKERS` | `32` | Thread pool for per-board fetch (I/O-bound). |
-| `WORKDAY_FETCH_WORKERS` | `24` | Same for Workday. |
+| `ATS_TICK_MINUTES` | `2` | How often the ATS tick runs. Minutes, not hours: the registry spreads *which* board is due, but a long tick collects everything due in that whole window and fires it at once, which throws the spreading away. |
+| `ATS_MAX_BOARDS_PER_RUN` | `80` | Boards per tick. This is the real capacity knob: 80 x 720 ticks = 57,600 board-fetches/day against 37,863 boards, so the 24h floor has 1.5x headroom. **Raise this, not the tick, as the catalog grows** - a longer tick brings the burst back. |
+| `WORKDAY_TICK_MINUTES` | `10` | Workday is 76 boards, not 37k. A longer tick is fine *because* the batch is small; the burst is batch x concurrency, not the interval. |
+| `WORKDAY_MAX_BOARDS_PER_RUN` | `8` | Boards per tick. 1,152/day against 76 boards. |
+| `ATS_FETCH_WORKERS` | `8` | Thread pool for per-board fetch (I/O-bound). |
+| `WORKDAY_FETCH_WORKERS` | `4` | Same for Workday. Peak concurrent requests across both sources is now ~12, down from 56. |
+| `JOBSPY_TICK_MINUTES` | `60` | JobSpy is not queue-backed yet, so it still runs whole-run. Drops to minutes once its queries become queue targets. |
 | `ATS_MAX_PAGES_PER_BOARD` | `30` | Per-board posting pagination cap. SmartRecruiters pages 100/response and Zappyhire 50; without an offset loop a big board is silently truncated. Hitting the cap logs a `status=truncated` warning — it is never silent. |
 | `ATS_SR_COUNTRY` | `in` | SmartRecruiters server-side geo scope (`&country=in`), so a big board pages ~670 postings instead of ~5,700. Set to `""` to fetch unscoped and let `is_india()` filter client-side (complete, incl. global-remote, but far more requests). |
 | `ATS_SR_MAX_DETAIL_FETCHES` | `40` | Per-board budget for the SmartRecruiters per-posting JD detail GET (the N+1, serial + 0.2–0.6 s jitter). Pagination raised India yield per board from ~3 to ~170, so this stops one board dominating a run. Over-budget postings keep their structured `experienceLevel`, just no JD fallback. |

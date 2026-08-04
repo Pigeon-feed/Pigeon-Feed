@@ -19,9 +19,10 @@ class _FakeAdapter:
         return self._raws
 
 
-def _spec(adapter, name="test", flag="X", deliver_flag="Y"):
-    return SourceSpec(name=name, factory=lambda: adapter, cadence_h=1,
-                      enabled_flag=flag, deliver_flag=deliver_flag)
+def _spec(adapter, name="test", flag="X", deliver_flag="Y", batch=None):
+    # factory takes the per-tick batch, so there is one place that says how much work a tick does
+    return SourceSpec(name=name, factory=lambda b: adapter, tick_minutes=2, batch=batch,
+                      offset_seconds=0, enabled_flag=flag, deliver_flag=deliver_flag)
 
 
 def test_run_source_runs_pipeline_and_records_ok(mocker):
