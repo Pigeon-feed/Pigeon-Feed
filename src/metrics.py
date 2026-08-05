@@ -100,14 +100,10 @@ registry_total_jobs = Gauge("feed_registry_total_jobs", "Sum of total_count acro
 # Operational health — these are the ones that actually page you.
 # due_backlog is THE scale metric: with tens of thousands of boards, if the number already past
 # next_poll_at keeps climbing, the poller is falling behind and boards silently go stale.
-#
-# Per-`ats` label (bounded enum, ~10 platform codes) so a single dead BOARD VENDOR (lever, gh, ...)
-# is visible instead of hiding inside the kind aggregate. `ats="all"` is the kind-level rollup —
-# same numbers the old kind-only gauges had, so existing queries keep working.
-registry_due_backlog = Gauge("feed_registry_due_backlog", "Active boards already past next_poll_at", ["kind", "ats"])
+registry_due_backlog = Gauge("feed_registry_due_backlog", "Active boards already past next_poll_at", ["kind"])
 registry_never_checked = Gauge("feed_registry_never_checked", "Boards never polled (sweep progress)", ["kind"])
-registry_blocked = Gauge("feed_registry_blocked", "Boards with is_blocked=1", ["kind", "ats"])
-registry_failing = Gauge("feed_registry_failing", "Boards with consecutive_failures>0", ["kind", "ats"])
+registry_blocked = Gauge("feed_registry_blocked", "Boards with is_blocked=1", ["kind"])
+registry_failing = Gauge("feed_registry_failing", "Boards with consecutive_failures>0", ["kind"])
 registry_oldest_check_age_seconds = Gauge(
     "feed_registry_oldest_check_age_seconds", "Age of the least-recently-checked active board", ["kind"])
 
@@ -154,20 +150,11 @@ def refresh_registry_gauges() -> None:
                 f" COALESCE(SUM(CASE WHEN consecutive_failures>0 THEN 1 ELSE 0 END),0),"
                 f" MIN(CASE WHEN is_active=1 THEN last_checked_at END)"
                 f" FROM {table}", (now,)).fetchone()
-            registry_due_backlog.labels(kind=kind, ats="all").set(row[0] or 0)
+            registry_due_backlog.labels(kind=kind).set(row[0] or 0)
             registry_never_checked.labels(kind=kind).set(row[1] or 0)
-            registry_blocked.labels(kind=kind, ats="all").set(row[2] or 0)
-            registry_failing.labels(kind=kind, ats="all").set(row[3] or 0)
+            registry_blocked.labels(kind=kind).set(row[2] or 0)
+            registry_failing.labels(kind=kind).set(row[3] or 0)
             registry_oldest_check_age_seconds.labels(kind=kind).set(max(0, now - row[4]) if row[4] else 0)
-            for ats, backlog, blocked, failing in conn.execute(
-                    f"SELECT COALESCE({ats_col},'?'),"
-                    f" COALESCE(SUM(CASE WHEN is_active=1 AND next_poll_at<=? THEN 1 ELSE 0 END),0),"
-                    f" COALESCE(SUM(is_blocked),0),"
-                    f" COALESCE(SUM(CASE WHEN consecutive_failures>0 THEN 1 ELSE 0 END),0)"
-                    f" FROM {table} GROUP BY 1", (now,)):
-                registry_due_backlog.labels(kind=kind, ats=str(ats)).set(backlog)
-                registry_blocked.labels(kind=kind, ats=str(ats)).set(blocked)
-                registry_failing.labels(kind=kind, ats=str(ats)).set(failing)
         except Exception:
             continue          # a missing table/column must not break the other kind
 
