@@ -293,16 +293,16 @@ class JobSpyAdapter:
         """How fresh this tick's jobs really are -> {lag_p50_min, lag_min_min, recycled}.
 
         Measured against `published` (the employer's ORIGINAL posting date), never against
-        `seen_on_source`, and only over listings that were never refreshed -- the two dates are
+        `source_refreshed_at`, and only over listings that were never refreshed -- the two dates are
         equal there, so the number cannot be flattered by a repost.
 
         This distinction is not academic. Measured 2026-08-05 over 432 live Indeed jobs:
 
-            now - seen_on_source                      median 208 min   <- flattering
+            now - source_refreshed_at                      median 208 min   <- flattering
             now - published, never-refreshed only     median 358 min   <- honest
 
         Reporting the first would have claimed we catch jobs in ~3.5h when the true figure for a
-        newly posted job is ~6h. A refreshed listing looks minutes old on `seen_on_source` while
+        newly posted job is ~6h. A refreshed listing looks minutes old on `source_refreshed_at` while
         the job itself has been open for days.
 
         `recycled` is the other half of the same fact: 11.3% of a tick was listings refreshed more
@@ -313,7 +313,7 @@ class JobSpyAdapter:
         now = now or datetime.now(timezone.utc)
         lags, recycled, dated = [], 0, 0
         for r in rows:
-            pub, seen = r.get("published"), r.get("seen_on_source")
+            pub, seen = r.get("published"), r.get("source_refreshed_at")
             if not isinstance(pub, datetime) or not isinstance(seen, datetime):
                 continue
             dated += 1

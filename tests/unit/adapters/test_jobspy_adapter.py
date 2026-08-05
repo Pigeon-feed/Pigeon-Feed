@@ -419,7 +419,7 @@ class TestFreshnessIsMeasuredHonestly:
     def _rows(self, *pairs):
         base = datetime(2026, 8, 5, 12, 0, tzinfo=timezone.utc)
         return [{"published": base - timedelta(minutes=p),
-                 "seen_on_source": base - timedelta(minutes=s)} for p, s in pairs]
+                 "source_refreshed_at": base - timedelta(minutes=s)} for p, s in pairs]
 
     NOW = datetime(2026, 8, 5, 12, 0, tzinfo=timezone.utc)
 
@@ -441,8 +441,8 @@ class TestFreshnessIsMeasuredHonestly:
         assert got["recycled_pct"] == 25.0
 
     def test_rows_without_both_dates_are_skipped_not_guessed(self):
-        rows = [{"published": None, "seen_on_source": None},
-                {"published": "2026-08-05", "seen_on_source": None}]
+        rows = [{"published": None, "source_refreshed_at": None},
+                {"published": "2026-08-05", "source_refreshed_at": None}]
         assert JobSpyAdapter._freshness(rows, now=self.NOW) == {}
 
     def test_no_never_refreshed_sample_reports_no_lag_rather_than_a_wrong_one(self):
