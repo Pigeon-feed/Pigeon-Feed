@@ -109,3 +109,44 @@ class TestNormalizeExperience:
 
     def test_missing_both_is_none(self):
         assert normalize_experience("", "Software Engineer") is None
+
+
+class TestIndeedStateCodes:
+    """Indeed writes a location as "TN, IN" when it has no city for the job. That title-cased
+    into "Tn, In" -- unreadable, and matching nobody: a Chennai user scored 0.4 on a Tamil Nadu
+    job. Expanding the code to the state NAME is truthful and useful, because the bot's own
+    location map already turns "tamil nadu" into chennai and "karnataka" into bangalore."""
+
+    @pytest.mark.parametrize("raw,expected", [
+        ("TN, IN", "Tamil Nadu"),
+        ("MH, IN", "Maharashtra"),
+        ("TS, IN", "Telangana"),
+        ("KA, IN", "Karnataka"),
+        ("DL, IN", "Delhi"),
+        ("WB, IN", "West Bengal"),
+        ("UP, IN", "Uttar Pradesh"),
+    ])
+    def test_state_codes_expand(self, raw, expected):
+        assert normalize_location(raw) == expected
+
+    @pytest.mark.parametrize("raw,expected", [
+        ("Bengaluru, KA, IN", "Bangalore"),
+        ("New Delhi, DL, IN", "Delhi"),
+        ("Pune, MH, IN", "Pune"),
+    ])
+    def test_a_real_city_still_wins_over_the_state(self, raw, expected):
+        assert normalize_location(raw) == expected
+
+    def test_the_bare_country_code_is_india(self):
+        assert normalize_location("IN") == "India"
+
+    def test_remote_still_wins(self):
+        assert normalize_location("Remote, IN") == "Remote"
+
+    def test_a_two_letter_token_without_the_country_is_left_alone(self):
+        """The expansion is only reachable after an explicit India marker is stripped, so there
+        is no risk of reading a state code out of a non-Indian string."""
+        assert normalize_location("TN") == "Tn"
+
+    def test_the_state_expands_with_the_full_country_name_too(self):
+        assert normalize_location("TN, India") == "Tamil Nadu"

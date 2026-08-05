@@ -478,3 +478,35 @@ class TestGlobalRemote:
     ])
     def test_region_specific_remote_fails(self, loc):
         assert is_india(loc) is False, f"Expected FAIL for '{loc}'"
+
+
+# =========================================================================
+# INDEED'S STATE-CODE FORM  ("KA, IN")
+# =========================================================================
+class TestIndeedStateCodeLocations:
+    """Indeed writes "KA, IN" when a posting carries no city. Measured 2026-08-05: none of the
+    city, state or keyword patterns matched that shape, so is_india("KA, IN") was False.
+
+    Nothing routes Indeed through this gate today, but ATS and Workday do, and any source that
+    began emitting this shape would have had every job dropped as non-India -- the quietest
+    possible way to lose an entire board.
+    """
+
+    @pytest.mark.parametrize("loc", ["KA, IN", "TN, IN", "MH, IN", "TS, IN", "DL, IN",
+                                     "UP, IN", "WB, IN", "ka, in", "KL,IN", "GJ , IN"])
+    def test_state_code_with_country_is_india(self, loc):
+        assert is_india(loc) is True, f"Expected PASS for '{loc}'"
+
+    @pytest.mark.parametrize("loc", ["KA", "TN", "OR", "CH", "LA", "AP"])
+    def test_a_bare_code_is_not_enough(self, loc):
+        """OR is Oregon, LA is Los Angeles, CH is Switzerland's ISO code. The ", IN" suffix is
+        the only thing that makes a two-letter token safe to read as an Indian state -- the same
+        reason bare airport codes were removed from the city list."""
+        assert is_india(loc) is False, f"Expected FAIL for '{loc}'"
+
+    @pytest.mark.parametrize("loc", ["CA, US", "TX, US", "NY, US", "ON, CA", "NSW, AU"])
+    def test_foreign_state_codes_still_fail(self, loc):
+        assert is_india(loc) is False, f"Expected FAIL for '{loc}'"
+
+    def test_the_city_form_still_wins(self):
+        assert is_india("Bengaluru, KA, IN") is True

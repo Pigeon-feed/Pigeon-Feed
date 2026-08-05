@@ -42,6 +42,10 @@ class NicheAdapter:
     # course= are all ignored) and the fetcher applies none. Measured on a live run, 30% of
     # intake was telecalling, telesales, personal-assistant and patent-filing roles.
     source_scoped = False
+    # Unstop/Cutshort/Internshala `extra` is a STRUCTURED field -- a work-function or a
+    # skills list -- so a non-tech word in it really does describe the job and is allowed
+    # to veto. That is the opposite of jobspy's free JD prose.
+    extra_is_prose = False
 
     def __init__(self, sources: Optional[list] = None, fresh: bool = True,
                  max_targets: Optional[int] = None, detail_budget: Optional[int] = None):

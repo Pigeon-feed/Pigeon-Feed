@@ -64,7 +64,7 @@ def to_schema(raw, category: str, *, status: str, expire_at: datetime,
 
 def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
            deliverable: bool = True, db=None, now: Optional[datetime] = None,
-           retention_days: int = 10) -> Dict:
+           retention_days: int = 10, extra_is_prose: bool = False) -> Dict:
     """Run RawJobs through classify -> scam -> build -> ledger-dedup -> write. Returns stats.
 
     status is 'pending' when needs_enrichment (RSS -> enrichment worker) else 'processed'.
@@ -88,7 +88,8 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
             title = (getattr(r, "title", "") or "").strip()
             if not url or not title or url in seen:
                 continue
-            category = classify_category(title, extra=r.extra, source_scoped=source_scoped)
+            category = classify_category(title, extra=r.extra, source_scoped=source_scoped,
+                                         extra_is_prose=extra_is_prose)
             if not category:
                 dropped["nontech"] += 1
                 continue

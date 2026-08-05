@@ -132,10 +132,16 @@ class Config:
     PIGEON_CLAW_API_URL = _secret("PIGEON_CLAW_API_URL", "PIGEON_CLAW_API_URL_DEV")
     PIGEON_CLAW_API_KEY = _secret("PIGEON_CLAW_API_KEY", "PIGEON_CLAW_API_KEY_DEV")
 
-    # Residential proxies ("user:pass@host:port", comma-separated). Carries credentials, and
-    # required to unlock Naukri (recaptcha) and LinkedIn (rate-limit); Indeed works without.
-    _jobspy_proxies = os.getenv("JOBSPY_PROXIES")
-    JOBSPY_PROXIES = [p.strip() for p in _jobspy_proxies.split(",")] if _jobspy_proxies else None
+    # Proxies, in PRIORITY order: PROXY_URL_1 is used until it is unhealthy, then _2. They are
+    # Proxidize mobile endpoints (personal phones), so the order is not cosmetic -- _2 belongs to
+    # someone else. JOBSPY_PROXIES stays supported as a comma-separated fallback.
+    # Never pass this whole list to jobspy: it round-robins with cycle(), which would put the
+    # second phone on half the traffic. src/sources/proxy_pool.py picks ONE per request.
+    _proxy_urls = [os.getenv("PROXY_URL_1"), os.getenv("PROXY_URL_2")]
+    if not any(_proxy_urls):
+        _proxy_urls = (os.getenv("JOBSPY_PROXIES") or "").split(",")
+    PROXY_URLS = [p.strip() for p in _proxy_urls if p and p.strip()]
+    JOBSPY_PROXIES = PROXY_URLS or None       # legacy name, still read by the old adapter path
 
     # =========================================================================
     # 2. DEPLOYMENT                                                 (environment)
@@ -220,9 +226,31 @@ class Config:
     # Cutshort's date lives on each job's own page, so it costs one GET per job.
     NICHE_CUTSHORT_DETAIL_PER_TICK = 3
 
-    # Not queue-backed yet, so it still runs whole-run. Drops to minutes once its
-    # term x location queries become queue targets.
-    JOBSPY_TICK_MINUTES = 60.0
+    # jobspy: one target per (term x location x site), with SEPARATE budgets because the two
+    # halves consume different resources. Indeed costs only time; LinkedIn and Naukri share one
+    # phone, serially.
+    #
+    # The full matrix is 792 targets (264 indeed + 528 proxied) at a 2h floor. Coverage is set
+    # by the product requirement, NOT by a guess about the phone -- an earlier version shrank
+    # the proxied matrix to fit an assumed capacity, which also guaranteed we could never learn
+    # the real one. PROXIED_PER_TICK is the ceiling; the throttle below scales it down on blocks
+    # and back up on clean ticks, and logs where it settles.
+    #   proxied: 528 targets @ 2h = 6,336/day; 8/tick x 720 = 5,760/day at full throttle,
+    #            i.e. a ~2.5h sweep when the phones allow it.
+    JOBSPY_TICK_MINUTES = 2.0
+    # Indeed costs ~1.6s per call at ANY depth, so this is 29s of a 120s tick -- the limit here is
+    # the queue, not the clock. Sized so the queue can sustain the FASTEST tier its targets can
+    # earn, not the average one: a producing target is promoted to `hot` (1h), and 528 Indeed
+    # targets all at 1h need 528 polls/hour. At 12/tick the queue was 47% oversubscribed, so the
+    # promotion was a lie -- a target marked `hot` was really served every 1.5h. Sizing for the
+    # best case is what makes the pace tiers mean what they say.
+    JOBSPY_MAX_TARGETS_PER_TICK = 18         # non-proxied (indeed)
+    # A CEILING for the throttle to discover, not a target. Measured capacity through one phone
+    # was ~2 calls/min serial, so this is well above what a single device sustains -- deliberately,
+    # because the ceiling has to be high enough to be worth discovering once the second phone is
+    # back and concurrency is in play. The throttle holds the real rate; `proxied_deferred` says
+    # whether this number is what is actually limiting us.
+    JOBSPY_PROXIED_PER_TICK = 16
 
     # How late a tick may start and still run, as a multiple of its own interval.
     # APScheduler's default is 1 second, which drops any run that cannot start instantly.
@@ -288,8 +316,55 @@ class Config:
     # Postings past the budget keep their structured experienceLevel, just no JD fallback.
     ATS_SR_MAX_DETAIL_FETCHES = 40
 
-    # JobSpy's own recency filter: ask its boards only for jobs newer than this.
-    JOBSPY_HOURS_OLD = 48
+    # JobSpy's own recency filter, in hours. Sized to the pace tier with a safety factor: a small
+    # window returns few rows, which means fewer pages, which is both faster to detect AND less
+    # likely to trip a block.
+    JOBSPY_HOURS_OLD = 6
+    # Rows per query. Deliberately modest: LinkedIn's rate-limit is about paging DEEP, and a
+    # 10-result query worked with no proxy at all.
+    JOBSPY_RESULTS_PER_QUERY = 20
+    # Seconds to wait between requests through the SAME proxy. A mobile proxy is one IP, so
+    # parallel or rapid requests look like a burst from one phone.
+    JOBSPY_PROXY_PACE_SECONDS = 2.0
+    # NOTE: there is no request-timeout setting here on purpose. `scrape_jobs` takes no timeout
+    # argument, so a JOBSPY_REQUEST_TIMEOUT constant used to sit here reading as if it were doing
+    # something while nothing ever read it. jobspy uses its own 10s connect timeout with internal
+    # retries, which is why ONE call to a dead phone was measured taking ~65s. That is also why
+    # the tick's wall-clock guard exists, and why non-proxied work is fetched first.
+    # Let LinkedIn and Naukri run on the plain outbound IP when no proxy is usable. OFF in prod:
+    # the server IP is a fixed datacenter address, and getting it flagged costs us the source with
+    # no way to rotate. Turned on only for measurement from a residential/mobile line, where the
+    # IP is already dynamic -- which is how the dev harness tests these two boards.
+    JOBSPY_ALLOW_DIRECT = False
+
+    # --- Proxy health (src/sources/proxy_pool.py) ---
+    # Consecutive failures before a proxy is benched, and how long it sits out. A block earns a
+    # much longer rest than a transport error: the IP is what got flagged, and hammering it again
+    # only deepens the block.
+    PROXY_MAX_FAILURES = 3
+    PROXY_ERROR_COOLDOWN_S = 300          # 5 min: phone dropped signal, hotspot moved, etc.
+    PROXY_BLOCKED_COOLDOWN_S = 3600       # 1 h: the IP itself was flagged
+    # Consecutive blocked runs on one site before the admin is asked to toggle airplane mode.
+    # Rotation is manual and disruptive during the day, so this must not fire lightly.
+    PROXY_BLOCK_ALERT_RUNS = 5
+
+    # --- Adaptive throttle: finds what the phones actually tolerate ---
+    # Starts at half the configured proxied budget and ramps up while nothing blocks. Starting
+    # low is deliberate: overshooting flags a personal phone's IP for an hour, undershooting
+    # only means a slower sweep. `proxy_throttle_up/down` in the logs is the answer to "how much
+    # can the phones take?", which nothing measures today.
+    PROXY_THROTTLE_START = 0.5
+    PROXY_THROTTLE_FLOOR = 0.15      # never drop below ~1 proxied call per tick
+    PROXY_THROTTLE_RAMP_TICKS = 5    # clean ticks in a row before nudging the rate up
+    # Share of a tick's proxied calls that may fail before the throttle halves. Measured
+    # 2026-08-05: a healthy phone loses ~1 call in 20, a degraded one loses 5 in 12 and then 12
+    # in 12, so a third is comfortably above normal noise and well below a real outage.
+    PROXY_ERROR_BACKOFF_RATE = 0.34
+    # Proxied requests in flight at once, scaled down by the throttle. Measured on one phone:
+    # concurrency 2 roughly doubled throughput with no errors on a good link, and LinkedIn issued
+    # no block at any level up to 6. The risk is the LINK, not the board, which is why the
+    # throttle narrows this the moment the error rate climbs.
+    JOBSPY_PROXY_CONCURRENCY = 2
 
     # Niche page-discovery rails. Not coverage settings -- the tier policy keeps deep pages
     # cheap; these only stop discovery growing a listing without bound.

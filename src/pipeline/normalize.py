@@ -44,6 +44,23 @@ _MAX_CITIES = 6
 _INDIA_FILLER = {"", "in", "ind", "india", "across", "all", "all over", "pan", "anywhere",
                  "throughout", "within", "entire", "whole", "any", "various"}
 
+# Indeed writes locations as "TN, IN" / "MH, IN" when it has no city, which title-cased into
+# display values like "Tn, In" -- unreadable, and matching nobody's preference. Expanding the
+# code to the state NAME is both truthful and useful: the bot's own location map already turns
+# "karnataka" into bangalore, "tamil nadu" into chennai, and so on.
+_IN_SUFFIX_RE = re.compile(r"[,\s]+in\s*$", re.I)      # a trailing ", IN" means India
+_STATE_CODES = {
+    "ap": "Andhra Pradesh", "ar": "Arunachal Pradesh", "as": "Assam", "br": "Bihar",
+    "cg": "Chhattisgarh", "ct": "Chhattisgarh", "ga": "Goa", "gj": "Gujarat",
+    "hr": "Haryana", "hp": "Himachal Pradesh", "jh": "Jharkhand", "ka": "Karnataka",
+    "kl": "Kerala", "mp": "Madhya Pradesh", "mh": "Maharashtra", "mn": "Manipur",
+    "ml": "Meghalaya", "mz": "Mizoram", "nl": "Nagaland", "od": "Odisha", "or": "Odisha",
+    "pb": "Punjab", "rj": "Rajasthan", "sk": "Sikkim", "tn": "Tamil Nadu",
+    "tg": "Telangana", "ts": "Telangana", "tr": "Tripura", "up": "Uttar Pradesh",
+    "uk": "Uttarakhand", "ut": "Uttarakhand", "wb": "West Bengal", "dl": "Delhi",
+    "ch": "Chandigarh", "py": "Puducherry", "jk": "Jammu and Kashmir", "la": "Ladakh",
+}
+
 
 def normalize_location(raw) -> str:
     """Canonicalize a location string to a clean display value.
@@ -88,8 +105,16 @@ def normalize_location(raw) -> str:
     # strip trailing ", India" noise; title-case the remainder. The hyphen is in the separator
     # class for "Pan-India", which otherwise kept its country and displayed as "Pan-India".
     cleaned = re.sub(r"[,\s-]+india\b", "", low).strip(" ,-")
+    without_in = _IN_SUFFIX_RE.sub("", cleaned).strip(" ,-")
+    had_country = without_in != cleaned or cleaned != low.strip()
+    cleaned = without_in
     if cleaned in _INDIA_FILLER:
         return "India"
+    # Expand a state code ONLY when the string carried an India marker ("TN, IN"). Two-letter
+    # tokens are ambiguous on their own -- a bare "TN" is as likely to be Tennessee -- so the
+    # country context is what makes this safe.
+    if had_country and cleaned in _STATE_CODES:
+        return _STATE_CODES[cleaned]
     return cleaned.title()[:60]
 
 

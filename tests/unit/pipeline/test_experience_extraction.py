@@ -224,3 +224,45 @@ class TestMaxBoardsZero:
         for mb, expected in ((0, 0), (None, 800), (5, 5)):
             limit = mb if mb is not None else 800
             assert limit == expected
+
+
+class TestMarkdownEscapedJds:
+    r"""python-jobspy converts every Indeed description to markdown, and markdown escapes a
+    hyphen as "\-". The escape lands exactly between the two numbers of a range, so "3\-5 years"
+    matched nothing.
+
+    Measured 2026-08-05: this was the single biggest cause of missing experience on Indeed --
+    450 of the 1,136 jobs with none DID state it, in an escaped form. Fixing it moved coverage
+    from 60.5% to 81.7%.
+    """
+
+    @pytest.mark.parametrize("jd,want", [
+        (r"Qualifications: * 3\-5 years of relevant experience", "3-5 years"),
+        (r"Qualifications: * 5\-8years of relevant experience", "5-8 years"),
+        (r"Total Experience \- 8\-12 years", "8-12 years"),
+        (r"* 4\-8 years of relevant experience in the Financial Services domain",
+         "4-8 years"),
+    ])
+    def test_escaped_ranges_are_read(self, jd, want):
+        assert extract_experience_from_jd(jd) == want
+
+    def test_unescaped_text_is_unaffected(self):
+        assert extract_experience_from_jd("3-5 years of experience") == "3-5 years"
+
+
+class TestTrailingQualifier:
+    """Indeed renders its own structured block as "Experience: * WordPress: 3 years (Required)".
+    Every other pattern expects the qualifier BEFORE the number, so the block was invisible."""
+
+    def test_indeeds_structured_block(self):
+        jd = "Education: * Bachelor's (Preferred)  Experience: * WordPress: 3 years (Required)"
+        assert extract_experience_from_jd(jd) == "3+ years"
+
+    @pytest.mark.parametrize("jd", [
+        "We have served clients and achieved their objectives for 20 years.",
+        "Complementary health screening for 35 yrs. and above.",
+    ])
+    def test_company_boilerplate_is_still_not_a_requirement(self, jd):
+        """The bracketed word is what keeps this tight. A bare 'N years' must stay unmatched, or
+        a company's age becomes the candidate's required experience."""
+        assert extract_experience_from_jd(jd) is None

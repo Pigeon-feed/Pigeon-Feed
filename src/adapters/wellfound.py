@@ -9,6 +9,7 @@ class WellfoundAdapter:
     name = "wellfound"
     needs_enrichment = False
     source_scoped = True   # /role/l/{role}/india pages are tech-scoped by construction
+    extra_is_prose = False
 
     def __init__(self, roles: Optional[list] = None):
         self.roles = roles
