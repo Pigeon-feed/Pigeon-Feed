@@ -238,9 +238,13 @@ class Config:
     #   proxied: 528 targets @ 2h = 6,336/day; 8/tick x 720 = 5,760/day at full throttle,
     #            i.e. a ~2.5h sweep when the phones allow it.
     JOBSPY_TICK_MINUTES = 2.0
-    # Indeed costs ~1.6s per call at ANY depth, so 12 of them is ~19s of a 120s tick -- the limit
-    # here is the queue, not the clock. Sized to sweep all 528 Indeed targets in ~1.5h.
-    JOBSPY_MAX_TARGETS_PER_TICK = 12         # non-proxied (indeed)
+    # Indeed costs ~1.6s per call at ANY depth, so this is 29s of a 120s tick -- the limit here is
+    # the queue, not the clock. Sized so the queue can sustain the FASTEST tier its targets can
+    # earn, not the average one: a producing target is promoted to `hot` (1h), and 528 Indeed
+    # targets all at 1h need 528 polls/hour. At 12/tick the queue was 47% oversubscribed, so the
+    # promotion was a lie -- a target marked `hot` was really served every 1.5h. Sizing for the
+    # best case is what makes the pace tiers mean what they say.
+    JOBSPY_MAX_TARGETS_PER_TICK = 18         # non-proxied (indeed)
     # A CEILING for the throttle to discover, not a target. Measured capacity through one phone
     # was ~2 calls/min serial, so this is well above what a single device sustains -- deliberately,
     # because the ceiling has to be high enough to be worth discovering once the second phone is

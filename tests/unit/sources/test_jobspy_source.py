@@ -463,3 +463,33 @@ class TestExperienceComesFromTheWholeDescription:
 
     def test_no_description_is_not_an_error(self):
         assert self._row("")["experience"] is None
+
+
+class TestTheBudgetCanSustainTheTierItPromises:
+    """A target that produces is promoted to `hot` (1h). If the per-tick budget cannot serve
+    every target at that cadence, the promotion is a lie: the queue marks a target `hot` and
+    then serves it every 1.5h anyway.
+
+    Measured: at 12 Indeed targets per tick the queue was 47% oversubscribed against an all-hot
+    workload. Indeed costs ~1.6s a call at any depth, so the fix is simply to buy the headroom --
+    18 calls is 29s of a 120s tick.
+    """
+
+    def _hours(self, tier):
+        from src.registry import listing_tiers
+        return listing_tiers._DEFAULT_HOURS[tier]
+
+    def test_indeed_can_sustain_the_hot_tier(self):
+        from src.config import Config
+        n = len([s for s in js.seed_specs() if not js.needs_proxy(s["kind"])])
+        capacity = Config.JOBSPY_MAX_TARGETS_PER_TICK * (60 / Config.JOBSPY_TICK_MINUTES)
+        assert n / self._hours("hot") <= capacity, (
+            f"{n} Indeed targets at the hot tier need {n / self._hours('hot'):.0f} polls/hour "
+            f"but the budget allows {capacity:.0f}")
+
+    def test_indeeds_tick_still_fits_its_wall_clock(self):
+        """Buying queue headroom must not overrun the tick. Indeed is ~1.6s per call."""
+        from src.config import Config
+        spent = Config.JOBSPY_MAX_TARGETS_PER_TICK * 1.6
+        usable = Config.JOBSPY_TICK_MINUTES * 60 * 0.75
+        assert spent <= usable * 0.6, "leave most of the tick for the proxied boards"
