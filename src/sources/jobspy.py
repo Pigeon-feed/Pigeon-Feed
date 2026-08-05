@@ -38,6 +38,7 @@ from datetime import datetime, timezone
 
 from src.config import Config, logger
 from src.pipeline.experience import extract_experience_from_jd
+from src.sources import indeed_raw
 
 SITE_SOURCE = {"indeed": "indeed.com", "naukri": "naukri.com", "linkedin": "linkedin.com",
                "glassdoor": "glassdoor.com", "google": "google.com"}
@@ -207,6 +208,11 @@ def _pub(v):
                 return None
         except Exception:
             pass
+        # A real datetime keeps its TIME. This has to come before the `hasattr(v, "year")` branch
+        # below, which builds a date-only value and would silently throw the clock away -- the
+        # very thing the Indeed raw capture exists to recover.
+        if isinstance(v, datetime):
+            return v if v.tzinfo else v.replace(tzinfo=timezone.utc)
         if hasattr(v, "to_pydatetime"):
             d = v.to_pydatetime()
             return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
@@ -376,13 +382,24 @@ def _row_to_dict(r, site, location):
     if not url or not title:
         return None
     desc = _clean(r.get("description"))
+    # Indeed's API carries a real place and a real timestamp; jobspy drops both. Prefer them when
+    # the capture is working, and fall back to jobspy's coarse values otherwise -- see
+    # src/sources/indeed_raw.py.
+    raw = indeed_raw.get(r.get("id")) if site == "indeed" else None
+    loc = (raw or {}).get("location") or _clean(r.get("location")) or "India"
+    published = (raw or {}).get("published") or r.get("date_posted")
     return {
         "title": title,
         "url": url,
         "company": _clean(r.get("company")),
-        "location": _city_from_query(_clean(r.get("location")) or "India", location),
+        # The query-city fallback only fires when Indeed gave a bare state code, which now only
+        # happens if the raw capture is unavailable.
+        "location": _city_from_query(loc, location),
+        # Precise, and different from `published`: when the listing appeared or was REFRESHED on
+        # Indeed. Carried so the adapter can report true ingest latency.
+        "seen_on_source": (raw or {}).get("on_indeed"),
         "job_type": _job_type(r, title),
-        "published": r.get("date_posted"),
+        "published": published,
         # Read the experience out of the WHOLE description before it is truncated. Indeed
         # publishes no structured experience field at all (measured: `experience_range` and
         # `job_level` are empty on 2,879/2,879 jobs), so the title and the JD are the only
@@ -414,6 +431,8 @@ def fetch_target(target, filter_new, proxy_url=None, scrape=None, results=None, 
 
     if scrape is None:
         from jobspy import scrape_jobs as scrape           # lazy: heavy dependency
+        if site == "indeed":
+            indeed_raw.install()      # idempotent; recovers the real timestamp and city
 
     meta = {"verdict": EMPTY, "rows_seen": 0, "new_rows": 0, "blocked_reason": ""}
     try:

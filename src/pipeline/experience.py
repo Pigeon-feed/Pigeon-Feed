@@ -64,18 +64,35 @@ _EXP_RE = re.compile(
     r"(\d{1,2})\s*[\-–to]+\s*(\d{1,2})\s*(?:years?|yrs?)"
     r"|"
     # alt 5: bare plus  "5+ years"
-    r"(\d{1,2})\s*\+\s*(?:years?|yrs?)",
+    r"(\d{1,2})\s*\+\s*(?:years?|yrs?)"
+    r"|"
+    # alt 6: the qualifier comes AFTER the number. Indeed renders its own structured block as
+    #   "Experience:  * WordPress: 3 years (Required)"
+    # and every alternative above expects the qualifier first, so the whole block was invisible.
+    # Requiring the bracketed word keeps this tight -- a bare "3 years" still matches nothing,
+    # which is what stops company boilerplate ("serving clients for 20 years") being read as a
+    # requirement.
+    r"(\d{1,2})\s*(?:years?|yrs?)\s*\((?:required|preferred|mandatory)\)",
     re.I
 )
+
+
+# Markdown escapes a hyphen as "\-", and the escape lands right between the two numbers of a
+# range, so "3\-5 years" matches nothing. python-jobspy converts every Indeed description to
+# markdown, which made this the single largest cause of missing experience: measured 2026-08-05,
+# 450 of the 1,136 Indeed jobs with no experience DID state it in an escaped form. Backslashes
+# before punctuation carry no meaning in plain text, so dropping them is always safe.
+_MD_ESCAPE_RE = re.compile(r"\\([^A-Za-z0-9\s])")
 
 
 def extract_experience_from_jd(jd_text):
     """Extract experience requirement from job description text.
 
     Returns a normalized experience string like "3-5 years", "5+ years", or None.
-    Handles HTML content (Greenhouse/Ashby/Breezy return HTML).
+    Handles HTML content (Greenhouse/Ashby/Breezy return HTML) and markdown (jobspy).
     """
     text = strip_html(jd_text) if "<" in (jd_text or "") else (jd_text or "")
+    text = _MD_ESCAPE_RE.sub(r"\1", text) if text else text
     if not text:
         return None
 
@@ -109,6 +126,10 @@ def extract_experience_from_jd(jd_text):
                 return f"{lo}-{hi} years"
         elif g[6]:                  # alt 5: bare plus "5+ years"
             n = int(g[6])
+            if 0 < n <= 30:
+                return f"{n}+ years"
+        elif g[7]:                  # alt 6: trailing qualifier "3 years (Required)"
+            n = int(g[7])
             if 0 < n <= 30:
                 return f"{n}+ years"
     return None

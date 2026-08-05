@@ -700,17 +700,102 @@ Also added the title keywords those jobs fell through on (`software dev`, `softw
 `dev engineer`, `tech lead`, `php developer`, …), each naming its domain so none can capture
 "Software Sales Executive". **Drop rate 26.3% → 23.4%.**
 
-### One limitation that cannot be fixed here
+### 6.12a The limitation was not real — jobspy was discarding the data
 
-**`date_posted` is date-only — 0 of 2,879 rows carried a time.** So every Indeed job is stamped
-midnight UTC of its posting date. Two consequences worth knowing: a job posted late in the UTC
-day has a short remaining window under the 24h delivery gate, and same-day Indeed jobs cannot be
-ordered against each other by freshness.
+The section above originally concluded that Indeed publishes date-only timestamps and that being
+honestly coarse beat being confidently wrong. **That conclusion was wrong, and it was wrong
+because it stopped at jobspy's output instead of looking at Indeed's.**
 
-Inferring a time from `hours_old` was considered and rejected. The filter is not tight enough to
-support it: a `hours_old=24` query returned rows dated up to nine days back, so `now - hours_old`
-is not a sound lower bound and using it would overstate freshness. Better to be honestly coarse
-than confidently wrong — the existing rule (never stamp `now()`) stands.
+Indeed's GraphQL response carries three fields that jobspy asks for and then throws away. Measured
+over 100 live jobs — every one present on 100/100:
+
+| field | what Indeed sends | what jobspy does |
+|---|---|---|
+| `datePublished` | epoch **milliseconds** | `strftime("%Y-%m-%d")` — time destroyed |
+| `dateOnIndeed` | epoch milliseconds | never read at all |
+| `location.formatted.long` | `"Bengaluru, Karnataka"` | ignored; builds from `location.city`, which Indeed returns **null on 100/100**, so we got `"KA, IN"` |
+
+So the missing city and the missing clock were the same bug: reading the library's model rather
+than the payload.
+
+**The two dates are different things, and the difference is exactly the reposting problem.**
+Measured over 328 jobs:
+
+```
+datePublished  the employer's ORIGINAL posting date. Coarse -- 84% normalised to 05:00 UTC.
+               Can be very old: up to 532 days back in the sample.
+dateOnIndeed   when the listing appeared or was REFRESHED on Indeed. Precise to the minute.
+
+datePublished == dateOnIndeed exactly     33 / 328
+datePublished OLDER than dateOnIndeed    286 / 328   (median gap 0.4 days)
+```
+
+A job posted Monday and refreshed Wednesday reports Monday in one field and Wednesday in the
+other. Taking `dateOnIndeed` as "posted" would let every refresh masquerade as a new job — which
+is precisely the failure that dedup does *not* protect against, because a refreshed listing is a
+genuinely different `dateOnIndeed` each time. So **`published` is `datePublished`**, the true
+original posting, and `dateOnIndeed` is carried separately as `seen_on_source`.
+
+That second field is what finally makes freshness measurable: the gap between `dateOnIndeed` and
+our fetch is the real ingest latency. First live reading — **min 37 min, median 180 min** across
+317 jobs, at `hours_old=24`.
+
+`src/sources/indeed_raw.py` does the recovery by wrapping `Indeed._process_job` once at import.
+If a jobspy upgrade moves that method the patch simply does not install and everything falls back
+to the coarse values — degraded, never wrong — and a test asserts the install so the fallback
+cannot go unnoticed.
+
+### 6.12b Pushing the numbers to their real ceilings
+
+The first pass reported 44.9% city, 60.5% experience and a 23.4% drop rate. None of those were
+ceilings; they were artefacts.
+
+**Location 44.9% → 92.4%.** The query-city heuristic was a workaround for data we already had.
+With `formatted.long` the city comes from Indeed itself. The remaining 7.6% is genuine — 2.5%
+Remote, 2.5% nationwide postings, 2.5% state-only — so essentially every job that *has* a city
+now gets one.
+
+**Experience 60.5% → 82.4%.** Two causes, both ours:
+
+- **Markdown escaping.** jobspy renders descriptions as markdown, which escapes a hyphen as
+  `\-` — landing exactly between the two numbers of a range, so `3\-5 years` matched nothing.
+  450 of the 1,136 jobs with "no experience" were stating it in escaped form. **+21 points from
+  one `re.sub`.**
+- **Indeed's own structured block** reads `Experience: * WordPress: 3 years (Required)`, with the
+  qualifier *after* the number; every existing pattern expected it first.
+
+Of the 17.6% still missing, 88 jobs state no experience anywhere. The rest are diminishing
+returns, mostly figures we deliberately refuse to read (a company's age is not a requirement).
+
+**Drop rate 23.4% — and what it actually is.** Audited every dropped title:
+
+| what the title is | share of drops | verdict |
+|---|---|---|
+| names an explicit non-tech role (Account Manager, HR, Accountant) | 48.9% | correct |
+| generic finance/ops analyst (Treasury, FP&A, Supply Chain, Risk) | 50.2% | correct |
+| **names a technology** | **0.9%** | our blind spot |
+
+So the drop rate is not waste and not a bug — it is **Indeed's keyword search being loose**. A
+search for "software engineer" returns account managers and financial analysts, and they arrive in
+the *same* API response as the good rows, so filtering them costs no extra request; the drop is the
+filter working. A drop rate near zero would mean we were keeping them.
+
+The 0.9% that *was* our fault: `BROAD_TECH_RE` held only role words ("engineer", "developer",
+"technical") and no technology names, so titles like `Java Lead`, `Consultant - ServiceNow`,
+`Oracle App DBA` and `GeoSpatial Lead DotNet` matched nothing and fell through. Technology names
+added (read at step 4, after the non-tech veto, so a sales role mentioning Oracle is already gone),
+plus `account manager` to `NON_TECH_RE` so "Account Manager — AWS India" is not rescued by the
+word AWS. **Blind spot 2.7% → 0.9%** (18 jobs → 6).
+
+### Where Indeed now stands
+
+| check | first pass | now |
+|---|---|---|
+| posted timestamp | date only, 0% with time | **99.1% carry a real time** |
+| city-level location | 0.9% | **92.4%** |
+| experience present | 35.8% | **82.4%** |
+| wrongly dropped tech jobs | 2.7% of drops | **0.9%** |
+| ingest latency | unmeasurable | **min 37 min, median 180 min** |
 
 ---
 

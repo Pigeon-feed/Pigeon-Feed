@@ -355,6 +355,11 @@ NON_TECH_RE = re.compile(
     r"structural engineer|industrial engineer|process engineer|plant engineer|thermal engineer|"
     r"sales engineer|service engineer|interior design|jewellery|real estate|insurance|"
     r"relationship manager|branch manager|store manager|barista|beautician|counsell?or|dietitian|"
+    # "Account Manager" is a sales role. It has to be named here because BROAD_TECH_RE now knows
+    # technology names, and titles like "Account Manager - TSG, ITS, AWS India" would otherwise
+    # be kept on the strength of the word AWS. The existing "account(ant|ing|s)" misses the
+    # singular "account manager".
+    r"account manager|key account|account executive|account director|"
     r"success manager|customer success|technical success|client success|"
     r"construction manager|construction engineer|construction project|"
     # Shop-floor / phone-sales vocabulary seen on the live Unstop feed, whose `extra` carries a
@@ -383,7 +388,21 @@ BROAD_TECH_RE = re.compile(
     # docstring claims the classifier keeps VLSI on its merits -- this is what makes that true.
     # NB: no "\basic\b" (would match the English word "basic") and no "mechatronic"
     # (NON_TECH_RE deliberately drops "mechatronics engineer" -- don't fight that here).
-    r"\bvlsi\b|verilog|\bvhdl\b|\brtl\b|\bfpga\b|semiconductor|robotic|\biot\b)",
+    r"\bvlsi\b|verilog|\bvhdl\b|\brtl\b|\bfpga\b|semiconductor|robotic|\biot\b|"
+    # Technology NAMES. Measured on live Indeed titles 2026-08-05: the words above are all
+    # role words ("engineer", "developer", "technical"), so a title that names only its stack
+    # matched nothing and was dropped -- "Java Lead", "Consultant - ServiceNow", "Oracle App
+    # DBA", "Workday Integration Specialist", "GeoSpatial Lead DotNet", "Module Lead - Data
+    # Bricks". This is a KEEP signal read at step 4, after the non-tech veto, so a finance or
+    # sales role that happens to mention Oracle is already gone before it is consulted.
+    r"\bjava\b|\bpython\b|javascript|typescript|\breact\b|angular|\bvue\b|node\.?js|"
+    r"\bphp\b|\bruby\b|rails|golang|kotlin|swift|flutter|scala|\bdart\b|"
+    r"spring boot|django|flask|laravel|\.net\b|dotnet|"
+    r"\baws\b|azure|\bgcp\b|oracle|mysql|postgres|mongodb|redis|kafka|hadoop|databricks|"
+    r"data bricks|snowflake|teradata|informatica|\betl\b|tableau|power ?bi|"
+    r"linux|unix|vmware|citrix|cisco|servicenow|sharepoint|sailpoint|peoplesoft|"
+    r"shopify|magento|wordpress|webflow|\bzoho\b|abap|\bhana\b|"
+    r"selenium|cypress|appium|\bjunit\b|\btesting\b|\btester\b)",
     re.I)
 
 # word-bounded so "intern" doesn't match "internal"/"international", "entry" not "data entry", etc.
