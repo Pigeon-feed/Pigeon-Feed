@@ -56,7 +56,7 @@ NICHE_MAX_TICKS     = 400    # safety rail on the drain loop
 # would correctly find nothing new and deliver nothing. Clear it so each E2E run starts cold.
 NICHE_RESET_CACHE   = True
 
-# --- JobSpy: also QUEUE-backed, but a full sweep is 792 targets x seconds each, so it is NOT
+# --- JobSpy: also QUEUE-backed, but a full sweep is ~1,000 targets x seconds each, so it is NOT
 # drained. It runs a fixed number of ticks with a bigger budget, which is enough to prove the
 # chain end to end and to sample every site.
 JOBSPY_TICKS        = 3      # ticks to run
@@ -65,10 +65,12 @@ JOBSPY_PROXIED_TICK = 4      # linkedin + naukri targets per tick
 JOBSPY_HOURS        = 72     # widen the recency filter (prod is 6h) so a dev run finds rows
 # Rows per query is deliberately NOT a knob here: it is per-site (js.RESULTS_PER_QUERY), because
 # depth is free on Indeed and ~0.55s/row on LinkedIn. A single number would be wrong for both.
-# The phones are the ONLY way LinkedIn/Naukri run in prod -- the server IP is fixed and would
-# stay flagged. On a dev laptop the outbound IP is a mobile hotspot, already dynamic, so this
-# lets the two boards be tested when Proxidize is offline. Never set this on the server.
-JOBSPY_ALLOW_DIRECT = True
+#
+# ALLOW_DIRECT runs LinkedIn/Naukri on the plain outbound IP. Set it True only when BOTH phones
+# are offline and you still want those two boards exercised -- a dev laptop on a mobile hotspot
+# has a dynamic IP, so a flag there costs nothing. Leave it False whenever a proxy is up, so the
+# run tests the path production actually uses. Never set it on the server: that IP is fixed.
+JOBSPY_ALLOW_DIRECT = False
 JOBSPY_RESET_CACHE  = True   # durable by design; clear it so each E2E run starts cold
 EMBED               = True   # run the embedding sweep after ingest
 # deliver to the LIVE bot (needs the bot running -- pre-checked). Set DEV_NO_DELIVER=1 to

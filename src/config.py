@@ -347,6 +347,15 @@ class Config:
     PROXY_THROTTLE_START = 0.5
     PROXY_THROTTLE_FLOOR = 0.15      # never drop below ~1 proxied call per tick
     PROXY_THROTTLE_RAMP_TICKS = 5    # clean ticks in a row before nudging the rate up
+    # Share of a tick's proxied calls that may fail before the throttle halves. Measured
+    # 2026-08-05: a healthy phone loses ~1 call in 20, a degraded one loses 5 in 12 and then 12
+    # in 12, so a third is comfortably above normal noise and well below a real outage.
+    PROXY_ERROR_BACKOFF_RATE = 0.34
+    # Proxied requests in flight at once, scaled down by the throttle. Measured on one phone:
+    # concurrency 2 roughly doubled throughput with no errors on a good link, and LinkedIn issued
+    # no block at any level up to 6. The risk is the LINK, not the board, which is why the
+    # throttle narrows this the moment the error rate climbs.
+    JOBSPY_PROXY_CONCURRENCY = 2
 
     # Niche page-discovery rails. Not coverage settings -- the tier policy keeps deep pages
     # cheap; these only stop discovery growing a listing without bound.

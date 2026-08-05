@@ -162,14 +162,22 @@ class ProxyPool:
 class Throttle:
     """Finds how much the phones can actually take, instead of us guessing it.
 
-    The coverage matrix is set by the product requirement, so this is the only thing that
-    adapts to capacity. Classic AIMD: a block halves the per-tick proxied budget, a clean tick
-    nudges it back up. It settles just under whatever rate the boards tolerate, and -- the point
-    of the exercise -- it LOGS where it settled, which is the number nobody has today.
+    The coverage matrix is set by the product requirement, so this is the only thing that adapts
+    to capacity. Classic AIMD: back off multiplicatively on trouble, ramp up additively while
+    clean. Multiplicative down and additive up because being wrong costs differently in the two
+    directions -- overshooting burns a personal phone, undershooting only means a slower sweep.
 
-    Multiplicative down, additive up, because being wrong in the two directions costs very
-    differently: overshooting gets a personal phone's IP flagged for an hour, while
-    undershooting just means a slightly slower sweep.
+    **What counts as trouble was measured, not assumed.** Across ~60 LinkedIn calls through one
+    mobile proxy on 2026-08-05, at concurrency 1 through 6, the board issued ZERO blocks. Not one.
+    What actually varied -- enormously -- was the mobile link: one session ran 20 calls with a
+    single error, and half an hour later 12 of 12 failed with connect and read timeouts, on the
+    same phone and the same query set. Serial calls failed 5 times in 12 in that window too, so it
+    was the link degrading rather than the load.
+
+    So a throttle that only watched for blocks would sit at full rate through a total outage,
+    which is exactly backwards. It backs off on the transport error RATE as well, and that is the
+    signal that does the real work here. Blocks are still handled -- if LinkedIn ever does start
+    refusing us, that must not need a code change to notice.
     """
 
     def __init__(self, start=None, floor=None):
@@ -184,15 +192,41 @@ class Throttle:
         with self._lock:
             return max(1, int(round(float(configured) * self.factor)))
 
+    def concurrency(self, configured):
+        """How many proxied requests may be in flight at once.
+
+        Driven by the same factor as the budget, so a degrading link narrows both at once. That
+        matters: measured, extra concurrency on a healthy link roughly doubled throughput, and on
+        a degraded link it took the failure rate from 42% to 100%. Dropping back to serial is the
+        correct response to a bad link, not a penalty.
+        """
+        with self._lock:
+            return max(1, int(round(float(configured) * self.factor)))
+
+    def note_tick(self, blocked=False, attempts=0, errors=0):
+        """One tick's proxied outcome. The single entry point the adapter uses."""
+        if blocked:
+            self.note_block()
+            return
+        rate = (float(errors) / attempts) if attempts else 0.0
+        if attempts and rate >= float(_cfg("PROXY_ERROR_BACKOFF_RATE", 0.34)):
+            self._back_off("errors", extra={"attempts": attempts, "errors": errors,
+                                            "error_rate": round(rate, 2)})
+            return
+        self.note_clean_tick(attempts > 0)
+
     def note_block(self):
+        self._back_off("block")
+
+    def _back_off(self, why, extra=None):
         with self._lock:
             before = self.factor
             self.factor = max(self.floor, self.factor * 0.5)
             self.clean_ticks = 0
             if self.factor != before:
                 logger.warning("Proxy throttle backed off", extra={
-                    "event": "proxy_throttle_down", "service": "ProxyPool",
-                    "from": round(before, 3), "to": round(self.factor, 3)})
+                    "event": "proxy_throttle_down", "service": "ProxyPool", "reason": why,
+                    "from": round(before, 3), "to": round(self.factor, 3), **(extra or {})})
 
     def note_clean_tick(self, did_work):
         """A tick that used the proxies and saw no block. Ramps up slowly, and only after a few

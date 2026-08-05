@@ -186,6 +186,48 @@ class TestThrottleFindsTheCeiling:
             t.note_clean_tick(did_work=True)
         assert t.budget(8) == 8, "1.0 is the cap; the ceiling is the configured budget"
 
+    def test_a_bad_link_backs_it_off_even_with_no_block(self):
+        """The measurement that forced this. Across ~60 LinkedIn calls through one mobile proxy
+        at concurrency 1 to 6, the board issued ZERO blocks -- while the link itself went from 1
+        failure in 20 to 12 in 12 within half an hour. A throttle that only watched for blocks
+        would have held full rate straight through a total outage."""
+        t = self._t(start=1.0)
+        t.note_tick(blocked=False, attempts=12, errors=12)
+        assert t.factor == 0.5
+
+    def test_normal_noise_does_not_back_it_off(self):
+        """A healthy phone still loses about one call in twenty. Treating that as trouble would
+        ratchet the rate down to the floor and never recover."""
+        t = self._t(start=1.0)
+        t.note_tick(blocked=False, attempts=20, errors=1)
+        assert t.factor == 1.0
+
+    def test_a_block_still_backs_it_off(self):
+        """Blocks are not the failure mode today, but if LinkedIn ever starts refusing us that
+        must not need a code change to notice."""
+        t = self._t(start=1.0)
+        t.note_tick(blocked=True, attempts=4, errors=0)
+        assert t.factor == 0.5
+
+    def test_a_tick_with_no_proxied_work_is_not_evidence(self):
+        t = self._t(start=0.5)
+        t.note_tick(blocked=False, attempts=0, errors=0)
+        assert t.factor == 0.5
+
+    def test_concurrency_narrows_with_the_factor(self):
+        """One factor drives budget and parallelism together, so a degrading link goes serial by
+        itself. Measured: concurrency 3 on a bad link took a 42% failure rate to 100%."""
+        t = self._t(start=1.0)
+        assert t.concurrency(4) == 4
+        t.note_tick(blocked=False, attempts=10, errors=10)
+        assert t.concurrency(4) == 2
+
+    def test_concurrency_never_reaches_zero(self):
+        t = self._t(start=1.0)
+        for _ in range(20):
+            t.note_block()
+        assert t.concurrency(4) >= 1
+
     def test_it_records_the_best_rate_it_sustained(self, monkeypatch):
         """This is the number the whole mechanism exists to produce."""
         monkeypatch.setattr(Config, "PROXY_THROTTLE_RAMP_TICKS", 1, raising=False)

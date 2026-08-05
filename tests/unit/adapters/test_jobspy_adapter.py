@@ -25,6 +25,9 @@ def _isolated(monkeypatch):
     monkeypatch.setattr(Config, "PROXY_URLS", ["http://u:p@phone1:1", "http://u:p@phone2:2"],
                         raising=False)
     monkeypatch.setattr(Config, "JOBSPY_PROXY_PACE_SECONDS", 0, raising=False)
+    # Open the throttle so a budget of N means N. These tests exercise the budgeting and the
+    # fetch paths, not the ramp -- the ramp has its own tests in test_proxy_pool.py.
+    monkeypatch.setattr(Config, "PROXY_THROTTLE_START", 1.0, raising=False)
     rdb.reset()
     proxy_pool.reset_pool()
     reset_site_health()
@@ -239,6 +242,52 @@ class TestADeadPhoneBenchesItself:
                             [([], _meta(js.PROXY_ERROR, 0, 0, "timed out"))],
                             max_targets=0, proxied_per_tick=5)
         assert jobs == []
+
+
+class TestProxiedWorkRunsConcurrently:
+    """Indeed is sequential and first; the proxied boards overlap. Their cost is latency through
+    a mobile link (measured 8-80s a call), which overlaps, rather than work we do."""
+
+    def test_all_proxied_targets_are_fetched(self):
+        targets = [_target("linkedin", f"t{i}") for i in range(6)]
+        _a, _j, calls = _run(targets, [([], _meta(js.EMPTY, 0, 0))],
+                             max_targets=0, proxied_per_tick=10, proxy_concurrency=3)
+        assert len(calls) == 6
+
+    def test_every_workers_rows_reach_the_output(self):
+        """Rows are produced on worker threads and applied on the caller's. A result dropped
+        here would be a job silently lost, with the target still marked visited."""
+        targets = [_target("linkedin", f"t{i}") for i in range(5)]
+        a, jobs, _c = _run(targets, lambda call: ([_row(id(call) % 9999, "linkedin")], _meta()),
+                           max_targets=0, proxied_per_tick=10, proxy_concurrency=3)
+        assert len(jobs) == 5
+        assert len(a._pending_results) == 5, "every target records a visit"
+
+    def test_indeed_still_runs_before_the_proxied_boards(self):
+        targets = [_target("linkedin", "a"), _target("indeed", "b"), _target("naukri", "c")]
+        _a, _j, calls = _run(targets, [([], _meta(js.EMPTY, 0, 0))],
+                             max_targets=5, proxied_per_tick=5, proxy_concurrency=3)
+        assert calls[0]["site"] == "indeed"
+
+    def test_a_worker_that_raises_does_not_sink_the_tick(self):
+        """One bad target must never take the others down with it."""
+        boom = [_target("linkedin", "a"), _target("linkedin", "b")]
+
+        def flaky(call):
+            if call["site"] == "linkedin" and len([1]) and flaky.n < 1:
+                flaky.n += 1
+                raise RuntimeError("worker exploded")
+            return ([_row(9, "linkedin")], _meta())
+        flaky.n = 0
+        _a, jobs, _c = _run(boom, flaky, max_targets=0, proxied_per_tick=5, proxy_concurrency=2)
+        assert len(jobs) == 1, "the surviving target still produced its job"
+
+    def test_concurrency_of_one_still_works(self):
+        """The throttle drops to serial on a bad link, so this is a live path, not a fallback."""
+        targets = [_target("linkedin", f"t{i}") for i in range(3)]
+        _a, _j, calls = _run(targets, [([], _meta(js.EMPTY, 0, 0))],
+                             max_targets=0, proxied_per_tick=10, proxy_concurrency=1)
+        assert len(calls) == 3
 
 
 class TestAlerting:

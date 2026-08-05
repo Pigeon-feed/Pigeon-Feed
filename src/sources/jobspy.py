@@ -6,12 +6,21 @@ docs/jobspy-adapter-design.md for the measurements behind every decision below.
 
 Three things this module exists to hold:
 
-  1. **Empty is not blocked.** Measured 2026-08-04: when Naukri blocks us it answers
-     `406 recaptcha required` and python-jobspy returns an EMPTY DataFrame and raises nothing.
-     From the caller's side that is identical to "no new jobs today". jobspy does log the real
-     reason, to a per-site logger named `JobSpy:<Site>` with `propagate = False` -- so a handler
-     on the root logger sees nothing, but one attached to that exact name sees everything. That
-     is what `_capture_site_errors` does, and it is what turns a silent empty into a verdict.
+  1. **Empty is not blocked, and empty is not unreachable.** Measured 2026-08-04: when Naukri
+     blocks us it answers `406 recaptcha required` and python-jobspy returns an EMPTY DataFrame
+     and raises nothing. From the caller's side that is identical to "no new jobs today". Measured
+     again 2026-08-05 with a dead proxy: same empty DataFrame, no exception -- and that time jobspy
+     logged nothing at all on its own logger. Three states that look alike and need opposite
+     responses (wait / change IP / fix the phone).
+
+     `_capture_site_errors` is what tells them apart. It listens on jobspy's per-site logger --
+     named `JobSpy:<Site>` with `propagate = False`, and the colon is not a hierarchy separator,
+     so only a handler on that exact name sees it -- AND on `urllib3.connectionpool`, because
+     jobspy cannot be relied on to report a transport failure at all.
+
+     Records are attributed to a query by the search term in the URL, never by thread id:
+     `scrape_jobs` runs each site in its own ThreadPoolExecutor, so its records never carry the
+     calling thread's id.
   2. **We choose the proxy, not jobspy.** Its `RotatingProxySession` builds `cycle([...])` over
      the proxy list, so passing both would put the second phone (a friend's) on half the traffic.
      We pass exactly one URL per call and let proxy_pool decide which.
@@ -22,6 +31,7 @@ Three things this module exists to hold:
 """
 import hashlib
 import logging
+
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -64,16 +74,20 @@ BROKEN = "broken"           # bad config, or the library/site shape changed
 # search is more literal. So no term here is redundant, and trimming the list to "save" requests
 # would just lose jobs.
 #
-# The allocation is weighted toward the buckets prod says are STARVED, not toward the biggest
-# ones. Measured 2026-08-05 against the live feed and its subscribers:
+# The goal is ALL the jobs on these boards, as fast as possible, with every category reachable.
+# Subscriber demand deliberately does NOT shape this list: with a small user base that would
+# freeze the feed around the people already here and stop it growing past them.
 #
-#   bucket                supply (30d)   subscribers wanting it
-#   cybersecurity              2.6%              37.0%     <- worst gap
-#   it support                 1.7%              25.9%     <- second worst
-#   software engineering      64.0%              55.6%     <- already saturated
+# "Every category reachable" also does not mean equal counts per category. There genuinely are
+# more software engineering jobs than product management jobs, so an even split would be a made-up
+# target. What each category needs is enough query surface that we are not the reason its jobs are
+# missing -- at least one term per distinct role vocabulary a board would index separately.
 #
-# A ninth software-engineering term would add jobs to the bucket that is already two thirds of
-# the feed. A first real cybersecurity term adds them where a third of subscribers are waiting.
+# Since no board publishes its true total, coverage is measured by SATURATION instead: add a
+# query, count how many of its results were never seen from any other query. While that marginal
+# rate is high there is more to find; when it collapses toward zero, the matrix has the board
+# covered. Measured marginals are still 58-98% (see the table above), so we are nowhere near it
+# and every term added so far is still paying.
 CATEGORY_TERMS = [
     "software engineer", "backend developer", "frontend developer", "full stack developer",
     "python developer", "java developer", "android developer", "react developer",
@@ -131,6 +145,11 @@ _BLOCK_MARKERS = ("recaptcha", "429", "too many requests", "403", "406", "captch
 # at full rate. A dead phone must look like a dead phone.
 _TRANSPORT_MARKERS = ("proxyerror", "unable to connect to proxy", "tunnel connection failed",
                       "max retries exceeded", "connecttimeout", "readtimeout", "timed out",
+                      # urllib3's retry line is always "after connection broken by '<Cause>'",
+                      # so this one phrase covers every cause it can name, including ones we have
+                      # not seen yet. Kept alongside the specific names because jobspy's own
+                      # messages quote the cause without the urllib3 wrapper.
+                      "connection broken",
                       "connection refused", "connection aborted", "connection reset",
                       "newconnectionerror", "nameresolutionerror", "sslerror")
 
@@ -187,12 +206,44 @@ def _job_type(row, title):
     return "Full-time"   # Internship is decided, word-bounded, by the pipeline
 
 
-@contextmanager
-def _capture_site_errors(site):
-    """Collect the WARNING/ERROR records jobspy writes about ONE site.
+# Loggers watched during a fetch. The site logger is where jobspy reports a refusal; urllib3 is
+# there because jobspy CANNOT BE RELIED ON to report a transport failure at all.
+#
+# Measured 2026-08-05 against a proxy whose TCP port was timing out: jobspy returned an empty
+# DataFrame, raised nothing, and logged nothing to `JobSpy:LinkedIn`. Its own handler only covers
+# one of several paths -- the one that catches per-page and logs. So a dead proxy came back as a
+# perfectly healthy EMPTY, the pool recorded 12 requests with 0 errors, and neither phone was ever
+# benched. urllib3, underneath everything, does log every retry with the real cause, so watching
+# it makes the detection independent of whichever path jobspy happens to take.
+_WATCHED_LOGGERS = ("urllib3.connectionpool",)
 
-    Needed because jobspy swallows a block: Naukri's 406 produces an empty DataFrame and no
-    exception, so the status code exists only in its log line. The logger is created as
+
+def _mentions_another_query(msg, term):
+    """True when a log line clearly belongs to a DIFFERENT query than ours.
+
+    Attribution cannot use the thread id: `scrape_jobs` dispatches each site to its own
+    ThreadPoolExecutor, so its records never carry the calling thread's id. Filtering by thread
+    therefore dropped every message and turned a dead proxy into a healthy EMPTY -- measured, with
+    the caller on thread 24480 and every record on 16144.
+
+    The board's own query string is the reliable marker instead: LinkedIn uses `keywords=` and
+    Naukri `keyword=`, both carrying the search term. A line with no such parameter cannot be
+    attributed and is accepted -- Naukri's bare `406 recaptcha required` is one of those, and it
+    is site-wide anyway, so sharing it across concurrent Naukri calls says the right thing.
+    """
+    low = msg.lower()
+    if "keyword=" not in low and "keywords=" not in low:
+        return False
+    t = (term or "").lower()
+    return not any(v and v in low for v in (t.replace(" ", "+"), t.replace(" ", "%20"), t))
+
+
+@contextmanager
+def _capture_site_errors(site, term=""):
+    """Collect the WARNING/ERROR records emitted about ONE fetch, on THIS thread.
+
+    Needed because jobspy swallows failures: Naukri's 406 produces an empty DataFrame and no
+    exception, so the status code exists only in a log line. The site logger is created as
     `logging.getLogger(f"JobSpy:{name}")` with `propagate = False`, and the colon is not a
     hierarchy separator in Python -- so it is a top-level logger and only a handler attached to
     that exact name can see it.
@@ -201,19 +252,40 @@ def _capture_site_errors(site):
 
     class _Collector(logging.Handler):
         def emit(self, record):
+            # These loggers are global and shared, so with several proxied fetches in flight every
+            # handler sees every message. Without attribution one target's block would mark all
+            # its concurrent neighbours blocked, and a tick of blocks reads as an outage.
             try:
-                records.append(record.getMessage())
+                msg = record.getMessage()
             except Exception:
-                pass
+                return
+            if _mentions_another_query(msg, term):
+                return
+            records.append(msg)
 
     handler = _Collector()
     handler.setLevel(logging.WARNING)
-    lg = logging.getLogger(_SITE_LOGGER.get(site, f"JobSpy:{site.capitalize()}"))
-    lg.addHandler(handler)
+    names = (_SITE_LOGGER.get(site, f"JobSpy:{site.capitalize()}"),) + _WATCHED_LOGGERS
+    watched = [logging.getLogger(n) for n in names]
+    # Force each logger to emit at WARNING for the duration. These records are the ONLY evidence a
+    # refusal or a transport failure happened, so anything that raises a level turns them into a
+    # healthy-looking EMPTY -- a silent outage across a whole board. Measured: a harness that
+    # quieted logging made Naukri's 406 report as `empty` instead of `blocked`.
+    prev_levels = [lg.level for lg in watched]
+    prev_disabled = logging.root.manager.disable
+    for lg in watched:
+        lg.addHandler(handler)
+        lg.setLevel(logging.WARNING)
+    if prev_disabled >= logging.WARNING:
+        logging.disable(logging.NOTSET)
     try:
         yield records
     finally:
-        lg.removeHandler(handler)
+        for lg, lvl in zip(watched, prev_levels):
+            lg.removeHandler(handler)
+            lg.setLevel(lvl)
+        if prev_disabled >= logging.WARNING:
+            logging.disable(prev_disabled)
 
 
 def _verdict_from(messages, rows):
@@ -227,10 +299,13 @@ def _verdict_from(messages, rows):
     blob = " ".join(messages).lower()
     if any(m in blob for m in _BLOCK_MARKERS):
         return BLOCKED
-    if any(m in blob for m in _TRANSPORT_MARKERS):
-        return PROXY_ERROR
+    # Rows outrank transport noise. urllib3 logs a warning for every RETRY, and a retry that then
+    # succeeded is not a failure -- on a mobile link that is routine. Only a call that came back
+    # empty AND complained about the connection is a real transport failure.
     if rows:
         return OK
+    if any(m in blob for m in _TRANSPORT_MARKERS):
+        return PROXY_ERROR
     if blob:
         # It complained about something that is neither a refusal nor a failure to connect --
         # a shape change, most likely. This is the verdict that means "our problem".
@@ -277,7 +352,7 @@ def fetch_target(target, filter_new, proxy_url=None, scrape=None, results=None, 
 
     meta = {"verdict": EMPTY, "rows_seen": 0, "new_rows": 0, "blocked_reason": ""}
     try:
-        with _capture_site_errors(site) as messages:
+        with _capture_site_errors(site, term) as messages:
             df = scrape(site_name=[site], search_term=term, location=location,
                         results_wanted=results, country_indeed="india", hours_old=hours,
                         # ONE url, never the list: jobspy would round-robin it.

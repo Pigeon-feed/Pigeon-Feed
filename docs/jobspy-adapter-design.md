@@ -332,40 +332,40 @@ still high, the ceiling itself is the limit and `JOBSPY_PROXIED_PER_TICK` should
 Seeding is `terms × locations × sites`. Depth discovery does not apply: `results_wanted` controls
 depth inside one call, so a target is a single unit of work.
 
-### 6.1b Which terms — weighted by the gap, not by the bucket size
+### 6.1b Which terms — and how to measure coverage with no ground truth
 
-All 8 delivery categories are reachable from the search terms, and always were. The question
-worth asking is not "is every bucket covered?" but "is the effort going where the feed is thin?"
+**The goal is every job on these boards, as fast as possible, with every category reachable.**
 
-Measured 2026-08-05 against prod: job supply is the last 30 days of ingested jobs by category;
-demand is how many of the 27 active subscribers asked for that category.
+Two things this goal explicitly is *not*:
 
-| bucket | supply | demand | terms before | terms now |
-|---|---|---|---|---|
-| cybersecurity and infosec | 2.6% | **37.0%** | 1 | **4** |
-| it support and administration | 1.7% | **25.9%** | 1 | **3** |
-| cloud, devops and infrastructure | 5.6% | 25.9% | 3 | 4 |
-| ui/ux and product design | 2.9% | 14.8% | 1 | 2 |
-| data science and ai | 10.9% | 44.4% | 5 | 5 |
-| qa and testing | 5.8% | 14.8% | 2 | 2 |
-| product and project management | 6.5% | 18.5% | 1 | 1 |
-| software engineering and development | **64.0%** | 55.6% | 8 | 8 |
+- **Not shaped by subscriber demand.** An earlier version of this section weighted terms by what
+  the current subscribers asked for. That was wrong: with a small user base it freezes the feed
+  around the people already here and stops it growing past them. The boards' supply is the target,
+  not today's audience.
+- **Not equal counts per category.** There genuinely are more software engineering jobs than
+  product management jobs. Forcing an even split would invent a target that does not exist in the
+  market and would mean throttling the biggest category to flatter a chart. What each category
+  needs is enough *query surface* that we are never the reason its jobs are missing — at least one
+  term per distinct role vocabulary a board indexes separately.
 
-The two worst gaps are cybersecurity (14× more wanted than supplied) and IT support (15×). Both
-had a single search term. Software engineering, already two thirds of everything the feed ingests,
-had eight.
+**So how do you measure coverage when LinkedIn never tells you the true total?** You do not need
+the total. Use **saturation**: add a query, then count how many of its results were never seen
+from any other query. That marginal-new rate is measurable without ground truth, and it answers
+the only question that matters — *is there more still to find?*
 
-So the fix is **expansion, not rebalancing**. Nothing was removed, because the overlap table in
-§3.5 shows no term is redundant — a ninth software-engineering term would still find mostly-new
-jobs. It would just find them in the one bucket that is already saturated, while a third of
-subscribers wait on a bucket with one query. Seven terms were added: `security analyst`,
-`soc analyst`, `penetration tester`, `technical support engineer`, `system administrator`,
-`network engineer`, `product designer`.
+- marginal rate high → the matrix is still missing jobs, keep widening
+- marginal rate collapsing toward zero → the board is covered, widening is now wasted requests
 
-Two caveats worth keeping in mind. The supply figures come from the ATS/Workday tier, which is a
-different population from these boards, so they describe the feed as subscribers see it today
-rather than what LinkedIn holds. And 27 subscribers is a small sample — this is the best evidence
-available now, not a settled answer, and it should be re-run as the base grows.
+This is the same method that told us the **niche** tier was saturated (13 slugs produced zero new
+listings) and that this tier is not. Current marginals are **58–98%** (§3.5), so JobSpy is nowhere
+near saturation and every term added so far is still paying for itself. When a newly added term
+starts returning mostly-seen URLs, that is the signal to stop — and `listing_targets.total_new`
+per target is exactly the counter that shows it, per query, in production.
+
+Seven terms were added on that basis, one per role vocabulary that had no query of its own:
+`security analyst`, `soc analyst`, `penetration tester`, `technical support engineer`,
+`system administrator`, `network engineer`, `product designer`. Nothing was removed, because §3.5
+shows nothing is redundant.
 
 A search term is only a query seed: every result is re-classified from its real title, so a term
 never decides the bucket its jobs land in.
@@ -519,8 +519,29 @@ means *our code is wrong*. Everything downstream then did the wrong thing:
 | throttle counted a clean tick and held full rate | no evidence either way |
 
 Fixed with `_TRANSPORT_MARKERS`, checked after the block markers so a real 429 wrapped in retry
-noise is still read as a refusal. After the fix the same run benched both phones correctly
-(`errors: 3` each) and fell back as designed.
+noise is still read as a refusal.
+
+**That fix was not enough, and the reason matters.** Re-tested against the same dead proxy, the
+verdict was still `empty`. jobspy had logged *nothing at all* — its per-site logger only reports
+on one of several internal paths, and this failure took a different one. The only component that
+reliably recorded the truth was `urllib3.connectionpool`, underneath everything, which logs every
+retry with the real cause. So the capture now watches that logger too, which makes detection
+independent of whichever path jobspy happens to take.
+
+**And attribution cannot use the thread id.** The first version filtered records by
+`threading.get_ident()` so that concurrent fetches would not steal each other's messages. It
+dropped every record instead: `scrape_jobs` dispatches each site to *its own* `ThreadPoolExecutor`,
+so its records never carry the calling thread's id. Measured directly — caller on thread 24480,
+every record on 16144. Records are attributed by the search term in the request URL instead
+(`keywords=` on LinkedIn, `keyword=` on Naukri), which is thread-independent. A line carrying no
+query at all — Naukri's bare `406 recaptcha required` — is accepted, since it is site-wide anyway.
+
+One ordering consequence: **rows now outrank transport noise.** urllib3 warns on every retry, and
+on a mobile link a retry that then succeeds is routine. Only a call that came back empty *and*
+complained about the connection is a real transport failure.
+
+After all three fixes the same run benched both phones (`errors: 4` each), backed the throttle off
+`1.0 → 0.5`, and degraded to Indeed-only, whose ticks dropped from 265s to 11s.
 
 **Second finding: queue order let a dead phone starve the healthy board.** One unreachable-phone
 call takes ~65 s (jobspy retries internally on a 10 s connect timeout, then we try the second
@@ -538,6 +559,67 @@ after    fetched 950    written 490    8 of 8 categories
 **Third finding: `JOBSPY_REQUEST_TIMEOUT` was dead config.** It was declared with a comment
 explaining its purpose and never read by anything, and `scrape_jobs` accepts no timeout argument
 to plumb it into. Removed rather than left looking load-bearing.
+
+---
+
+## 6.11 What the phones can actually take — measured 2026-08-05
+
+The throttle existed to answer this. Here is the answer, and it is not what the design assumed.
+
+### The proxies themselves
+
+| | proxy_1 | proxy_2 |
+|---|---|---|
+| DNS `asc1.proxi.es` | resolves (148.113.44.118) | resolves |
+| TCP to its port | **times out** (:2197) | connects, 3.4 s (:2022) |
+| exit IP | — | 27.59.60.193, stable |
+| trivial request success | — | **12 / 15** |
+| latency | — | 1.8 s – 19.1 s, median 3.9 s |
+
+proxy_1 fails at the TCP layer while the Proxidize gateway answers fine on proxy_2's port, so the
+device behind it is offline — nothing to do with any board. proxy_2 works but is **intermittent**:
+one in five trivial requests fails outright, and latency spans an order of magnitude.
+
+### LinkedIn issues no blocks at all
+
+~60 LinkedIn calls through one mobile IP, at concurrency 1 to 6:
+
+| session | conc | calls/min | errors | **blocks** |
+|---|---|---|---|---|
+| 1 | 1 | 2.1 | 1/8 | **0** |
+| 1 | 2 | 4.5 | 0/8 | **0** |
+| 1 | 4 | 15.3 | 0/8 | **0** |
+| 1 | 6 | 5.1 | 0/8 | **0** |
+| 2 | 1 | 1.9 | 5/12 | **0** |
+| 2 | 3 | 3.9 | 12/12 | **0** |
+| 2 | 5 | 5.1 | 12/12 | **0** |
+
+**Not one block, at any rate or concurrency.** The design's central assumption — that the phone's
+IP is a scarce resource to be protected from rate-limiting — is not what the data shows. What
+actually limits throughput is the mobile link: half an hour apart, the same phone went from 1
+failure in 20 to 12 in 12, and the serial case failed 5 in 12 in that same window, so it was the
+link degrading rather than the load.
+
+Two design changes follow:
+
+1. **The throttle backs off on transport error RATE, not only on blocks.** A block-only controller
+   would have held full rate through a total outage — and did exactly that in the first live run,
+   sitting at 1.0 while every proxied call failed.
+2. **Proxied fetches may run concurrently**, scaled by the same throttle factor. Their cost is
+   latency we can overlap, not work we do. On a healthy link concurrency 2 roughly doubled
+   throughput with zero errors; on a degraded one concurrency 3 took a 42% failure rate to 100%,
+   which is precisely when the throttle drops it back to serial.
+
+### Honest statement of throughput
+
+Sweep time for the 696 proxied targets is **not a fixed number**, because the resource is not
+stable. At the sustained serial rate measured on a healthy link (2.1 calls/min) it is ~5.5 h; at
+concurrency 2 on the same link, ~2.6 h. On a degraded link it is unbounded. The system now reports
+where it actually is — `proxy_throttle_up` / `proxy_throttle_down` carry the reason and the error
+rate, and `best_seen` records the highest sustained factor.
+
+**The single biggest lever is a second working phone**, not tuning. proxy_1 being down is not a
+rate problem, and no amount of throttling recovers the capacity it would add.
 
 ---
 

@@ -19,6 +19,7 @@ Three failure rules:
   * **Nothing is skipped.** A failed query is a queue target, so it backs off and stays queued.
 """
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Optional
 
 from src import metrics
@@ -54,11 +55,14 @@ class JobSpyAdapter:
     source_scoped = False
 
     def __init__(self, max_targets: Optional[int] = None, proxied_per_tick: Optional[int] = None,
-                 hours_old: Optional[int] = None, results_per_query: Optional[int] = None):
+                 hours_old: Optional[int] = None, results_per_query: Optional[int] = None,
+                 proxy_concurrency: Optional[int] = None):
         self.max_targets = int(max_targets if max_targets is not None
                                else _cfg("JOBSPY_MAX_TARGETS_PER_TICK", 5))
         self.proxied_per_tick = int(proxied_per_tick if proxied_per_tick is not None
                                     else _cfg("JOBSPY_PROXIED_PER_TICK", 3))
+        self.proxy_concurrency = int(proxy_concurrency if proxy_concurrency is not None
+                                     else _cfg("JOBSPY_PROXY_CONCURRENCY", 1))
         self.hours_old = hours_old
         self.results_per_query = results_per_query
         self._pending_seen = []
@@ -81,23 +85,26 @@ class JobSpyAdapter:
         due = self._claim(listings, js, pool, throttle)
         out, attempted, ok_count, broken_count = [], 0, 0, 0
         per_site = {}
-        blocked_any, used_proxy = False, False
-        # A proxied call measured ~8s and can be slower through a phone, so a count alone can
-        # overrun the tick. Stop claiming new work once most of the interval is spent; the
-        # unclaimed targets are still queued and simply go next tick.
+        blocked_any = False
+        prox_attempts = prox_errors = 0
+        # A proxied call measured 8-80s through a phone, so a count alone can overrun the tick.
+        # Stop starting new work once most of the interval is spent; whatever was not started is
+        # still queued and simply goes next tick.
         deadline = time.monotonic() + float(_cfg("JOBSPY_TICK_MINUTES", 2.0)) * 60 * 0.75
 
-        for target in due:
-            if time.monotonic() > deadline:
-                logger.info("JobSpy tick hit its time budget", extra={
-                    "event": "jobspy_tick_timeboxed", "service": "JobSpy",
-                    "done": attempted, "left": len(due) - attempted})
-                break
+        # Indeed runs sequentially and first (cheap, and it cannot block). The proxied boards run
+        # concurrently through the one phone, because their cost is latency we can overlap rather
+        # than CPU we cannot. Every result is collected here and applied below on THIS thread, so
+        # nothing in the adapter's own state is touched from a worker.
+        results = self._gather(due, listings, js, pool, throttle, deadline)
+
+        for target, rows, meta, proxy_label in results:
             attempted += 1
             site = target["kind"]
             if js.needs_proxy(site):
-                used_proxy = True
-            rows, meta, proxy_label = self._fetch_one(target, listings, js, pool)
+                prox_attempts += 1
+                if meta.get("verdict") in (js.PROXY_ERROR, js.BROKEN):
+                    prox_errors += 1
             agg = per_site.setdefault(site, {"targets": 0, "rows": 0, "new": 0, "blocked": 0})
             agg["targets"] += 1
             agg["rows"] += meta.get("rows_seen", 0)
@@ -134,12 +141,12 @@ class JobSpyAdapter:
             metrics.listing_rows_seen.labels(f"jobspy:{site}").inc(agg["rows"])
             metrics.listing_rows_new.labels(f"jobspy:{site}").inc(agg["new"])
 
-        # The throttle is the only thing that adapts to capacity, so it is fed once per tick
-        # from the tick's own outcome rather than per request.
-        if blocked_any:
-            throttle.note_block()
-        else:
-            throttle.note_clean_tick(used_proxy)
+        # The throttle is the only thing that adapts to capacity, so it is fed once per tick from
+        # the tick's own outcome rather than per request. It is given the ERROR RATE as well as
+        # the block flag: measured, LinkedIn never blocked at any concurrency, while the mobile
+        # link went from 1 failure in 20 to 12 in 12 within half an hour. A block-only controller
+        # would hold full rate straight through that.
+        throttle.note_tick(blocked=blocked_any, attempts=prox_attempts, errors=prox_errors)
 
         active = listings.count_targets("jobspy", active_only=True)
         logger.info("JobSpy tick complete", extra={
@@ -211,6 +218,69 @@ class JobSpyAdapter:
         # first and the proxied boards get whatever time is left.
         picked.sort(key=lambda t: js.needs_proxy(t["kind"]))
         return picked
+
+    def _gather(self, due, listings, js, pool, throttle, deadline):
+        """Fetch every claimed target -> [(target, rows, meta, proxy_label)].
+
+        Two halves with different shapes. Indeed is sequential: it is ~1.6s a call, it cannot
+        block, and running it first means a sick phone can never eat the time budget of the board
+        that needs no phone. The proxied boards run concurrently, because their cost is latency
+        through a mobile link -- time spent waiting, which overlaps -- rather than work we do.
+
+        Concurrency comes from the throttle, so a degrading link narrows it automatically. That is
+        the measured failure mode: on a good link concurrency 2 roughly doubled throughput with no
+        errors, and on a bad one concurrency 3 turned a 42% failure rate into 100%.
+        """
+        free = [t for t in due if not js.needs_proxy(t["kind"])]
+        prox = [t for t in due if js.needs_proxy(t["kind"])]
+        results = []
+
+        for target in free:
+            if time.monotonic() > deadline:
+                self._note_timeboxed(len(free) - len(results))
+                break
+            rows, meta, label = self._fetch_one(target, listings, js, pool)
+            results.append((target, rows, meta, label))
+
+        if not prox:
+            return results
+
+        conc = max(1, min(int(throttle.concurrency(self.proxy_concurrency)), len(prox)))
+        if conc == 1:
+            for target in prox:
+                if time.monotonic() > deadline:
+                    self._note_timeboxed(len(prox))
+                    break
+                rows, meta, label = self._fetch_one(target, listings, js, pool)
+                results.append((target, rows, meta, label))
+            return results
+
+        started = []
+        with ThreadPoolExecutor(max_workers=conc, thread_name_prefix="jobspy") as ex:
+            futures = {}
+            for target in prox:
+                # Checked before SUBMIT, not inside the worker: a target that never starts must
+                # stay queued and untouched rather than be recorded as a failed attempt.
+                if time.monotonic() > deadline:
+                    self._note_timeboxed(len(prox) - len(started))
+                    break
+                futures[ex.submit(self._fetch_one, target, listings, js, pool)] = target
+                started.append(target)
+            for fut, target in futures.items():
+                try:
+                    rows, meta, label = fut.result()
+                except Exception as e:      # a worker must never take the tick down
+                    logger.exception("JobSpy proxied worker raised", extra={
+                        "event": "jobspy_worker_failed", "service": "JobSpy",
+                        "target": target["id"], "error_type": type(e).__name__})
+                    rows, meta, label = [], {"verdict": js.BROKEN, "rows_seen": 0, "new_rows": 0,
+                                             "blocked_reason": type(e).__name__}, None
+                results.append((target, rows, meta, label))
+        return results
+
+    def _note_timeboxed(self, left):
+        logger.info("JobSpy tick hit its time budget", extra={
+            "event": "jobspy_tick_timeboxed", "service": "JobSpy", "left": left})
 
     def _site_cooling(self, site, now=None):
         return (now or time.time()) < _site_state(site)["cooldown_until"]

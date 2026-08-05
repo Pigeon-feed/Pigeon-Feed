@@ -7,6 +7,8 @@ new jobs today". jobspy does log the reason, to a per-site logger named `JobSpy:
 `propagate = False`, which is why only a handler on that exact name can see it.
 """
 import logging
+import threading
+import time
 
 import pytest
 
@@ -92,6 +94,101 @@ class TestBlockedIsNotEmpty:
         before = len(lg.handlers)
         js.fetch_target(_target(), ALL_NEW, scrape=_scraper(rows=[_row(1)]))
         assert len(lg.handlers) == before
+
+    def test_a_raised_logger_level_cannot_hide_a_block(self):
+        """The log line is the ONLY evidence a refusal happened, so anything that quiets that
+        logger turns every block into a healthy-looking EMPTY -- a silent outage across a whole
+        board, with the queue reporting it fine. Found for real: a harness that quieted logging
+        made Naukri's 406 report as `empty`."""
+        logging.getLogger("JobSpy:Naukri").setLevel(logging.CRITICAL)
+        try:
+            _r, meta = js.fetch_target(
+                _target("naukri"), ALL_NEW,
+                scrape=_scraper(rows=[], log="406 recaptcha required", site="Naukri"))
+            assert meta["verdict"] == js.BLOCKED
+        finally:
+            logging.getLogger("JobSpy:Naukri").setLevel(logging.NOTSET)
+
+    def test_a_global_logging_disable_cannot_hide_a_block(self):
+        logging.disable(logging.CRITICAL)
+        try:
+            _r, meta = js.fetch_target(
+                _target("naukri"), ALL_NEW,
+                scrape=_scraper(rows=[], log="406 recaptcha required", site="Naukri"))
+            assert meta["verdict"] == js.BLOCKED
+        finally:
+            logging.disable(logging.NOTSET)
+
+    def test_the_global_disable_is_put_back_afterwards(self):
+        """Restoring it matters: leaving logging enabled would flip on every other logger in the
+        process as a side effect of one fetch."""
+        logging.disable(logging.CRITICAL)
+        try:
+            js.fetch_target(_target("naukri"), ALL_NEW, scrape=_scraper(rows=[]))
+            assert logging.root.manager.disable == logging.CRITICAL
+        finally:
+            logging.disable(logging.NOTSET)
+
+    def test_one_targets_block_does_not_poison_its_neighbours(self):
+        """The watched loggers are global and shared. With several proxied fetches in flight, a
+        naive handler sees every message, so ONE blocked target would mark every concurrent target
+        blocked -- and a tick of blocks reads as an outage.
+
+        Attribution is by the search term in the URL and NOT by thread id, because `scrape_jobs`
+        dispatches each site to its own ThreadPoolExecutor: its records carry that pool's thread,
+        never the caller's. Filtering by thread dropped every record and turned a dead proxy into
+        a healthy EMPTY -- measured, caller on thread 24480 and every record on 16144.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        def scrape(**kwargs):
+            term = kwargs.get("search_term")
+            # Log from a DIFFERENT thread, the way jobspy really does.
+            def emit():
+                logging.getLogger("urllib3.connectionpool").warning(
+                    f"Retrying (Retry(total=2)) after connection broken by "
+                    f"'ConnectTimeoutError(...)': /search?keywords="
+                    f"{term.replace(' ', '+')}&location=India")
+            if term == "bad term":
+                t = threading.Thread(target=emit)
+                t.start()
+                t.join()
+                return _DF([])
+            time.sleep(0.05)              # keep the calls overlapping
+            return _DF([_row(1)])
+
+        def run(term):
+            return js.fetch_target(_target("linkedin", term), ALL_NEW, scrape=scrape)[1]["verdict"]
+
+        terms = ["bad term", "good one", "good two", "good three"]
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            verdicts = list(ex.map(run, terms))
+        assert verdicts[0] == js.PROXY_ERROR, "the failing query owns its own failure"
+        assert all(v == js.OK for v in verdicts[1:]), f"neighbours poisoned: {verdicts}"
+
+    def test_a_message_naming_another_query_is_ignored(self):
+        _r, meta = js.fetch_target(
+            _target("linkedin", "software engineer"), ALL_NEW,
+            scrape=_scraper(rows=[], site="LinkedIn",
+                            log="Retrying: /search?keywords=data+scientist&location=India"))
+        assert meta["verdict"] == js.EMPTY, "that failure belonged to a sibling call"
+
+    def test_a_message_with_no_query_at_all_is_kept(self):
+        """Naukri's bare `406 recaptcha required` carries no URL, so it cannot be attributed.
+        It is site-wide anyway, so applying it to every concurrent Naukri call is correct."""
+        _r, meta = js.fetch_target(
+            _target("naukri"), ALL_NEW,
+            scrape=_scraper(rows=[], site="Naukri", log="406 recaptcha required"))
+        assert meta["verdict"] == js.BLOCKED
+
+    def test_a_retry_that_then_succeeded_is_not_a_failure(self):
+        """urllib3 warns on every RETRY, and on a mobile link a retry that then works is routine.
+        Only a call that came back empty AND complained is a real transport failure."""
+        _r, meta = js.fetch_target(
+            _target("linkedin"), ALL_NEW,
+            scrape=_scraper(rows=[_row(1)], site="LinkedIn",
+                            log="Retrying after connection broken by ConnectTimeoutError"))
+        assert meta["verdict"] == js.OK
 
     def test_a_block_returns_no_rows_even_if_some_came_back(self):
         """A partial page during a refusal is not trustworthy."""

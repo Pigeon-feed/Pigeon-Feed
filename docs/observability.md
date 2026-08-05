@@ -140,6 +140,13 @@ doc is kept as the single source of truth for who owns which alert.
 - **Cardinality law is a hard rule.** Bounded-enum labels only. This keeps both Prometheus series
   and Loki streams finite — an agent adding `job_id`/`company` as a label would be a real
   incident. `experience_band` exists specifically to make experience label-safe.
+- **Registry gauges also carry `ats` (bounded platform enum).** `feed_registry_{due_backlog,blocked,failing}`
+  emit one series per ATS platform (lever/greenhouse/...) **plus** a `ats="all"` kind-level rollup
+  (identical to the old kind-only series). Dashboards plot the per-platform series with
+  `{ats!="all"}` and the rollup with `{ats="all"}` — never `sum by (kind)()` over the raw metric,
+  which double-counts. A big *failing* value is normal at this scale (a scrape misses → a board
+  fails) and is only interesting when it clusters on one `ats`; that is why the dashboard breaks it
+  down per platform instead of showing one number.
 - **Pull endpoint, not Pushgateway.** The feed is long-lived, so scraping gives `up`/TTL for
   free; Pushgateway would throw those away and is meant for short jobs.
 - **Alloy over promtail, host-native.** Alloy reads container logs via the Docker API (driver-
