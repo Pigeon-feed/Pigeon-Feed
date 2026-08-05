@@ -623,6 +623,97 @@ rate problem, and no amount of throttling recovers the capacity it would add.
 
 ---
 
+## 6.12 Indeed, finished — the full checklist (2026-08-05)
+
+Indeed needs no proxy, so it was hardened first and on its own. Method: harvest the entire
+matrix once (44 terms × 12 locations, plus 18 probe terms), keep every raw field, then score
+coverage, fields and parsing offline. **10,536 rows, 2,879 unique jobs.**
+
+### Coverage — the matrix had real holes
+
+18 tech terms that were NOT in the matrix were run at country level. Those 18 queries found
+**240 jobs the entire 348-query matrix had missed — 32% marginal.** The gaps were concentrated in
+one place: enterprise and consulting vocabulary.
+
+| probe | found | new | marginal |
+|---|---|---|---|
+| erp consultant | 79 | 63 | **80%** |
+| sap consultant | 73 | 44 | 60% |
+| technical lead | 100 | 29 | 29% |
+| salesforce developer | 59 | 17 | 29% |
+| scrum master | 57 | 16 | 28% |
+| database administrator | 54 | 14 | 26% |
+| embedded engineer | 96 | 23 | 24% |
+| technical architect | 100 | 20 | 20% |
+
+These are large Indian employers (Infosys, TCS, Accenture, Deloitte hire heavily here), so this
+was a meaningful blind spot. All added. Two probes were dropped as worthless on Indeed: `sde`
+(4 jobs, 0 new) and `programmer analyst` (11 jobs, 1 new). Terms now 44, targets 1,584.
+
+City queries remain strongly non-redundant — Bengaluru contributed 344 jobs the country-wide
+query never returned, Noida 192, Gurgaon 191.
+
+### Fields — what Indeed actually gives
+
+| field | populated |
+|---|---|
+| title, location, date_posted, description, job_url_direct | **100%** |
+| company | 94.0% |
+| job_type | 71.7% |
+| **job_level, experience_range, skills, job_function, salary** | **0%** |
+
+Indeed publishes no structured experience, seniority or skills at all. The title and the JD are
+the only sources for those.
+
+### Three parsing defects, all fixed
+
+**1. 96.9% of Indeed jobs carry no city.** The location field is just `"KA, IN"`. Only 0.9%
+resolved to a city — close to useless, because subscribers pick cities, not states. But we know
+which city we *asked* about, and Indeed's default radius is 50 miles, so the queried city is
+restored when the row's state matches it. Country-wide queries add no city, and any row Indeed
+did label is left alone. **City-level went 0.9% → 44.9%.**
+
+**2. Experience was being thrown away.** Title alone yields 35.8%. The full JD carries it for
+784 more — but only 7.7% of those sit inside the 400-character truncation, because the
+requirement is almost always in a Qualifications section far down the page. Running
+`extract_experience_from_jd` on the *whole* description before truncating took coverage
+**35.8% → 60.5%**.
+
+**3. Free JD prose was dropping real tech jobs.** This was the worst one. `classify_category`
+lets `extra` veto a job as non-tech — correct for the niche tier, where `extra` is a short
+structured work-function, and wrong for Indeed, where it is 400 characters of prose:
+
+```
+Jr. Software Dev Engineer           dropped because the JD said "compliance"
+PHP Developer                       dropped because the JD said "sales"
+Software Development Manager        dropped because the JD said "retail"
+Engineer III, Software              filed under QA because the JD mentioned testing
+Senior Applications developer       filed under UI/UX because the JD mentioned UI
+```
+
+80 real tech jobs dropped, 113 mis-filed. Fixed with an explicit `extra_is_prose` flag on the
+adapter contract: prose may only veto a title that carries no technical signal of its own, and
+may only assign a bucket when the title is uninformative. The niche tier is unaffected — it
+still declares its `extra` structured, so its work-function veto keeps working.
+
+Also added the title keywords those jobs fell through on (`software dev`, `software development`,
+`dev engineer`, `tech lead`, `php developer`, …), each naming its domain so none can capture
+"Software Sales Executive". **Drop rate 26.3% → 23.4%.**
+
+### One limitation that cannot be fixed here
+
+**`date_posted` is date-only — 0 of 2,879 rows carried a time.** So every Indeed job is stamped
+midnight UTC of its posting date. Two consequences worth knowing: a job posted late in the UTC
+day has a short remaining window under the 24h delivery gate, and same-day Indeed jobs cannot be
+ordered against each other by freshness.
+
+Inferring a time from `hours_old` was considered and rejected. The filter is not tight enough to
+support it: a `hours_old=24` query returned rows dated up to nine days back, so `now - hours_old`
+is not a sound lower bound and using it would overstate freshness. Better to be honestly coarse
+than confidently wrong — the existing rule (never stamp `now()`) stands.
+
+---
+
 ## 7. Open questions, to answer with data
 
 1. **What is the real block threshold** for LinkedIn and Naukri through one mobile IP? Everything

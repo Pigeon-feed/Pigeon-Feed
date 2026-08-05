@@ -163,6 +163,7 @@ def run_source(spec: SourceSpec, db=None) -> Optional[dict]:
             stats = pipeline.ingest(
                 raws,
                 source_scoped=getattr(adapter, "source_scoped", False),
+                extra_is_prose=getattr(adapter, "extra_is_prose", False),
                 needs_enrichment=getattr(adapter, "needs_enrichment", False),
                 deliverable=spec.deliver,
                 db=db,

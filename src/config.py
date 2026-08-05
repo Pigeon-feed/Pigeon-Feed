@@ -238,10 +238,15 @@ class Config:
     #   proxied: 528 targets @ 2h = 6,336/day; 8/tick x 720 = 5,760/day at full throttle,
     #            i.e. a ~2.5h sweep when the phones allow it.
     JOBSPY_TICK_MINUTES = 2.0
-    # Indeed costs ~1.6s per call at ANY depth, so 8 of them is 13s of a 120s tick -- the limit
-    # here is the queue, not the clock. Sized to sweep the 348 Indeed targets in ~1.5h.
-    JOBSPY_MAX_TARGETS_PER_TICK = 8          # non-proxied (indeed)
-    JOBSPY_PROXIED_PER_TICK = 8              # linkedin + naukri ceiling, ~8s per call at 15 rows
+    # Indeed costs ~1.6s per call at ANY depth, so 12 of them is ~19s of a 120s tick -- the limit
+    # here is the queue, not the clock. Sized to sweep all 528 Indeed targets in ~1.5h.
+    JOBSPY_MAX_TARGETS_PER_TICK = 12         # non-proxied (indeed)
+    # A CEILING for the throttle to discover, not a target. Measured capacity through one phone
+    # was ~2 calls/min serial, so this is well above what a single device sustains -- deliberately,
+    # because the ceiling has to be high enough to be worth discovering once the second phone is
+    # back and concurrency is in play. The throttle holds the real rate; `proxied_deferred` says
+    # whether this number is what is actually limiting us.
+    JOBSPY_PROXIED_PER_TICK = 16
 
     # How late a tick may start and still run, as a multiple of its own interval.
     # APScheduler's default is 1 second, which drops any run that cannot start instantly.

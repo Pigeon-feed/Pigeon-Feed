@@ -31,12 +31,13 @@ Three things this module exists to hold:
 """
 import hashlib
 import logging
-
+import re
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from src.config import Config, logger
+from src.pipeline.experience import extract_experience_from_jd
 
 SITE_SOURCE = {"indeed": "indeed.com", "naukri": "naukri.com", "linkedin": "linkedin.com",
                "glassdoor": "glassdoor.com", "google": "google.com"}
@@ -88,15 +89,35 @@ BROKEN = "broken"           # bad config, or the library/site shape changed
 # rate is high there is more to find; when it collapses toward zero, the matrix has the board
 # covered. Measured marginals are still 58-98% (see the table above), so we are nowhere near it
 # and every term added so far is still paying.
+#
+# Tested for holes 2026-08-05: the 29-term x 12-location matrix was run against Indeed in full
+# (2,639 unique jobs), then 18 tech terms NOT in the matrix were run at country level. Those 18
+# queries found 240 jobs the entire matrix had missed -- a 32% marginal rate -- so the matrix had
+# real gaps, and the gaps were concentrated in ENTERPRISE/CONSULTING vocabulary:
+#
+#   erp consultant 80% new | sap consultant 60% | technical lead 29% | salesforce developer 29%
+#   scrum master 28% | database administrator 26% | embedded engineer 24% | technical architect 20%
+#
+# Those are added below. Two probes were dropped as worthless on Indeed: "sde" (4 jobs, 0 new)
+# and "programmer analyst" (11 jobs, 1 new).
 CATEGORY_TERMS = [
     "software engineer", "backend developer", "frontend developer", "full stack developer",
     "python developer", "java developer", "android developer", "react developer",
+    "php developer", "dotnet developer", "mern stack developer",
     "data scientist", "data analyst", "data engineer", "machine learning engineer",
+    "power bi developer",
     "devops engineer", "cloud engineer", "site reliability engineer", "network engineer",
+    "linux administrator", "database administrator",
     "security engineer", "security analyst", "soc analyst", "penetration tester",
+    "information security",
     "qa engineer", "test automation engineer",
     "ui ux designer", "product designer", "product manager", "business analyst",
+    "scrum master",
     "it support", "technical support engineer", "system administrator",
+    # Enterprise / consulting. The single biggest measured hole on Indeed -- and these are large
+    # employers in India (Infosys, TCS, Accenture, Deloitte all hire heavily here).
+    "erp consultant", "sap consultant", "salesforce developer",
+    "technical lead", "technical architect", "solution architect", "embedded engineer",
 ]
 
 # Indian tech hubs. Each city returned mostly-different jobs from the country-wide query
@@ -197,6 +218,42 @@ def _pub(v):
     except Exception:
         pass
     return None
+
+
+# The state each city sits in, for the recovery below. Only cities we actually query.
+_CITY_STATE = {
+    "bengaluru": "ka", "hyderabad": "tg", "pune": "mh", "mumbai": "mh", "delhi": "dl",
+    "chennai": "tn", "gurgaon": "hr", "noida": "up", "kolkata": "wb", "ahmedabad": "gj",
+    "kochi": "kl",
+}
+_STATE_ONLY_RE = re.compile(r"^\s*([A-Za-z]{2})\s*,\s*IN\s*$", re.I)
+
+
+def _city_from_query(row_location, query_location):
+    """Put the queried city back when Indeed reports only a state.
+
+    Measured 2026-08-05 over 2,879 live Indeed jobs: **96.9% carry no city at all** -- the
+    location field is just "KA, IN" or "TN, IN". Only 0.9% resolved to a city. That is close to
+    useless for this product, because subscribers choose cities ("Hyderabad", "Bengaluru"), not
+    states, so almost every Indeed job would fail a city preference.
+
+    We do know something Indeed did not tell us: which city we asked about. A "Bengaluru, India"
+    query returns jobs within Indeed's default 50-mile radius of Bengaluru, so attributing such a
+    result to Bengaluru is far closer to the truth than "Karnataka".
+
+    Two guards keep this honest. The country-wide "India" query gets no city, because it says
+    nothing about where the job is. And the row's own state must MATCH the queried city's state --
+    a Bengaluru query that returns a "TN, IN" job really is in Tamil Nadu, and that row keeps its
+    state. Anything Indeed did label with a city is left exactly as it is.
+    """
+    m = _STATE_ONLY_RE.match(row_location or "")
+    if not m:
+        return row_location                      # Indeed gave a real location; trust it
+    city = (query_location or "").split(",")[0].strip()
+    want = _CITY_STATE.get(city.lower())
+    if not want or want != m.group(1).lower():
+        return row_location                      # country-wide query, or a different state
+    return f"{city}, India"
 
 
 def _job_type(row, title):
@@ -318,16 +375,24 @@ def _row_to_dict(r, site, location):
     title = _clean(r.get("title"))
     if not url or not title:
         return None
+    desc = _clean(r.get("description"))
     return {
         "title": title,
         "url": url,
         "company": _clean(r.get("company")),
-        "location": _clean(r.get("location")) or "India",
+        "location": _city_from_query(_clean(r.get("location")) or "India", location),
         "job_type": _job_type(r, title),
         "published": r.get("date_posted"),
+        # Read the experience out of the WHOLE description before it is truncated. Indeed
+        # publishes no structured experience field at all (measured: `experience_range` and
+        # `job_level` are empty on 2,879/2,879 jobs), so the title and the JD are the only
+        # sources. Measured coverage: title alone 35.8%, title + full JD 60.5%. Doing this
+        # after truncation would have found only 7.7% of the gap -- the requirement almost
+        # always sits in a "Qualifications" section far past the 400th character.
+        "experience": extract_experience_from_jd(desc) if desc else None,
         # The whole JD used to go through the classifier and the scam regex for every row.
         # Truncated like the niche tier: the first 400 characters carry the signal.
-        "extra": _clean(r.get("description"))[:400],
+        "extra": desc[:400],
         "src": site,
         "source_tag": f"jobspy:{site}:{location}",
     }

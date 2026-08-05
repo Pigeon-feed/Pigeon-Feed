@@ -404,3 +404,62 @@ class TestSearchMatrix:
         # a 3h sweep or better on each half
         assert len(free) * (24 / 3) <= Config.JOBSPY_MAX_TARGETS_PER_TICK * ticks_per_day
         assert len(prox) * (24 / 3) <= Config.JOBSPY_PROXIED_PER_TICK * ticks_per_day
+
+
+class TestIndeedGivesNoCity:
+    """Measured over 2,879 live Indeed jobs on 2026-08-05: **96.9% carry no city at all** --
+    the location field is just "KA, IN". Only 0.9% resolved to a city.
+
+    That is close to useless for this product, because subscribers pick cities, not states. We
+    do know something Indeed did not say: which city we asked about. Indeed's default search
+    radius is 50 miles, so attributing a "Bengaluru, India" result to Bengaluru is much closer to
+    the truth than "Karnataka".
+    """
+
+    def test_the_queried_city_is_restored(self):
+        assert js._city_from_query("KA, IN", "Bengaluru, India") == "Bengaluru, India"
+        assert js._city_from_query("TG, IN", "Hyderabad, India") == "Hyderabad, India"
+
+    def test_a_countrywide_query_adds_no_city(self):
+        """The "India" query says nothing about where the job is, so inventing a city would be
+        a guess rather than a recovery."""
+        assert js._city_from_query("KA, IN", "India") == "KA, IN"
+
+    def test_a_different_state_keeps_its_own(self):
+        """A Bengaluru search that returns a Tamil Nadu job really is in Tamil Nadu."""
+        assert js._city_from_query("TN, IN", "Bengaluru, India") == "TN, IN"
+
+    def test_a_real_location_is_never_overwritten(self):
+        for raw in ["Bengaluru, KA, IN", "Remote", "Pune, Maharashtra", "Mumbai, MH, IN"]:
+            assert js._city_from_query(raw, "Bengaluru, India") == raw
+
+    def test_the_restored_value_survives_normalisation(self):
+        from src.pipeline.normalize import normalize_location
+        assert normalize_location(js._city_from_query("KA, IN", "Bengaluru, India")) == "Bangalore"
+        assert normalize_location(js._city_from_query("KA, IN", "India")) == "Karnataka"
+
+
+class TestExperienceComesFromTheWholeDescription:
+    """Indeed publishes NO structured experience field -- measured, `experience_range` and
+    `job_level` were empty on 2,879 of 2,879 jobs. Title alone covered 35.8%; title plus the
+    full JD covers 60.5%.
+
+    Reading it before truncation is the whole point: only 7.7% of the gap sits inside the first
+    400 characters, because the requirement is almost always in a Qualifications section.
+    """
+
+    def _row(self, desc):
+        rows, _m = js.fetch_target(_target(), ALL_NEW,
+                                   scrape=_scraper(rows=[_row(1, description=desc)]))
+        return rows[0]
+
+    def test_experience_is_read_from_beyond_the_truncation(self):
+        desc = ("x" * 900) + " Qualifications: 5-8 years of relevant experience required."
+        assert self._row(desc)["experience"] is not None
+
+    def test_the_stored_extra_is_still_truncated(self):
+        desc = ("x" * 900) + " Qualifications: 5-8 years of relevant experience required."
+        assert len(self._row(desc)["extra"]) == 400
+
+    def test_no_description_is_not_an_error(self):
+        assert self._row("")["experience"] is None

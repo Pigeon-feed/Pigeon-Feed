@@ -237,6 +237,20 @@ _GLOBAL_REMOTE_RE = re.compile(
     r")\b", re.I
 )
 
+# 5. Indeed's state-code form: "KA, IN", "TN, IN". Measured 2026-08-05 -- when Indeed has no
+# city it writes the state and country as two-letter codes, and none of the patterns above match
+# that, so is_india("KA, IN") was False. Nothing routes Indeed through this gate today, but ATS
+# and Workday do use it, and a source that starts emitting this shape would have every job
+# silently dropped as non-India.
+#
+# ONLY the paired form is matched, never a bare code. The city list deliberately dropped bare
+# 2-3 letter tokens because they false-match foreign places ("Del Mar, CA"); requiring the ", IN"
+# country suffix is what makes these safe.
+_STATE_CODE_IN_RE = re.compile(
+    r"\b(ap|ar|as|br|cg|ct|ga|gj|hr|hp|jh|ka|kl|mp|mh|mn|ml|mz|nl|od|or|pb|rj|sk|tn|tg|ts|tr|"
+    r"up|uk|ut|wb|dl|ch|py|jk|la|an|dn|dd|ld)\s*,\s*in\b", re.I)
+
+
 def is_india(loc):
     """Return True if `loc` contains any Indian location indicator OR is a global-remote
     listing (eligible for India feed since the company has no location barrier).
@@ -255,6 +269,8 @@ def is_india(loc):
             return True
         if _STATES_RE.search(v):
             return True
+        if _STATE_CODE_IN_RE.search(v):
+            return True
     return False
 
 
@@ -267,7 +283,8 @@ CATEGORY_RULES = [
         "penetration", "appsec", "devsecops", "soc analyst", "threat", "vulnerability", "security analyst",
         "security architect", "iam ", "grc ", "red team", "blue team", "incident response", "malware",
         "cryptograph", "ethical hack", "pentest", "pen test", "security operations"]),
-    ("data science and ai", ["data scientist", "data engineer", "machine learning", "ml engineer",
+    ("data science and ai", ["data scientist", "data science", "data engineer", "machine learning",
+        "ml engineer",
         "applied scientist", "research scientist", "data analyst", "analytics engineer", "nlp",
         "computer vision", "deep learning", "ai engineer", "ai/ml", "ml/ai", "genai", "generative ai",
         " llm", "prompt engineer", "mlops", "ml ops", "ai researcher", "applied ai", "ai scientist",
@@ -305,6 +322,17 @@ CATEGORY_RULES = [
         "technical support", "application support", "production support",
         "desktop engineer", "l1 support", "l2 support"]),
     ("software engineering and development", ["software engineer", "software developer", "sde", "swe",
+        # Measured on live Indeed titles 2026-08-05. Each of these fell through step 1 and then
+        # got dropped by a stray word in its description: "Jr. Software Dev Engineer",
+        # "Engineer I Software Development", "Technical Lead, Software Development",
+        # "Senior Applications developer", "Tech Lead-Java", "PHP Developer", "Zoho Developer".
+        # Every one still NAMES its domain -- a bare "software" would capture "Software Sales
+        # Executive", which is the mistake "support executive" already taught us.
+        "software dev", "software development", "dev engineer", "development engineer",
+        "applications developer", "applications engineer", "application engineer",
+        "tech lead", "technical lead", "php developer", "flutter developer", "zoho developer",
+        "wordpress developer", "dotnet developer", "angular developer", "node developer",
+        "mern stack", "mean stack", "ios developer", "mobile developer", "sdet engineer",
         "backend", "back end", "frontend", "front end", "full stack", "fullstack", "full-stack",
         "android", "ios ", "mobile engineer", "web developer", "api engineer",
         "software architect", "solution architect", "solutions engineer", "developer advocate",
@@ -396,7 +424,7 @@ def _norm_keyword(kw):
 _CATEGORY_RULES_NORM = [(cat, [_norm_keyword(k) for k in kws if _norm(k)])
                         for cat, kws in CATEGORY_RULES]
 
-def classify_category(title, extra="", source_scoped=False):
+def classify_category(title, extra="", source_scoped=False, extra_is_prose=False):
     """Bucket a job into one of the 8 tech categories, or None to DROP (non-tech).
     Robust to emerging/unknown roles: an unrecognized title with any tech signal is
     KEPT (defaulted to software) rather than dropped -- only clearly non-tech drops.
@@ -404,6 +432,19 @@ def classify_category(title, extra="", source_scoped=False):
       extra        : department/description text to strengthen the signal
       source_scoped: True when the SOURCE already scoped to tech (e.g. Unstop's IT
                      category, JobSpy tech search) -> trust it, don't drop unknowns.
+      extra_is_prose: True when `extra` is free-text job-description prose rather than a
+                     structured field. This changes how much `extra` is trusted -- see below.
+
+    **Why `extra_is_prose` exists.** The two kinds of `extra` are not comparable evidence.
+    Unstop and Internshala give a short STRUCTURED field (a work-function, a skills list); a
+    non-tech word there genuinely describes the job, which is why it is allowed to veto. Indeed
+    and LinkedIn give 400 characters of free PROSE, where the same words appear incidentally.
+
+    Measured on 2,879 live Indeed jobs 2026-08-05: treating prose like a structured field
+    dropped 80 real tech jobs. "Jr. Software Dev Engineer" was dropped because its description
+    said *compliance*; "PHP Developer" because it said *sales*; "Software Development Manager"
+    because it said *retail*. Prose also mis-filed 113 jobs into the wrong bucket -- "Engineer
+    III, Software" became QA because the description mentioned testing.
     """
     # Normalize the title (punctuation -> space) so "SAP-Developer", "AI/ML Engineer",
     # "ERP/CRM Specialist" match their space/boundary-encoded keywords. `extra` is wrapped in
@@ -415,7 +456,14 @@ def classify_category(title, extra="", source_scoped=False):
         if any(k in title_norm for k in kws):
             return cat
     blob = title_norm + extra_norm
-    if NON_TECH_RE.search(blob):               # 2) clearly non-tech -> drop
+    if extra_is_prose:
+        # 2p) The title's own veto always applies. The PROSE may only veto a title that carries
+        # no technical signal of its own -- otherwise one incidental word ("compliance", "retail")
+        # in a long description outranks a title that plainly says "Software Dev Engineer".
+        if NON_TECH_RE.search(title_norm) or (
+                not BROAD_TECH_RE.search(title_norm) and NON_TECH_RE.search(extra_norm)):
+            return None
+    elif NON_TECH_RE.search(blob):             # 2) clearly non-tech -> drop
         return None
     # 3) No bucket in the title, but the title wasn't disqualifying either -- so try the SAME
     # rules over the source's own skill / work-function text. This is what `extra` was added for:
@@ -425,9 +473,18 @@ def classify_category(title, extra="", source_scoped=False):
     # source said it was. Deliberately AFTER the non-tech drop: Unstop's `extra` is a candidate-
     # facing skill blob, and a sales role there can list "C, C++, JAVA, PYTHON" without being a
     # tech job -- the workfunction ("Sales") has to get its veto in first.
-    for cat, kws in _CATEGORY_RULES_NORM:
-        if any(k in extra_norm for k in kws):
-            return cat
+    #
+    # For PROSE this is allowed only when the title says nothing technical at all. A structured
+    # skills field naming "machine learning" says what the job IS; a description mentioning it in
+    # passing does not, and measured it moved "Senior Applications developer" to UI/UX and
+    # "Engineer III, Software" to QA on the strength of one word. When the title carries a tech
+    # signal that signal wins and step 4 defaults it to software -- wrong-but-kept in the largest
+    # bucket, rather than confidently filed under the wrong one. A title with NO tech signal has
+    # nothing to lose, so prose is still the best evidence available there.
+    if not extra_is_prose or not BROAD_TECH_RE.search(title_norm):
+        for cat, kws in _CATEGORY_RULES_NORM:
+            if any(k in extra_norm for k in kws):
+                return cat
     if BROAD_TECH_RE.search(blob) or source_scoped:  # 4) tech signal / tech-scoped -> keep
         return "software engineering and development"
     return _llm_category(title, extra)         # 5) truly ambiguous -> optional LLM (else None)

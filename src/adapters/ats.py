@@ -44,6 +44,7 @@ class AtsAdapter:
     name = "ats"
     needs_enrichment = False
     source_scoped = False   # ATS boards are mixed (all roles) -> classify strictly
+    extra_is_prose = False  # ATS RawJobs carry no `extra` at all
 
     def __init__(self, max_boards: Optional[int] = None):
         self.max_boards = max_boards

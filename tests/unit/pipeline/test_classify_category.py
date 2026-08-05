@@ -213,3 +213,63 @@ class TestBucketKeywordsMustNameTheirDomain:
     def test_real_it_support_titles_still_land(self, title):
         assert classify_category(title, extra="windows troubleshooting") == \
             "it support and administration"
+
+
+class TestFreeTextJdIsWeakerEvidenceThanAStructuredField:
+    """Measured on 2,879 live Indeed jobs, 2026-08-05.
+
+    The two kinds of `extra` are not comparable evidence. Unstop and Internshala give a short
+    STRUCTURED field -- a work-function, a skills list -- where a non-tech word genuinely
+    describes the job. Indeed and LinkedIn give 400 characters of free PROSE, where the same
+    words appear incidentally. Treating prose like a structured field dropped 80 real tech jobs
+    and mis-filed 113 more.
+    """
+
+    JD = ("We are a retail technology company. You will partner with finance, marketing and "
+          "compliance teams to ship features.")
+
+    def test_prose_cannot_veto_a_title_that_says_software(self):
+        """The exact live failure: 'Jr. Software Dev Engineer' dropped on the word compliance."""
+        assert classify_category("Jr. Software Dev Engineer", self.JD,
+                                 extra_is_prose=True) is not None
+
+    @pytest.mark.parametrize("title", [
+        "Jr. Software Dev Engineer", "Software Development Manager, Unified Auth",
+        "PHP Developer", "Zoho Developer", "Technical Lead, Software Development",
+        "Engineer I Software Development", "Flutter Developer Intern", "Tech Lead-Java",
+    ])
+    def test_real_titles_that_were_being_dropped(self, title):
+        assert classify_category(title, self.JD, extra_is_prose=True) is not None, title
+
+    def test_a_structured_field_still_vetoes(self):
+        """The niche tier depends on this: Unstop's work-function 'Sales' must still drop a job
+        whose skills list happens to read 'C, C++, JAVA'."""
+        assert classify_category("Graduate Engineer Trainee", "Sales and Business Development",
+                                 extra_is_prose=False) is None
+
+    def test_prose_still_vetoes_a_title_with_no_tech_signal(self):
+        """Prose is weaker evidence, not ignored. A title that says nothing technical has
+        nothing to outrank it."""
+        assert classify_category("Key Account Manager", "Manage retail sales accounts.",
+                                 extra_is_prose=True) is None
+
+    def test_the_titles_own_veto_always_applies(self):
+        assert classify_category("Sales Manager", "We build distributed systems in Go.",
+                                 extra_is_prose=True) is None
+
+    def test_prose_cannot_refile_an_informative_title(self):
+        """Measured: 'Engineer III, Software' became QA because the description mentioned
+        testing, and 'Senior Applications developer' became UI/UX. A wrong-but-kept job in the
+        biggest bucket beats one confidently filed under the wrong one."""
+        jd = "You will write unit tests and polish the UI design system."
+        assert classify_category("Engineer III, Software", jd,
+                                 extra_is_prose=True) == "software engineering and development"
+
+    def test_prose_may_still_bucket_an_uninformative_title(self):
+        """A title with no tech signal has nothing to lose, so prose is the best evidence left."""
+        assert classify_category("Analyst", "Build machine learning models on our data platform.",
+                                 extra_is_prose=True) == "data science and ai"
+
+    def test_default_is_structured_so_existing_callers_are_unchanged(self):
+        assert classify_category("Graduate Engineer Trainee",
+                                 "Sales and Business Development") is None

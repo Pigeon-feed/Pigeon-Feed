@@ -53,6 +53,10 @@ class JobSpyAdapter:
     # engineer" still returns recruiter and sales roles, and asserting otherwise tells the
     # classifier to keep anything it cannot place -- the same mistake the niche tier made.
     source_scoped = False
+    # `extra` here is free job-description prose, not a structured work-function or skills list.
+    # Measured on 2,879 live Indeed jobs: treating it as structured dropped 80 real tech jobs on
+    # one incidental word ("Jr. Software Dev Engineer" on *compliance*) and mis-filed 113 more.
+    extra_is_prose = True
 
     def __init__(self, max_targets: Optional[int] = None, proxied_per_tick: Optional[int] = None,
                  hours_old: Optional[int] = None, results_per_query: Optional[int] = None,
@@ -382,6 +386,10 @@ class JobSpyAdapter:
             location=r.get("location") or "India",
             job_type=r.get("job_type") or "Full-time",
             published=_pub(r.get("published")),
+            # Read from the FULL description at fetch time, before it was truncated. Indeed
+            # publishes no structured experience field, so without this 64% of its jobs would
+            # reach the scorer with nothing at all. See _row_to_dict.
+            experience=r.get("experience"),
             source=SITE_SOURCE.get(site, site),
             source_tag=r.get("source_tag") or f"jobspy:{site}",
             extra=(r.get("extra") or "")[:400],

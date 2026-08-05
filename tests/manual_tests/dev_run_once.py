@@ -72,6 +72,10 @@ JOBSPY_HOURS        = 72     # widen the recency filter (prod is 6h) so a dev ru
 # run tests the path production actually uses. Never set it on the server: that IP is fixed.
 JOBSPY_ALLOW_DIRECT = False
 JOBSPY_RESET_CACHE  = True   # durable by design; clear it so each E2E run starts cold
+# Restrict the run to some boards. Three at once is hard to read when only one is being worked
+# on, and Indeed needs no proxy so it can be finished independently of the phones.
+# None = all of them. e.g. ["indeed"]
+JOBSPY_ONLY_SITES   = ["indeed"]
 EMBED               = True   # run the embedding sweep after ingest
 # deliver to the LIVE bot (needs the bot running -- pre-checked). Set DEV_NO_DELIVER=1 to
 # validate the ingest half (fetch -> pipeline -> write -> embed) without starting the bot.
@@ -264,6 +268,16 @@ def _force_due_jobspy():
     """
     from src.registry import listings
     from src.sources import jobspy as js
+    if JOBSPY_ONLY_SITES:
+        js.DEFAULT_SITES = list(JOBSPY_ONLY_SITES)
+        # Retire the other boards' targets, or they stay in the queue from an earlier run and
+        # a "indeed only" run still spends its budget trying to reach them.
+        conn = rdb.connect()
+        off = conn.execute(
+            "UPDATE listing_targets SET is_active=0 WHERE source='jobspy' AND kind NOT IN "
+            f"({','.join('?' * len(JOBSPY_ONLY_SITES))})", tuple(JOBSPY_ONLY_SITES)).rowcount
+        conn.commit()
+        print(f"[jobspy] restricted to {JOBSPY_ONLY_SITES}; deactivated {off} other target(s)")
     specs = js.seed_specs()
     seeded = listings.seed_targets(specs)
     conn = rdb.connect()

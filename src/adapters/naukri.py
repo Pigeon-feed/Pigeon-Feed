@@ -9,6 +9,7 @@ class NaukriAdapter:
     name = "naukri"
     needs_enrichment = False
     source_scoped = True   # tech-keyword search on Naukri
+    extra_is_prose = False
 
     def __init__(self, keywords: Optional[list] = None, pages: int = 3):
         self.keywords = keywords

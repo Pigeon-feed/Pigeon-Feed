@@ -37,6 +37,10 @@ class SourceAdapter(Protocol):
     name: str               # stable id, e.g. "jobspy", "naukri", "ats"
     needs_enrichment: bool  # False = structured (lands processed); True = RSS (pending)
     source_scoped: bool     # True when the source already scoped to tech -> trust it
+    # True when `RawJob.extra` is free job-description PROSE rather than a structured field
+    # (a work-function, a skills list). The classifier trusts the two very differently -- see
+    # classify_category. Optional: adapters that do not set it are treated as structured.
+    extra_is_prose: bool
 
     def fetch(self) -> List[RawJob]:
         ...
