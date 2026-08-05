@@ -20,6 +20,7 @@ Three failure rules:
 """
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from typing import List, Optional
 
 from src import metrics
@@ -91,6 +92,7 @@ class JobSpyAdapter:
         per_site = {}
         blocked_any = False
         prox_attempts = prox_errors = 0
+        fresh_rows = []
         # A proxied call measured 8-80s through a phone, so a count alone can overrun the tick.
         # Stop starting new work once most of the interval is spent; whatever was not started is
         # still queued and simply goes next tick.
@@ -130,6 +132,7 @@ class JobSpyAdapter:
                 job = self._to_raw(r)
                 if job is not None:
                     out.append(job)
+                    fresh_rows.append(r)
                     self._pending_seen.append((r["url_hash"], r["url"]))
 
             # A block or an error is NOT exhaustion -- the query is still valid, the board just
@@ -160,6 +163,9 @@ class JobSpyAdapter:
             # Backlog: how much proxied work was due but did not fit. If this stays high while
             # the throttle sits at 1.0, the budget itself is the limit and should be raised.
             "proxied_deferred": getattr(self, "_deferred_proxied", 0),
+            # Honest freshness: measured against the ORIGINAL posting date, over
+            # listings that were never refreshed. See _freshness.
+            **self._freshness(fresh_rows),
             "queue_active": active})
 
         # Raise ONLY when every target we tried was `broken` -- a bad site name, a schema change,
@@ -281,6 +287,50 @@ class JobSpyAdapter:
                                              "blocked_reason": type(e).__name__}, None
                 results.append((target, rows, meta, label))
         return results
+
+    @staticmethod
+    def _freshness(rows, now=None):
+        """How fresh this tick's jobs really are -> {lag_p50_min, lag_min_min, recycled}.
+
+        Measured against `published` (the employer's ORIGINAL posting date), never against
+        `seen_on_source`, and only over listings that were never refreshed -- the two dates are
+        equal there, so the number cannot be flattered by a repost.
+
+        This distinction is not academic. Measured 2026-08-05 over 432 live Indeed jobs:
+
+            now - seen_on_source                      median 208 min   <- flattering
+            now - published, never-refreshed only     median 358 min   <- honest
+
+        Reporting the first would have claimed we catch jobs in ~3.5h when the true figure for a
+        newly posted job is ~6h. A refreshed listing looks minutes old on `seen_on_source` while
+        the job itself has been open for days.
+
+        `recycled` is the other half of the same fact: 11.3% of a tick was listings refreshed more
+        than a week after they were posted. Those are already excluded from delivery, because
+        `published` is the original date and the delivery gate drops anything past its age limit --
+        a direct consequence of choosing datePublished over dateOnIndeed.
+        """
+        now = now or datetime.now(timezone.utc)
+        lags, recycled, dated = [], 0, 0
+        for r in rows:
+            pub, seen = r.get("published"), r.get("seen_on_source")
+            if not isinstance(pub, datetime) or not isinstance(seen, datetime):
+                continue
+            dated += 1
+            gap = (seen - pub).total_seconds()
+            if gap > 7 * 86400:
+                recycled += 1
+            if abs(gap) < 60:                      # never refreshed: an honest sample
+                lags.append((now - pub).total_seconds() / 60.0)
+        if not dated:
+            return {}
+        out = {"recycled_pct": round(100.0 * recycled / dated, 1), "dated_rows": dated}
+        if lags:
+            lags.sort()
+            out["lag_p50_min"] = int(lags[len(lags) // 2])
+            out["lag_min_min"] = int(lags[0])
+            out["lag_samples"] = len(lags)
+        return out
 
     def _note_timeboxed(self, left):
         logger.info("JobSpy tick hit its time budget", extra={

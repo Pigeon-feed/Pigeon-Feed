@@ -736,9 +736,33 @@ is precisely the failure that dedup does *not* protect against, because a refres
 genuinely different `dateOnIndeed` each time. So **`published` is `datePublished`**, the true
 original posting, and `dateOnIndeed` is carried separately as `seen_on_source`.
 
-That second field is what finally makes freshness measurable: the gap between `dateOnIndeed` and
-our fetch is the real ingest latency. First live reading — **min 37 min, median 180 min** across
-317 jobs, at `hours_old=24`.
+**Correction — the first version of this section then measured latency the wrong way.** It
+reported `now - dateOnIndeed` as "the real ingest latency", which is exactly the trap the
+paragraph above describes: a listing refreshed an hour ago looks an hour old on that field while
+the job has been open for days. Measured over 432 live jobs:
+
+```
+now - dateOnIndeed                              median 208 min   <- flattering, what was reported
+now - datePublished, never-refreshed jobs only  median 358 min   <- honest
+```
+
+So the honest figure is roughly **twice** the one first published. The lag is now computed only
+over listings where the two dates are equal — jobs that were never refreshed, where the number
+cannot be flattered by a repost. Live reading from a real tick: **min 36 min, median 362 min,
+over 56 honest samples of 366 rows**, with **11.5% recycled** (refreshed more than a week after
+posting). `_freshness` in the adapter emits all of this per tick.
+
+**And a caveat on precision.** The claim "99.1% carry a real time" in the table below counted any
+non-midnight-UTC value as precise. It is not that good: **only 15.7% of `datePublished` values
+carry a genuine time of day.** 81.7% sit at exactly 05:00 UTC — midnight US Eastern, Indeed being
+a US company — and 2.5% at 00:00 UTC. The recovery is still a real gain, because the date itself
+is now correct in UTC rather than shifted by jobspy's local-time conversion, and the 15.7% are
+exact. But `datePublished` is a date for most jobs, and only `dateOnIndeed` is minute-precise.
+That is the trade being made deliberately: correct semantics over false precision.
+
+One useful consequence of choosing `datePublished`: a listing posted long ago and refreshed today
+carries its original date, so the delivery gate drops it on age automatically. Recycled postings
+are excluded without needing a separate rule.
 
 `src/sources/indeed_raw.py` does the recovery by wrapping `Indeed._process_job` once at import.
 If a jobspy upgrade moves that method the patch simply does not install and everything falls back
@@ -791,11 +815,17 @@ word AWS. **Blind spot 2.7% → 0.9%** (18 jobs → 6).
 
 | check | first pass | now |
 |---|---|---|
-| posted timestamp | date only, 0% with time | **99.1% carry a real time** |
+| posted timestamp | truncated to a local-time date | correct UTC date; **15.7% minute-precise** |
 | city-level location | 0.9% | **92.4%** |
 | experience present | 35.8% | **82.4%** |
 | wrongly dropped tech jobs | 2.7% of drops | **0.9%** |
-| ingest latency | unmeasurable | **min 37 min, median 180 min** |
+| ingest latency | unmeasurable | **median 362 min** (honest), min 36 min |
+| recycled listings | invisible | **11.5%**, and excluded from delivery by age |
+
+The latency figure is the one to watch as the tier is tuned. It is measured against the original
+posting date over never-refreshed jobs only, so it cannot be improved by accident — and at
+`hours_old=24` it mostly reflects how far back the query reaches, not how slow the pipeline is.
+Lowering `JOBSPY_HOURS_OLD` toward the 6h production value is what should move it.
 
 ---
 

@@ -7,6 +7,7 @@ floors, and a failure model where a blocked board is expected weather rather tha
 """
 import os
 import tempfile
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from unittest.mock import patch
@@ -399,3 +400,52 @@ class TestRunFailure:
         _a, jobs, _c = _run([_target("naukri"), _target("linkedin")], blocked,
                             max_targets=0, proxied_per_tick=2)
         assert jobs == []
+
+
+class TestFreshnessIsMeasuredHonestly:
+    """`published` is Indeed's datePublished -- the employer's ORIGINAL posting date -- and never
+    dateOnIndeed, which moves every time a listing is refreshed.
+
+    Getting this backwards would not just mislabel a job, it would flatter the one number that
+    says whether this product's promise holds. Measured 2026-08-05 over 432 live Indeed jobs:
+
+        now - dateOnIndeed                      median 208 min   <- flattering
+        now - datePublished, never-refreshed    median 358 min   <- honest
+
+    A listing refreshed an hour ago looks an hour old on dateOnIndeed while the job has actually
+    been open for days.
+    """
+
+    def _rows(self, *pairs):
+        base = datetime(2026, 8, 5, 12, 0, tzinfo=timezone.utc)
+        return [{"published": base - timedelta(minutes=p),
+                 "seen_on_source": base - timedelta(minutes=s)} for p, s in pairs]
+
+    NOW = datetime(2026, 8, 5, 12, 0, tzinfo=timezone.utc)
+
+    def test_a_refreshed_listing_is_excluded_from_the_lag(self):
+        """Posted 5h ago, refreshed 1h ago. Counting it would claim a 60-minute lag."""
+        rows = self._rows((300, 60), (120, 120))
+        got = JobSpyAdapter._freshness(rows, now=self.NOW)
+        assert got["lag_samples"] == 1
+        assert got["lag_p50_min"] == 120, "only the never-refreshed job may set the number"
+
+    def test_the_lag_is_measured_from_the_posting_not_the_refresh(self):
+        rows = self._rows((240, 240))
+        assert JobSpyAdapter._freshness(rows, now=self.NOW)["lag_p50_min"] == 240
+
+    def test_recycled_listings_are_counted(self):
+        """A job posted long ago and refreshed today is a recycled posting, not a new one."""
+        rows = self._rows((60 * 24 * 30, 30), (100, 100), (100, 100), (100, 100))
+        got = JobSpyAdapter._freshness(rows, now=self.NOW)
+        assert got["recycled_pct"] == 25.0
+
+    def test_rows_without_both_dates_are_skipped_not_guessed(self):
+        rows = [{"published": None, "seen_on_source": None},
+                {"published": "2026-08-05", "seen_on_source": None}]
+        assert JobSpyAdapter._freshness(rows, now=self.NOW) == {}
+
+    def test_no_never_refreshed_sample_reports_no_lag_rather_than_a_wrong_one(self):
+        got = JobSpyAdapter._freshness(self._rows((300, 60)), now=self.NOW)
+        assert "lag_p50_min" not in got
+        assert got["dated_rows"] == 1

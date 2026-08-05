@@ -395,8 +395,10 @@ def _row_to_dict(r, site, location):
         # The query-city fallback only fires when Indeed gave a bare state code, which now only
         # happens if the raw capture is unavailable.
         "location": _city_from_query(loc, location),
-        # Precise, and different from `published`: when the listing appeared or was REFRESHED on
-        # Indeed. Carried so the adapter can report true ingest latency.
+        # When the listing appeared or was REFRESHED on Indeed. Deliberately NOT used as the
+        # posting time -- a refresh would then read as a new job. It is kept for two things the
+        # adapter measures: an honest ingest lag (only over listings that were never refreshed,
+        # where this equals `published`), and how much of a tick is recycled postings.
         "seen_on_source": (raw or {}).get("on_indeed"),
         "job_type": _job_type(r, title),
         "published": published,
