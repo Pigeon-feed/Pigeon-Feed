@@ -34,7 +34,42 @@ def test_delivers_and_marks_delivered(mocker):
     stats = deliver_pending(db=db, client=client, now=NOW, max_age_hours=24)
 
     assert stats["delivered"] == 1
-    db.jobs.update_one.assert_called_once_with({"_id": "j1"}, {"$set": {"delivered": True}})
+    # delivered_at is what makes first_seen->delivered latency measurable; without it the only
+    # timing signal is published_time->now, which is board-polling lag, not our speed.
+    db.jobs.update_one.assert_called_once_with(
+        {"_id": "j1"}, {"$set": {"delivered": True, "delivered_at": NOW}})
+
+
+def test_queue_depth_counts_whole_backlog_not_the_batch(mocker):
+    """The gauge must not be len(docs): that saturates at DELIVERY_MAX_PER_RUN, so the one
+    number meant to reveal a backlog could never report one."""
+    mocker.patch.object(worker.time, "sleep")
+    docs = [{"_id": f"j{i}", "title": "SE", "job_url": "u", "published_time": NOW}
+            for i in range(3)]
+    db = _fake_db(docs)
+    db.jobs.count_documents.return_value = 4321
+    client = MagicMock()
+    client.post_job_alert.return_value = True
+
+    deliver_pending(db=db, client=client, now=NOW, max_deliver=3, max_age_hours=24)
+
+    from src import metrics
+    from prometheus_client import REGISTRY
+    assert REGISTRY.get_sample_value("feed_delivery_queue_depth") == 4321
+    # and it counts the SAME predicate the batch query used
+    assert db.jobs.count_documents.call_args.args[0] == db.jobs.find.call_args.args[0]
+
+
+def test_queue_depth_falls_back_when_count_fails(mocker):
+    mocker.patch.object(worker.time, "sleep")
+    db = _fake_db([{"_id": "j1", "title": "SE", "job_url": "u", "published_time": NOW}])
+    db.jobs.count_documents.side_effect = RuntimeError("mongo down")
+    client = MagicMock()
+    client.post_job_alert.return_value = True
+
+    stats = deliver_pending(db=db, client=client, now=NOW, max_age_hours=24)
+
+    assert stats["delivered"] == 1          # a counting failure must not stop delivery
 
 
 def test_failed_post_not_marked(mocker):

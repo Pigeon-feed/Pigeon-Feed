@@ -34,20 +34,61 @@ The metrics module is the single source of truth for app metrics. It **degrades 
 runs. Metrics hang off the **same stats dict the pipeline already logs** (`record_ingest`,
 `record_source_run`) — no recomputation, one dict, two sinks.
 
-**Counters:** `feed_jobs_fetched_total{source}`, `feed_jobs_deduped_total{source}`,
-`feed_jobs_dropped_total{source,reason}`, `feed_jobs_written_total{source}`,
+**Counters:** `feed_jobs_fetched_total{source,platform}`, `feed_jobs_deduped_total{source}`,
+`feed_jobs_dropped_total{source,reason}`, `feed_jobs_written_total{source,platform}`,
 `feed_jobs_written_category_total{source,category}`,
 `feed_jobs_written_experience_total{source,experience_band}`, `feed_reposts_total{source}`,
 `feed_source_runs_total{source,status}`, `feed_jobs_delivered_total{status}`,
-`feed_errors_total{service,kind}`.
+`feed_errors_total{service,kind}`, `feed_raw_items_seen_total{source,platform}`,
+`feed_gate_rejected_total{source,platform,gate}`,
+`feed_jobs_deliverability_total{source,platform,verdict}`.
+
+`platform` is the board **vendor** (`greenhouse.io`, `lever.co`, … `myworkdayjobs.com`) — the
+same vocabulary Mongo's `jobs.source` uses, ~11 values, so it is label-safe. It sits *alongside*
+`source` (which only ever has the two values `ats`/`workday`) rather than replacing it, so every
+existing `sum by (source)(…)` query keeps working. Without it, eleven very different vendors were
+indistinguishable in Prometheus even though the orchestrator already computed the split for its
+log line and then discarded it.
 
 **Histograms** (custom buckets, since the client default tops out at 10s):
 `feed_source_run_duration_seconds{source}` (1s→600s), `feed_pipeline_stage_duration_seconds{stage}`
-(.05s→30s), `feed_delivery_latency_seconds` (30s→**86400s/24h**, deliberately — delivery is gated
-to 24h freshness, so a half-day-late job shouldn't flatten p95/p99 into +Inf during an incident).
+(.05s→30s), `feed_job_age_at_write_seconds{source}` (1h→90d),
+and the **two latencies that must never be conflated**:
+
+| Metric | Measures | Typical | Alert on it? |
+|---|---|---|---|
+| `feed_delivery_latency_seconds` | `published_time` → delivered: how **old** the posting was when a user got it | p50 ~5h, p95 ~21h, hard-capped at 24h by the freshness gate | **No.** Hours here are normal — it is dominated by board-polling lag, not by us. |
+| `feed_pipeline_latency_seconds` | `first_seen` → delivered: the part **we control** | minutes | **Yes.** A p95 in hours means the delivery worker is starved or wedged. |
+
+Only the first one existed before, under a name ("delivery latency") that implied it measured our
+speed. Dashboards thresholded it in minutes and therefore sat permanently in the red while nothing
+was wrong. `feed_pipeline_latency_seconds` needs the `delivered_at` timestamp the delivery worker
+now writes.
 
 **Gauges:** `feed_source_last_success_timestamp_seconds{source}`, `feed_embedding_backlog`,
 `feed_delivery_queue_depth`.
+
+> `feed_delivery_queue_depth` counts the **whole** deliverable set. It used to be set to the size
+> of the batch about to be pushed, which is capped at `DELIVERY_MAX_PER_RUN` — so the one gauge
+> whose job was to reveal a backlog saturated at 200 and never could.
+
+### The supply funnel, and why it used to start half-way
+
+The **India gate and the tech-category gate run inside the adapter**, before `pipeline.ingest()`
+sees a row. So `feed_jobs_fetched_total` counts only the survivors, and everything the two biggest
+filters in the system rejected was counted nowhere. `feed_raw_items_seen_total` and
+`feed_gate_rejected_total{gate}` close that: the funnel now reads
+
+```
+raw_items_seen → gate_rejected{not_india|not_tech} → jobs_fetched → jobs_deduped → jobs_written
+              → jobs_deliverability{fresh|too_old|no_date} → jobs_delivered
+```
+
+`jobs_deliverability` is the one worth watching. Delivery is gated on `published_time` being
+within `MAX_DELIVER_AGE_HOURS`, so a job written with a stale or missing posting date is stored
+and then silently never delivered. Measured over 24h that is roughly **a quarter of everything
+ingested**, concentrated in specific vendors — which is exactly the kind of thing a per-`source`
+metric with two possible values could never show.
 
 ### The cardinality law
 
@@ -127,9 +168,36 @@ Alerting ownership is **deliberately split** so a single failure doesn't double-
 The app fires on the trip; the Grafana rule is the cross-run backstop — the observability query
 doc is kept as the single source of truth for who owns which alert.
 
-> The **bot** runs on Render and ships its own telemetry separately — it is not scraped by this
-> host's Alloy. Unifying it into the same Grafana Cloud (app-side Loki push + metric
-> remote_write) is a flagged, not-yet-built follow-up.
+### The bot's telemetry (Render) — both halves, and the two bugs that hid it
+
+The bot is on Render, so this host's Alloy cannot see it from localhost. The two halves go in
+opposite directions, and that asymmetry is deliberate:
+
+- **Logs push out.** `bot/core/logging_setup.py` POSTs straight to Grafana Cloud Loki on a
+  background thread (bounded queue, batched, retried, never blocking the event loop). A single
+  Render service cannot easily run an Alloy sidecar, so app-side push is the clean option.
+- **Metrics are pulled in.** Render gives the service a public HTTPS URL and Alloy has outbound
+  internet, so `prometheus.scrape "pigeon_bot"` in [`config.alloy`](../config.alloy) scrapes it
+  remotely with a bearer (`METRICS_TOKEN`, checked in `bot/api/main.py`). This avoids putting
+  protobuf + snappy into the Render container just to do remote-write.
+
+Two defects kept this invisible even though most of it was already built:
+
+1. **The endpoint had no transport.** `bot/core/metrics.py` claimed "the host-native Grafana Alloy
+   scrapes it". It never could. `/metrics` was served correctly and nothing on earth was reading
+   it, so no `bot_*` series has ever existed and every bot panel read "No data".
+2. **`level` was lower-cased.** Alloy ships the feed's raw JSON `level` field, which
+   python-json-logger renders as `INFO`/`WARNING`/`ERROR`. The bot's shipper sent
+   `record.levelname.lower()`. Bot errors were shipped correctly, stored correctly, and matched by
+   no `{level="ERROR"}` panel. The label contract is **uppercase**; a unit test now pins it.
+
+`service_name` also defaulted to the literal `"bot"` for every line, so a delivery problem and a
+matching problem were indistinguishable in Loki. It is now derived from the logger name
+(`Telegram`, `Matching`, `Discord`, `BotApi`, …), with `extra={"service": …}` still winning.
+
+The shipper's two drop paths (full buffer, exhausted retries) now increment
+`bot_log_lines_dropped_total{reason}` and print a throttled stdout line on a config-level failure.
+A log shipper that drops in silence is worse than none: the dashboard just looks quiet.
 
 ---
 
@@ -140,6 +208,20 @@ doc is kept as the single source of truth for who owns which alert.
 - **Cardinality law is a hard rule.** Bounded-enum labels only. This keeps both Prometheus series
   and Loki streams finite — an agent adding `job_id`/`company` as a label would be a real
   incident. `experience_band` exists specifically to make experience label-safe.
+- **The operational registry gauges also carry `ats` (bounded platform enum).**
+  `feed_registry_{due_backlog,blocked,failing}` emit one series per platform
+  (lever/greenhouse/...) **plus** an `ats="all"` kind-level rollup identical to the old kind-only
+  series, so nothing that queried them before has to change. A big *failing* value is normal at
+  this scale — a scrape misses, a board 404s — and is only worth acting on when it **clusters** on
+  one vendor. "1,200 of the 1,651 are Workable" says Workable is throttling us; a single number
+  per kind can never say that.
+
+  **Never `sum by (kind)()` over these three** — that adds the rollup to its own parts and doubles
+  the answer. Use `{ats="all"}` for the total and `{ats!="all"}` for the breakdown. The dashboards
+  go one better and use `max by (kind) (…)`: because the rollup is the sum of its parts it is
+  always the largest, so that expression returns the right number whether or not a given build
+  emits the `ats` label. This matters because the label has already been reverted off main once,
+  and a panel that breaks on a rollback is a panel you stop trusting.
 - **Pull endpoint, not Pushgateway.** The feed is long-lived, so scraping gives `up`/TTL for
   free; Pushgateway would throw those away and is meant for short jobs.
 - **Alloy over promtail, host-native.** Alloy reads container logs via the Docker API (driver-

@@ -29,6 +29,35 @@ prometheus.scrape "pigeon_feed" {
 }
 
 
+// ---------- METRICS: scrape the BOT over the public internet ----------
+// The bot runs on Render, so it cannot be scraped from localhost -- and that is exactly why
+// every bot_* panel read "No data": the endpoint existed, the transport never did. Render
+// does give the service a public HTTPS URL and this host has outbound access, so Alloy just
+// scrapes it remotely. No agent on Render, no remote-write library in the bot.
+//
+// PREREQS:
+//   * set BOT_METRICS_HOST (e.g. pigeon-bot.onrender.com) and METRICS_TOKEN in the Alloy
+//     EnvironmentFile, and set the SAME METRICS_TOKEN in the bot's Render env.
+//   * scrape_interval is 60s, not 30s: this crosses the internet and Render free/starter
+//     instances sleep. A 60s miss is fine for counters; `up{job="bot"}` still tells you it
+//     is unreachable.
+//   * If BOT_METRICS_HOST is unset this block scrapes nothing and simply reports up=0 --
+//     harmless, but delete the block rather than leave a permanent red target.
+prometheus.scrape "pigeon_bot" {
+  targets = [{
+    "__address__" = sys.env("BOT_METRICS_HOST"),
+    "job"         = "bot",
+    "instance"    = "bot",
+  }]
+  scheme           = "https"
+  metrics_path     = "/metrics"
+  scrape_interval  = "60s"
+  scrape_timeout   = "30s"
+  bearer_token     = sys.env("METRICS_TOKEN")
+  forward_to       = [prometheus.remote_write.grafana_cloud.receiver]
+}
+
+
 // ---------- LOGS: feed's Docker containers -> Loki ----------
 // loki.source.docker reads container stdout via the Docker API, so it works whether the
 // daemon logging driver is json-file OR journald (this is why /var/lib/docker/containers/
@@ -125,14 +154,20 @@ loki.write "grafana_cloud_logs" {
 
 
 // ============================================================================
-// BOT (hosted on Render — NOT this host) — telemetry ships separately.
-// This host Alloy cannot see the bot. To get the bot into the same Grafana Cloud:
-//   * Logs (recommended): make the bot log structured JSON (like feed's Phase 3a) and add
-//     an app-side Loki push handler that POSTs to Grafana Cloud Loki (LOKI_URL + basic auth)
-//     — a single Render service can't easily run an Alloy sidecar, so app-side push is
-//     cleanest. Reuse the same labels (service_name/level/event) so the dashboards work.
-//   * Metrics: the bot already exposes /metrics; either push via a tiny remote_write from
-//     the Render container, or skip until needed. Grafana Cloud can't scrape an arbitrary
-//     Render URL without an agent.
-// Not built yet — flagged as an optional follow-up.
+// BOT (hosted on Render — NOT this host). BOTH halves are now wired:
+//
+//   * Logs  — app-side push, bot/core/logging_setup.py. The bot POSTs directly to Grafana
+//     Cloud Loki (LOKI_URL + basic auth) using the SAME labels as feed
+//     (service_name/level/event, run_id as structured metadata), so one query spans both
+//     services. NOTE the label contract: `level` is UPPERCASE (INFO/WARNING/ERROR) to match
+//     what Alloy ships for feed — the shipper used to lower-case it, which meant every bot
+//     error was stored correctly and matched by no {level="ERROR"} panel.
+//     Set LOKI_URL / LOKI_USER / LOKI_PASSWORD in the bot's Render env.
+//
+//   * Metrics — the `prometheus.scrape "pigeon_bot"` block near the top of this file, over
+//     the public Render URL with a bearer. Set BOT_METRICS_HOST + METRICS_TOKEN here and the
+//     same METRICS_TOKEN in Render.
+//
+// A single Render service can't easily run an Alloy sidecar, which is why logs push out and
+// metrics are pulled in rather than both going the same way.
 // ============================================================================

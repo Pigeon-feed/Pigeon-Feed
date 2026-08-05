@@ -1,0 +1,480 @@
+{
+  "folder": "pigeon-alerts",
+  "groups": [
+    {
+      "orgId": 1,
+      "name": "pigeon-critical",
+      "folder": "pigeon-alerts",
+      "interval": "1m",
+      "rules": [
+        {
+          "uid": "pigeon-source-down",
+          "title": "Pigeon: source down (no success in 3h)",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "${prom}",
+              "queryType": "instant",
+              "model": {
+                "expr": "time() - max by (source) (feed_source_last_success_timestamp_seconds) > 3*3600",
+                "instant": true,
+                "range": false,
+                "refId": "A",
+                "datasource": { "type": "prometheus", "uid": "${prom}" }
+              },
+              "relativeTimeRange": { "from": 900, "to": 0 }
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "model": { "type": "reduce", "expression": "A", "reducer": "last", "refId": "B" },
+              "relativeTimeRange": { "from": 900, "to": 0 }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "model": {
+                "type": "threshold",
+                "expression": "B",
+                "conditions": [ { "evaluator": { "type": "gt", "params": [ 0 ] }, "operator": { "type": "and" } } ],
+                "refId": "C"
+              },
+              "relativeTimeRange": { "from": 900, "to": 0 }
+            }
+          ],
+          "for": "1m",
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "isPaused": false,
+          "labels": { "severity": "critical", "team": "pigeon", "service": "feed" },
+          "annotations": {
+            "summary": "Source {{ $labels.source }} has no successful run in 3h",
+            "description": "feed_source_last_success_timestamp_seconds is older than 3h for source {{ $labels.source }}. The app circuit breaker may not have tripped (silent stall), so this is the cross-run backstop."
+          }
+        },
+        {
+          "uid": "pigeon-feed-down",
+          "title": "Pigeon: feed process down",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "${prom}",
+              "queryType": "instant",
+              "model": {
+                "expr": "up{job=\"feed\"} == 0",
+                "instant": true,
+                "range": false,
+                "refId": "A",
+                "datasource": { "type": "prometheus", "uid": "${prom}" }
+              },
+              "relativeTimeRange": { "from": 900, "to": 0 }
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "model": { "type": "reduce", "expression": "A", "reducer": "last", "refId": "B" },
+              "relativeTimeRange": { "from": 900, "to": 0 }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "model": {
+                "type": "threshold",
+                "expression": "B",
+                "conditions": [ { "evaluator": { "type": "gt", "params": [ 0 ] }, "operator": { "type": "and" } } ],
+                "refId": "C"
+              },
+              "relativeTimeRange": { "from": 900, "to": 0 }
+            }
+          ],
+          "for": "1m",
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "isPaused": false,
+          "labels": { "severity": "critical", "team": "pigeon", "service": "feed" },
+          "annotations": {
+            "summary": "Feed process is down (up{job=\"feed\"} == 0)",
+            "description": "Alloy has not scraped a live /metrics on 127.0.0.1:9109. The feed container or its metrics server is down."
+          }
+        },
+        {
+          "uid": "pigeon-delivery-stalled",
+          "title": "Pigeon: delivery stalled",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "${prom}",
+              "queryType": "instant",
+              "model": {
+                "expr": "increase(feed_jobs_delivered_total{status=\"delivered\"}[15m]) == 0 and feed_delivery_queue_depth > 0",
+                "instant": true,
+                "range": false,
+                "refId": "A",
+                "datasource": { "type": "prometheus", "uid": "${prom}" }
+              },
+              "relativeTimeRange": { "from": 1800, "to": 0 }
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "model": { "type": "reduce", "expression": "A", "reducer": "last", "refId": "B" },
+              "relativeTimeRange": { "from": 1800, "to": 0 }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "model": {
+                "type": "threshold",
+                "expression": "B",
+                "conditions": [ { "evaluator": { "type": "gt", "params": [ 0 ] }, "operator": { "type": "and" } } ],
+                "refId": "C"
+              },
+              "relativeTimeRange": { "from": 1800, "to": 0 }
+            }
+          ],
+          "for": "1m",
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "isPaused": false,
+          "labels": { "severity": "critical", "team": "pigeon", "service": "feed" },
+          "annotations": {
+            "summary": "Delivery stalled: queue depth {{ $labels.job | default \"?\" }} jobs queued, nothing delivered in 15m",
+            "description": "Nothing was delivered in the last 15m while feed_delivery_queue_depth > 0. The delivery worker is stuck or failing silently."
+          }
+        }
+      ]
+    },
+    {
+      "orgId": 1,
+      "name": "pigeon-warning",
+      "folder": "pigeon-alerts",
+      "interval": "5m",
+      "rules": [
+        {
+          "uid": "pigeon-source-failing",
+          "title": "Pigeon: source failing (>=3 error runs, no success)",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "${prom}",
+              "queryType": "instant",
+              "model": {
+                "expr": "increase(feed_source_runs_total{status=\"error\"}[45m]) >= 3 and increase(feed_source_runs_total{status=\"success\"}[45m]) == 0",
+                "instant": true,
+                "range": false,
+                "refId": "A",
+                "datasource": { "type": "prometheus", "uid": "${prom}" }
+              },
+              "relativeTimeRange": { "from": 3600, "to": 0 }
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "model": { "type": "reduce", "expression": "A", "reducer": "last", "refId": "B" },
+              "relativeTimeRange": { "from": 3600, "to": 0 }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "model": {
+                "type": "threshold",
+                "expression": "B",
+                "conditions": [ { "evaluator": { "type": "gt", "params": [ 0 ] }, "operator": { "type": "and" } } ],
+                "refId": "C"
+              },
+              "relativeTimeRange": { "from": 3600, "to": 0 }
+            }
+          ],
+          "for": "5m",
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "isPaused": false,
+          "labels": { "severity": "warning", "team": "pigeon", "service": "feed" },
+          "annotations": {
+            "summary": "Source {{ $labels.source }} failing: >=3 error runs, no success in 45m",
+            "description": "The circuit breaker is likely tripped for {{ $labels.source }}. Check the Fetch stage row for the failing source's last-success age."
+          }
+        },
+        {
+          "uid": "pigeon-zero-written",
+          "title": "Pigeon: source ran but wrote nothing (3h)",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "${prom}",
+              "queryType": "instant",
+              "model": {
+                "expr": "increase(feed_jobs_written_total[3h]) == 0 and increase(feed_source_runs_total{status=\"success\"}[3h]) >= 3",
+                "instant": true,
+                "range": false,
+                "refId": "A",
+                "datasource": { "type": "prometheus", "uid": "${prom}" }
+              },
+              "relativeTimeRange": { "from": 12600, "to": 0 }
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "model": { "type": "reduce", "expression": "A", "reducer": "last", "refId": "B" },
+              "relativeTimeRange": { "from": 12600, "to": 0 }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "model": {
+                "type": "threshold",
+                "expression": "B",
+                "conditions": [ { "evaluator": { "type": "gt", "params": [ 0 ] }, "operator": { "type": "and" } } ],
+                "refId": "C"
+              },
+              "relativeTimeRange": { "from": 12600, "to": 0 }
+            }
+          ],
+          "for": "5m",
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "isPaused": false,
+          "labels": { "severity": "warning", "team": "pigeon", "service": "feed" },
+          "annotations": {
+            "summary": "Source {{ $labels.source }} ran successfully >=3 times in 3h but wrote 0 jobs",
+            "description": "Healthy-looking runs, zero output. Check the listing rows panel (seen high + new flat = seen-cache failing) and the source's circuit breaker."
+          }
+        },
+        {
+          "uid": "pigeon-delivery-latency",
+          "title": "Pigeon: delivery p95 latency > 30m",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "${prom}",
+              "queryType": "instant",
+              "model": {
+                "expr": "histogram_quantile(0.95, sum by (le) (rate(feed_delivery_latency_seconds_bucket[15m]))) > 1800",
+                "instant": true,
+                "range": false,
+                "refId": "A",
+                "datasource": { "type": "prometheus", "uid": "${prom}" }
+              },
+              "relativeTimeRange": { "from": 1800, "to": 0 }
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "model": { "type": "reduce", "expression": "A", "reducer": "last", "refId": "B" },
+              "relativeTimeRange": { "from": 1800, "to": 0 }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "model": {
+                "type": "threshold",
+                "expression": "B",
+                "conditions": [ { "evaluator": { "type": "gt", "params": [ 0 ] }, "operator": { "type": "and" } } ],
+                "refId": "C"
+              },
+              "relativeTimeRange": { "from": 1800, "to": 0 }
+            }
+          ],
+          "for": "5m",
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "isPaused": false,
+          "labels": { "severity": "warning", "team": "pigeon", "service": "feed" },
+          "annotations": {
+            "summary": "Delivery p95 latency above 30 minutes",
+            "description": "histogram_quantile(0.95) of feed_delivery_latency_seconds is > 1800s. Jobs are being delivered late (freshness window is 24h, so this is degrading quality)."
+          }
+        },
+        {
+          "uid": "pigeon-embedding-backlog",
+          "title": "Pigeon: embedding backlog forecast > 2000 in 4h",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "${prom}",
+              "queryType": "instant",
+              "model": {
+                "expr": "predict_linear(feed_embedding_backlog[1h], 4*3600) > 2000",
+                "instant": true,
+                "range": false,
+                "refId": "A",
+                "datasource": { "type": "prometheus", "uid": "${prom}" }
+              },
+              "relativeTimeRange": { "from": 3600, "to": 0 }
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "model": { "type": "reduce", "expression": "A", "reducer": "last", "refId": "B" },
+              "relativeTimeRange": { "from": 3600, "to": 0 }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "model": {
+                "type": "threshold",
+                "expression": "B",
+                "conditions": [ { "evaluator": { "type": "gt", "params": [ 0 ] }, "operator": { "type": "and" } } ],
+                "refId": "C"
+              },
+              "relativeTimeRange": { "from": 3600, "to": 0 }
+            }
+          ],
+          "for": "5m",
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "isPaused": false,
+          "labels": { "severity": "warning", "team": "pigeon", "service": "feed" },
+          "annotations": {
+            "summary": "Embedding backlog will exceed 2000 in 4h",
+            "description": "predict_linear(feed_embedding_backlog[1h], 4h) > 2000. The embed sweep is falling behind; ranking degrades (semantic term omitted) until it drains."
+          }
+        },
+        {
+          "uid": "pigeon-error-rate",
+          "title": "Pigeon: error-rate spike",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "${prom}",
+              "queryType": "instant",
+              "model": {
+                "expr": "sum by (service) (rate(feed_errors_total[5m])) > 0.2",
+                "instant": true,
+                "range": false,
+                "refId": "A",
+                "datasource": { "type": "prometheus", "uid": "${prom}" }
+              },
+              "relativeTimeRange": { "from": 900, "to": 0 }
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "model": { "type": "reduce", "expression": "A", "reducer": "last", "refId": "B" },
+              "relativeTimeRange": { "from": 900, "to": 0 }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "model": {
+                "type": "threshold",
+                "expression": "B",
+                "conditions": [ { "evaluator": { "type": "gt", "params": [ 0 ] }, "operator": { "type": "and" } } ],
+                "refId": "C"
+              },
+              "relativeTimeRange": { "from": 900, "to": 0 }
+            }
+          ],
+          "for": "5m",
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "isPaused": false,
+          "labels": { "severity": "warning", "team": "pigeon", "service": "feed" },
+          "annotations": {
+            "summary": "Error rate above 0.2/s for service {{ $labels.service }}",
+            "description": "rate(feed_errors_total[5m]) > 0.2 for service {{ $labels.service }}. Cross-check the Recent errors log panel for the failing component."
+          }
+        },
+        {
+          "uid": "pigeon-proxy-blocked",
+          "title": "Pigeon: proxy/browser blocked (log backstop)",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "${loki}",
+              "queryType": "instant",
+              "model": {
+                "expr": "sum by (source) (count_over_time({service_name=\"Orchestrator\"} |~ \"(?i)(blocked|captcha|403|forbidden|anti-?bot)\" [15m])) > 0",
+                "queryType": "instant",
+                "refId": "A",
+                "datasource": { "type": "loki", "uid": "${loki}" }
+              },
+              "relativeTimeRange": { "from": 1200, "to": 0 }
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "model": { "type": "reduce", "expression": "A", "reducer": "last", "refId": "B" },
+              "relativeTimeRange": { "from": 1200, "to": 0 }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "model": {
+                "type": "threshold",
+                "expression": "B",
+                "conditions": [ { "evaluator": { "type": "gt", "params": [ 0 ] }, "operator": { "type": "and" } } ],
+                "refId": "C"
+              },
+              "relativeTimeRange": { "from": 1200, "to": 0 }
+            }
+          ],
+          "for": "5m",
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "isPaused": false,
+          "labels": { "severity": "warning", "team": "pigeon", "service": "feed" },
+          "annotations": {
+            "summary": "Proxy/browser blocked for source {{ $labels.source }}",
+            "description": "Orchestrator logs matched (blocked|captcha|403|forbidden|anti-bot) in the last 15m. A source is being blocked — the app may need a proxy rotation."
+          }
+        },
+        {
+          "uid": "pigeon-mongo-disk",
+          "title": "Pigeon: Mongo disk > 85%",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "${prom}",
+              "queryType": "instant",
+              "model": {
+                "expr": "(node_filesystem_size_bytes{mountpoint=\"/\"} - node_filesystem_avail_bytes{mountpoint=\"/\"}) / node_filesystem_size_bytes{mountpoint=\"/\"} > 0.85",
+                "instant": true,
+                "range": false,
+                "refId": "A",
+                "datasource": { "type": "prometheus", "uid": "${prom}" }
+              },
+              "relativeTimeRange": { "from": 900, "to": 0 }
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "model": { "type": "reduce", "expression": "A", "reducer": "last", "refId": "B" },
+              "relativeTimeRange": { "from": 900, "to": 0 }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "model": {
+                "type": "threshold",
+                "expression": "B",
+                "conditions": [ { "evaluator": { "type": "gt", "params": [ 0 ] }, "operator": { "type": "and" } } ],
+                "refId": "C"
+              },
+              "relativeTimeRange": { "from": 900, "to": 0 }
+            }
+          ],
+          "for": "5m",
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "isPaused": false,
+          "labels": { "severity": "warning", "team": "pigeon", "service": "infra" },
+          "annotations": {
+            "summary": "Disk usage above 85% on mountpoint /",
+            "description": "Node-exporter disk rule. Adjust mountpoint if the Mongo volume lives elsewhere on the OCI box. The app also has its own capacity projection check (capacity_check_failed)."
+          }
+        }
+      ]
+    }
+  ]
+}

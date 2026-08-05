@@ -12,6 +12,7 @@ sources like niche/naukri/wellfound must NOT be filtered — their "Remote" is I
 from concurrent.futures import ThreadPoolExecutor
 from typing import List, Optional
 
+from src import metrics
 from src.adapters.base import RawJob
 
 
@@ -100,11 +101,24 @@ class AtsAdapter:
 
             raws, seen, tech_count = [], set(), 0
             newest_pub = None
+            # Gate accounting. These two filters reject the overwhelming majority of every
+            # board (a US-heavy Greenhouse board can be 100% not_india) and used to be counted
+            # nowhere -- `fetched` starts AFTER them, so the funnel began mid-way. Order
+            # matters for attribution: India is tested first, so `not_tech` means "an India
+            # role that isn't tech", not "any non-tech role".
+            n_seen = n_not_india = n_not_tech = 0
             for j in jobs:
                 url = j.get("url")
                 title = str(j.get("title") or "").strip()
                 loc = str(j.get("location") or "").strip()
-                if not url or not title or url in seen or not is_india(loc) or classify_category(title) is None:
+                if not url or not title or url in seen:
+                    continue
+                n_seen += 1
+                if not is_india(loc):
+                    n_not_india += 1
+                    continue
+                if classify_category(title) is None:
+                    n_not_tech += 1
                     continue
                 seen.add(url)
                 tech_count += 1
@@ -127,6 +141,10 @@ class AtsAdapter:
                     source=ATS_SOURCE.get(code, code),
                     source_tag=b.get("board_url") or f"ats:{code}",
                 ))
+
+            # Fail-open (guardrail #2): metrics must never cost a board its jobs.
+            metrics.record_gate("ats", ATS_SOURCE.get(code, code),
+                                seen=n_seen, not_india=n_not_india, not_tech=n_not_tech)
 
             # Tech-heavy heuristic: ≥30% of board's jobs are tech AND ≥5 tech jobs
             total_jobs = len(jobs)

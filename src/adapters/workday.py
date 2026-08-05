@@ -13,6 +13,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import List, Optional
 
+from src import metrics
 from src.adapters.base import RawJob
 
 _local = threading.local()
@@ -98,13 +99,23 @@ class WorkdayAdapter:
                 return {"board": b, "raws": [], "india_count": 0, "total": 0, "ok": False}
             raws, seen, tech_count = [], set(), 0
             newest_pub = None
-            # Collect jobs that pass India+tech filter, with their external paths
+            # Collect jobs that pass India+tech filter, with their external paths.
+            # Gate accounting mirrors the ATS adapter: these two filters run BEFORE the
+            # pipeline, so without counting them here the funnel starts half-way through.
             passing = []
+            n_seen = n_not_india = n_not_tech = 0
             for j in jobs:
                 url = j.get("url")
                 title = str(j.get("title") or "").strip()
                 loc = str(j.get("location") or "").strip()
-                if not url or not title or url in seen or not is_india(loc) or classify_category(title) is None:
+                if not url or not title or url in seen:
+                    continue
+                n_seen += 1
+                if not is_india(loc):
+                    n_not_india += 1
+                    continue
+                if classify_category(title) is None:
+                    n_not_tech += 1
                     continue
                 seen.add(url)
                 tech_count += 1
@@ -120,6 +131,9 @@ class WorkdayAdapter:
 
                 passing.append({"title": title, "url": url, "loc": loc, "pub": pub,
                                 "_externalPath": j.get("_externalPath", "")})
+
+            metrics.record_gate("workday", "myworkdayjobs.com",
+                                seen=n_seen, not_india=n_not_india, not_tech=n_not_tech)
 
             # Fetch JDs for passing jobs (concurrent, batched with jitter)
             if passing:

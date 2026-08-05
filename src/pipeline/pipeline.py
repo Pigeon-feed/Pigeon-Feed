@@ -13,10 +13,12 @@ Scam (hard_reject) is the ONLY hard drop; ghost heuristics were retired (framewo
 repost/age-laundering is now the gap-aware seen_jobs ledger (db.dedup_and_ledger).
 """
 import hashlib
+import time
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional
 
-from src.config import logger
+from src import metrics
+from src.config import Config, logger
 from src.database.db import Database
 from src.database.schemas import JobSchema
 from src.pipeline.categorize import classify_category
@@ -82,6 +84,7 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
     dropped = {"nontech": 0, "scam": 0, "malformed": 0}
     malformed_logged = 0
 
+    _t_classify = time.perf_counter()
     for r in raws:
         try:
             url = (getattr(r, "url", "") or "").strip()
@@ -107,6 +110,7 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
             # an entire source run and eventually trip its circuit breaker. Skip it, count it,
             # and NAME it (url + source) so the offending board is findable in the logs.
             dropped["malformed"] += 1
+            metrics.errors_total.labels("Pipeline", "malformed_job").inc()
             if malformed_logged < 5:
                 logger.warning("Skipped malformed job", extra={
                     "event": "job_malformed", "service": "Pipeline",
@@ -117,19 +121,51 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
         seen.add(url)
         schemas.append(schema)
 
+    metrics.pipeline_stage_seconds.labels("classify").observe(time.perf_counter() - _t_classify)
+
     candidates = len(schemas)
     # gap-aware ledger dedup: collapse within-batch (prefer ATS), drop a key seen RECENTLY
     # (a continuous repost), keep a key unseen or last seen long ago (new / new-cycle fresh).
-    survivors, reposts = db.dedup_and_ledger(schemas, now=now)
+    with metrics.pipeline_stage_seconds.labels("dedup").time():
+        survivors, reposts = db.dedup_and_ledger(schemas, now=now)
     deduped = candidates - len(survivors)
-    written = db.add_jobs(survivors)
+    with metrics.pipeline_stage_seconds.labels("write").time():
+        written = db.add_jobs(survivors)
 
     # per-category / per-experience breakdown of what we actually wrote (survivors)
     per_category, per_experience = {}, {}
+    # Per-VENDOR splits. `RawJob.source` / `JobSchema.source` is the board domain
+    # (greenhouse.io, lever.co, ...) -- a bounded ~11-value enum, so it is label-safe.
+    per_platform = {}
+    for r in raws:
+        p = str(getattr(r, "source", "") or "?")
+        per_platform[p] = per_platform.get(p, 0) + 1
+    per_platform_written = {}
+    # Deliverability verdict, decided by the SAME rule the delivery worker applies later
+    # (published_time present AND within MAX_DELIVER_AGE_HOURS). Counting it here is the only
+    # place we still know which vendor a job came from and how stale it was on arrival.
+    max_age_h = getattr(Config, "MAX_DELIVER_AGE_HOURS", 24)
+    deliverability, ages_at_write = {}, []
     for s in survivors:
         per_category[s.category] = per_category.get(s.category, 0) + 1
         band = experience_band(s.experience_required)
         per_experience[band] = per_experience.get(band, 0) + 1
+        p = str(getattr(s, "source", "") or "?")
+        per_platform_written[p] = per_platform_written.get(p, 0) + 1
+        pt = getattr(s, "published_time", None)
+        if pt is None:
+            verdict = "no_date"
+        else:
+            if pt.tzinfo is None:
+                pt = pt.replace(tzinfo=timezone.utc)
+            age = (now - pt).total_seconds()
+            ages_at_write.append(max(0.0, age))
+            verdict = "too_old" if age > max_age_h * 3600 else "fresh"
+        # A not-for-delivery source is never "fresh" in the sense the panel means; keep the
+        # verdict honest rather than inflating the deliverable rate with ingest-only sources.
+        if not deliverable:
+            verdict = "not_delivered_source"
+        deliverability[(p, verdict)] = deliverability.get((p, verdict), 0) + 1
 
     stats = {
         "fetched": len(raws),
@@ -141,6 +177,10 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
         "dropped": dropped,
         "per_category": per_category,
         "per_experience": per_experience,
+        "per_platform": per_platform,
+        "per_platform_written": per_platform_written,
+        "deliverability": deliverability,
+        "ages_at_write": ages_at_write,
     }
     logger.info("Pipeline ingest complete", extra={
         "event": "pipeline_ingest_complete", "service": "Pipeline",

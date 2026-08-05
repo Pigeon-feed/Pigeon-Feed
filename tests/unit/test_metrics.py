@@ -9,20 +9,57 @@ def _v(name, labels):
 
 
 def test_record_ingest_maps_stats_to_counters():
+    """No per-platform split in the stats -> the counters still record, under platform="?".
+    Keeping the series shape stable matters: a `sum by (source)` query must never silently
+    lose a source just because that adapter doesn't report a vendor."""
     stats = {"fetched": 10, "deduped": 3, "written": 5, "reposts": 2,
              "dropped": {"nontech": 4, "scam": 1},
              "per_category": {"software engineering and development": 3, "data science and ai": 2},
              "per_experience": {"entry": 4, "unknown": 1}}
     metrics.record_ingest("srcA", stats)
-    assert _v("feed_jobs_fetched_total", {"source": "srcA"}) == 10
+    assert _v("feed_jobs_fetched_total", {"source": "srcA", "platform": "?"}) == 10
     assert _v("feed_jobs_deduped_total", {"source": "srcA"}) == 3
-    assert _v("feed_jobs_written_total", {"source": "srcA"}) == 5
+    assert _v("feed_jobs_written_total", {"source": "srcA", "platform": "?"}) == 5
     assert _v("feed_jobs_dropped_total", {"source": "srcA", "reason": "nontech"}) == 4
     assert _v("feed_jobs_dropped_total", {"source": "srcA", "reason": "scam"}) == 1
     assert _v("feed_jobs_written_category_total",
               {"source": "srcA", "category": "software engineering and development"}) == 3
     assert _v("feed_jobs_written_experience_total", {"source": "srcA", "experience_band": "entry"}) == 4
     assert _v("feed_reposts_total", {"source": "srcA"}) == 2
+
+
+def test_record_ingest_splits_by_platform():
+    """The whole point of the platform label: `ats` is two words for eleven very different
+    vendors, and per-vendor yield is the question the old dashboard could not answer."""
+    stats = {"fetched": 30, "deduped": 1, "written": 3,
+             "per_platform": {"greenhouse.io": 20, "lever.co": 10},
+             "per_platform_written": {"greenhouse.io": 2, "lever.co": 1},
+             "deliverability": {("greenhouse.io", "fresh"): 2, ("lever.co", "too_old"): 1},
+             "ages_at_write": [3600.0, 90000.0]}
+    metrics.record_ingest("ats", stats)
+    assert _v("feed_jobs_fetched_total", {"source": "ats", "platform": "greenhouse.io"}) == 20
+    assert _v("feed_jobs_fetched_total", {"source": "ats", "platform": "lever.co"}) == 10
+    assert _v("feed_jobs_written_total", {"source": "ats", "platform": "greenhouse.io"}) == 2
+    assert _v("feed_jobs_deliverability_total",
+              {"source": "ats", "platform": "lever.co", "verdict": "too_old"}) == 1
+    # 90000s (25h) is past the 24h freshness gate -> it must land above the 86400 bucket
+    assert _v("feed_job_age_at_write_seconds_bucket", {"source": "ats", "le": "86400.0"}) == 1
+    assert _v("feed_job_age_at_write_seconds_count", {"source": "ats"}) == 2
+
+
+def test_record_gate_counts_prepipeline_rejections():
+    """The India + tech gates run inside the adapter, so `fetched` starts AFTER them. Without
+    these two counters the funnel begins half-way through and the biggest filters are unseen."""
+    metrics.record_gate("ats", "keka.com", seen=100, not_india=80, not_tech=15)
+    assert _v("feed_raw_items_seen_total", {"source": "ats", "platform": "keka.com"}) == 100
+    assert _v("feed_gate_rejected_total",
+              {"source": "ats", "platform": "keka.com", "gate": "not_india"}) == 80
+    assert _v("feed_gate_rejected_total",
+              {"source": "ats", "platform": "keka.com", "gate": "not_tech"}) == 15
+
+
+def test_record_gate_is_fail_open():
+    metrics.record_gate("ats", None, seen=1, not_india=1, not_tech=0)   # must not raise
 
 
 def test_record_ingest_none_is_safe():

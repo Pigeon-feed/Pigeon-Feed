@@ -40,10 +40,14 @@ except Exception:  # pragma: no cover - prometheus_client is a declared dep
 
 
 # --- Counters ---------------------------------------------------------------
-jobs_fetched = Counter("feed_jobs_fetched_total", "Raw items fetched pre-pipeline", ["source"])
+# `platform` (greenhouse.io / lever.co / ... / myworkdayjobs.com) is a BOUNDED enum of ~11
+# board vendors -- the same vocabulary Mongo's `jobs.source` uses. It sits alongside `source`
+# (ats/workday) rather than replacing it, so every existing `sum by (source)(...)` query keeps
+# working unchanged while per-vendor questions ("is Zoho worth polling?") become answerable.
+jobs_fetched = Counter("feed_jobs_fetched_total", "Raw items fetched pre-pipeline", ["source", "platform"])
 jobs_deduped = Counter("feed_jobs_deduped_total", "Items dropped as DB duplicates", ["source"])
 jobs_dropped = Counter("feed_jobs_dropped_total", "Items dropped in the gauntlet", ["source", "reason"])
-jobs_written = Counter("feed_jobs_written_total", "Jobs written to Mongo", ["source"])
+jobs_written = Counter("feed_jobs_written_total", "Jobs written to Mongo", ["source", "platform"])
 jobs_written_category = Counter("feed_jobs_written_category_total", "Jobs written by category", ["source", "category"])
 jobs_written_experience = Counter("feed_jobs_written_experience_total", "Jobs written by experience band", ["source", "experience_band"])
 reposts_total = Counter("feed_reposts_total", "Repost (age-laundering) hits", ["source"])
@@ -58,6 +62,31 @@ listing_rows_new = Counter("feed_listing_rows_new_total", "Listing rows not prev
 jobs_delivered = Counter("feed_jobs_delivered_total", "Delivery outcomes", ["status"])
 errors_total = Counter("feed_errors_total", "Errors by component", ["service", "kind"])
 
+# --- The supply funnel above the pipeline -----------------------------------
+# The India gate and the tech-category gate run INSIDE the adapter, before pipeline.ingest()
+# ever sees a row. That means `jobs_fetched` already counts only the survivors, and the two
+# biggest filters in the system were invisible: you could see 76 fetched and 1 written but
+# never that 3,000 postings were read to get there. These two close that hole.
+raw_items_seen = Counter(
+    "feed_raw_items_seen_total", "Raw postings read from a board, before any gate",
+    ["source", "platform"])
+gate_rejected = Counter(
+    "feed_gate_rejected_total", "Raw postings rejected by a pre-pipeline gate",
+    ["source", "platform", "gate"])          # gate: not_india | not_tech
+
+# --- Deliverability: can a written job ever reach a user? -------------------
+# Delivery is gated on published_time being within MAX_DELIVER_AGE_HOURS. A job written with
+# a null or already-stale posting date is stored and then silently never delivered. Measured
+# over 24h that is ~25% of everything ingested, which was previously visible nowhere.
+jobs_deliverability = Counter(
+    "feed_jobs_deliverability_total", "Deliverability verdict at write time",
+    ["source", "platform", "verdict"])       # verdict: fresh | too_old | no_date
+job_age_at_write_seconds = Histogram(
+    "feed_job_age_at_write_seconds", "published_time -> first_seen (how stale a posting was "
+    "when we first found it). This is board-polling lag, NOT delivery speed.",
+    ["source"],
+    buckets=(3600, 21600, 43200, 86400, 172800, 604800, 2592000, 7776000, float("inf")))
+
 # --- Histograms (custom buckets; client defaults top out at 10s — too low here) ----
 source_run_seconds = Histogram(
     "feed_source_run_duration_seconds", "One run_source wall-clock", ["source"],
@@ -65,16 +94,31 @@ source_run_seconds = Histogram(
 pipeline_stage_seconds = Histogram(
     "feed_pipeline_stage_duration_seconds", "Per-stage duration", ["stage"],
     buckets=(.05, .1, .25, .5, 1, 2.5, 5, 10, 30, float("inf")))
-# Delivery latency = posted -> delivered. Delivery is gated by MAX_DELIVER_AGE_HOURS (24h),
-# so the ceiling is ~24h -> buckets run to 86400 (watchout: don't dump a half-day-late job
-# into +Inf and flatten p95/p99 during incident review).
+# CAREFUL -- these two measure very different things and were conflated before.
+#
+# `delivery_latency_seconds` is posted -> delivered: how OLD the posting was when it reached
+# a user. It is dominated by how long the board poller took to find the job, not by how fast
+# we pushed it. Measured p50 is ~5h and p95 ~21h, and that is normal, not an incident: the
+# ceiling is MAX_DELIVER_AGE_HOURS (24h) because the freshness gate refuses anything older.
+# Read it as "freshness at delivery" and never threshold it in minutes.
 delivery_latency_seconds = Histogram(
-    "feed_delivery_latency_seconds", "posted->delivered latency", [],
+    "feed_delivery_latency_seconds", "posted->delivered (job AGE at delivery, not our speed)", [],
     buckets=(30, 60, 300, 900, 1800, 3600, 7200, 21600, 43200, 86400, float("inf")))
+# `pipeline_latency_seconds` is first_seen -> delivered: the part WE control. Everything from
+# the moment the row landed in Mongo to the moment the bot accepted it. This is the one worth
+# alerting on in minutes -- the delivery poll runs on a short cycle, so a p95 in hours means
+# the worker is starved, wedged, or the batch cap is too small.
+pipeline_latency_seconds = Histogram(
+    "feed_pipeline_latency_seconds", "first_seen->delivered (the latency we control)", [],
+    buckets=(10, 30, 60, 120, 300, 600, 1800, 3600, 7200, 21600, float("inf")))
 
 # --- Gauges -----------------------------------------------------------------
 source_last_success = Gauge("feed_source_last_success_timestamp_seconds", "Unix ts of last successful run", ["source"])
 embedding_backlog = Gauge("feed_embedding_backlog", "Jobs with embedding_status=pending")
+# TRUE backlog: a full count of the deliverable set, NOT the size of the batch about to be
+# pushed. It used to be set to len(docs) after a .limit(DELIVERY_MAX_PER_RUN), so it saturated
+# at 200 and a genuine backlog of 5,000 still displayed 200 -- the one number that had to be
+# uncapped was the only one that was capped.
 delivery_queue_depth = Gauge("feed_delivery_queue_depth", "processed+undelivered+fresh awaiting delivery")
 
 # --- Registry gauges --------------------------------------------------------
@@ -163,12 +207,35 @@ def record_ingest(source: str, stats: dict) -> None:
     """Fan the pipeline `stats` dict (already logged) out to counters. Same dict, two sinks."""
     if not stats:
         return
-    jobs_fetched.labels(source).inc(stats.get("fetched", 0) or 0)
+    # `platform` splits are built by pipeline.ingest from the same rows it already counts.
+    # Fall back to platform="?" when a source doesn't carry one (keeps the series shape
+    # stable so `sum by (source)` never silently loses a source).
+    per_platform = stats.get("per_platform") or {}
     jobs_deduped.labels(source).inc(stats.get("deduped", 0) or 0)
     for reason, n in (stats.get("dropped") or {}).items():
         if n:
             jobs_dropped.labels(source, reason).inc(n)
-    jobs_written.labels(source).inc(stats.get("written", 0) or 0)
+    if per_platform:
+        for plat, n in per_platform.items():
+            if n:
+                jobs_fetched.labels(source, plat).inc(n)
+    else:
+        jobs_fetched.labels(source, "?").inc(stats.get("fetched", 0) or 0)
+
+    written_by_platform = stats.get("per_platform_written") or {}
+    if written_by_platform:
+        for plat, n in written_by_platform.items():
+            if n:
+                jobs_written.labels(source, plat).inc(n)
+    else:
+        jobs_written.labels(source, "?").inc(stats.get("written", 0) or 0)
+
+    for (plat, verdict), n in (stats.get("deliverability") or {}).items():
+        if n:
+            jobs_deliverability.labels(source, plat, verdict).inc(n)
+    for age in (stats.get("ages_at_write") or ()):
+        job_age_at_write_seconds.labels(source).observe(age)
+
     for cat, n in (stats.get("per_category") or {}).items():
         if n:
             jobs_written_category.labels(source, cat).inc(n)
@@ -177,6 +244,21 @@ def record_ingest(source: str, stats: dict) -> None:
             jobs_written_experience.labels(source, band).inc(n)
     if stats.get("reposts"):
         reposts_total.labels(source).inc(stats["reposts"])
+
+
+def record_gate(source: str, platform: str, seen: int, not_india: int, not_tech: int) -> None:
+    """Record the pre-pipeline gate outcome for ONE board. Called from the adapter, which is
+    the only place that still holds the rejected rows -- by the time the pipeline runs they
+    are gone. Fail-open: a metrics error must never cost a board's jobs."""
+    try:
+        if seen:
+            raw_items_seen.labels(source, platform).inc(seen)
+        if not_india:
+            gate_rejected.labels(source, platform, "not_india").inc(not_india)
+        if not_tech:
+            gate_rejected.labels(source, platform, "not_tech").inc(not_tech)
+    except Exception:
+        pass
 
 
 def record_source_run(source: str, ok: bool, duration_seconds: float) -> None:
