@@ -106,9 +106,40 @@ jobs:
             # health gate: probe the published /metrics endpoint directly (exactly what Grafana
             # Alloy scrapes). `docker inspect`'s .State.Health.Status reads empty on this host, so
             # trust the real HTTP endpoint instead of the container's Docker-health field.
+            #
+            # Passing the gate proves the process ANSWERS. It says nothing about what the process
+            # is doing: /metrics returns 200 with every source enabled and with every source
+            # disabled. So on success we also print the resolved switches, read from the same
+            # live endpoint. That is the deploy's answer to "I changed a switch in Vault — did it
+            # actually take?", and it is why the gauge carries an `origin` label.
             for i in $(seq 1 30); do
               if curl -fsS -o /dev/null "http://127.0.0.1:9109/metrics"; then
-                echo "deploy OK ($IMAGE_TAG) — /metrics responding"; exit 0
+                echo "deploy OK ($IMAGE_TAG) — /metrics responding"
+                echo ""
+                echo "──────── resolved switches (read from the LIVE process) ────────"
+                # Rendered from the gauges, NOT by re-resolving config: a second process would
+                # re-read Vault and report what Vault holds now, which is not necessarily what
+                # this container loaded at boot. Those differ in exactly the case worth catching.
+                CFG=$(curl -fsS "http://127.0.0.1:9109/metrics" | awk -F'[{}]' '
+                  /^feed_config_flag\{/ {
+                    n = split($2, kvs, ","); flag = ""; origin = ""
+                    for (i = 1; i <= n; i++) {
+                      split(kvs[i], kv, "="); gsub(/"/, "", kv[2])
+                      if (kv[1] == "flag") flag = kv[2]
+                      else if (kv[1] == "origin") origin = kv[2]
+                    }
+                    printf "  %-24s %-3s  (%s)\n", flag, ($3 + 0 == 1 ? "ON" : "off"), origin
+                  }' | sort) || CFG=""
+                if [ -n "$CFG" ]; then
+                  echo "$CFG"
+                  echo ""
+                  echo "  origin: vault = came from the OCI bundle · env = container environment"
+                  echo "          default = nothing set it, so config.py's default applies"
+                else
+                  echo "  (no feed_config_flag gauges — this image predates the config snapshot)"
+                fi
+                echo "────────────────────────────────────────────────────────────────"
+                exit 0
               fi
               echo "health($i): /metrics not ready yet"; sleep 10
             done

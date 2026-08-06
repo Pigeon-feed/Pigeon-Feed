@@ -186,6 +186,29 @@ def record_source_run(source: str, ok: bool, duration_seconds: float) -> None:
         source_last_success.labels(source).set(time.time())
 
 
+# --- Resolved configuration -------------------------------------------------------------
+# The switches this process actually resolved, and which layer supplied each one.
+#
+# Why a metric for something that never changes while the process runs: every OTHER metric
+# answers "is niche on?" only by ABSENCE, and an absent series is indistinguishable from a
+# source that is enabled but silently producing nothing — the exact failure this codebase keeps
+# running into. A switch that is OFF is published as 0 rather than omitted, so "off" and
+# "broken" stop looking the same on a dashboard.
+#
+# Cardinality is fixed and tiny: one series per declared switch (~19), written once at boot.
+config_flag = Gauge("feed_config_flag", "Resolved ON/OFF switch (1=on)", ["flag", "origin"])
+
+
+def publish_config_flags(rows) -> None:
+    """Publish `[(name, is_on, origin)]` from `src.config_report.switch_rows()`.
+
+    Called once at boot. `origin` (vault / env / default) rides along as a label so the deploy
+    log and Grafana can both show whether a Vault edit actually reached the process.
+    """
+    for name, on, source in rows:
+        config_flag.labels(name, source).set(1 if on else 0)
+
+
 def start_metrics_server(port: int = 9109) -> bool:
     """Expose /metrics on `port` (daemon thread on the default registry). Best-effort —
     a bind failure logs but must not stop the app."""

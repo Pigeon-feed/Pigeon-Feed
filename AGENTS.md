@@ -56,6 +56,8 @@ These are load-bearing invariants. Violating one is a real incident, not a style
 1. **Everything is flag-gated OFF by default.** Every source (`*_ENABLED`) and delivery
    (`DELIVERY_ENABLED`, `*_DELIVER`) defaults off. A fresh boot fetches and delivers *nothing*
    until flags are flipped. Don't change a default to on. ([configuration](./docs/configuration.md))
+   A new switch must also be added to `src/config_report.py`, or it is invisible after a deploy
+   — a test fails if you forget.
 2. **Fail-open on infra errors.** Health writes, admin alerts, embeddings, and the metrics server
    are best-effort — an infra/observability failure must never break the pipeline run. Per-source
    `try/except` isolation means one broken adapter can't affect the others.
