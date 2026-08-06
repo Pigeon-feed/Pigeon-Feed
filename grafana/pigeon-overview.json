@@ -1349,7 +1349,7 @@
       "spec": {
         "id": 14,
         "title": "Written by platform (24h)",
-        "description": "[after deploy] `source` only ever had two values (ats, workday) for eleven very different board vendors. This split was already computed in the logs and thrown away before it reached Prometheus.",
+        "description": "[after deploy] `source` names the ADAPTER (ats, workday, niche, jobspy, naukri, wellfound); `platform` names the vendor behind it - greenhouse.io, lever.co, cutshort.io, indeed.com and so on, about twenty in all. Without it, one adapter was one bar covering eleven very different vendors. The split was already being computed for the orchestrator's log line and thrown away before Prometheus saw it. Every new adapter appears here by itself, with no dashboard change.",
         "links": [],
         "data": {
           "kind": "QueryGroup",

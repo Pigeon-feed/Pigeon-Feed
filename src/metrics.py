@@ -51,24 +51,55 @@ jobs_written = Counter("feed_jobs_written_total", "Jobs written to Mongo", ["sou
 jobs_written_category = Counter("feed_jobs_written_category_total", "Jobs written by category", ["source", "category"])
 jobs_written_experience = Counter("feed_jobs_written_experience_total", "Jobs written by experience band", ["source", "experience_band"])
 reposts_total = Counter("feed_reposts_total", "Repost (age-laundering) hits", ["source"])
+# ONE TICK of one source, recorded by the orchestrator. `source` is the adapter name and
+# nothing else: ats/workday/niche/jobspy/naukri/wellfound, `status` is success|error.
+#
+# The queue-backed adapters used to push their PER-TARGET outcomes into this same counter under
+# a made-up `source` ("niche:cutshort", "jobspy:indeed") with their own status words ("ok",
+# "empty", "blocked", "broken"). Three problems: sum() over the metric double-counted (one
+# parent tick plus N target polls), the $source dashboard variable filled up with things that
+# are not sources, and "success" and "ok" both meant success. Per-target outcomes now live in
+# `target_polls` below.
 source_runs = Counter("feed_source_runs_total", "Per-source run outcomes", ["source", "status"])
+
+# ONE POLL of one queue target (a listing page / a search query), for the queue-backed sources.
+# `platform` uses the SAME domain vocabulary as the ingest metrics (cutshort.io, indeed.com) so
+# a vendor reads identically everywhere on the dashboards.
+#
+# `verdict` is where jobspy's real failure surface finally becomes a metric instead of a log
+# line: `blocked` is the IP or the pattern being refused, `broken` is a config or library-shape
+# problem, and `empty` is a genuinely healthy "nothing new". Those three used to be
+# indistinguishable from outside.
+target_polls = Counter(
+    "feed_target_polls_total", "Per-target poll outcomes for queue-backed sources",
+    ["source", "platform", "verdict"])       # verdict: ok | empty | blocked | broken | error
+
 # Listing-source (aggregator) throughput. `new` is the load-bearing one: it is what the tier
 # policy reacts to AND the only way to see the seen-cache failing. A cache that wrongly
 # reports "already seen" produces a perfectly healthy-looking run -- fetches succeed, no
 # errors, zero jobs -- so `rows_seen` high with `rows_new` flat at zero across every source is
 # the signature to alert on.
-listing_rows_seen = Counter("feed_listing_rows_seen_total", "Listing rows encountered", ["source"])
-listing_rows_new = Counter("feed_listing_rows_new_total", "Listing rows not previously seen", ["source"])
+listing_rows_seen = Counter("feed_listing_rows_seen_total", "Listing rows encountered",
+                            ["source", "platform"])
+listing_rows_new = Counter("feed_listing_rows_new_total", "Listing rows not previously seen",
+                           ["source", "platform"])
 jobs_delivered = Counter("feed_jobs_delivered_total", "Delivery outcomes", ["status"])
 errors_total = Counter("feed_errors_total", "Errors by component", ["service", "kind"])
 
 # --- The supply funnel above the pipeline -----------------------------------
-# The India gate and the tech-category gate run INSIDE the adapter, before pipeline.ingest()
-# ever sees a row. That means `jobs_fetched` already counts only the survivors, and the two
-# biggest filters in the system were invisible: you could see 76 fetched and 1 written but
-# never that 3,000 postings were read to get there. These two close that hole.
+# The India gate and the tech-category gate run INSIDE the ATS and Workday adapters, before
+# pipeline.ingest() ever sees a row. That means `jobs_fetched` already counts only the
+# survivors, and the two biggest filters in the system were invisible: you could see 76 fetched
+# and 1 written but never that 3,000 postings were read to get there.
+#
+# EVERY adapter must report `raw_items_seen`, not just the two that gate. The India-native
+# sources (niche/jobspy/naukri/wellfound) deliberately apply no gate — their "Remote" means
+# India-remote — so for them every row read is a row passed and raw_items_seen == fetched. If
+# only the gating adapters reported it, "postings read" would be an ATS-only number while
+# "written" counted everything, and the new-job-yield panel would divide the two and be wrong.
+# `record_ungated_seen` is how the orchestrator closes that for the non-gating sources.
 raw_items_seen = Counter(
-    "feed_raw_items_seen_total", "Raw postings read from a board, before any gate",
+    "feed_raw_items_seen_total", "Raw postings read from a source, before any gate",
     ["source", "platform"])
 gate_rejected = Counter(
     "feed_gate_rejected_total", "Raw postings rejected by a pre-pipeline gate",
@@ -142,14 +173,24 @@ registry_india_jobs = Gauge("feed_registry_india_jobs", "Sum of india_count acro
 registry_total_jobs = Gauge("feed_registry_total_jobs", "Sum of total_count across boards", ["kind", "ats"])
 
 # Operational health — these are the ones that actually page you.
-# due_backlog is THE scale metric: with tens of thousands of boards, if the number already past
-# next_poll_at keeps climbing, the poller is falling behind and boards silently go stale.
-registry_due_backlog = Gauge("feed_registry_due_backlog", "Active boards already past next_poll_at", ["kind"])
-registry_never_checked = Gauge("feed_registry_never_checked", "Boards never polled (sweep progress)", ["kind"])
-registry_blocked = Gauge("feed_registry_blocked", "Boards with is_blocked=1", ["kind"])
-registry_failing = Gauge("feed_registry_failing", "Boards with consecutive_failures>0", ["kind"])
+# due_backlog is THE scale metric: with tens of thousands of polling units, if the number
+# already past next_poll_at keeps climbing, the poller is falling behind and units go stale.
+#
+# Per-`ats` label (bounded, ~10 platform codes for boards, ~6 domains for listing targets) so a
+# single dead VENDOR is visible instead of hiding inside the kind aggregate. `ats="all"` is the
+# kind-level rollup — the same numbers the old kind-only gauges carried, so nothing that queried
+# them before has to change. A big *failing* value is normal at this scale and only actionable
+# when it CLUSTERS on one vendor.
+#
+# NEVER `sum by (kind)()` over these: that adds the rollup to its own parts. Use `{ats="all"}`
+# for the total and `{ats!="all"}` for the breakdown — or `max by (kind)()`, which the
+# dashboards use because it returns the right answer whether or not a build emits the label.
+registry_due_backlog = Gauge("feed_registry_due_backlog", "Active units already past next_poll_at", ["kind", "ats"])
+registry_never_checked = Gauge("feed_registry_never_checked", "Units never polled (sweep progress)", ["kind"])
+registry_blocked = Gauge("feed_registry_blocked", "Units with is_blocked=1", ["kind", "ats"])
+registry_failing = Gauge("feed_registry_failing", "Units with consecutive_failures>0", ["kind", "ats"])
 registry_oldest_check_age_seconds = Gauge(
-    "feed_registry_oldest_check_age_seconds", "Age of the least-recently-checked active board", ["kind"])
+    "feed_registry_oldest_check_age_seconds", "Age of the least-recently-checked active unit", ["kind"])
 
 
 def refresh_registry_gauges() -> None:
@@ -194,13 +235,111 @@ def refresh_registry_gauges() -> None:
                 f" COALESCE(SUM(CASE WHEN consecutive_failures>0 THEN 1 ELSE 0 END),0),"
                 f" MIN(CASE WHEN is_active=1 THEN last_checked_at END)"
                 f" FROM {table}", (now,)).fetchone()
-            registry_due_backlog.labels(kind=kind).set(row[0] or 0)
+            registry_due_backlog.labels(kind=kind, ats="all").set(row[0] or 0)
             registry_never_checked.labels(kind=kind).set(row[1] or 0)
-            registry_blocked.labels(kind=kind).set(row[2] or 0)
-            registry_failing.labels(kind=kind).set(row[3] or 0)
+            registry_blocked.labels(kind=kind, ats="all").set(row[2] or 0)
+            registry_failing.labels(kind=kind, ats="all").set(row[3] or 0)
             registry_oldest_check_age_seconds.labels(kind=kind).set(max(0, now - row[4]) if row[4] else 0)
+            for ats, backlog, blocked, failing in conn.execute(
+                    f"SELECT COALESCE({ats_col},'?'),"
+                    f" COALESCE(SUM(CASE WHEN is_active=1 AND next_poll_at<=? THEN 1 ELSE 0 END),0),"
+                    f" COALESCE(SUM(is_blocked),0),"
+                    f" COALESCE(SUM(CASE WHEN consecutive_failures>0 THEN 1 ELSE 0 END),0)"
+                    f" FROM {table} GROUP BY 1", (now,)):
+                registry_due_backlog.labels(kind=kind, ats=str(ats)).set(backlog)
+                registry_blocked.labels(kind=kind, ats=str(ats)).set(blocked)
+                registry_failing.labels(kind=kind, ats=str(ats)).set(failing)
         except Exception:
             continue          # a missing table/column must not break the other kind
+    refresh_listing_gauges(conn, now)
+
+
+# The niche adapter stores its VENDOR in `listing_targets.source` (unstop/cutshort/internshala)
+# while jobspy stores the literal "jobspy" there and puts its vendor in `kind`
+# (indeed/linkedin/naukri). That asymmetry is fine in the table and confusing in a metric, so it
+# is normalised here to the same (adapter, vendor-domain) pair the ingest metrics use.
+_NICHE_VENDORS = {"unstop": "unstop.com", "cutshort": "cutshort.io",
+                  "internshala": "internshala.com"}
+_JOBSPY_VENDORS = {"indeed": "indeed.com", "naukri": "naukri.com", "linkedin": "linkedin.com",
+                   "glassdoor": "glassdoor.com", "google": "google.com"}
+
+
+def _listing_identity(source, kind):
+    """(adapter, vendor-domain) for one listing_targets row."""
+    if source == "jobspy":
+        return "jobspy", _JOBSPY_VENDORS.get(kind, str(kind))
+    if source in _NICHE_VENDORS:
+        return "niche", _NICHE_VENDORS[source]
+    return str(source), str(source)
+
+
+def refresh_listing_gauges(conn, now: int) -> None:
+    """Export the LISTING queue (niche + jobspy) through the SAME registry gauges as boards.
+
+    A queue target is a listing page or a search query; a board is a company careers page. They
+    are different nouns but the same polling contract -- both carry poll_tier, next_poll_at,
+    last_checked_at, last_status, consecutive_failures and is_active -- so re-using the metric
+    names means every registry panel covers the queue-backed sources for free, split by
+    `kind` (niche / jobspy) instead of needing a parallel set of panels.
+
+    Deliberately NOT emitted for listing kinds: `blocked` (no is_blocked column) and the
+    india/total job counts (a listing target has no board-level job census). Leaving a gauge
+    unset is honest; setting it to 0 would assert something we did not measure.
+    """
+    try:
+        from src.registry.listings import TABLE
+    except Exception:
+        return
+    try:
+        rows = conn.execute(
+            f"SELECT source, kind, COALESCE(poll_tier,'unknown'), COALESCE(last_status,''),"
+            f" COUNT(*), COALESCE(SUM(is_active),0),"
+            f" COALESCE(SUM(CASE WHEN is_active=1 AND next_poll_at<=? THEN 1 ELSE 0 END),0),"
+            f" COALESCE(SUM(CASE WHEN last_checked_at IS NULL THEN 1 ELSE 0 END),0),"
+            f" COALESCE(SUM(CASE WHEN consecutive_failures>0 THEN 1 ELSE 0 END),0),"
+            f" MIN(CASE WHEN is_active=1 THEN last_checked_at END)"
+            f" FROM {TABLE} GROUP BY 1,2,3,4", (now,)).fetchall()
+    except Exception:
+        return                 # table not created yet (niche/jobspy never ran) -> nothing to say
+
+    tiers, active, backlog, never, failing, status, oldest = {}, {}, {}, {}, {}, {}, {}
+    for src, kind_col, tier, last_status, n, n_act, n_due, n_never, n_fail, min_seen in rows:
+        adapter, vendor = _listing_identity(src, kind_col)
+        tiers[(adapter, vendor, tier)] = tiers.get((adapter, vendor, tier), 0) + n
+        active[(adapter, vendor)] = active.get((adapter, vendor), 0) + n_act
+        backlog[(adapter, vendor)] = backlog.get((adapter, vendor), 0) + n_due
+        failing[(adapter, vendor)] = failing.get((adapter, vendor), 0) + n_fail
+        never[adapter] = never.get(adapter, 0) + n_never
+        # A never-polled target has last_status NULL; name it so it is not an empty label.
+        key = (adapter, last_status or "never_polled")
+        status[key] = status.get(key, 0) + n
+        if min_seen:
+            oldest[adapter] = min(oldest.get(adapter, min_seen), min_seen)
+
+    try:
+        for (adapter, vendor, tier), n in tiers.items():
+            registry_boards.labels(kind=adapter, ats=vendor, poll_tier=str(tier)).set(n)
+        for (adapter, vendor), n in active.items():
+            registry_boards_active.labels(kind=adapter, ats=vendor).set(n)
+        for (adapter, vendor), n in backlog.items():
+            registry_due_backlog.labels(kind=adapter, ats=vendor).set(n)
+        for (adapter, vendor), n in failing.items():
+            registry_failing.labels(kind=adapter, ats=vendor).set(n)
+        for (adapter, last_status), n in status.items():
+            registry_boards_status.labels(kind=adapter, last_status=last_status).set(n)
+        for adapter, n in never.items():
+            registry_never_checked.labels(kind=adapter).set(n)
+        # kind-level rollups, so `{ats="all"}` and `max by (kind)` mean the same thing here as
+        # they do for boards.
+        for adapter in {a for a, _ in active}:
+            registry_due_backlog.labels(kind=adapter, ats="all").set(
+                sum(v for (a, _), v in backlog.items() if a == adapter))
+            registry_failing.labels(kind=adapter, ats="all").set(
+                sum(v for (a, _), v in failing.items() if a == adapter))
+            registry_oldest_check_age_seconds.labels(kind=adapter).set(
+                max(0, now - oldest[adapter]) if adapter in oldest else 0)
+    except Exception:
+        return
 
 
 def record_ingest(source: str, stats: dict) -> None:
@@ -244,6 +383,43 @@ def record_ingest(source: str, stats: dict) -> None:
             jobs_written_experience.labels(source, band).inc(n)
     if stats.get("reposts"):
         reposts_total.labels(source).inc(stats["reposts"])
+
+
+def record_ungated_seen(source: str, per_platform: dict) -> None:
+    """Report `raw_items_seen` for an adapter that applies NO pre-pipeline gate.
+
+    For those sources every row read is a row passed on, so the pipeline's own per-platform
+    fetch counts ARE the raw counts. Called from the orchestrator (which knows the adapter) so
+    each India-native adapter does not have to remember to do it. Fail-open.
+    """
+    if not per_platform:
+        return
+    try:
+        for platform, n in per_platform.items():
+            if n:
+                raw_items_seen.labels(source, str(platform)).inc(n)
+    except Exception:
+        pass
+
+
+def record_target_poll(source: str, platform: str, verdict: str) -> None:
+    """One queue target polled. Fail-open — telemetry must never cost a target its rows."""
+    try:
+        target_polls.labels(source, str(platform), str(verdict)).inc()
+    except Exception:
+        pass
+
+
+def record_listing_rows(source: str, platform: str, rows: int, new: int) -> None:
+    """Listing throughput for one vendor. `new` flat at zero while `rows` stays high is the
+    signature of a seen-cache wrongly reporting everything as already seen."""
+    try:
+        if rows:
+            listing_rows_seen.labels(source, str(platform)).inc(rows)
+        if new:
+            listing_rows_new.labels(source, str(platform)).inc(new)
+    except Exception:
+        pass
 
 
 def record_gate(source: str, platform: str, seen: int, not_india: int, not_tech: int) -> None:

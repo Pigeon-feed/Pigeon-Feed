@@ -30,11 +30,19 @@ import os
 VIZ_VERSION = "13.2.0-30537469096"
 OUT_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# ATS platform codes as they appear on the REGISTRY gauges (the registry speaks short codes;
-# the ingest metrics speak domains). Surfaced in panel descriptions so one dashboard doesn't
-# read "gh" while its neighbour reads "greenhouse.io" with nothing connecting them.
+# ATS platform codes as they appear on the REGISTRY gauges (the board registry speaks short
+# codes; the ingest metrics and the LISTING registry speak domains). Surfaced in panel
+# descriptions so one dashboard doesn't read "gh" while its neighbour reads "greenhouse.io"
+# with nothing connecting them.
 ATS_CODE_KEY = ("gh=greenhouse · lv=lever · as=ashby · sr=smartrecruiters · wk=workable · "
                 "bz=breezy · ke=keka · zr=zoho · gt=greythr · zp=zappyhire")
+
+# The vocabulary note that has to appear wherever boards and listing targets share a panel.
+POLLING_UNIT_NOTE = (
+    "A POLLING UNIT is whatever that source schedules: for ats/workday it is a company careers "
+    "BOARD, for niche/jobspy it is a listing page or search QUERY. Different nouns, identical "
+    "polling contract (poll tier, next-poll time, last status, failure streak), so they share "
+    "these panels and split on `kind`.")
 
 GREEN, RED, AMBER, BLUE, PURPLE = "green", "red", "orange", "blue", "purple"
 

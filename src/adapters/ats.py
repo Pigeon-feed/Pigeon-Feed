@@ -46,6 +46,10 @@ class AtsAdapter:
     needs_enrichment = False
     source_scoped = False   # ATS boards are mixed (all roles) -> classify strictly
     extra_is_prose = False  # ATS RawJobs carry no `extra` at all
+    # ATS boards are GLOBAL, so this adapter filters to India + tech ITSELF, before the
+    # pipeline. It therefore owns its own `raw_items_seen` accounting (see record_gate below);
+    # the orchestrator must not also count `fetched` as "read", or the two would double.
+    applies_gate = True
 
     def __init__(self, max_boards: Optional[int] = None):
         self.max_boards = max_boards

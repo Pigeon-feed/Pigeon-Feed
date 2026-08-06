@@ -1,6 +1,6 @@
 # Pigeon Grafana (Grafana Cloud)
 
-Three dashboards, one alert-rule file, and a generator that builds the dashboards.
+Three dashboards and the generator that builds them.
 
 | File | What |
 |---|---|
@@ -8,8 +8,12 @@ Three dashboards, one alert-rule file, and a generator that builds the dashboard
 | `pigeon-supply.json` | **Pigeon Supply** — where jobs come from and whether each source earns its poll budget. The funnel, the per-platform scorecard, churn. |
 | `pigeon-engine.json` | **Pigeon Engine** — the machinery. Registry/poller, run performance, the two latencies, embedding, and the log panes. |
 | `build_dashboards.py` + `_dashboard_lib.py` | The generator. **Edit these, not the JSON.** |
-| `pigeon-alerts.json` | Grafana-managed alert rules (critical + warning groups). |
-| `pigeon-pipeline.json` | The previous single dashboard. Superseded by the three above — kept so you can compare, delete once you are happy. |
+
+There are no alert rules here. The old `pigeon-alerts.json` was never wired up and several of
+its rules encoded semantics that turned out to be wrong (thresholding job *age* as if it were
+delivery latency, which would have paged constantly), so it was deleted rather than left lying
+around looking authoritative. `pigeon-pipeline.json`, the single dashboard these three replaced,
+is gone for the same reason.
 
 Queries live in the generator; the metric contract lives in `feed/src/metrics.py` and
 `bot/core/metrics.py`. `.plan/observability-queries.md` records the original Phase 3d design.
@@ -78,40 +82,78 @@ The things the previous dashboard got bitten by, now applied consistently:
   latency* (`first_seen` → delivered) is the part we control and should be minutes. Only the
   second one is worth alerting on.
 
-## 6. Registry vocabulary
+## 6. Does this cover the adapters that are not on yet?
 
-The registry gauges label platforms with short codes; the ingest metrics use domains:
+There are six adapters: `ats`, `workday`, `niche`, `jobspy`, `naukri`, `wellfound`. Most of the
+dashboard covers all six with no further work, and the parts that do not are marked as such.
+
+**Covers every adapter automatically.** Everything on Supply, and the flow/mix rows on Overview,
+hangs off `pipeline.ingest`, which is adapter-agnostic. The `platform` label comes from
+`RawJob.source`, so a newly enabled adapter shows up on its own — `unstop.com`, `indeed.com`,
+`wellfound.com` and the rest appear the moment jobs flow.
+
+**Board-only, and correct to be.** India yield per platform and Blocked boards read a board-level
+job census and an `is_blocked` column that a listing target does not have. Those panels sit in a
+row titled *Board catalogue yield (ats / workday only)* so an absent series reads as "not
+applicable" rather than "broken". Leaving a gauge unset is honest; setting it to 0 would assert
+something that was never measured.
+
+**Shared, via one vocabulary.** A **polling unit** is whatever a source schedules: a company
+careers *board* for ats/workday, a listing page or search *query* for niche/jobspy. Different
+nouns, identical polling contract — poll tier, next-poll time, last status, failure streak — so
+the registry gauges are emitted for both and every registry panel splits on `kind`. The
+`feed_registry_*` metric names still say "boards" for continuity with the history already in
+Prometheus; the panels say "units".
+
+**Queue-only.** *Target poll verdicts* and *Listing rows: seen vs new* apply only to the
+queue-backed sources and read "niche/jobspy off" when they are not running.
+
+**No queue at all.** `naukri` and `wellfound` are whole-run browser fetchers with no per-item
+poll state, so they appear in every job-flow panel and in none of the registry ones. That is a
+property of those adapters, not a gap here.
+
+## 7. Registry vocabulary
+
+One label, two alphabets. The **board** registry labels vendors with short codes; the **listing**
+registry and every ingest metric use domains:
 
 `gh`=greenhouse · `lv`=lever · `as`=ashby · `sr`=smartrecruiters · `wk`=workable ·
 `bz`=breezy · `ke`=keka · `zr`=zoho · `gt`=greythr · `zp`=zappyhire
 
-Panels that use the short codes repeat this key in their description.
+Panels that can show the short codes repeat this key in their description. Everything outside
+the board registry speaks domains only — `source` names the **adapter** (ats/workday/niche/…)
+and `platform` names the **vendor** (`greenhouse.io`, `cutshort.io`, `indeed.com`). Before
+that rule the codebase had four names for one vendor (`niche`, `niche:cutshort`, `cutshort`,
+`cutshort.io`), none of which joined, so nothing could put a vendor's cost next to its yield.
 
-Registry panels use `max by (kind) (...)` rather than `{ats="all"}`. The per-platform `ats`
-label on `feed_registry_{due_backlog,blocked,failing}` was added after the currently-deployed
-build, so `{ats="all"}` matches nothing there — that is why the old "Due backlog" panel read
-No data. `max by (kind)` returns the kind-level total under both metric shapes, so the panel
-survives the deploy in either direction.
+Registry panels use `max by (kind) (...)` rather than `{ats="all"}`. The rollup is the sum of
+its parts, so `max` returns the kind-level total whether or not a build emits the per-vendor
+`ats` label — and that label has already been reverted off main once. A panel that breaks on a
+rollback is a panel you stop trusting. Never `sum by (kind)` over those three gauges: that adds
+the rollup to its own parts and doubles the answer.
 
-## 7. Apply the alert rules
+## 8. Alerting (deliberately not built here)
 
-**Replace `${prom}` and `${loki}` with your real datasource UIDs first** (Connections → Data
-sources → your Prometheus/Loki → "Datasource UID"). Provisioning files do not resolve
-template variables.
+The old rule file was deleted rather than revised. It had never been applied, and enough of it
+was wrong that keeping it would have been worse than having nothing — most importantly it
+thresholded `feed_delivery_latency_seconds` in minutes, which is *job age at delivery*, runs to
+hours by design, and would therefore have paged continuously.
 
-**UI import (Grafana 11+):** Alerting → Alert rules → **Import** → upload `pigeon-alerts.json`.
+When you do want alerts, the honest starting set is small:
 
-**Routing (set once in the UI):** Alerting → Contact points → **Telegram** (BotFather token +
-admin chat id; Parse Mode = None). Notification policy: route by `severity` — `critical`
-instant (group wait 0s), `warning` grouped (group wait 5m). See
-`.plan/observability-queries.md` §4.
+| Condition | Metric | Why this one |
+|---|---|---|
+| Feed is not being scraped | `up{job="feed"} == 0` for 5m | everything else goes flat for this reason |
+| A source has stalled silently | `time() - max by (source) (feed_source_last_success_timestamp_seconds) > 3*3600` | the cross-run backstop the app's circuit breaker cannot see |
+| The pusher is wedged | p95 of `feed_pipeline_latency_seconds` > 30m | the latency we actually control — **not** the age one |
+| Delivery backlog is growing | `feed_delivery_queue_depth` > 500 for 30m | meaningful now the gauge is uncapped |
+| Memory heading for the OOM killer | `process_resident_memory_bytes{job="feed"} > 1.6e9` | 2 GB box |
 
-> The alert rules have **not** been revised alongside these dashboards. Several of them
-> reference the old panel semantics (notably anything thresholding
-> `feed_delivery_latency_seconds` in minutes, which is job age and not our speed). Worth a
-> pass before relying on them.
+Keep the ownership split: the app fires instant, context-rich alerts (breaker trip, Groq key
+exhaustion) through the bot; Grafana owns the slow cross-run backstop. Putting the same
+condition in both double-pages.
 
-## 8. Keeping it in sync
+## 9. Keeping it in sync
 
 - **Metric contract:** `feed/src/metrics.py` + `bot/core/metrics.py` are the single source of
   truth. Change a metric there, then change the generator here.

@@ -29,7 +29,7 @@
       "spec": {
         "id": 1,
         "title": "Postings read",
-        "description": "[after deploy] Every posting we actually looked at, BEFORE any filter. The old funnel started after the India and tech gates, so the two biggest filters in the system were counted nowhere and this number did not exist.",
+        "description": "[after deploy] Every posting we actually looked at, BEFORE any filter, across ALL sources. The old funnel started after the India and tech gates, so the two biggest filters in the system were counted nowhere and this number did not exist. Note the two halves: ats/workday poll GLOBAL boards and gate them down to India tech, so for them 'read' is far larger than 'reached the pipeline'. niche/jobspy/naukri/wellfound are India-native and gate nothing, so for them the two numbers are equal.",
         "links": [],
         "data": {
           "kind": "QueryGroup",
@@ -47,7 +47,7 @@
                     },
                     "spec": {
                       "editorMode": "code",
-                      "expr": "sum(increase(feed_raw_items_seen_total[24h])) or vector(0)",
+                      "expr": "sum(increase(feed_raw_items_seen_total{source=~\"$source\"}[24h])) or vector(0)",
                       "range": true,
                       "legendFormat": "postings read"
                     }
@@ -112,7 +112,7 @@
       "spec": {
         "id": 2,
         "title": "Rejected: not India",
-        "description": "[after deploy] ATS boards are global; most of what they return is not an India role.",
+        "description": "[after deploy] ats/workday only - they poll global boards and most of what comes back is not an India role. The India-native sources never reject on location, so they contribute nothing here by design.",
         "links": [],
         "data": {
           "kind": "QueryGroup",
@@ -130,7 +130,7 @@
                     },
                     "spec": {
                       "editorMode": "code",
-                      "expr": "sum(increase(feed_gate_rejected_total{gate=\"not_india\"}[24h])) or vector(0)",
+                      "expr": "sum(increase(feed_gate_rejected_total{gate=\"not_india\", source=~\"$source\"}[24h])) or vector(0)",
                       "range": true,
                       "legendFormat": "rejected: not india"
                     }
@@ -195,7 +195,7 @@
       "spec": {
         "id": 3,
         "title": "Rejected: not tech",
-        "description": "[after deploy] India roles that are not tech. India is tested first, so this is a subset of India-eligible postings, not of everything.",
+        "description": "[after deploy] India roles that are not tech, ats/workday only. India is tested first, so this is a subset of India-eligible postings, not of everything. For the India-native sources the equivalent rejection happens inside the pipeline and shows up on 'Drops inside the pipeline' as `nontech`.",
         "links": [],
         "data": {
           "kind": "QueryGroup",
@@ -213,7 +213,7 @@
                     },
                     "spec": {
                       "editorMode": "code",
-                      "expr": "sum(increase(feed_gate_rejected_total{gate=\"not_tech\"}[24h])) or vector(0)",
+                      "expr": "sum(increase(feed_gate_rejected_total{gate=\"not_tech\", source=~\"$source\"}[24h])) or vector(0)",
                       "range": true,
                       "legendFormat": "rejected: not tech"
                     }
@@ -296,7 +296,7 @@
                     },
                     "spec": {
                       "editorMode": "code",
-                      "expr": "sum(increase(feed_jobs_fetched_total[24h])) or vector(0)",
+                      "expr": "sum(increase(feed_jobs_fetched_total{source=~\"$source\"}[24h])) or vector(0)",
                       "range": true,
                       "legendFormat": "reached the pipeline"
                     }
@@ -378,7 +378,7 @@
                     },
                     "spec": {
                       "editorMode": "code",
-                      "expr": "sum(increase(feed_jobs_deduped_total[24h])) or vector(0)",
+                      "expr": "sum(increase(feed_jobs_deduped_total{source=~\"$source\"}[24h])) or vector(0)",
                       "range": true,
                       "legendFormat": "already in the ledger"
                     }
@@ -460,7 +460,7 @@
                     },
                     "spec": {
                       "editorMode": "code",
-                      "expr": "sum(increase(feed_jobs_written_total[24h])) or vector(0)",
+                      "expr": "sum(increase(feed_jobs_written_total{source=~\"$source\"}[24h])) or vector(0)",
                       "range": true,
                       "legendFormat": "written"
                     }
@@ -524,7 +524,7 @@
       "spec": {
         "id": 7,
         "title": "New-job yield",
-        "description": "[after deploy] Written divided by postings read. Expect a fraction of one percent - roughly one new job per two hundred postings examined. This is the headline efficiency number for the whole supply side, and the denominator for it did not exist before.",
+        "description": "[after deploy] Written divided by postings read, across every source. For ATS expect a fraction of one percent - roughly one new job per two hundred postings examined. The India-native sources should score far higher, because they gate nothing and their listings are already India tech. This is the headline efficiency number for the supply side, and its denominator did not exist before. Use the Source picker to read it one adapter at a time - the blended number across a gating and a non-gating source is not very meaningful.",
         "links": [],
         "data": {
           "kind": "QueryGroup",
@@ -542,7 +542,7 @@
                     },
                     "spec": {
                       "editorMode": "code",
-                      "expr": "sum(increase(feed_jobs_written_total[24h])) / sum(increase(feed_raw_items_seen_total[24h]))",
+                      "expr": "sum(increase(feed_jobs_written_total{source=~\"$source\"}[24h])) / sum(increase(feed_raw_items_seen_total{source=~\"$source\"}[24h]))",
                       "range": true,
                       "legendFormat": "yield"
                     }

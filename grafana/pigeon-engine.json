@@ -28,8 +28,8 @@
       "kind": "Panel",
       "spec": {
         "id": 1,
-        "title": "Boards by poll tier",
-        "description": "How the scheduler is spending its budget, and the most useful registry signal there is - it was collected all along and shown on no panel. `new` is the probation tier for boards not yet proven; a large and unshrinking `new` means the initial sweep is still running. `dormant` boards yield no India jobs and are re-checked rarely.",
+        "title": "Polling units by tier",
+        "description": "A POLLING UNIT is whatever that source schedules: for ats/workday it is a company careers BOARD, for niche/jobspy it is a listing page or search QUERY. Different nouns, identical polling contract (poll tier, next-poll time, last status, failure streak), so they share these panels and split on `kind`. How the scheduler is spending its budget, and the most useful registry signal there is - it was collected all along and shown on no panel. Board tiers: `new` is probation for an unproven board, `dormant` yields no India jobs and is re-checked rarely. Listing tiers run hot > fast > medium > slow > floor, demoted a step each time a target returns nothing new.",
         "links": [],
         "data": {
           "kind": "QueryGroup",
@@ -47,9 +47,9 @@
                     },
                     "spec": {
                       "editorMode": "code",
-                      "expr": "sum by (poll_tier) (feed_registry_boards{kind=~\"$kind\"})",
+                      "expr": "sum by (kind, poll_tier) (feed_registry_boards{kind=~\"$kind\"})",
                       "range": true,
-                      "legendFormat": "{{poll_tier}}"
+                      "legendFormat": "{{kind}} {{poll_tier}}"
                     }
                   },
                   "refId": "A",
@@ -103,7 +103,7 @@
                   "axisBorderShow": false,
                   "axisCenteredZero": false,
                   "axisColorMode": "text",
-                  "axisLabel": "boards",
+                  "axisLabel": "units",
                   "axisPlacement": "auto",
                   "barAlignment": 0,
                   "barWidthFactor": 0.6,
@@ -144,8 +144,8 @@
       "kind": "Panel",
       "spec": {
         "id": 2,
-        "title": "Boards by last poll result",
-        "description": "The real sweep-progress signal, and another metric that existed but was never plotted. not_modified means an ETag 304 - the board answered and had nothing new, which is the cheap healthy case. `error` is the count that matches the failing-boards panel.",
+        "title": "Polling units by last result",
+        "description": "The real sweep-progress signal, and another metric that existed but was never plotted. For boards, `not_modified` is an ETag 304 - it answered and had nothing new, the cheap healthy case. For listing targets, `no_new` is the same idea, `exhausted` means the pages ran out and `unlisted` means the target no longer appears and has been retired. `never_polled` is the honest name for a unit the sweep has not reached yet.",
         "links": [],
         "data": {
           "kind": "QueryGroup",
@@ -163,9 +163,9 @@
                     },
                     "spec": {
                       "editorMode": "code",
-                      "expr": "sum by (last_status) (feed_registry_boards_status{kind=~\"$kind\"})",
+                      "expr": "sum by (kind, last_status) (feed_registry_boards_status{kind=~\"$kind\"})",
                       "range": true,
-                      "legendFormat": "{{last_status}}"
+                      "legendFormat": "{{kind}} {{last_status}}"
                     }
                   },
                   "refId": "A",
@@ -234,7 +234,7 @@
       "spec": {
         "id": 3,
         "title": "Due backlog",
-        "description": "Active boards already past next_poll_at. Rising means the poller is falling behind and boards are going stale. Uses max by (kind) deliberately: it returns the kind-level total whether or not this feed build emits the per-platform split, so the panel survives the deploy either way. The old panel asked for {ats=\"all\"}, which matches nothing on the currently deployed build - that is why it read No data.",
+        "description": "Polling units already past their next-poll time. Rising means the poller is falling behind and units are going stale. Uses max by (kind) deliberately: the ats=\"all\" rollup is the sum of its parts, so max returns the kind-level total whether or not a build emits the per-vendor split. That label has been reverted off main once already, and a panel that breaks on a rollback is one you stop trusting.",
         "links": [],
         "data": {
           "kind": "QueryGroup",
@@ -252,7 +252,7 @@
                     },
                     "spec": {
                       "editorMode": "code",
-                      "expr": "max by (kind) (feed_registry_due_backlog)",
+                      "expr": "max by (kind) (feed_registry_due_backlog{kind=~\"$kind\"})",
                       "range": true,
                       "legendFormat": "{{kind}}"
                     }
@@ -316,7 +316,7 @@
                   "axisBorderShow": false,
                   "axisCenteredZero": false,
                   "axisColorMode": "text",
-                  "axisLabel": "boards due",
+                  "axisLabel": "units due",
                   "axisPlacement": "auto",
                   "barAlignment": 0,
                   "barWidthFactor": 0.6,
@@ -357,8 +357,8 @@
       "kind": "Panel",
       "spec": {
         "id": 4,
-        "title": "Boards with consecutive failures",
-        "description": "A board that failed its last poll. At this catalogue size a large number is normal background churn (a scrape misses, a board 404s) and it is only interesting when it JUMPS or when it clusters on one vendor - see the panel to the right. Deliberately NOT stacked with blocked: they are different states with different responses, and stacking them produced a total that meant nothing.",
+        "title": "Units with consecutive failures",
+        "description": "A unit that failed its last poll. At board scale a large number is normal background churn (a scrape misses, a board 404s) and it is only interesting when it JUMPS or clusters on one vendor - see the panel to the right. For niche/jobspy the counts are small enough that any non-zero value is worth a look. Deliberately NOT stacked with blocked: different states, different responses, and stacking them produced a total that meant nothing.",
         "links": [],
         "data": {
           "kind": "QueryGroup",
@@ -376,7 +376,7 @@
                     },
                     "spec": {
                       "editorMode": "code",
-                      "expr": "max by (kind) (feed_registry_failing)",
+                      "expr": "max by (kind) (feed_registry_failing{kind=~\"$kind\"})",
                       "range": true,
                       "legendFormat": "{{kind}}"
                     }
@@ -432,7 +432,7 @@
                   "axisBorderShow": false,
                   "axisCenteredZero": false,
                   "axisColorMode": "text",
-                  "axisLabel": "boards",
+                  "axisLabel": "units",
                   "axisPlacement": "auto",
                   "barAlignment": 0,
                   "barWidthFactor": 0.6,
@@ -473,8 +473,8 @@
       "kind": "Panel",
       "spec": {
         "id": 5,
-        "title": "Failing boards by platform",
-        "description": "Per-vendor breakdown of the panel to the left. A spike confined to one vendor is that vendor rate-limiting or changing its API; a spike across all of them is usually the host's network. gh=greenhouse \u00b7 lv=lever \u00b7 as=ashby \u00b7 sr=smartrecruiters \u00b7 wk=workable \u00b7 bz=breezy \u00b7 ke=keka \u00b7 zr=zoho \u00b7 gt=greythr \u00b7 zp=zappyhire. [after deploy] before the per-platform labels ship this shows one series per kind instead, which is the same information at lower resolution.",
+        "title": "Failing units by vendor",
+        "description": "Per-vendor breakdown of the panel to the left, and the whole reason the vendor label exists. A spike confined to one vendor is that vendor rate-limiting or changing its API; a spike across all of them is usually the host's network. Boards use short codes, listing targets use domains: gh=greenhouse \u00b7 lv=lever \u00b7 as=ashby \u00b7 sr=smartrecruiters \u00b7 wk=workable \u00b7 bz=breezy \u00b7 ke=keka \u00b7 zr=zoho \u00b7 gt=greythr \u00b7 zp=zappyhire",
         "links": [],
         "data": {
           "kind": "QueryGroup",
@@ -492,7 +492,7 @@
                     },
                     "spec": {
                       "editorMode": "code",
-                      "expr": "feed_registry_failing{ats!=\"all\"}",
+                      "expr": "feed_registry_failing{ats!=\"all\", kind=~\"$kind\"}",
                       "range": true,
                       "legendFormat": "{{kind}} {{ats}}"
                     }
@@ -548,7 +548,7 @@
                   "axisBorderShow": false,
                   "axisCenteredZero": false,
                   "axisColorMode": "text",
-                  "axisLabel": "boards",
+                  "axisLabel": "units",
                   "axisPlacement": "auto",
                   "barAlignment": 0,
                   "barWidthFactor": 0.6,
@@ -590,7 +590,7 @@
       "spec": {
         "id": 6,
         "title": "Blocked boards",
-        "description": "Boards explicitly marked blocked. Currently zero in production. Unlike failing, any sustained non-zero value here is worth looking at.",
+        "description": "Boards explicitly marked blocked. Currently zero in production. Unlike failing, any sustained non-zero value here is worth looking at. Board kinds only - a listing target has no blocked state, so niche/jobspy never appear here. An absent series is honest; a zero would assert something we did not measure.",
         "links": [],
         "data": {
           "kind": "QueryGroup",
@@ -709,8 +709,8 @@
       "kind": "Panel",
       "spec": {
         "id": 7,
-        "title": "Longest-unpolled board",
-        "description": "Age of the least-recently-checked active board. Rendered in seconds so Grafana picks the readable scale by itself.",
+        "title": "Longest-unpolled unit",
+        "description": "Age of the least-recently-checked ACTIVE unit, per kind. Rendered in seconds so Grafana picks the readable scale by itself.",
         "links": [],
         "data": {
           "kind": "QueryGroup",
@@ -799,8 +799,8 @@
       "kind": "Panel",
       "spec": {
         "id": 8,
-        "title": "Active boards by platform",
-        "description": "Catalogue size per vendor. Note this counts is_active, which is NOT the same as being polled often - a board can be active and still sit on the dormant tier. Read this together with Boards by poll tier. gh=greenhouse \u00b7 lv=lever \u00b7 as=ashby \u00b7 sr=smartrecruiters \u00b7 wk=workable \u00b7 bz=breezy \u00b7 ke=keka \u00b7 zr=zoho \u00b7 gt=greythr \u00b7 zp=zappyhire",
+        "title": "Active units by vendor",
+        "description": "Queue size per vendor. Note this counts is_active, which is NOT the same as being polled often - a board can be active and still sit on the dormant tier. Read it together with Polling units by tier. gh=greenhouse \u00b7 lv=lever \u00b7 as=ashby \u00b7 sr=smartrecruiters \u00b7 wk=workable \u00b7 bz=breezy \u00b7 ke=keka \u00b7 zr=zoho \u00b7 gt=greythr \u00b7 zp=zappyhire",
         "links": [],
         "data": {
           "kind": "QueryGroup",
@@ -818,9 +818,9 @@
                     },
                     "spec": {
                       "editorMode": "code",
-                      "expr": "sum by (ats) (feed_registry_boards_active)",
+                      "expr": "sum by (kind, ats) (feed_registry_boards_active{kind=~\"$kind\"})",
                       "range": true,
-                      "legendFormat": "{{ats}}"
+                      "legendFormat": "{{kind}} {{ats}}"
                     }
                   },
                   "refId": "A",
@@ -884,12 +884,267 @@
         }
       }
     },
+    "panel-24": {
+      "kind": "Panel",
+      "spec": {
+        "id": 24,
+        "title": "Target poll verdicts per hour",
+        "description": "One poll of one listing page or search query, for the queue-backed sources. This is where jobspy's real failure surface finally becomes a graph: `blocked` is the IP or the query pattern being refused (406/429/recaptcha), `broken` is a config or library-shape problem, `empty` is a genuinely healthy 'nothing new'. Those three used to be indistinguishable from outside, and all three were being written into the source-runs counter under a made-up source name.",
+        "links": [],
+        "data": {
+          "kind": "QueryGroup",
+          "spec": {
+            "queries": [
+              {
+                "kind": "PanelQuery",
+                "spec": {
+                  "query": {
+                    "kind": "DataQuery",
+                    "group": "prometheus",
+                    "version": "v0",
+                    "datasource": {
+                      "name": "${prom}"
+                    },
+                    "spec": {
+                      "editorMode": "code",
+                      "expr": "sum by (source, platform, verdict) (rate(feed_target_polls_total[30m])) * 3600",
+                      "range": true,
+                      "legendFormat": "{{platform}} {{verdict}}"
+                    }
+                  },
+                  "refId": "A",
+                  "hidden": false
+                }
+              }
+            ],
+            "transformations": [],
+            "queryOptions": {}
+          }
+        },
+        "vizConfig": {
+          "kind": "VizConfig",
+          "group": "timeseries",
+          "version": "13.2.0-30537469096",
+          "spec": {
+            "options": {
+              "legend": {
+                "calcs": [
+                  "mean",
+                  "max"
+                ],
+                "displayMode": "table",
+                "placement": "bottom",
+                "showLegend": true
+              },
+              "tooltip": {
+                "hideZeros": false,
+                "mode": "multi",
+                "sort": "desc"
+              }
+            },
+            "fieldConfig": {
+              "defaults": {
+                "unit": "short",
+                "color": {
+                  "mode": "palette-classic"
+                },
+                "thresholds": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "value": null,
+                      "color": "green"
+                    }
+                  ]
+                },
+                "decimals": 0,
+                "min": 0,
+                "noValue": "niche/jobspy off",
+                "custom": {
+                  "axisBorderShow": false,
+                  "axisCenteredZero": false,
+                  "axisColorMode": "text",
+                  "axisLabel": "polls/hour",
+                  "axisPlacement": "auto",
+                  "barAlignment": 0,
+                  "barWidthFactor": 0.6,
+                  "drawStyle": "line",
+                  "fillOpacity": 30,
+                  "gradientMode": "none",
+                  "hideFrom": {
+                    "legend": false,
+                    "tooltip": false,
+                    "viz": false
+                  },
+                  "insertNulls": false,
+                  "lineInterpolation": "linear",
+                  "lineWidth": 2,
+                  "pointSize": 5,
+                  "scaleDistribution": {
+                    "type": "linear"
+                  },
+                  "showPoints": "never",
+                  "showValues": false,
+                  "spanNulls": true,
+                  "stacking": {
+                    "group": "A",
+                    "mode": "normal"
+                  },
+                  "thresholdsStyle": {
+                    "mode": "off"
+                  }
+                }
+              },
+              "overrides": []
+            }
+          }
+        }
+      }
+    },
+    "panel-25": {
+      "kind": "Panel",
+      "spec": {
+        "id": 25,
+        "title": "Listing rows: seen vs new",
+        "description": "The seen-cache health check, and the one failure mode that hides from every other panel: a cache that WRONGLY reports 'already seen' produces a perfectly healthy-looking run - fetches succeed, no errors, no failures - and zero jobs. `seen` staying high while `new` sits flat at zero across every vendor is that signature. `new` is also what the tier policy reacts to, so it drives the whole queue cadence.",
+        "links": [],
+        "data": {
+          "kind": "QueryGroup",
+          "spec": {
+            "queries": [
+              {
+                "kind": "PanelQuery",
+                "spec": {
+                  "query": {
+                    "kind": "DataQuery",
+                    "group": "prometheus",
+                    "version": "v0",
+                    "datasource": {
+                      "name": "${prom}"
+                    },
+                    "spec": {
+                      "editorMode": "code",
+                      "expr": "sum by (platform) (rate(feed_listing_rows_seen_total[30m])) * 3600",
+                      "range": true,
+                      "legendFormat": "seen {{platform}}"
+                    }
+                  },
+                  "refId": "A",
+                  "hidden": false
+                }
+              },
+              {
+                "kind": "PanelQuery",
+                "spec": {
+                  "query": {
+                    "kind": "DataQuery",
+                    "group": "prometheus",
+                    "version": "v0",
+                    "datasource": {
+                      "name": "${prom}"
+                    },
+                    "spec": {
+                      "editorMode": "code",
+                      "expr": "sum by (platform) (rate(feed_listing_rows_new_total[30m])) * 3600",
+                      "range": true,
+                      "legendFormat": "new {{platform}}"
+                    }
+                  },
+                  "refId": "B",
+                  "hidden": false
+                }
+              }
+            ],
+            "transformations": [],
+            "queryOptions": {}
+          }
+        },
+        "vizConfig": {
+          "kind": "VizConfig",
+          "group": "timeseries",
+          "version": "13.2.0-30537469096",
+          "spec": {
+            "options": {
+              "legend": {
+                "calcs": [
+                  "mean",
+                  "max"
+                ],
+                "displayMode": "table",
+                "placement": "bottom",
+                "showLegend": true
+              },
+              "tooltip": {
+                "hideZeros": false,
+                "mode": "multi",
+                "sort": "desc"
+              }
+            },
+            "fieldConfig": {
+              "defaults": {
+                "unit": "short",
+                "color": {
+                  "mode": "palette-classic"
+                },
+                "thresholds": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "value": null,
+                      "color": "green"
+                    }
+                  ]
+                },
+                "decimals": 0,
+                "min": 0,
+                "noValue": "niche/jobspy off",
+                "custom": {
+                  "axisBorderShow": false,
+                  "axisCenteredZero": false,
+                  "axisColorMode": "text",
+                  "axisLabel": "rows/hour",
+                  "axisPlacement": "auto",
+                  "barAlignment": 0,
+                  "barWidthFactor": 0.6,
+                  "drawStyle": "line",
+                  "fillOpacity": 10,
+                  "gradientMode": "none",
+                  "hideFrom": {
+                    "legend": false,
+                    "tooltip": false,
+                    "viz": false
+                  },
+                  "insertNulls": false,
+                  "lineInterpolation": "linear",
+                  "lineWidth": 2,
+                  "pointSize": 5,
+                  "scaleDistribution": {
+                    "type": "linear"
+                  },
+                  "showPoints": "never",
+                  "showValues": false,
+                  "spanNulls": true,
+                  "stacking": {
+                    "group": "A",
+                    "mode": "none"
+                  },
+                  "thresholdsStyle": {
+                    "mode": "off"
+                  }
+                }
+              },
+              "overrides": []
+            }
+          }
+        }
+      }
+    },
     "panel-9": {
       "kind": "Panel",
       "spec": {
         "id": 9,
         "title": "India yield per platform",
-        "description": "India jobs as a SHARE of all jobs each vendor's boards advertise. The old panel plotted the two raw counts on one axis - 450,000 total against a few thousand India - which pinned the India line to zero and made the panel unreadable. A ratio has one magnitude. gh=greenhouse \u00b7 lv=lever \u00b7 as=ashby \u00b7 sr=smartrecruiters \u00b7 wk=workable \u00b7 bz=breezy \u00b7 ke=keka \u00b7 zr=zoho \u00b7 gt=greythr \u00b7 zp=zappyhire",
+        "description": "BOARD kinds only - a listing target has no job census, so niche/jobspy never appear here and that is correct, not missing data. India jobs as a SHARE of all jobs each vendor's boards advertise. The old panel plotted the two raw counts on one axis - 450,000 total against a few thousand India - which pinned the India line to zero and made the panel unreadable. A ratio has one magnitude. gh=greenhouse \u00b7 lv=lever \u00b7 as=ashby \u00b7 sr=smartrecruiters \u00b7 wk=workable \u00b7 bz=breezy \u00b7 ke=keka \u00b7 zr=zoho \u00b7 gt=greythr \u00b7 zp=zappyhire",
         "links": [],
         "data": {
           "kind": "QueryGroup",
@@ -1230,7 +1485,7 @@
       "spec": {
         "id": 12,
         "title": "Source runs per hour",
-        "description": "Per HOUR. The old panel plotted runs per SECOND, which for a job that runs every couple of minutes is 0.008 - every y-axis gridline rendered as 0.0 and the panel carried no readable number at all.",
+        "description": "One TICK of one adapter: ats/workday/niche/jobspy/naukri/wellfound, success or error, nothing else. The queue-backed sources used to write their per-TARGET outcomes into this same counter under invented source names, so a sum here double-counted one parent tick plus N target polls. Per-target outcomes now have their own panel. Per HOUR: the old panel plotted runs per SECOND, which for a job running every couple of minutes is 0.008 - every gridline rendered 0.0.",
         "links": [],
         "data": {
           "kind": "QueryGroup",
@@ -2794,7 +3049,7 @@
         {
           "kind": "RowsLayoutRow",
           "spec": {
-            "title": "Board health by platform",
+            "title": "Health by vendor",
             "collapse": false,
             "layout": {
               "kind": "GridLayout",
@@ -2825,12 +3080,66 @@
                         "name": "panel-8"
                       }
                     }
-                  },
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "kind": "RowsLayoutRow",
+          "spec": {
+            "title": "Queue-backed sources (niche / jobspy)",
+            "collapse": false,
+            "layout": {
+              "kind": "GridLayout",
+              "spec": {
+                "items": [
                   {
                     "kind": "GridLayoutItem",
                     "spec": {
                       "x": 0,
-                      "y": 7,
+                      "y": 0,
+                      "width": 12,
+                      "height": 8,
+                      "element": {
+                        "kind": "ElementReference",
+                        "name": "panel-24"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "GridLayoutItem",
+                    "spec": {
+                      "x": 12,
+                      "y": 0,
+                      "width": 12,
+                      "height": 8,
+                      "element": {
+                        "kind": "ElementReference",
+                        "name": "panel-25"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "kind": "RowsLayoutRow",
+          "spec": {
+            "title": "Board catalogue yield (ats / workday only)",
+            "collapse": false,
+            "layout": {
+              "kind": "GridLayout",
+              "spec": {
+                "items": [
+                  {
+                    "kind": "GridLayoutItem",
+                    "spec": {
+                      "x": 0,
+                      "y": 0,
                       "width": 12,
                       "height": 7,
                       "element": {
@@ -2843,7 +3152,7 @@
                     "kind": "GridLayoutItem",
                     "spec": {
                       "x": 12,
-                      "y": 7,
+                      "y": 0,
                       "width": 12,
                       "height": 7,
                       "element": {

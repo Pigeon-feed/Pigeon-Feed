@@ -34,6 +34,7 @@ class WorkdayAdapter:
     needs_enrichment = False
     source_scoped = False   # Workday boards are mixed -> classify strictly
     extra_is_prose = False  # Workday RawJobs carry no `extra` at all
+    applies_gate = True     # global boards -> filters India + tech itself, owns raw_items_seen
 
     def __init__(self, max_boards: Optional[int] = None, pages: int = 3):
         self.max_boards = max_boards

@@ -6,7 +6,8 @@ renders as 0 rather than "No data". Panels marked [after deploy] read metrics ad
 branch and are correct but empty until the feed ships.
 """
 from _dashboard_lib import (  # noqa: E402
-    ATS_CODE_KEY, BASE_VARS, GREEN, RED, AMBER, BLUE, PURPLE, SOURCE_VAR, UP_MAP,
+    ATS_CODE_KEY, BASE_VARS, GREEN, RED, AMBER, BLUE, POLLING_UNIT_NOTE, PURPLE,
+    SOURCE_VAR, UP_MAP,
     bargauge, collect, dashboard, ds_var, hours_since_success, legend, logs, panel,
     q, query_var, row, stat, table, text_var, thresholds, timeseries, ts_custom,
     ts_options, write)
@@ -123,9 +124,12 @@ def build_overview():
 
     A(bargauge(14, "Written by platform (24h)", [q(
         'sum by (platform) (increase(feed_jobs_written_total[24h]))', "{{platform}}")],
-        desc="[after deploy] `source` only ever had two values (ats, workday) for eleven very "
-             "different board vendors. This split was already computed in the logs and thrown "
-             "away before it reached Prometheus.",
+        desc="[after deploy] `source` names the ADAPTER (ats, workday, niche, jobspy, naukri, "
+             "wellfound); `platform` names the vendor behind it - greenhouse.io, lever.co, "
+             "cutshort.io, indeed.com and so on, about twenty in all. Without it, one adapter "
+             "was one bar covering eleven very different vendors. The split was already being "
+             "computed for the orchestrator's log line and thrown away before Prometheus saw "
+             "it. Every new adapter appears here by itself, with no dashboard change.",
         unit="short", decimals=0, no_value="after deploy", thr=thresholds((None, BLUE))))
 
     A(bargauge(15, "Deliverability of what we wrote (24h)", [q(
@@ -231,25 +235,36 @@ def build_supply():
     A = P.append
 
     funnel = [
-        (1, "Postings read", "sum(increase(feed_raw_items_seen_total[24h])) or vector(0)",
-         "[after deploy] Every posting we actually looked at, BEFORE any filter. The old "
-         "funnel started after the India and tech gates, so the two biggest filters in the "
-         "system were counted nowhere and this number did not exist."),
+        (1, "Postings read",
+         'sum(increase(feed_raw_items_seen_total{source=~"$source"}[24h])) or vector(0)',
+         "[after deploy] Every posting we actually looked at, BEFORE any filter, across ALL "
+         "sources. The old funnel started after the India and tech gates, so the two biggest "
+         "filters in the system were counted nowhere and this number did not exist. Note the "
+         "two halves: ats/workday poll GLOBAL boards and gate them down to India tech, so for "
+         "them 'read' is far larger than 'reached the pipeline'. niche/jobspy/naukri/wellfound "
+         "are India-native and gate nothing, so for them the two numbers are equal."),
         (2, "Rejected: not India",
-         'sum(increase(feed_gate_rejected_total{gate="not_india"}[24h])) or vector(0)',
-         "[after deploy] ATS boards are global; most of what they return is not an India role."),
+         'sum(increase(feed_gate_rejected_total{gate="not_india", source=~"$source"}[24h]))'
+         ' or vector(0)',
+         "[after deploy] ats/workday only - they poll global boards and most of what comes "
+         "back is not an India role. The India-native sources never reject on location, so "
+         "they contribute nothing here by design."),
         (3, "Rejected: not tech",
-         'sum(increase(feed_gate_rejected_total{gate="not_tech"}[24h])) or vector(0)',
-         "[after deploy] India roles that are not tech. India is tested first, so this is a "
-         "subset of India-eligible postings, not of everything."),
+         'sum(increase(feed_gate_rejected_total{gate="not_tech", source=~"$source"}[24h]))'
+         ' or vector(0)',
+         "[after deploy] India roles that are not tech, ats/workday only. India is tested "
+         "first, so this is a subset of India-eligible postings, not of everything. For the "
+         "India-native sources the equivalent rejection happens inside the pipeline and shows "
+         "up on 'Drops inside the pipeline' as `nontech`."),
         (4, "Reached the pipeline",
-         "sum(increase(feed_jobs_fetched_total[24h])) or vector(0)",
+         'sum(increase(feed_jobs_fetched_total{source=~"$source"}[24h])) or vector(0)',
          "Gate survivors handed to the ingest gauntlet."),
         (5, "Already in the ledger",
-         "sum(increase(feed_jobs_deduped_total[24h])) or vector(0)",
+         'sum(increase(feed_jobs_deduped_total{source=~"$source"}[24h])) or vector(0)',
          "Seen within the ledger gap window, so dropped. This is the bulk of every run and it "
          "is NORMAL: we re-poll the same board every few minutes and see the same postings."),
-        (6, "Written", "sum(increase(feed_jobs_written_total[24h])) or vector(0)",
+        (6, "Written",
+         'sum(increase(feed_jobs_written_total{source=~"$source"}[24h])) or vector(0)',
          "Genuinely new jobs added to the corpus."),
     ]
     for pid, title, expr, desc in funnel:
@@ -258,12 +273,15 @@ def build_supply():
                thr=thresholds((None, BLUE))))
 
     A(stat(7, "New-job yield", [q(
-        "sum(increase(feed_jobs_written_total[24h]))"
-        " / sum(increase(feed_raw_items_seen_total[24h]))", "yield")],
-        desc="[after deploy] Written divided by postings read. Expect a fraction of one "
-             "percent - roughly one new job per two hundred postings examined. This is the "
-             "headline efficiency number for the whole supply side, and the denominator for "
-             "it did not exist before.",
+        'sum(increase(feed_jobs_written_total{source=~"$source"}[24h]))'
+        ' / sum(increase(feed_raw_items_seen_total{source=~"$source"}[24h]))', "yield")],
+        desc="[after deploy] Written divided by postings read, across every source. For ATS "
+             "expect a fraction of one percent - roughly one new job per two hundred postings "
+             "examined. The India-native sources should score far higher, because they gate "
+             "nothing and their listings are already India tech. This is the headline "
+             "efficiency number for the supply side, and its denominator did not exist "
+             "before. Use the Source picker to read it one adapter at a time - the blended "
+             "number across a gating and a non-gating source is not very meaningful.",
         unit="percentunit", decimals=3, no_value="after deploy",
         thr=thresholds((None, BLUE))))
 
@@ -414,85 +432,118 @@ def build_engine():
     P = []
     A = P.append
 
-    A(timeseries(1, "Boards by poll tier", [q(
-        'sum by (poll_tier) (feed_registry_boards{kind=~"$kind"})', "{{poll_tier}}")],
-        desc="How the scheduler is spending its budget, and the most useful registry signal "
-             "there is - it was collected all along and shown on no panel. `new` is the "
-             "probation tier for boards not yet proven; a large and unshrinking `new` means "
-             "the initial sweep is still running. `dormant` boards yield no India jobs and "
-             "are re-checked rarely.",
-        unit="short", decimals=0, mn=0, axis_label="boards",
+    A(timeseries(1, "Polling units by tier", [q(
+        'sum by (kind, poll_tier) (feed_registry_boards{kind=~"$kind"})',
+        "{{kind}} {{poll_tier}}")],
+        desc=POLLING_UNIT_NOTE + " How the scheduler is spending its budget, and the most "
+             "useful registry signal there is - it was collected all along and shown on no "
+             "panel. Board tiers: `new` is probation for an unproven board, `dormant` yields "
+             "no India jobs and is re-checked rarely. Listing tiers run hot > fast > medium > "
+             "slow > floor, demoted a step each time a target returns nothing new.",
+        unit="short", decimals=0, mn=0, axis_label="units",
         custom=ts_custom(stack="normal", fillOpacity=35)))
 
-    A(bargauge(2, "Boards by last poll result", [q(
-        'sum by (last_status) (feed_registry_boards_status{kind=~"$kind"})', "{{last_status}}")],
+    A(bargauge(2, "Polling units by last result", [q(
+        'sum by (kind, last_status) (feed_registry_boards_status{kind=~"$kind"})',
+        "{{kind}} {{last_status}}")],
         desc="The real sweep-progress signal, and another metric that existed but was never "
-             "plotted. not_modified means an ETag 304 - the board answered and had nothing "
-             "new, which is the cheap healthy case. `error` is the count that matches the "
-             "failing-boards panel.",
+             "plotted. For boards, `not_modified` is an ETag 304 - it answered and had nothing "
+             "new, the cheap healthy case. For listing targets, `no_new` is the same idea, "
+             "`exhausted` means the pages ran out and `unlisted` means the target no longer "
+             "appears and has been retired. `never_polled` is the honest name for a unit the "
+             "sweep has not reached yet.",
         unit="short", decimals=0, thr=thresholds((None, BLUE))))
 
     A(timeseries(3, "Due backlog", [q(
-        'max by (kind) (feed_registry_due_backlog)', "{{kind}}")],
-        desc="Active boards already past next_poll_at. Rising means the poller is falling "
-             "behind and boards are going stale. Uses max by (kind) deliberately: it returns "
-             "the kind-level total whether or not this feed build emits the per-platform "
-             "split, so the panel survives the deploy either way. The old panel asked for "
-             "{ats=\"all\"}, which matches nothing on the currently deployed build - that is "
-             "why it read No data.",
-        unit="short", decimals=0, mn=0, axis_label="boards due",
+        'max by (kind) (feed_registry_due_backlog{kind=~"$kind"})', "{{kind}}")],
+        desc="Polling units already past their next-poll time. Rising means the poller is "
+             "falling behind and units are going stale. Uses max by (kind) deliberately: the "
+             "ats=\"all\" rollup is the sum of its parts, so max returns the kind-level total "
+             "whether or not a build emits the per-vendor split. That label has been reverted "
+             "off main once already, and a panel that breaks on a rollback is one you stop "
+             "trusting.",
+        unit="short", decimals=0, mn=0, axis_label="units due",
         custom=ts_custom(fillOpacity=15),
         thr=thresholds((None, GREEN), (500, AMBER), (2000, RED))))
 
-    A(timeseries(4, "Boards with consecutive failures", [q(
-        'max by (kind) (feed_registry_failing)', "{{kind}}")],
-        desc="A board that failed its last poll. At this catalogue size a large number is "
-             "normal background churn (a scrape misses, a board 404s) and it is only "
-             "interesting when it JUMPS or when it clusters on one vendor - see the panel to "
-             "the right. Deliberately NOT stacked with blocked: they are different states "
-             "with different responses, and stacking them produced a total that meant nothing.",
-        unit="short", decimals=0, mn=0, axis_label="boards",
+    A(timeseries(4, "Units with consecutive failures", [q(
+        'max by (kind) (feed_registry_failing{kind=~"$kind"})', "{{kind}}")],
+        desc="A unit that failed its last poll. At board scale a large number is normal "
+             "background churn (a scrape misses, a board 404s) and it is only interesting "
+             "when it JUMPS or clusters on one vendor - see the panel to the right. For "
+             "niche/jobspy the counts are small enough that any non-zero value is worth a "
+             "look. Deliberately NOT stacked with blocked: different states, different "
+             "responses, and stacking them produced a total that meant nothing.",
+        unit="short", decimals=0, mn=0, axis_label="units",
         custom=ts_custom(fillOpacity=15)))
 
-    A(timeseries(5, "Failing boards by platform", [q(
-        'feed_registry_failing{ats!="all"}', "{{kind}} {{ats}}")],
-        desc="Per-vendor breakdown of the panel to the left. A spike confined to one vendor "
-             "is that vendor rate-limiting or changing its API; a spike across all of them is "
-             "usually the host's network. " + ATS_CODE_KEY +
-             ". [after deploy] before the per-platform labels ship this shows one series per "
-             "kind instead, which is the same information at lower resolution.",
-        unit="short", decimals=0, mn=0, axis_label="boards",
+    A(timeseries(5, "Failing units by vendor", [q(
+        'feed_registry_failing{ats!="all", kind=~"$kind"}', "{{kind}} {{ats}}")],
+        desc="Per-vendor breakdown of the panel to the left, and the whole reason the vendor "
+             "label exists. A spike confined to one vendor is that vendor rate-limiting or "
+             "changing its API; a spike across all of them is usually the host's network. "
+             "Boards use short codes, listing targets use domains: " + ATS_CODE_KEY,
+        unit="short", decimals=0, mn=0, axis_label="units",
         custom=ts_custom(fillOpacity=10)))
 
     A(timeseries(6, "Blocked boards", [q(
         'max by (kind) (feed_registry_blocked)', "{{kind}}")],
         desc="Boards explicitly marked blocked. Currently zero in production. Unlike failing, "
-             "any sustained non-zero value here is worth looking at.",
+             "any sustained non-zero value here is worth looking at. Board kinds only - a "
+             "listing target has no blocked state, so niche/jobspy never appear here. An "
+             "absent series is honest; a zero would assert something we did not measure.",
         unit="short", decimals=0, mn=0, axis_label="boards",
         custom=ts_custom(fillOpacity=15),
         thr=thresholds((None, GREEN), (1, AMBER))))
 
-    A(stat(7, "Longest-unpolled board", [q(
+    A(stat(7, "Longest-unpolled unit", [q(
         'feed_registry_oldest_check_age_seconds{kind=~"$kind"}', "{{kind}}")],
-        desc="Age of the least-recently-checked active board. Rendered in seconds so Grafana "
-             "picks the readable scale by itself.",
+        desc="Age of the least-recently-checked ACTIVE unit, per kind. Rendered in seconds so "
+             "Grafana picks the readable scale by itself.",
         unit="s", decimals=1,
         thr=thresholds((None, GREEN), (172800, AMBER), (604800, RED))))
 
-    A(bargauge(8, "Active boards by platform", [q(
-        'sum by (ats) (feed_registry_boards_active)', "{{ats}}")],
-        desc="Catalogue size per vendor. Note this counts is_active, which is NOT the same as "
+    A(bargauge(8, "Active units by vendor", [q(
+        'sum by (kind, ats) (feed_registry_boards_active{kind=~"$kind"})', "{{kind}} {{ats}}")],
+        desc="Queue size per vendor. Note this counts is_active, which is NOT the same as "
              "being polled often - a board can be active and still sit on the dormant tier. "
-             "Read this together with Boards by poll tier. " + ATS_CODE_KEY,
+             "Read it together with Polling units by tier. " + ATS_CODE_KEY,
         unit="short", decimals=0, thr=thresholds((None, BLUE))))
+
+    A(timeseries(24, "Target poll verdicts per hour", [q(
+        'sum by (source, platform, verdict) (rate(feed_target_polls_total[30m])) * 3600',
+        "{{platform}} {{verdict}}")],
+        desc="One poll of one listing page or search query, for the queue-backed sources. This "
+             "is where jobspy's real failure surface finally becomes a graph: `blocked` is the "
+             "IP or the query pattern being refused (406/429/recaptcha), `broken` is a config "
+             "or library-shape problem, `empty` is a genuinely healthy 'nothing new'. Those "
+             "three used to be indistinguishable from outside, and all three were being "
+             "written into the source-runs counter under a made-up source name.",
+        unit="short", decimals=0, mn=0, axis_label="polls/hour", no_value="niche/jobspy off",
+        custom=ts_custom(stack="normal", fillOpacity=30)))
+
+    A(timeseries(25, "Listing rows: seen vs new", [
+        q('sum by (platform) (rate(feed_listing_rows_seen_total[30m])) * 3600', "seen {{platform}}"),
+        q('sum by (platform) (rate(feed_listing_rows_new_total[30m])) * 3600',
+          "new {{platform}}", ref="B")],
+        desc="The seen-cache health check, and the one failure mode that hides from every "
+             "other panel: a cache that WRONGLY reports 'already seen' produces a perfectly "
+             "healthy-looking run - fetches succeed, no errors, no failures - and zero jobs. "
+             "`seen` staying high while `new` sits flat at zero across every vendor is that "
+             "signature. `new` is also what the tier policy reacts to, so it drives the whole "
+             "queue cadence.",
+        unit="short", decimals=0, mn=0, axis_label="rows/hour", no_value="niche/jobspy off",
+        custom=ts_custom(fillOpacity=10)))
 
     A(bargauge(9, "India yield per platform", [q(
         'sum by (ats) (feed_registry_india_jobs) / sum by (ats) (feed_registry_total_jobs)',
         "{{ats}}")],
-        desc="India jobs as a SHARE of all jobs each vendor's boards advertise. The old panel "
-             "plotted the two raw counts on one axis - 450,000 total against a few thousand "
-             "India - which pinned the India line to zero and made the panel unreadable. A "
-             "ratio has one magnitude. " + ATS_CODE_KEY,
+        desc="BOARD kinds only - a listing target has no job census, so niche/jobspy never "
+             "appear here and that is correct, not missing data. India jobs as a SHARE of all "
+             "jobs each vendor's boards advertise. The old panel plotted the two raw counts on "
+             "one axis - 450,000 total against a few thousand India - which pinned the India "
+             "line to zero and made the panel unreadable. A ratio has one magnitude. "
+             + ATS_CODE_KEY,
         unit="percentunit", decimals=2, mn=0,
         thr=thresholds((None, AMBER), (0.02, GREEN))))
 
@@ -518,9 +569,12 @@ def build_engine():
     A(timeseries(12, "Source runs per hour", [q(
         'sum by (source, status) (rate(feed_source_runs_total[30m])) * 3600',
         "{{source}} {{status}}")],
-        desc="Per HOUR. The old panel plotted runs per SECOND, which for a job that runs "
-             "every couple of minutes is 0.008 - every y-axis gridline rendered as 0.0 and "
-             "the panel carried no readable number at all.",
+        desc="One TICK of one adapter: ats/workday/niche/jobspy/naukri/wellfound, success or "
+             "error, nothing else. The queue-backed sources used to write their per-TARGET "
+             "outcomes into this same counter under invented source names, so a sum here "
+             "double-counted one parent tick plus N target polls. Per-target outcomes now have "
+             "their own panel. Per HOUR: the old panel plotted runs per SECOND, which for a "
+             "job running every couple of minutes is 0.008 - every gridline rendered 0.0.",
         unit="short", decimals=1, mn=0, axis_label="runs/hour",
         custom=ts_custom(fillOpacity=10)))
 
@@ -656,9 +710,12 @@ def build_engine():
         row("Registry: is the poller keeping up?",
             [("panel-1", 12, 8), ("panel-2", 12, 8),
              ("panel-3", 8, 7), ("panel-7", 4, 7), ("panel-4", 6, 7), ("panel-6", 6, 7)]),
-        row("Board health by platform",
-            [("panel-5", 12, 8), ("panel-8", 12, 8),
-             ("panel-9", 12, 7), ("panel-10", 12, 7)]),
+        row("Health by vendor",
+            [("panel-5", 12, 8), ("panel-8", 12, 8)]),
+        row("Queue-backed sources (niche / jobspy)",
+            [("panel-24", 12, 8), ("panel-25", 12, 8)]),
+        row("Board catalogue yield (ats / workday only)",
+            [("panel-9", 12, 7), ("panel-10", 12, 7)]),
         row("Run performance",
             [("panel-11", 12, 8), ("panel-12", 12, 8),
              ("panel-13", 8, 8), ("panel-14", 8, 8), ("panel-15", 8, 8)]),

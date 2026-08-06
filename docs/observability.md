@@ -41,7 +41,32 @@ runs. Metrics hang off the **same stats dict the pipeline already logs** (`recor
 `feed_source_runs_total{source,status}`, `feed_jobs_delivered_total{status}`,
 `feed_errors_total{service,kind}`, `feed_raw_items_seen_total{source,platform}`,
 `feed_gate_rejected_total{source,platform,gate}`,
-`feed_jobs_deliverability_total{source,platform,verdict}`.
+`feed_jobs_deliverability_total{source,platform,verdict}`,
+`feed_target_polls_total{source,platform,verdict}`,
+`feed_listing_rows_{seen,new}_total{source,platform}`.
+
+### `source` vs `platform` — one vendor, one name
+
+`source` is the **adapter**: `ats`, `workday`, `niche`, `jobspy`, `naukri`, `wellfound`.
+`platform` is the **vendor** behind it, always as a domain: `greenhouse.io`, `lever.co`,
+`cutshort.io`, `internshala.com`, `indeed.com`, `linkedin.com`, … about twenty in all.
+
+This matters because the codebase had grown **four** names for the same vendor — the adapter
+said `niche`, `feed_source_runs_total` said `niche:cutshort`, `feed_listing_rows_seen_total`
+said `cutshort`, and Mongo said `cutshort.io`. Nothing joined them, so no panel could put a
+vendor's cost next to its yield. Everything user-facing now speaks the domain.
+
+Two consequences worth knowing:
+
+- **`feed_source_runs_total` is one tick of one adapter, and nothing else.** niche and jobspy
+  used to write their per-TARGET outcomes into it under an invented `source`, with their own
+  status words (`ok`/`empty`/`blocked`/`broken` against the orchestrator's `success`/`error`).
+  `sum()` over it double-counted one parent tick plus N target polls, and the dashboard's
+  `$source` picker filled up with things that are not sources.
+- **Per-target outcomes live in `feed_target_polls_total`.** That is also where jobspy's real
+  failure surface finally becomes a metric: `blocked` (the IP or query pattern was refused),
+  `broken` (config or library-shape problem) and `empty` (a healthy "nothing new") used to be
+  indistinguishable from outside the process.
 
 `platform` is the board **vendor** (`greenhouse.io`, `lever.co`, … `myworkdayjobs.com`) — the
 same vocabulary Mongo's `jobs.source` uses, ~11 values, so it is label-safe. It sits *alongside*
