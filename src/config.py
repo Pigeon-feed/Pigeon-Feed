@@ -29,6 +29,12 @@ from pythonjsonlogger import jsonlogger
 
 load_dotenv()
 
+# NAMES ONLY (never values) of the keys the Vault bundle injected on this boot. This is what
+# lets the config report say WHERE a switch got its value, which is the actual question after a
+# Vault edit: "did the new value reach the process?" A name can only land here if
+# load_oci_secrets() really read it out of the bundle, so `vault` cannot be guessed or faked.
+VAULT_KEYS = set()
+
 
 def load_oci_secrets():
     """Fetch the JSON/KEY=VALUE secret bundle from OCI Vault and inject it into os.environ."""
@@ -65,6 +71,7 @@ def load_oci_secrets():
 
         for key, value in secrets_dict.items():
             os.environ[key] = str(value)
+        VAULT_KEYS.update(secrets_dict.keys())
         print(f"Successfully loaded {len(secrets_dict)} secrets from OCI Vault.")
     except Exception as e:
         print(f"Failed to load OCI secrets: {e}. Falling back to local env.")

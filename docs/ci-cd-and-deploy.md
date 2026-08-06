@@ -48,8 +48,14 @@ missing. This guards against the class of bug where a dep (historically `fastemb
    with GitHub Actions layer cache.
 3. **deploy** (`needs: build-push`) — SSH to the OCI box (`appleboy/ssh-action`), `docker login`
    GHCR, `docker compose pull`, `docker compose up -d --remove-orphans`, prune, then a
-   **health gate**: poll `docker inspect --format '{{.State.Health.Status}}' pigeon_feed` up to
-   30× / 10s (~5 min); success requires `healthy`, else dump the last 80 log lines and exit 1.
+   **health gate**: poll `http://127.0.0.1:9109/metrics` up to 30× / 10s (~5 min) — the same
+   endpoint Alloy scrapes, because `docker inspect`'s `.State.Health.Status` reads empty on this
+   host. Failure dumps the last 80 log lines and exits 1.
+4. **config report** — on success the same step reads the `feed_config_flag` gauges back off
+   that live endpoint and prints every switch with its value and its origin (`vault` / `env` /
+   `default`). Passing the gate proves only that the process *answers*; this is what proves a
+   switch you edited in Vault actually reached it. See
+   [configuration → checking what is actually on](./configuration.md#checking-what-is-actually-on).
 
 **The server PULLS the prebuilt image** — it never builds on the 2 GB box. `compose.yaml` keeps a
 `build:` block for *local* dev only; in prod `image: ghcr.io/pigeon-feed/pigeon-feed:${IMAGE_TAG}`
@@ -59,8 +65,14 @@ missing. This guards against the class of bug where a dep (historically `fastemb
 
 The box loads its runtime config (Mongo/Groq/Telegram/…) from **OCI Vault** at boot via
 `load_oci_secrets()`, authenticating with an **Instance Principal** (no keys on disk) using the
-OCID in `OCI_SECRET_ID`. The `.env` on the box holds only non-Vault config (`LOKI_*`,
-`METRICS_PORT`, enable flags).
+OCID in `OCI_SECRET_ID`. The `.env` on the box holds only what runs on the **host**, outside the
+container: `LOKI_*` / `PROM_*` for Alloy, and the compose interpolation values.
+
+> **The switches must live in the Vault bundle, not in that `.env`.** `compose.yaml` passes
+> exactly four variables into the container — `OCI_SECRET_ID`, `DEVELOPMENT_MODE`,
+> `METRICS_PORT`, `REGISTRY_DB_PATH`. Anything else written into the box's `.env` is read by
+> `docker compose` for interpolation and then goes nowhere. A switch set there is silently
+> ignored, and the deploy's config report will show it as `default`.
 
 **The first-deploy fix.** `OCI_SECRET_ID` and `DEVELOPMENT_MODE=0` are injected **from GitHub
 Secrets, through the SSH deploy**, and **explicitly re-`export`ed inside the remote script** so

@@ -302,14 +302,24 @@ async def main():
     scheduler.add_job(run_delivery, trigger="interval", minutes=15, id="delivery_job",
                       executor="blocking_pool")
 
-    _rss = "ON (20 min + enrichment loop)" if Config.RSS_ENABLED else "OFF (RSS_ENABLED=0)"
-    print("=" * 60)
-    print("PigeonFeed worker running (jobs-only).")
-    print(f"  - RSS discovery      : {_rss}")
-    print(f"  - Structured sources : {[s.name for s in SOURCES if s.enabled] or 'none enabled'}")
-    print("  - Embedding sweep    : every 3 min (local MiniLM -> Mongo BinData)")
-    print(f"  - Delivery           : every 15 min ({'ON' if Config.DELIVERY_ENABLED else 'OFF'})")
-    print("=" * 60)
+    # --- What is actually on. One list, three readers. ---
+    # The old banner named only the ENABLED sources and printed to stdout, so a switch that
+    # failed to arrive was invisible: an absent name reads the same as a source nobody turned
+    # on. Now every switch is reported with its value AND the layer that supplied it, as
+    # gauges (Grafana, and what deploy.yml prints in the Action log) and as one log event.
+    from src.config_report import switch_rows, render_text
+    from src.metrics import publish_config_flags
+    _rows = switch_rows()
+    publish_config_flags(_rows)
+    logger.info("Resolved configuration", extra={
+        "event": "config_snapshot", "service": "Config", "event_category": "initialization",
+        "switches": {name: ("on" if on else "off") for name, on, _ in _rows},
+        "from_vault": sorted(n for n, _, src in _rows if src == "vault"),
+        "scheduled_sources": [s.name for s in SOURCES if s.enabled]})
+    print(render_text(_rows))
+    print(f"  scheduled : {[s.name for s in SOURCES if s.enabled] or 'no sources enabled'}"
+          f" · embedding sweep every 3 min · delivery tick every 15 min")
+    print("=" * 62)
 
     try:
         if Config.RSS_ENABLED:

@@ -76,6 +76,94 @@ Other switches:
 | `CAPACITY_ALERT_ENABLED` | `1` | Atlas storage projection alert (admin-only). |
 | `NAUKRI_HEADLESS` | `0` | Keep `0`; headless gets Access-Denied. |
 
+## Checking what is actually on
+
+Setting a switch and *knowing it took effect* are two different things. The deploy health gate
+only proves the process answers `/metrics` — it returns 200 with every source enabled and with
+every source disabled, so a switch that never arrived looks exactly like a healthy deploy.
+
+Every switch is therefore reported with its value **and the layer that supplied it**, built
+once by [`src/config_report.py`](../src/config_report.py) and published two ways:
+
+| Where | What it shows |
+|---|---|
+| The **deploy Action log**, printed the moment the health gate passes | The full switch table, read back off the live process |
+| The `feed_config_flag{flag,origin}` gauge on `/metrics` | The same table, for Grafana and for Loki-free checking at any time |
+
+```
+──────── resolved switches (read from the LIVE process) ────────
+  ATS_DELIVER              ON   (vault)
+  ATS_INGESTER_ENABLED     ON   (vault)
+  JOBSPY_ENABLED           off  (default)
+  NICHE_DELIVER            ON   (vault)
+  NICHE_ENABLED            ON   (vault)
+  ...
+```
+
+`origin` is the field that answers the real question:
+
+| Value | Meaning |
+|---|---|
+| `vault` | `load_oci_secrets()` genuinely injected this key on this boot. Proof the bundle was read. |
+| `env` | The container environment carried it without Vault. |
+| `default` | Nothing set it, so the default in `config.py` applies. |
+
+### The Grafana panel
+
+`feed_config_flag` is the only metric that answers "is niche on?" directly. Every other metric
+answers it by **absence**, and an absent series is indistinguishable from a source that is
+enabled but silently producing nothing — the exact failure this codebase keeps meeting. An OFF
+switch is published as a real `0`, never omitted.
+
+Add this to `build_overview()` in `grafana/build_dashboards.py` and register it in a row the
+same way as its neighbours:
+
+```python
+SWITCH_MAP = [{"type": "value", "options": {
+    "0": {"text": "OFF", "color": RED, "index": 0},
+    "1": {"text": "ON",  "color": GREEN, "index": 1}}}]
+
+A(table(NN, "Switches — what this deploy actually turned on",
+        [q("feed_config_flag", None, instant=True, fmt="table")],
+        desc="Published once at boot by src/config_report.py. OFF is a real 0, not an absent "
+             "series, so 'nobody enabled it' and 'enabled but silently producing nothing' stop "
+             "looking the same. `origin` says which layer supplied the value: vault = the OCI "
+             "bundle injected it on this boot, env = the container environment, default = "
+             "nothing set it. After a Vault edit, a switch still reading `default` never "
+             "arrived.",
+        unit="none", mappings=SWITCH_MAP,
+        thr=thresholds((None, RED), (1, GREEN)),
+        transforms=[{"id": "organize", "options": {
+            "excludeByName": {"Time": True, "__name__": True, "job": True, "instance": True},
+            "renameByName": {"flag": "Switch", "origin": "Set by", "Value": "State"}}}]))
+```
+
+Useful queries on their own:
+
+| Query | Answers |
+|---|---|
+| `feed_config_flag == 1` | Everything that is on |
+| `feed_config_flag{flag=~".*_ENABLED"} == 0` | Which sources are off |
+| `feed_config_flag{origin="default"}` | Switches nothing has ever set — a Vault edit that failed to arrive shows up here |
+| `changes(feed_config_flag[24h]) > 0` | A switch whose value changed across a restart |
+
+### Why the Action reads gauges, not a fresh config
+
+The Action step renders the **gauges**, not a freshly resolved config, and that distinction
+matters. Running `docker compose exec … python -m src.config_report` would start a *second*
+process, which re-reads Vault and reports what Vault holds **now** — not what the running
+worker loaded at boot. Those two differ in exactly the case worth catching: a Vault edit made
+after the container started.
+
+> **Trap: the box's `.env` cannot carry a switch.** `compose.yaml` passes only four variables
+> into the container (`OCI_SECRET_ID`, `DEVELOPMENT_MODE`, `METRICS_PORT`, `REGISTRY_DB_PATH`).
+> A switch written into the `.env` on the server never reaches the process and the report will
+> read `default`. **Switches must go in the Vault bundle.**
+
+A switch still needs a redeploy to change: `main.py` decides which sources to schedule once at
+boot. Runtime flag flipping was considered and deliberately not built — switches change rarely,
+and a source that fails already degrades and alerts on its own.
+
 ## Secrets
 
 Never committed. In dev they come from `.env` (git-ignored); in prod the box self-hydrates
