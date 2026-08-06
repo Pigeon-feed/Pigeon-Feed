@@ -992,7 +992,7 @@
       "spec": {
         "id": 10,
         "title": "How stale a posting was when we first saw it",
-        "description": "[after deploy] published_time -> first_seen. This is board-polling lag and it is the real reason a quarter of the corpus is undeliverable. Measured mean is around 12 days, with a long tail. Kept at source level rather than per-platform to hold the histogram series count down; use the Deliverable % column above for the per-vendor version of the same story.",
+        "description": "[after deploy] published_time -> first_seen, PER VENDOR. This is board-polling lag and it is the real reason a quarter of the corpus is undeliverable: measured mean is around 12 days, and ashby averaged 736h against zappyhire's 1h. A vendor high on this panel is one we discover too late to deliver, which is a polling-cadence problem rather than a bad source.",
         "links": [],
         "data": {
           "kind": "QueryGroup",
@@ -1010,9 +1010,9 @@
                     },
                     "spec": {
                       "editorMode": "code",
-                      "expr": "histogram_quantile(0.50, sum by (le, source) (rate(feed_job_age_at_write_seconds_bucket[6h])))",
+                      "expr": "histogram_quantile(0.50, sum by (le, platform) (rate(feed_job_age_at_write_seconds_bucket[6h])))",
                       "range": true,
-                      "legendFormat": "p50 {{source}}"
+                      "legendFormat": "p50 {{platform}}"
                     }
                   },
                   "refId": "A",
@@ -1031,9 +1031,9 @@
                     },
                     "spec": {
                       "editorMode": "code",
-                      "expr": "histogram_quantile(0.90, sum by (le, source) (rate(feed_job_age_at_write_seconds_bucket[6h])))",
+                      "expr": "histogram_quantile(0.90, sum by (le, platform) (rate(feed_job_age_at_write_seconds_bucket[6h])))",
                       "range": true,
-                      "legendFormat": "p90 {{source}}"
+                      "legendFormat": "p90 {{platform}}"
                     }
                   },
                   "refId": "B",

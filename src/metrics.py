@@ -112,10 +112,13 @@ gate_rejected = Counter(
 jobs_deliverability = Counter(
     "feed_jobs_deliverability_total", "Deliverability verdict at write time",
     ["source", "platform", "verdict"])       # verdict: fresh | too_old | no_date
+# Labelled by PLATFORM, not source: per-vendor staleness is the actionable version of this
+# (ashby averaged 736h when measured, zappyhire 1h) and `platform` implies `source` anyway.
+# ~20 vendors x 9 buckets is a few hundred series, which is within the cardinality rule.
 job_age_at_write_seconds = Histogram(
     "feed_job_age_at_write_seconds", "published_time -> first_seen (how stale a posting was "
     "when we first found it). This is board-polling lag, NOT delivery speed.",
-    ["source"],
+    ["platform"],
     buckets=(3600, 21600, 43200, 86400, 172800, 604800, 2592000, 7776000, float("inf")))
 
 # --- Histograms (custom buckets; client defaults top out at 10s — too low here) ----
@@ -369,11 +372,13 @@ def record_ingest(source: str, stats: dict) -> None:
     else:
         jobs_written.labels(source, "?").inc(stats.get("written", 0) or 0)
 
-    for (plat, verdict), n in (stats.get("deliverability") or {}).items():
-        if n:
-            jobs_deliverability.labels(source, plat, verdict).inc(n)
-    for age in (stats.get("ages_at_write") or ()):
-        job_age_at_write_seconds.labels(source).observe(age)
+    # Nested {platform: {verdict: n}} -- see the BSON note in pipeline.ingest. The age
+    # histogram is observed inside the pipeline, not fanned out from here, so a run's raw age
+    # list never ends up persisted in the source_health document.
+    for plat, verdicts in (stats.get("deliverability") or {}).items():
+        for verdict, n in (verdicts or {}).items():
+            if n:
+                jobs_deliverability.labels(source, str(plat), str(verdict)).inc(n)
 
     for cat, n in (stats.get("per_category") or {}).items():
         if n:

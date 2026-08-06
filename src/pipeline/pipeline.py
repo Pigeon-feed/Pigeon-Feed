@@ -144,8 +144,14 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
     # Deliverability verdict, decided by the SAME rule the delivery worker applies later
     # (published_time present AND within MAX_DELIVER_AGE_HOURS). Counting it here is the only
     # place we still know which vendor a job came from and how stale it was on arrival.
+    #
+    # NESTED {platform: {verdict: n}}, never {(platform, verdict): n}. This whole stats dict is
+    # persisted verbatim by db.record_source_health(counts=stats), and BSON documents must have
+    # STRING keys -- a tuple key raises InvalidDocument, which fails the health write AFTER the
+    # jobs are already committed. That looks like "Source run failed" on a run that actually
+    # succeeded, and three of them in a row trip the source's circuit breaker.
     max_age_h = getattr(Config, "MAX_DELIVER_AGE_HOURS", 24)
-    deliverability, ages_at_write = {}, []
+    deliverability = {}
     for s in survivors:
         per_category[s.category] = per_category.get(s.category, 0) + 1
         band = experience_band(s.experience_required)
@@ -159,13 +165,17 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
             if pt.tzinfo is None:
                 pt = pt.replace(tzinfo=timezone.utc)
             age = (now - pt).total_seconds()
-            ages_at_write.append(max(0.0, age))
+            # Observed straight into the histogram rather than accumulated into `stats`: a run
+            # can survive thousands of jobs, and that list would be persisted into the
+            # source_health document for no reason.
+            metrics.job_age_at_write_seconds.labels(p).observe(max(0.0, age))
             verdict = "too_old" if age > max_age_h * 3600 else "fresh"
         # A not-for-delivery source is never "fresh" in the sense the panel means; keep the
         # verdict honest rather than inflating the deliverable rate with ingest-only sources.
         if not deliverable:
             verdict = "not_delivered_source"
-        deliverability[(p, verdict)] = deliverability.get((p, verdict), 0) + 1
+        deliverability.setdefault(p, {})
+        deliverability[p][verdict] = deliverability[p].get(verdict, 0) + 1
 
     stats = {
         "fetched": len(raws),
@@ -180,7 +190,6 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
         "per_platform": per_platform,
         "per_platform_written": per_platform_written,
         "deliverability": deliverability,
-        "ages_at_write": ages_at_write,
     }
     logger.info("Pipeline ingest complete", extra={
         "event": "pipeline_ingest_complete", "service": "Pipeline",

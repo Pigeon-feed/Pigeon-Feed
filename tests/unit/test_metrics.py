@@ -48,12 +48,9 @@ def test_record_ingest_splits_by_platform():
     stats = {"fetched": 30, "deduped": 1, "written": 3,
              "per_platform": {"greenhouse.io": 20, "lever.co": 10},
              "per_platform_written": {"greenhouse.io": 2, "lever.co": 1},
-             "deliverability": {("greenhouse.io", "fresh"): 2, ("lever.co", "too_old"): 1},
-             "ages_at_write": [3600.0, 90000.0]}
+             "deliverability": {"greenhouse.io": {"fresh": 2}, "lever.co": {"too_old": 1}}}
     gh = {"source": "ats", "platform": "greenhouse.io"}
     lv = {"source": "ats", "platform": "lever.co"}
-    b24 = _v("feed_job_age_at_write_seconds_bucket", {"source": "ats", "le": "86400.0"}) or 0
-    cnt = _v("feed_job_age_at_write_seconds_count", {"source": "ats"}) or 0
     f_gh = _v("feed_jobs_fetched_total", gh) or 0
     f_lv = _v("feed_jobs_fetched_total", lv) or 0
     w_gh = _v("feed_jobs_written_total", gh) or 0
@@ -66,11 +63,6 @@ def test_record_ingest_splits_by_platform():
     assert (_v("feed_jobs_written_total", gh) or 0) == w_gh + 2
     assert (_v("feed_jobs_deliverability_total",
                dict(lv, verdict="too_old")) or 0) == d_lv + 1
-    # 3600s is inside the 24h gate, 90000s (25h) is past it -> only ONE of the two observations
-    # may land at or below the 86400 bucket, and both must be counted.
-    assert (_v("feed_job_age_at_write_seconds_bucket",
-               {"source": "ats", "le": "86400.0"}) or 0) == b24 + 1
-    assert (_v("feed_job_age_at_write_seconds_count", {"source": "ats"}) or 0) == cnt + 2
 
 
 def test_record_gate_counts_prepipeline_rejections():

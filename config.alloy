@@ -108,6 +108,13 @@ loki.process "pigeon" {
     }
   }
 
+  // This Alloy only ever runs on the OCI production host, so anything it ships is prod by
+  // definition. The bot sets the same label itself (dev|prod from DEVELOPMENT_MODE) because it
+  // is also run locally. Without it a laptop pushing to Loki is indistinguishable from Render.
+  stage.static_labels {
+    values = { env = "prod" }
+  }
+
   // High-cardinality but searchable -> structured metadata (Loki 3.0+, default on Grafana
   // Cloud). NEVER index run_id/job_id — that would explode the stream count.
   stage.structured_metadata {

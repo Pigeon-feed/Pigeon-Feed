@@ -341,15 +341,15 @@ def build_supply():
         custom=ts_custom(fillOpacity=0)))
 
     A(timeseries(10, "How stale a posting was when we first saw it", [
-        q('histogram_quantile(0.50, sum by (le, source) '
-          '(rate(feed_job_age_at_write_seconds_bucket[6h])))', "p50 {{source}}"),
-        q('histogram_quantile(0.90, sum by (le, source) '
-          '(rate(feed_job_age_at_write_seconds_bucket[6h])))', "p90 {{source}}", ref="B")],
-        desc="[after deploy] published_time -> first_seen. This is board-polling lag and it "
-             "is the real reason a quarter of the corpus is undeliverable. Measured mean is "
-             "around 12 days, with a long tail. Kept at source level rather than per-platform "
-             "to hold the histogram series count down; use the Deliverable % column above for "
-             "the per-vendor version of the same story.",
+        q('histogram_quantile(0.50, sum by (le, platform) '
+          '(rate(feed_job_age_at_write_seconds_bucket[6h])))', "p50 {{platform}}"),
+        q('histogram_quantile(0.90, sum by (le, platform) '
+          '(rate(feed_job_age_at_write_seconds_bucket[6h])))', "p90 {{platform}}", ref="B")],
+        desc="[after deploy] published_time -> first_seen, PER VENDOR. This is board-polling lag "
+             "and it is the real reason a quarter of the corpus is undeliverable: measured "
+             "mean is around 12 days, and ashby averaged 736h against zappyhire's 1h. A "
+             "vendor high on this panel is one we discover too late to deliver, which is a "
+             "polling-cadence problem rather than a bad source.",
         unit="s", no_value="after deploy", custom=ts_custom(fillOpacity=0)))
 
     A(timeseries(11, "Repeat sightings per hour", [

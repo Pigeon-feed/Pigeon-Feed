@@ -68,16 +68,12 @@ Two consequences worth knowing:
   `broken` (config or library-shape problem) and `empty` (a healthy "nothing new") used to be
   indistinguishable from outside the process.
 
-`platform` is the board **vendor** (`greenhouse.io`, `lever.co`, … `myworkdayjobs.com`) — the
-same vocabulary Mongo's `jobs.source` uses, ~11 values, so it is label-safe. It sits *alongside*
-`source` (which only ever has the two values `ats`/`workday`) rather than replacing it, so every
-existing `sum by (source)(…)` query keeps working. Without it, eleven very different vendors were
-indistinguishable in Prometheus even though the orchestrator already computed the split for its
-log line and then discarded it.
+`platform` sits *alongside* `source` rather than replacing it, so every existing
+`sum by (source)(…)` query keeps working unchanged.
 
 **Histograms** (custom buckets, since the client default tops out at 10s):
 `feed_source_run_duration_seconds{source}` (1s→600s), `feed_pipeline_stage_duration_seconds{stage}`
-(.05s→30s), `feed_job_age_at_write_seconds{source}` (1h→90d),
+(.05s→30s), `feed_job_age_at_write_seconds{platform}` (1h→90d),
 and the **two latencies that must never be conflated**:
 
 | Metric | Measures | Typical | Alert on it? |
