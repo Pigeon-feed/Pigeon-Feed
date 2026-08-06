@@ -26,6 +26,10 @@ from src import metrics
 from src.config import Config, logger
 from src.adapters.base import RawJob
 from src.notifier.admin_alerts import try_admin_alert
+# Module-level: the metrics call sites need it too, not just _to_raw. Maps the internal tag
+# (unstop/cutshort/internshala) to the domain the ingest metrics and Mongo already use, so a
+# vendor reads identically on every panel instead of appearing as three different names.
+from src.sources.niche import SRC_DOMAIN
 
 
 def _cfg(name, default):
@@ -93,7 +97,7 @@ class NicheAdapter:
 
             if not meta.get("ok"):
                 self._pending_results.append({"target": target, "ok": False})
-                metrics.source_runs.labels(f"niche:{src}", "error").inc()
+                metrics.record_target_poll("niche", SRC_DOMAIN.get(src, src), "error")
                 continue
             ok_count += 1
 
@@ -124,7 +128,12 @@ class NicheAdapter:
             agg["targets"] += 1
             agg["rows"] += meta.get("rows_seen", 0)
             agg["new"] += meta.get("new_rows", 0)
-            metrics.source_runs.labels(f"niche:{src}", "ok").inc()
+            # `empty` and `ok` are different health states: a target that answered with zero NEW
+            # rows is working correctly and being correctly de-prioritised by the tier policy,
+            # while zero rows SEEN means the page itself gave us nothing.
+            metrics.record_target_poll(
+                "niche", SRC_DOMAIN.get(src, src),
+                "ok" if meta.get("rows_seen", 0) else "empty")
             logger.debug("Niche target complete", extra={
                 "event": "niche_target_complete", "service": "Niche", "source": src,
                 "target": target["id"], "rows_seen": meta.get("rows_seen", 0),
@@ -135,8 +144,8 @@ class NicheAdapter:
 
         total_rows = total_new = 0
         for src, agg in per_source.items():
-            metrics.listing_rows_seen.labels(src).inc(agg["rows"])
-            metrics.listing_rows_new.labels(src).inc(agg["new"])
+            metrics.record_listing_rows("niche", SRC_DOMAIN.get(src, src),
+                                        agg["rows"], agg["new"])
             total_rows += agg["rows"]
             total_new += agg["new"]
         logger.info("Niche tick complete", extra={

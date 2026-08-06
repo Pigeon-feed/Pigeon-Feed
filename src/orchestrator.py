@@ -181,6 +181,14 @@ def run_source(spec: SourceSpec, db=None) -> Optional[dict]:
 
             db.record_source_health(spec.name, ok=True, counts=stats, **_breaker_kwargs())
             metrics.record_ingest(spec.name, stats)
+            # An adapter that gates (ATS/Workday) counts what it READ itself, because by the
+            # time we get here the rejected rows are gone. One that does not gate passes every
+            # row through, so its fetch counts ARE its read counts. Doing this centrally means
+            # a new India-native adapter joins the supply funnel with no extra wiring -- and
+            # without it "postings read" would be an ATS-only number sitting underneath a
+            # "written" number that counted every source.
+            if not getattr(adapter, "applies_gate", False):
+                metrics.record_ungated_seen(spec.name, stats.get("per_platform"))
             metrics.record_source_run(spec.name, ok=True, duration_seconds=time.perf_counter() - t0)
 
             fetched = stats.get("fetched", 0) or 0

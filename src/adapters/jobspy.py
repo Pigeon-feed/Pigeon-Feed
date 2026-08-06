@@ -25,6 +25,9 @@ from typing import List, Optional
 
 from src import metrics
 from src.config import Config, logger
+# Module-level: the metrics call sites need it too, not just _to_raw. Maps jobspy's site key
+# to the domain the ingest metrics and Mongo already use, so one vendor is one name everywhere.
+from src.sources.jobspy import SITE_SOURCE
 from src.adapters.base import RawJob
 from src.notifier.admin_alerts import try_admin_alert
 
@@ -142,11 +145,14 @@ class JobSpyAdapter:
                 "rows_seen": meta.get("rows_seen", 0), "new_rows": meta.get("new_rows", 0),
                 "exhausted": False})
 
-            metrics.source_runs.labels(f"jobspy:{site}", verdict).inc()
+            # verdict is already js.OK / EMPTY / BLOCKED / BROKEN — the bounded enum the
+            # target_polls metric expects. This is what makes "LinkedIn is refusing us" a
+            # graph rather than a log line you have to go looking for.
+            metrics.record_target_poll("jobspy", SITE_SOURCE.get(site, site), verdict)
 
         for site, agg in per_site.items():
-            metrics.listing_rows_seen.labels(f"jobspy:{site}").inc(agg["rows"])
-            metrics.listing_rows_new.labels(f"jobspy:{site}").inc(agg["new"])
+            metrics.record_listing_rows("jobspy", SITE_SOURCE.get(site, site),
+                                        agg["rows"], agg["new"])
 
         # The throttle is the only thing that adapts to capacity, so it is fed once per tick from
         # the tick's own outcome rather than per request. It is given the ERROR RATE as well as

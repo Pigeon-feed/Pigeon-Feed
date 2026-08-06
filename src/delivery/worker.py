@@ -36,11 +36,18 @@ def deliver_pending(db=None, client=None, max_deliver: Optional[int] = None,
     # the pipeline no longer PRODUCES low_signal/likely_ghost (ghost retired, framework §9.5) — so
     # this gate now only filters LEGACY docs; per-user quality is the bot's source_bar.
     t0 = time.perf_counter()
-    docs = list(db.jobs.find({"status": "processed", "delivered": {"$ne": True},
-                              "published_time": {"$gte": cutoff},
-                              "quality_tier": {"$ne": "low_signal"}})
-                .sort("published_time", 1).limit(max_deliver))
-    metrics.delivery_queue_depth.set(len(docs))   # fresh deliverable awaiting push (capped at max_deliver)
+    deliverable_q = {"status": "processed", "delivered": {"$ne": True},
+                     "published_time": {"$gte": cutoff},
+                     "quality_tier": {"$ne": "low_signal"}}
+    docs = list(db.jobs.find(deliverable_q).sort("published_time", 1).limit(max_deliver))
+    # Count the WHOLE deliverable set, not this batch. Setting the gauge to len(docs) made it
+    # saturate at max_deliver (200), so the one number that had to be uncapped -- "is the
+    # pusher falling behind?" -- could never report a backlog. Best-effort: a count failure
+    # must not stop the delivery run.
+    try:
+        metrics.delivery_queue_depth.set(db.jobs.count_documents(deliverable_q))
+    except Exception:
+        metrics.delivery_queue_depth.set(len(docs))
 
     delivered, failed = 0, 0
     for doc in docs:
@@ -52,17 +59,29 @@ def deliver_pending(db=None, client=None, max_deliver: Optional[int] = None,
                 "event": "delivery_post_failed", "service": "Delivery", "job_id": doc.get("_id")})
             ok = False
         if ok:
-            db.jobs.update_one({"_id": doc["_id"]}, {"$set": {"delivered": True}})
+            # delivered_at is what makes OUR latency measurable at all. Without it the only
+            # timing signal was published_time -> now, which is dominated by board-polling lag
+            # and says nothing about how fast the pusher is moving.
+            db.jobs.update_one({"_id": doc["_id"]},
+                               {"$set": {"delivered": True, "delivered_at": now}})
             delivered += 1
             metrics.jobs_delivered.labels("delivered").inc()
             pt = doc.get("published_time")
             if pt is not None:
                 if pt.tzinfo is None:
                     pt = pt.replace(tzinfo=timezone.utc)
+                # AGE of the posting at delivery (board-polling lag + our lag). Normally hours.
                 metrics.delivery_latency_seconds.observe(max(0.0, (now - pt).total_seconds()))
+            fs = doc.get("first_seen")
+            if fs is not None:
+                if fs.tzinfo is None:
+                    fs = fs.replace(tzinfo=timezone.utc)
+                # The part WE control: row landed in Mongo -> bot accepted it. Normally minutes.
+                metrics.pipeline_latency_seconds.observe(max(0.0, (now - fs).total_seconds()))
         else:
             failed += 1
             metrics.jobs_delivered.labels("failed").inc()
+            metrics.errors_total.labels("Delivery", "post_failed").inc()
         if pace_seconds:
             time.sleep(pace_seconds)
 
