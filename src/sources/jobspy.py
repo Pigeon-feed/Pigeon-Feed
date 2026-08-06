@@ -424,6 +424,23 @@ def _row_to_dict(r, site, location):
     }
 
 
+def native_fetcher_for(site):
+    """The site's OWN client, or None to use python-jobspy.
+
+    This is the seam §5 of the design doc promised: "if jobspy is the limit on Naukri or
+    LinkedIn, a direct client for that one site drops in without touching the queue, the proxy
+    pool, the health model or the alerting". LinkedIn took it 2026-08-06 -- see
+    src/sources/linkedin.py for the measurements that justified the swap.
+
+    Flag-gated so production can fall back to the library by changing the environment rather
+    than by shipping a revert.
+    """
+    if site == "linkedin" and _cfg("LINKEDIN_NATIVE_CLIENT", True):
+        from src.sources import linkedin
+        return linkedin.fetch_target
+    return None
+
+
 def fetch_target(target, filter_new, proxy_url=None, scrape=None, results=None, hours=None):
     """Fetch ONE (term x location x site) -> (rows, meta).
 
@@ -431,9 +448,17 @@ def fetch_target(target, filter_new, proxy_url=None, scrape=None, results=None, 
     never touches the registry and stays trivially testable. `scrape` is injected for the same
     reason; it defaults to python-jobspy.
 
+    A site with its own client is dispatched to it here, and everything above -- the queue, the
+    proxy pool, the throttle, the tiering, the metrics, the alerting -- is unchanged. Passing
+    `scrape` explicitly forces the jobspy path, which is what the library-level tests want.
+
     meta: verdict / rows_seen / new_rows / blocked_reason.
     """
     site = target["kind"]
+    if scrape is None:
+        native = native_fetcher_for(site)
+        if native is not None:
+            return native(target, filter_new, proxy_url=proxy_url, results=results, hours=hours)
     term, location = _split_slug(target.get("slug", ""))
     results = int(results if results is not None else results_for(site))
     hours = int(hours if hours is not None else _cfg("JOBSPY_HOURS_OLD", 6))

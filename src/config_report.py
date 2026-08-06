@@ -49,6 +49,10 @@ OTHER_SWITCHES: Tuple[str, ...] = (
     "CAPACITY_ALERT_ENABLED",
     "FRESH_MODE",
     "NAUKRI_HEADLESS",
+    # Which LinkedIn fetcher is live: our own client (default) or python-jobspy. It changes the
+    # data we get -- jobspy loses the posting date on most fresh jobs -- so which one a box is
+    # running has to be visible in the boot report, not inferred from behaviour.
+    "LINKEDIN_NATIVE_CLIENT",
 )
 
 
