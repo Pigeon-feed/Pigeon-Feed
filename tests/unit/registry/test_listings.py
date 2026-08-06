@@ -89,6 +89,51 @@ class TestDueSelection:
         assert L.get_due_targets(10, now=NOW + 10 ** 7) == []
 
 
+class TestTheQueueIsSharedSoFilteringIsMandatory:
+    """`listing_targets` holds every listing source at once. An adapter that drains it
+    unfiltered takes another adapter's work, fails on it (its fetchers do not know that
+    source), and then RECORDS it failed -- backing off a queue it does not own.
+
+    Measured 2026-08-06 on a live run with jobspy seeded: 43 x `unknown listing source:
+    'jobspy'` out of niche, and 23 jobspy targets backed off by it.
+    """
+
+    def _mixed(self, L):
+        L.seed_targets([_spec(source="internshala", slug="it-jobs"),
+                        _spec(source="unstop", slug="u"),
+                        _spec(source="cutshort", slug="python"),
+                        _spec(source="jobspy", kind="linkedin", slug="software engineer|India"),
+                        _spec(source="jobspy", kind="indeed", slug="data engineer|Pune, India")],
+                       now=NOW)
+
+    def test_a_list_of_sources_is_accepted(self, L):
+        self._mixed(L)
+        due = L.get_due_targets(10, now=NOW + 10 ** 6,
+                                source=["unstop", "internshala", "cutshort"])
+        assert {t["source"] for t in due} == {"unstop", "internshala", "cutshort"}
+        assert len(due) == 3
+
+    def test_a_single_source_string_still_works(self, L):
+        self._mixed(L)
+        due = L.get_due_targets(10, now=NOW + 10 ** 6, source="jobspy")
+        assert {t["source"] for t in due} == {"jobspy"}
+        assert len(due) == 2
+
+    def test_niche_never_receives_a_jobspy_target(self, L):
+        """The regression itself. NicheAdapter must ask for its own three, never the table."""
+        from src.adapters.niche import NicheAdapter
+        self._mixed(L)
+        due = L.get_due_targets(10, now=NOW + 10 ** 6, source=NicheAdapter().sources)
+        assert due, "niche must still get its own work"
+        assert not [t for t in due if t["source"] == "jobspy"]
+
+    def test_unfiltered_still_returns_everything(self, L):
+        """Kept deliberately: the unfiltered call is legitimate for metrics and for tests.
+        It is passing NO source from an ADAPTER that is the bug."""
+        self._mixed(L)
+        assert len(L.get_due_targets(10, now=NOW + 10 ** 6)) == 5
+
+
 class TestPacing:
     def _cycle(self, L, target, new_rows, now):
         L.record_target_results([{"target": target, "ok": True, "rows_seen": 40,
