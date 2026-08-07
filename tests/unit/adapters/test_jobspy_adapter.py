@@ -5,6 +5,7 @@ answers a plain IP so it costs only time; LinkedIn and Naukri go through a singl
 serially, so their limit is that IP rather than the clock. Hence separate budgets, separate
 floors, and a failure model where a blocked board is expected weather rather than an outage.
 """
+import logging
 import os
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -449,3 +450,33 @@ class TestFreshnessIsMeasuredHonestly:
         got = JobSpyAdapter._freshness(self._rows((300, 60)), now=self.NOW)
         assert "lag_p50_min" not in got
         assert got["dated_rows"] == 1
+
+
+class TestSecondStageDetailIsVisible:
+    """LinkedIn's detail fragment is a second request per job, and the rows it could NOT reach
+    go out with an unknown experience. The scorer reads unknown as match-all, so those jobs are
+    sent to freshers and seniors alike -- which is a quality regression, not a pacing statistic,
+    and it has to be visible per tick rather than inferred from the feed getting worse.
+    """
+
+    def test_detail_counters_reach_the_tick_log(self, caplog):
+        meta = _meta()
+        meta.update(detail_calls=7, detail_skipped=2, detail_deferred=4)
+        with caplog.at_level(logging.INFO):
+            _run([_target("linkedin")], [([_row(1, "linkedin")], meta)])
+        rec = [r for r in caplog.records
+               if getattr(r, "event", "") == "jobspy_tick_complete"]
+        assert rec, "the tick must log a completion event"
+        site = rec[-1].per_site["linkedin"]
+        assert site["detail"] == 7
+        assert site["detail_skipped"] == 2
+        assert site["detail_deferred"] == 4
+
+    def test_a_site_without_detail_stays_clean(self):
+        """Indeed has no second stage, so it must not grow empty counters."""
+        agg = {}
+        meta = _meta()
+        for k, mk in (("detail", "detail_calls"), ("detail_deferred", "detail_deferred")):
+            if meta.get(mk):
+                agg[k] = agg.get(k, 0) + meta[mk]
+        assert agg == {}

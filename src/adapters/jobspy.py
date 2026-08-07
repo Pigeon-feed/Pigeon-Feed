@@ -118,6 +118,14 @@ class JobSpyAdapter:
             agg["targets"] += 1
             agg["rows"] += meta.get("rows_seen", 0)
             agg["new"] += meta.get("new_rows", 0)
+            # Second-stage detail fetches, where a site has them (LinkedIn). `deferred` is the
+            # one to watch and it is a QUALITY number, not a pacing one: those rows went out
+            # with an unknown experience, and the scorer treats unknown as match-all -- so the
+            # job reaches freshers and seniors alike. Non-zero here means the feed got noisier.
+            for k, mk in (("detail", "detail_calls"), ("detail_skipped", "detail_skipped"),
+                          ("detail_deferred", "detail_deferred")):
+                if meta.get(mk):
+                    agg[k] = agg.get(k, 0) + meta[mk]
 
             verdict = meta.get("verdict")
             if verdict in (js.OK, js.EMPTY):
