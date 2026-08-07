@@ -292,15 +292,23 @@ class TestDetailEnrichment:
                         results=10, detail_budget=0)
         assert not [c for c in calls if "jobPosting" in c]
 
-    def test_not_applicable_seniority_is_not_an_experience(self, li):
-        """LinkedIn's default seniority is "Not Applicable" -- 6 of 8 in the first live sample.
-        `normalize_experience` matches none of its patterns and falls through to the raw string,
-        so passing it on would show users "Not Applicable" as an experience band."""
+    def test_the_seniority_tier_is_mapped_never_passed_through_raw(self, li):
+        """LinkedIn publishes the same seven labels SmartRecruiters does, and
+        `normalize_experience` matches none of "Not Applicable", "Associate" or "Executive" --
+        each falls through to `s[:40]` and reaches a subscriber as its own experience band.
+        Measured in dev Mongo 2026-08-07: 5 jobs banded "Associate", and "Not Applicable" is
+        LinkedIn's DEFAULT (6 of 8 in the first live sample)."""
         row = {"title": "Software Engineer", "experience": None}
         li._apply_detail(row, {"seniority": "Not Applicable"})
-        assert row["experience"] is None
+        assert row["experience"] is None, "the default tier says nothing and must stay unknown"
+
+        row = {"title": "Software Engineer", "experience": None}
+        li._apply_detail(row, {"seniority": "Associate"})
+        assert row["experience"] == "Entry-level", "must be a canonical band, not the raw label"
+
+        row = {"title": "Software Engineer", "experience": None}
         li._apply_detail(row, {"seniority": "Entry level"})
-        assert row["experience"] == "Entry level"
+        assert row["experience"] == "Entry-level"
 
     def test_the_jd_outranks_the_seniority_label(self, li):
         row = {"title": "Software Engineer", "experience": None}
@@ -531,3 +539,123 @@ class TestTheSweepMeetsTheFreshnessTarget:
         from src.config import Config
         from src.sources import jobspy as js
         assert Config.LINKEDIN_DETAIL_PER_TARGET >= js.results_for("linkedin")
+
+
+class TestTheFirstLiveRunThroughARealPhone:
+    """Two bugs the 2026-08-07 end-to-end run found that 1,657 unit tests did not. Both needed a
+    real mobile proxy to go offline mid-run, which no fake transport reproduces."""
+
+    CURL_MSG = ("Failed to perform, curl: (28) Failed to connect to asc1.proxi.es port 2197 "
+                "after 21251 ms: Could not connect to server.")
+
+    def test_a_curl_cffi_timeout_is_a_dead_phone_not_a_broken_scraper(self, li):
+        """The markers were written from `requests` wording ("Max retries exceeded", "Unable to
+        connect to proxy"). curl_cffi shares none of it, so a phone that went offline was
+        reported BROKEN -- which raised a false scraper-broken admin alert, and made
+        `pool.report` record the dead proxy as `ok` (15 requests, 0 errors, never benched)."""
+        assert not [m for m in li._TRANSPORT_MARKERS
+                    if m in "max retries exceeded: unable to connect to proxy"
+                    and m in self.CURL_MSG.lower()], "sanity: the OLD markers must not match"
+
+        def dead(url, params=None):
+            raise li.TransportError(f"Timeout: {self.CURL_MSG}")
+
+        _r, meta = li.fetch_target(_target(), ALL_NEW, http=dead, results=10, detail_budget=0)
+        assert meta["verdict"] == li.PROXY_ERROR, \
+            "a phone that is off is not a broken scraper -- the two have opposite fixes"
+
+    def test_the_real_transport_wraps_its_errors(self, li):
+        """The type is what makes detection exact. Anything the session raises must arrive as
+        TransportError, so no future client's wording has to be guessed at."""
+        class _Boom:
+            def get(self, *a, **kw):
+                raise RuntimeError("some client-specific wording nobody predicted")
+        get = li._default_http(_Boom(), 25)
+        with pytest.raises(li.TransportError):
+            get("https://example.test")
+
+    @pytest.mark.parametrize("msg", [
+        CURL_MSG,
+        "Max retries exceeded: Unable to connect to proxy (ConnectTimeoutError)",
+        "Connection reset by peer",
+    ])
+    def test_an_injected_client_still_gets_the_marker_net(self, li, msg):
+        """Tests and any caller supplying its own `http` cannot raise our type, so the phrase
+        list stays as a second net -- now including curl's wording."""
+        def dead(url, params=None):
+            raise OSError(msg)
+        _r, meta = li.fetch_target(_target(), ALL_NEW, http=dead, results=10, detail_budget=0)
+        assert meta["verdict"] == li.PROXY_ERROR, msg
+
+    def test_deferred_counts_rows_the_break_left_behind(self, li):
+        """`len(need) - budget` only ever saw the budget cap, so it reported ZERO whenever
+        enrichment broke early -- and breaking early is what happens when the phone dies, which
+        is exactly when this number matters. Live run: 19 rows went out unplaced, log said 0."""
+        calls = []
+
+        def flaky(url, params=None):
+            if "jobPosting" not in url:
+                return 200, SEARCH_HTML
+            calls.append(url)
+            if len(calls) > 2:
+                raise OSError("connection reset")     # the phone drops mid-enrichment
+            return 200, DETAIL_HTML
+
+        rows, meta = li.fetch_target(_target(), ALL_NEW, http=flaky, results=10,
+                                     detail_budget=20)
+        needed = len([r for r in rows if li.needs_detail(r["title"])])
+        assert meta["detail_deferred"] == needed - 2, (
+            f"2 of {needed} rows were enriched before the break, so "
+            f"{needed - 2} went out unplaced; log said {meta['detail_deferred']}")
+        assert meta["detail_deferred"] > 0
+
+
+class TestAFlappingLinkMustNotCostCoverage:
+    """A mobile link drops single requests and carries on. Abandoning a target's remaining rows
+    on the FIRST miss was measured halving experience coverage on the 2026-08-07 live run --
+    ~50% banded against the 92.6% measured on a healthy link -- because every unenriched row
+    goes out with an unknown experience, which the scorer reads as match-all."""
+
+    def _flaky(self, fail_on):
+        """Detail requests fail on the given 1-based call numbers, succeed otherwise."""
+        n = [0]
+
+        def get(url, params=None):
+            if "jobPosting" not in url:
+                return 200, SEARCH_HTML
+            n[0] += 1
+            if n[0] in fail_on:
+                raise OSError("connection reset")
+            return 200, DETAIL_HTML
+        return get
+
+    def test_a_single_dropped_request_does_not_abandon_the_target(self, li):
+        rows, meta = li.fetch_target(_target(), ALL_NEW, http=self._flaky({2}),
+                                     results=10, detail_budget=20)
+        needed = len([r for r in rows if li.needs_detail(r["title"])])
+        assert meta["detail_calls"] >= needed - 1, (
+            f"one dropped request abandoned the target: only {meta['detail_calls']} of "
+            f"{needed} rows were attempted")
+        assert meta["detail_deferred"] <= 1
+
+    def test_alternating_failures_never_accumulate_to_a_stop(self, li):
+        """The counter resets on success, so a link that keeps recovering keeps being used."""
+        rows, meta = li.fetch_target(_target(), ALL_NEW, http=self._flaky({1, 3, 5, 7}),
+                                     results=10, detail_budget=20)
+        needed = len([r for r in rows if li.needs_detail(r["title"])])
+        assert meta["detail_calls"] >= needed - 1, "alternating misses should not stop the walk"
+
+    def test_two_in_a_row_is_the_phone_and_stops(self, li):
+        """A link that is genuinely gone must not be hammered for every remaining row."""
+        rows, meta = li.fetch_target(_target(), ALL_NEW, http=self._flaky(set(range(1, 40))),
+                                     results=10, detail_budget=20)
+        assert meta["detail_calls"] == 2, \
+            f"a dead link must cost 2 requests, not {meta['detail_calls']}"
+        needed = len([r for r in rows if li.needs_detail(r["title"])])
+        assert meta["detail_deferred"] == needed, "and every unplaced row must be reported"
+
+    def test_the_rows_still_come_back(self, li):
+        """Whatever happens to enrichment, the search rows are good and must be kept."""
+        rows, meta = li.fetch_target(_target(), ALL_NEW, http=self._flaky(set(range(1, 40))),
+                                     results=10, detail_budget=20)
+        assert len(rows) == 10 and meta["verdict"] == li.OK

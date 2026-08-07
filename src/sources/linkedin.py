@@ -85,7 +85,11 @@ _TRANSPORT_MARKERS = ("proxyerror", "unable to connect to proxy", "tunnel connec
                       "max retries exceeded", "connecttimeout", "readtimeout", "timed out",
                       "connection broken", "connection refused", "connection aborted",
                       "connection reset", "newconnectionerror", "nameresolutionerror",
-                      "sslerror", "curlerror", "operation timed out")
+                      "sslerror", "curlerror", "operation timed out",
+                      # curl_cffi's wording, measured on a live phone that went offline
+                      # mid-run. Nothing above matched any of it.
+                      "failed to connect", "could not connect", "failed to perform",
+                      "curl: (", "timeout")
 
 # LinkedIn's seniority values. "Not Applicable" is the DEFAULT on most postings -- 6 of 8 in the
 # first sample -- and it is not an experience statement. Left in, `normalize_experience` matches
@@ -93,6 +97,12 @@ _TRANSPORT_MARKERS = ("proxyerror", "unable to connect to proxy", "tunnel connec
 # their experience band. Dropped here rather than in normalize, because it is this board's
 # encoding, not a general rule.
 _SENIORITY_NULLISH = {"not applicable", "", "-"}
+
+# Consecutive failed detail requests before a target gives up on the rest of its rows. Two, not
+# one: a mobile link drops single requests routinely and carries on, and abandoning a target on
+# the first miss was measured halving experience coverage on a flapping phone. The counter
+# resets on any success, so only a link that is really gone reaches the limit.
+_DETAIL_MISS_LIMIT = 2
 
 
 def _cfg(name, default):
@@ -124,10 +134,35 @@ def _session(proxy_url=None):
     return s
 
 
+class TransportError(Exception):
+    """The request never reached LinkedIn -- a dead phone, a dropped link, DNS, TLS.
+
+    A TYPE, not a phrase. The first version of this module decided "was this transport?" by
+    matching substrings against the exception's text, and that failed on the very first live
+    run through a real phone: curl_cffi says
+
+        Timeout: Failed to perform, curl: (28) Failed to connect to asc1.proxi.es port 2197
+                 after 21251 ms: Could not connect to server.
+
+    and not one of the markers -- written from `requests` wording like "Max retries exceeded"
+    and "Unable to connect to proxy" -- appears in it. So a phone that had gone offline was
+    reported BROKEN, which means "our code is wrong": it raised a false scraper-broken admin
+    alert, and `pool.report` maps anything that is not PROXY_ERROR to `ok`, so the pool recorded
+    the dead phone as 15 requests with 0 errors and never benched it.
+
+    That is the same failure jobspy's path hit in 6.10 of the adapter design, arrived at from a
+    different direction. Raising a dedicated type at the one place transport actually happens
+    removes the guesswork instead of adding more phrases to guess with.
+    """
+
+
 def _default_http(session, timeout):
-    """-> get(url, params) -> (status, text). Raises on a transport failure."""
+    """-> get(url, params) -> (status, text). Raises TransportError if it never reached the board."""
     def get(url, params=None):
-        r = session.get(url, params=params, timeout=timeout)
+        try:
+            r = session.get(url, params=params, timeout=timeout)
+        except Exception as e:
+            raise TransportError(f"{type(e).__name__}: {str(e)[:150]}") from e
         return r.status_code, r.text
     return get
 
@@ -275,9 +310,15 @@ def _apply_detail(row, detail):
         row["experience"] = extract_experience_from_jd(desc) or row.get("experience")
         row["extra"] = desc[:400]
     sen = (detail.get("seniority") or "").strip()
-    if not row.get("experience") and sen.lower() not in _SENIORITY_NULLISH:
-        # A weaker signal than the JD, so it is only used when the JD said nothing.
-        row["experience"] = sen
+    if not row.get("experience") and sen:
+        # A weaker signal than the JD, so it is only consulted when the JD said nothing -- and
+        # it is MAPPED, never passed through raw. LinkedIn publishes the same seven labels
+        # SmartRecruiters does, and `normalize_experience` matches none of "Associate",
+        # "Executive" or "Not Applicable", so each falls through to `s[:40]` and reaches a
+        # subscriber as its own experience band. Measured in dev Mongo: 5 jobs banded
+        # "Associate". `_SR_EXP_MAP` returns None for the tiers that say nothing useful.
+        from src.pipeline.experience import smartrecruiters_exp
+        row["experience"] = smartrecruiters_exp(sen)
     emp = (detail.get("employment_type") or "").strip()
     if emp:
         row["job_type"] = emp
@@ -306,6 +347,14 @@ def _verdict_for_status(status):
 
 
 def _is_transport(err):
+    """Did the request fail to reach LinkedIn?
+
+    The type is authoritative for the real path. The marker list stays as a second net, for a
+    transport error raised by an injected `http` (tests, and any future caller that supplies its
+    own client) which cannot know about our exception type.
+    """
+    if isinstance(err, TransportError):
+        return True
     low = f"{type(err).__name__}: {err}".lower()
     return any(m in low for m in _TRANSPORT_MARKERS)
 
@@ -450,23 +499,42 @@ def _enrich(rows, budget, http, meta):
     """
     need = [r for r in rows if r.get("id") and needs_detail(r.get("title"))]
     meta["detail_skipped"] = len(rows) - len(need)
+    enriched, misses = 0, 0
     for row in need[:budget]:
         try:
-            status, body = http(DETAIL_URL.format(row["id"]), None)
+            # Counted BEFORE the call, so a request that fails still shows as spent. It cost the
+            # phone a round trip either way, and this number is what prices the source.
             meta["detail_calls"] += 1
+            status, body = http(DETAIL_URL.format(row["id"]), None)
             if status != 200:
                 # A refused DETAIL call is not a refused target -- the rows we already have are
-                # good. Record it and stop spending, rather than discarding the whole fetch.
+                # good. Record it, and stop only once the link looks genuinely gone.
                 meta["blocked_reason"] = (meta.get("blocked_reason")
                                           or f"HTTP {status} on detail")
-                break
-            _apply_detail(row, _parse_detail(body))
+                misses += 1
+            else:
+                _apply_detail(row, _parse_detail(body))
+                enriched += 1
+                misses = 0
         except Exception as e:
             logger.warning("LinkedIn detail fetch failed", extra={
                 "event": "linkedin_detail_failed", "service": "LinkedIn",
                 "job_id": row.get("id"), "error_type": type(e).__name__})
+            misses += 1
+        # CONSECUTIVE, not cumulative. Giving up on the first failure was measured costing real
+        # coverage: on the 2026-08-07 live run a phone that was flapping (not dead) abandoned
+        # each target after ~6 of its ~13 rows, and experience fell to 50% against the 92.6%
+        # measured on a healthy link. A mobile link drops single requests routinely and then
+        # carries on, so one miss is weather. Two in a row is the phone, and the counter resets
+        # on any success so a flaky link never accumulates its way to a false stop.
+        if misses >= _DETAIL_MISS_LIMIT:
             break
-    # What the tick could not afford. Non-zero here means jobs went out with an unknown
-    # experience, which is the quality number to watch, not a pacing detail.
-    meta["detail_deferred"] = max(0, len(need) - budget)
+    # Rows that needed the JD and did not get it. They go out with an UNKNOWN experience, which
+    # the scorer reads as match-all, so this is a quality number and not a pacing detail.
+    #
+    # Counted from what was actually enriched, not from `len(need) - budget`. The subtraction
+    # only saw the budget cap and reported ZERO whenever the loop broke early -- and breaking
+    # early is exactly what happens when the phone dies, which is when this number matters most.
+    # Measured on the first live run: 19 rows went out unplaced and the log said 0.
+    meta["detail_deferred"] = len(need) - enriched
     return rows

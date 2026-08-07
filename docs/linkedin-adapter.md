@@ -307,6 +307,73 @@ jobspy is no longer a short job.
 
 ---
 
+## 4c. End to end through a real phone (2026-08-07)
+
+`tests/manual_tests/dev_run_once.py jobspy`, restricted to LinkedIn, through `PROXY_URL_1` to
+the live bot. **165 fetched, 154 written, 10 delivered, 0 failed.** Final field quality measured
+live, source → RawJob → pipeline normalisation over 60 jobs:
+
+| | LinkedIn | Indeed |
+|---|---|---|
+| **experience present** | **85.0%** | 82.4% |
+| posting date | **100%** | 100% |
+| real time of day | **100%** | 15.7% |
+| city-level location | **98.3%** | 92.4% |
+| passes the India gate | 60/60 | — |
+| kept by the classifier | 59/60 | — |
+| **wrong / junk experience bands** | **0** | — |
+
+### Four defects the live run found that 1,657 unit tests did not
+
+Every one needed a real mobile proxy to misbehave, which no fake transport reproduces.
+
+**1. A dead phone read as a broken scraper.** curl_cffi says `Timeout: Failed to perform, curl:
+(28) Failed to connect to ... Could not connect to server.` and **not one** `_TRANSPORT_MARKERS`
+entry matched it — they were all written from `requests` wording. So the verdict fell to
+`BROKEN`: a false scraper-broken admin alert fired, and because `pool.report` maps anything that
+is not `PROXY_ERROR` to `ok`, the pool recorded the dead phone as **15 requests, 0 errors** and
+never benched it. Same failure as §6.10 of the jobspy design, reached from a different direction.
+Fixed with a **typed** `TransportError` raised where transport actually happens — the phrase list
+stays only as a second net for injected clients.
+
+**2. `detail_deferred` reported zero while 19 rows went out unplaced.** It was computed as
+`len(need) - budget`, which only ever sees the budget cap — so it read zero whenever the loop
+broke early, and breaking early is exactly what a dying phone causes. Now counted from what was
+actually enriched.
+
+**3. Giving up on the first failed detail request halved experience coverage.** A mobile link
+drops single requests routinely and carries on. Abandoning a target after one miss left each
+target ~6 of ~13 rows enriched, and experience fell to ~50%. Now it stops after **two
+consecutive** misses, with the counter reset by any success. Measured after: `detail_deferred`
+went from 35/20/47 per tick to 0/29/0, and on the final run 0/0/0/1.
+
+**4. Company age read as a candidate requirement.** Live rows banded **25+ years** for an
+"Android Developer", a "Business Analyst" and an "ISMS Executive", and four BairesDev postings
+banded 15+ years off *"has been a market leader for 15+ years"*. A **wrong** experience is worse
+than none: unknown makes a job match-all so everyone sees it, while 25+ years makes an
+entry-level role match only veterans, so the people it was written for never do. The old guard
+demanded a qualifier for a bare `N years`, and the `N+ years` form walked past it. Now the
+match's **own sentence** is checked for company-context phrases — scoped to the sentence because
+a flat character window threw away *"We are a market leader. Requirements: 4+ years of Java."*
+
+Also fixed alongside it: LinkedIn publishes the same seven seniority labels SmartRecruiters
+does, and `normalize_experience` matches none of "Associate", "Executive" or "Not Applicable" —
+each fell through to `s[:40]` and reached a subscriber as its own band. Five jobs in dev Mongo
+were banded "Associate". Now mapped through the existing `_SR_EXP_MAP`.
+
+### What behaved correctly
+
+- **Failover.** proxy_1 was benched and every request moved to proxy_2 with no run failure.
+- **Full degradation.** When both phones were benched, the next tick claimed zero proxied work
+  and completed cleanly rather than erroring.
+- **No false alerts** after fix 1.
+
+**A caveat on the blocks seen in these runs.** Four harness runs inside forty minutes is exactly
+the burst pattern §4b shows is the only thing LinkedIn refuses. Those blocks are self-inflicted
+by testing, not a steady-state signal.
+
+---
+
 ## 5. Location needed no work, and that is the point
 
 LinkedIn states the city itself: **91.7% "City, State, India"** over 60 fresh jobs, against
@@ -349,12 +416,12 @@ must fail. That is the signal the jobspy path never had.
 
 ## 8. Still to do
 
-1. **A live run through the phone.** Every latency number here is unproxied. The 2.1 h sweep
-   rests on a 3.9 s median measured on 2026-08-05, on a phone that was intermittent at the time.
-   The difference between 3.9 s and 8 s is the difference between meeting the target and missing
-   it by 50%, so this needs one real measurement once both proxies are healthy.
-2. **End to end** — `tests/manual_tests/dev_run_once.py jobspy` restricted to LinkedIn, through
-   to the live bot, then merge with the flag off and run `JOBSPY_DELIVER=0` for a few days.
+1. **`PROXY_URL_2` is down** — TCP connect timeout on its port, every attempt. proxy_1
+   measured **1.4-2.0 s** to LinkedIn, well under the 3.9 s the sweep model assumes, so the 2.1 h
+   figure has margin on one healthy phone. A second working phone remains the single biggest
+   lever, exactly as §6.11 of the jobspy design concluded.
+2. **Run with `JOBSPY_DELIVER=0` for a few days** once merged, and read the steady-state numbers
+   before turning delivery on.
 3. **Naukri still holds 588 targets in the same proxied queue** and answers `406` from every IP.
    A block puts the whole site in a 1 h cooldown, so the waste is bounded at roughly one tick's
    proxied budget per hour (~3%), but it is waste. Deliberately left in place until the Naukri

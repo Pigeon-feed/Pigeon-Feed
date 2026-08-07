@@ -61,10 +61,11 @@ NICHE_RESET_CACHE   = True
 # chain end to end and to sample every site.
 JOBSPY_TICKS        = 3      # ticks to run
 JOBSPY_PER_TICK     = 4      # non-proxied (indeed) targets per tick
-JOBSPY_PROXIED_TICK = 4      # linkedin + naukri targets per tick
+JOBSPY_PROXIED_TICK = 6      # linkedin + naukri targets per tick
 JOBSPY_HOURS        = 72     # widen the recency filter (prod is 6h) so a dev run finds rows
 # Rows per query is deliberately NOT a knob here: it is per-site (js.RESULTS_PER_QUERY), because
-# depth is free on Indeed and ~0.55s/row on LinkedIn. A single number would be wrong for both.
+# depth is free on Indeed while LinkedIn pays a request per page AND a request per job whose
+# title left the experience unknown. A single number would be wrong for both.
 #
 # ALLOW_DIRECT runs LinkedIn/Naukri on the plain outbound IP. Set it True only when BOTH phones
 # are offline and you still want those two boards exercised -- a dev laptop on a mobile hotspot
@@ -75,7 +76,7 @@ JOBSPY_RESET_CACHE  = True   # durable by design; clear it so each E2E run start
 # Restrict the run to some boards. Three at once is hard to read when only one is being worked
 # on, and Indeed needs no proxy so it can be finished independently of the phones.
 # None = all of them. e.g. ["indeed"]
-JOBSPY_ONLY_SITES   = ["indeed"]
+JOBSPY_ONLY_SITES   = ["linkedin"]
 EMBED               = True   # run the embedding sweep after ingest
 # deliver to the LIVE bot (needs the bot running -- pre-checked). Set DEV_NO_DELIVER=1 to
 # validate the ingest half (fetch -> pipeline -> write -> embed) without starting the bot.
