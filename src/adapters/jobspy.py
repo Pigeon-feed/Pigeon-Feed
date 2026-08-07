@@ -391,7 +391,13 @@ class JobSpyAdapter:
             if needs and label:
                 v = meta.get("verdict")
                 pool.report(label, "blocked" if v == js.BLOCKED
-                            else "error" if v == js.PROXY_ERROR else "ok")
+                            else "error" if v == js.PROXY_ERROR else "ok",
+                            # Per-TARGET wall clock over the requests it made, so the pool
+                            # compares like with like: a target that paged twice and enriched
+                            # ten rows is not "slower" than one that did two requests.
+                            latency_ms=(meta["latency_ms"] //
+                                        max(1, meta.get("pages", 0) + meta.get("detail_calls", 0))
+                                        if meta.get("latency_ms") else None))
 
             # Retry once on the other phone, but only for failures an IP change could fix --
             # and only if we were on a phone at all. Retrying a direct call just repeats it.
@@ -457,6 +463,8 @@ class JobSpyAdapter:
             source=SITE_SOURCE.get(site, site),
             source_tag=r.get("source_tag") or f"jobspy:{site}",
             extra=(r.get("extra") or "")[:400],
+            # Owed a job description. The re-enrich sweep picks these up.
+            detail_pending=bool(r.get("detail_pending")),
         )
 
     # ------------------------------------------------------------------ commit

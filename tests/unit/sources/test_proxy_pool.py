@@ -238,3 +238,84 @@ class TestThrottleFindsTheCeiling:
         t.note_block()
         assert t.stats()["best_seen"] == peak, "a later block does not erase what worked"
         assert peak > 0.5
+
+
+class TestAPathologicallySlowPreferredProxy:
+    """Priority order (proxy 1 before 2) is a SOCIAL constraint -- proxy 1 is the founder's own
+    phone, proxy 2 a friend's. It is right almost always, but it cannot be absolute.
+
+    Measured live 2026-08-07: proxy_1 1.3s, proxy_2 11.9s -- a 9x spread. With that reversed,
+    strict priority spends the whole sweep on the 11.9s link while the 1.3s one idles. This
+    source is bound by the tick's wall clock, so that is a 6.5h sweep against 1.2h: 5.3x worse,
+    and the difference between meeting the freshness target and missing it outright.
+    """
+
+    def _pool(self, monkeypatch, ratio=3.0, min_n=5):
+        from src.sources.proxy_pool import ProxyPool
+        monkeypatch.setattr(Config, "PROXY_PREFER_FASTER_RATIO", ratio, raising=False)
+        monkeypatch.setattr(Config, "PROXY_LATENCY_MIN_SAMPLES", min_n, raising=False)
+        return ProxyPool(["http://a@1", "http://b@2"])
+
+    def _load(self, pool, label, ms, n=6):
+        for _ in range(n):
+            pool.report(label, "ok", latency_ms=ms)
+
+    def test_priority_still_wins_when_both_are_comparable(self, monkeypatch):
+        pool = self._pool(monkeypatch)
+        self._load(pool, "proxy_1", 1300)
+        self._load(pool, "proxy_2", 1500)
+        assert pool.choose()[0] == "proxy_1"
+
+    def test_priority_survives_a_merely_slower_preferred_phone(self, monkeypatch):
+        """2x slower is not pathological -- the friend's phone stays a fallback."""
+        pool = self._pool(monkeypatch)
+        self._load(pool, "proxy_1", 2600)
+        self._load(pool, "proxy_2", 1300)
+        assert pool.choose()[0] == "proxy_1"
+
+    def test_a_9x_gap_switches_to_the_faster_phone(self, monkeypatch):
+        """The measured real-world spread, reversed."""
+        pool = self._pool(monkeypatch)
+        self._load(pool, "proxy_1", 11900)
+        self._load(pool, "proxy_2", 1300)
+        assert pool.choose()[0] == "proxy_2"
+
+    def test_one_unlucky_request_never_switches(self, monkeypatch):
+        """A mobile link spikes routinely. Below the sample floor the ordering must not move."""
+        pool = self._pool(monkeypatch, min_n=5)
+        pool.report("proxy_1", "ok", latency_ms=20000)
+        self._load(pool, "proxy_2", 1300)
+        assert pool.choose()[0] == "proxy_1"
+
+    def test_a_failed_request_does_not_count_as_slow(self, monkeypatch):
+        """A failure's duration is a timeout and says nothing about the link's speed. Counting
+        it would make a benched phone look permanently slow and never recover its priority."""
+        pool = self._pool(monkeypatch)
+        self._load(pool, "proxy_1", 1300)
+        for _ in range(6):
+            pool.report("proxy_1", "error", latency_ms=21000)
+        self._load(pool, "proxy_2", 1300)
+        st = {p["proxy"]: p for p in pool.stats()}
+        assert st["proxy_1"]["latency_ms"] == 1300
+
+    def test_health_still_outranks_speed(self, monkeypatch):
+        """A benched proxy is never chosen however fast it looks."""
+        pool = self._pool(monkeypatch)
+        self._load(pool, "proxy_1", 1300)
+        self._load(pool, "proxy_2", 11900)
+        for _ in range(5):
+            pool.report("proxy_1", "blocked")
+        assert pool.choose()[0] == "proxy_2"
+
+    def test_exclude_still_works(self, monkeypatch):
+        pool = self._pool(monkeypatch)
+        self._load(pool, "proxy_1", 1300)
+        self._load(pool, "proxy_2", 1400)
+        assert pool.choose(exclude="proxy_1")[0] == "proxy_2"
+
+    def test_latency_is_reported_in_stats(self, monkeypatch):
+        pool = self._pool(monkeypatch)
+        self._load(pool, "proxy_1", 1300)
+        st = {p["proxy"]: p for p in pool.stats()}
+        assert st["proxy_1"]["latency_ms"] == 1300
+        assert st["proxy_2"]["latency_ms"] is None

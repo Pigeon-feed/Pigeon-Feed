@@ -39,7 +39,7 @@ def _cfg(name, default):
 
 class _Proxy:
     __slots__ = ("url", "rank", "failures", "cooldown_until", "last_used",
-                 "requests", "blocks", "errors")
+                 "requests", "blocks", "errors", "latency_ms", "latency_n")
 
     def __init__(self, url, rank):
         self.url = url
@@ -50,6 +50,17 @@ class _Proxy:
         self.requests = 0
         self.blocks = 0
         self.errors = 0
+        # Exponentially-weighted mean round trip, so a phone that degrades is noticed within a
+        # few requests instead of being averaged against an hour of history.
+        self.latency_ms = None
+        self.latency_n = 0
+
+    def note_latency(self, ms):
+        if not ms or ms <= 0:
+            return
+        self.latency_n += 1
+        self.latency_ms = float(ms) if self.latency_ms is None else (
+            0.7 * self.latency_ms + 0.3 * float(ms))
 
     @property
     def label(self):
@@ -79,19 +90,49 @@ class ProxyPool:
         return bool(self._proxies)
 
     def choose(self, exclude=None, now=None):
-        """The healthiest proxy in PRIORITY order, or None when every one is benched.
+        """The proxy to use: priority order, unless the preferred one is MUCH slower.
 
         `exclude` is the label of a proxy that just failed this exact request, so the caller can
         ask for "anything but that one" to retry. Returns (label, url) or (None, None).
+
+        **Why priority is the default.** PROXY_URL_1 is the founder's own phone and PROXY_URL_2
+        belongs to a friend. That ordering is a social constraint, not a performance one, and it
+        is right almost all of the time.
+
+        **Why it cannot be absolute.** Priority is only sensible while the preferred phone is
+        merely *slower*, not pathological. Both were measured live on 2026-08-07 and they were
+        not close: proxy_1 median 1.3 s, proxy_2 median 11.9 s -- a 9x spread. Reversed, strict
+        priority would spend the whole sweep on an 11.9 s link while a 1.3 s one sat idle, and
+        this source is limited by the tick's wall clock, so that is not a small loss:
+
+            both fast (1.3 s)                    ~16 targets/tick   sweep 1.2 h
+            preferred slow, other fast, STRICT    ~3 targets/tick   sweep 6.5 h
+            preferred slow, other fast, THIS      ~16 targets/tick  sweep 1.2 h
+
+        So the preferred phone keeps the work unless it is measurably worse by more than
+        PROXY_PREFER_FASTER_RATIO, over at least PROXY_LATENCY_MIN_SAMPLES requests. A modest
+        difference changes nothing; only a pathological one does.
         """
         now = now if now is not None else time.time()
+        ratio = float(_cfg("PROXY_PREFER_FASTER_RATIO", 3.0))
+        min_n = int(_cfg("PROXY_LATENCY_MIN_SAMPLES", 5))
         with self._lock:
-            for p in self._proxies:                 # already in priority order
-                if p.label == exclude:
-                    continue
-                if p.healthy(now):
-                    return p.label, p.url
-        return None, None
+            usable = [p for p in self._proxies
+                      if p.label != exclude and p.healthy(now)]
+            if not usable:
+                return None, None
+            best = usable[0]                        # already in priority order
+            if best.latency_ms and best.latency_n >= min_n:
+                for p in usable[1:]:
+                    if (p.latency_ms and p.latency_n >= min_n
+                            and best.latency_ms > p.latency_ms * ratio):
+                        logger.info("Preferring the faster proxy", extra={
+                            "event": "proxy_latency_switch", "service": "ProxyPool",
+                            "from": best.label, "from_ms": int(best.latency_ms),
+                            "to": p.label, "to_ms": int(p.latency_ms), "ratio": ratio})
+                        best = p
+                        break
+            return best.label, best.url
 
     def stats(self, now=None):
         """Per-proxy health, for logging and the admin alert. No URLs -- they hold credentials."""
@@ -99,7 +140,10 @@ class ProxyPool:
         with self._lock:
             return [{"proxy": p.label, "healthy": p.healthy(now), "failures": p.failures,
                      "cooldown_s": max(0, int(p.cooldown_until - now)),
-                     "requests": p.requests, "blocks": p.blocks, "errors": p.errors}
+                     "requests": p.requests, "blocks": p.blocks, "errors": p.errors,
+                     # What `choose` actually reads. A big gap here explains a slow sweep far
+                     # faster than reading tick timings.
+                     "latency_ms": int(p.latency_ms) if p.latency_ms else None}
                     for p in self._proxies]
 
     def all_benched(self, now=None):
@@ -111,8 +155,13 @@ class ProxyPool:
 
     # ------------------------------------------------------------------ writes
 
-    def report(self, label, outcome, now=None):
-        """Record how a request through `label` went, and bench it if it has failed enough."""
+    def report(self, label, outcome, now=None, latency_ms=None):
+        """Record how a request through `label` went, and bench it if it has failed enough.
+
+        `latency_ms` feeds the per-proxy round-trip average that `choose` consults. Only OK
+        requests count: a failure's duration is a timeout, which says nothing about how fast the
+        link is when it works, and letting it in would make a benched phone look slow forever.
+        """
         now = now if now is not None else time.time()
         with self._lock:
             p = next((x for x in self._proxies if x.label == label), None)
@@ -120,6 +169,7 @@ class ProxyPool:
                 return
             p.requests += 1
             if outcome == OK:
+                p.note_latency(latency_ms)
                 p.failures = 0
                 return
             p.failures += 1

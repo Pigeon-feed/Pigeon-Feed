@@ -29,6 +29,12 @@ class RawJob:
     source: str = ""        # job domain, e.g. "greenhouse.io", "naukri.com"
     source_tag: str = ""    # provenance, e.g. "ats:greenhouse", "jobspy:indeed:India"
     extra: str = ""         # extra text (description/dept) to strengthen classification
+    # True when this row NEEDED its job description to place the experience and could not
+    # get it -- a slow or benched proxy, a refused detail request. Without this the row is
+    # written with an unknown experience, the scorer reads unknown as MATCH-ALL, and it is
+    # sent to freshers and seniors alike. Nothing ever revisits it, because the structured
+    # sources set needs_enrichment=False. The flag is what lets a later sweep finish the job.
+    detail_pending: bool = False
 
 
 @runtime_checkable

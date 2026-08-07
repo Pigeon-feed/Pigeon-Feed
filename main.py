@@ -34,6 +34,24 @@ async def run_job_discoverer():
                                  extra={"event": "rss_discovery_failed", "service": "JobDiscovererService"})
 
 
+def run_detail_enrich_sweep():
+    """Second-chance enrichment: fill in the experience for jobs whose job description a fetch
+    tick could not reach (a slow or benched phone). Best-effort, off the ingest write path.
+
+    Why it exists: an unknown experience is read by the bot's scorer as MATCH-ALL, so the job is
+    sent to freshers and seniors alike. Nothing revisited those rows before -- the structured
+    sources set needs_enrichment=False. Measured 2026-08-07: 85.0% of jobs banded on a healthy
+    proxy against 65.3% when it was benched, from identical code minutes apart.
+    """
+    from src.database.db import Database
+    from src.pipeline.enrich_detail import enrich_pending_details
+    with run_context("detail_enrich"):
+        res = enrich_pending_details(Database())
+        if res.get("scanned"):
+            logger.info("Detail enrich sweep", extra={
+                "event": "detail_enrich_sweep", "service": "DetailEnrich", **res})
+
+
 def run_embed_sweep():
     """Universal embedding (Phase 2 L0): drain embedding_status='pending' jobs into Mongo
     BinData vectors, best-effort + off the ingest write path. Runs on the blocking pool."""
@@ -296,6 +314,14 @@ async def main():
     scheduler.add_job(run_embed_sweep, trigger="interval", minutes=3, id="embed_sweep_job",
                       executor="blocking_pool", jitter=20,
                       start_date=_now + timedelta(seconds=15))
+
+    # Second-chance detail enrichment. Runs OFTEN and just after the embed sweep, because the
+    # delivery worker only holds an unplaced job for DELIVER_DETAIL_GRACE_MINUTES before sending
+    # it anyway -- this has to win that race most of the time to be worth anything.
+    scheduler.add_job(run_detail_enrich_sweep, trigger="interval",
+                      minutes=float(getattr(Config, "DETAIL_ENRICH_MINUTES", 4)),
+                      id="detail_enrich_job", executor="blocking_pool", jitter=15,
+                      start_date=_now + timedelta(seconds=75))
 
     # --- Delivery: the single pusher. Polls processed+undelivered+fresh, posts to the
     # bot, paced. Self-gates on DELIVERY_ENABLED (default OFF). ---

@@ -284,6 +284,8 @@ def _card_row(card, location, now=None):
         "job_type": "Full-time",     # Internship is decided, word-bounded, by the pipeline
         "experience": None,
         "extra": "",
+        # Flipped on in _enrich for rows it could not reach. See RawJob.detail_pending.
+        "detail_pending": False,
         "src": "linkedin",
         "source_tag": f"linkedin:{location}",
     }
@@ -513,6 +515,10 @@ def _enrich(rows, budget, http, meta):
     """
     need = [r for r in rows if r.get("id") and needs_detail(r.get("title"))]
     meta["detail_skipped"] = len(rows) - len(need)
+    # Owed by default, cleared on success. Deriving it afterwards from a success COUNT would be
+    # wrong the moment a request fails mid-loop: the successes are not the first N of the list.
+    for row in need:
+        row["detail_pending"] = True
     enriched, misses = 0, 0
     for row in need[:budget]:
         try:
@@ -528,6 +534,9 @@ def _enrich(rows, budget, http, meta):
                 misses += 1
             else:
                 _apply_detail(row, _parse_detail(body))
+                # The JD was read. Whether it stated a requirement or not, nothing is still owed
+                # -- re-fetching a description that is genuinely silent would never help.
+                row["detail_pending"] = False
                 enriched += 1
                 misses = 0
         except Exception as e:

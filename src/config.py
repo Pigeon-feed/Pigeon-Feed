@@ -377,10 +377,32 @@ class Config:
     # are worth paying for. Sized to cover a full page of results rather than to limit it.
     LINKEDIN_DETAIL_PER_TARGET = 20
 
+    # --- Second-chance detail enrichment (src/pipeline/enrich_detail.py) ---
+    # LinkedIn publishes the experience only in the job description, one extra request per job.
+    # When a phone is slow or benched mid-tick those rows are written unplaced, and the scorer
+    # reads an unknown experience as MATCH-ALL -- the job goes to freshers and seniors alike.
+    # Measured 2026-08-07, same code, minutes apart: 85.0% banded on a healthy proxy, 65.3% when
+    # it was benched. This sweep makes quality independent of whether a phone was awake.
+    DETAIL_ENRICH_PER_SWEEP = 40
+    DETAIL_ENRICH_MISS_LIMIT = 3       # consecutive failures before giving the phone a rest
+    DETAIL_ENRICH_MINUTES = 4          # how often the sweep runs
+    # How long delivery waits for that sweep before sending a job unplaced. A GRACE PERIOD, not
+    # a gate: past it the job goes anyway, because being early is this source's whole value.
+    DELIVER_DETAIL_GRACE_MINUTES = 20
+
     # --- Proxy health (src/sources/proxy_pool.py) ---
     # Consecutive failures before a proxy is benched, and how long it sits out. A block earns a
     # much longer rest than a transport error: the IP is what got flagged, and hammering it again
     # only deepens the block.
+    # Priority order (proxy 1 before 2) is a SOCIAL constraint -- proxy 1 is the founder's own
+    # phone, proxy 2 a friend's -- so it holds unless the preferred phone is pathologically
+    # slower, not merely slower. Measured 2026-08-07: proxy_1 1.3s, proxy_2 11.9s, a 9x spread.
+    # With that reversed, strict priority would sweep in 6.5h against 1.2h -- 5.3x worse -- and
+    # miss the freshness target outright. 3x is wide enough that ordinary variation never trips
+    # it. Set the ratio very high to restore strict priority.
+    PROXY_PREFER_FASTER_RATIO = 3.0
+    PROXY_LATENCY_MIN_SAMPLES = 5     # never switch on one unlucky request
+
     PROXY_MAX_FAILURES = 3
     PROXY_ERROR_COOLDOWN_S = 300          # 5 min: phone dropped signal, hotspot moved, etc.
     PROXY_BLOCKED_COOLDOWN_S = 3600       # 1 h: the IP itself was flagged
