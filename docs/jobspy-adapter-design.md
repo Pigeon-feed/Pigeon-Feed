@@ -5,6 +5,14 @@ design and every measurement it rests on. Read it before touching `src/adapters/
 most of the non-obvious decisions came from probing the live boards, and re-deriving them costs
 an afternoon.
 
+> **Update 2026-08-06 — LinkedIn no longer uses python-jobspy.** The seam §5 anticipated was
+> taken: `sources/jobspy.py::native_fetcher_for` now dispatches LinkedIn to our own guest-API
+> client. The reason was measured, not stylistic — jobspy loses the posting date on ~98% of
+> fresh LinkedIn jobs, skips whole ranges of results while paging, and costs 10× per row. See
+> **[linkedin-adapter](./linkedin-adapter.md)**. Everything in *this* document about the queue,
+> the proxy pool, the throttle, the verdicts, the budgets and the alerting is unchanged and
+> still applies to all three sites. Indeed and Naukri still call the library.
+
 Where the pieces live:
 
 | Piece | File |
@@ -269,6 +277,11 @@ health model and alerting do not change.
 good enough for Naukri" becomes a contained swap rather than a redesign. Given that LinkedIn and
 Naukri are both the moat *and* the two most likely to fight us, the architecture should not bet on
 a third-party scraper being sufficient forever.
+
+**The seam was used on 2026-08-06, and it worked as designed.** LinkedIn moved to its own client
+in one module plus a three-line dispatch. The queue, the proxy pool, the throttle, the health
+model, the tiering, the metrics and the alerting were not touched. The bet in this section paid
+off — and it paid off on the board the section guessed would need it *second*, not first.
 
 ---
 
