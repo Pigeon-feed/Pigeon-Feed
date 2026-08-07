@@ -84,6 +84,18 @@ knowable**, and it answers the only question that matters: *is there more still 
       returned.
 - [ ] **Stop when the marginal rate collapses**, not at a target count. That is what showed the
       niche tier *was* saturated (13 slugs → zero new listings) and JobSpy is not (58–98%).
+- [ ] **First check what the board does with a term it does not understand.** This decides whether
+      marginal yield means anything at all. LinkedIn answers an unknown term with *broader
+      results*, not with nothing: `"zzqqxx nonsense role"` returned 10 real cards. So on that
+      board a high marginal rate can simply be the board changing the subject.
+- [ ] **Rank candidate terms on KEPT-new jobs, not on raw marginal.** Measured on LinkedIn:
+      `kotlin developer` looked busy and returned 0 new; `release engineer` returned 11 new of
+      which almost none were about releases; `golang developer` scored badly on word-overlap yet
+      13 of its 13 new jobs survived the classifier. Only the last one is worth adding.
+
+**Watch for a probe term that is already in the matrix.** One duplicate (`erp consultant`) made
+its own results from other cities look like 79 newly-discovered jobs, and inflated the headline
+marginal rate until it was caught.
 
 **Watch for vocabulary blind spots.** Indeed's biggest hole was enterprise/consulting —
 `erp consultant` 80% new, `sap consultant` 60%. Large Indian employers hire heavily there and no
@@ -166,7 +178,18 @@ delivery age gate drops them with no extra rule — 11.5% of an Indeed tick.
 A drop rate is only meaningful once you know *what* is being dropped.
 
 - [ ] **Split every drop into: named non-tech role / generic business title / names a technology.**
-      The third group is your blind spot. Indeed: 48.9% / 50.2% / **0.9%**.
+      The third group is your blind spot. Indeed: 48.9% / 50.2% / **0.9%**. LinkedIn needed a
+      **fourth** bucket — *other* engineering (mechanical, civil, VLSI) at 9.2%, which is a
+      correct drop for a software feed and must not be counted against you.
+- [ ] **Audit the audit heuristic before believing it.** The first LinkedIn pass used a regex
+      matching a bare `engineer` and reported a 7.2% blind spot. It had swept in *Die Design
+      Engineer*, *Aerostructures Design Engineer* and *Design engineer (BIW)* — mechanical roles
+      the feed is right to drop. Read properly, the real figure was **1.4%**. A wrong audit sends
+      you off to "fix" a classifier that was already correct.
+- [ ] **Look for titles that name a RANK, a TIER or a PLATFORM rather than a role.** Category
+      rules get built from role words (`engineer`, `developer`, `analyst`), so this whole shape
+      falls through: `Chief Information Security Officer`, `SOC L2 Sentinel`, `SIEM Secops`,
+      `Workday HCM Consulting`, `DBA Consultant`, `Sr Scrum lead`, `AS400_COBOL`.
 - [ ] **A high drop rate is not automatically waste.** Keyword search on a general board is loose —
       "software engineer" returns account managers, and they arrive in the *same* API response, so
       filtering costs no extra request. A drop rate near zero would mean you were keeping them.
@@ -245,6 +268,8 @@ Every one of these cost a live bug. They are not specific to Indeed.
 | **Evidence treated as interchangeable** | a structured skills field and free prose are not the same thing |
 | **Config that reads as load-bearing but is dead** | `JOBSPY_REQUEST_TIMEOUT`, never read; `scrape_jobs` takes no timeout |
 | **A tier the budget cannot serve** | `hot` means 1h only if the queue can poll everything hourly |
+| **Adding terms silently resizes every OTHER board** | the matrix is shared, so five LinkedIn terms were 60 more Indeed targets and broke its hot tier |
+| **A measurement that flatters because of its own window** | a 24h harvest reports a ~15h median age; only the MINIMUM means anything there |
 | **`git add -A` in a shared worktree** | swept a parallel agent's observability work into a jobspy commit |
 
 ---

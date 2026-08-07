@@ -111,20 +111,29 @@ league, and comes back. A few of those and the feed is not worth opening.
 The goal it is sized against: **a subscriber given 10 jobs should be able to apply to 8 or 9.**
 
 So the detail fragment is requested for **every row whose title left the experience unknown**,
-and skipped entirely where the title already decides it. Measured live over 90 rows:
+and skipped entirely where the title already decides it.
+
+Measured over the full harvest — 4,447 unique jobs, with 200 detail fetches sampled evenly
+across it (**200/200 succeeded, zero refusals**):
 
 | | | |
 |---|---|---|
-| title already decisive — free | 11 / 90 | **12.2%** |
-| needed a detail request | 79 / 90 | 87.8% |
-| of those requests, paid off | 66 / 79 | **83.5%** |
-| **reaches the scorer with a real band** | 77 / 90 | **85.6%** |
-| still match-all | 13 / 90 | 14.4% |
+| title already decisive — free | 1,446 / 4,447 | **32.5%** |
+| needed a detail request | 3,001 / 4,447 | 67.5% |
+| of those requests, paid off | 178 / 200 | **89.0%** |
+| **reaches the scorer with a real band** | 4,117 / 4,447 | **92.6%** |
+| still match-all | 330 / 4,447 | **7.4%** |
 
-**LinkedIn titles are far barer than expected.** The estimate before measuring was ~40% decisive;
-it is 12%. The board is full of plain "Software Engineer", "Data Analyst", "Software Engineer 2".
-So the skip rule saves about one request in eight, not one in three — the requests are what earn
-the 85.6%, which is above Indeed's 82.4%.
+**92.6% against Indeed's 82.4%.** Of the 178 hits, **160 came from the JD text** and only 18 from
+the seniority label, so the description is doing the work, not the structured field. The JD
+fragment was never empty — 0 of 200.
+
+The 22 residual jobs all *have* a description that simply never states a requirement ("Software
+Engineer" at Cisco, "Data Engineer 3"). That is the same genuinely-silent class Indeed has (88
+jobs) and is not worth more parsing work.
+
+> An earlier version of this section reported 12.2% decisive and an 85.6% end state, from a
+> 90-row sample. The sample was not representative. The corpus figures above supersede it.
 
 `LINKEDIN_DETAIL_PER_TARGET` is a **safety cap sized to cover a full page**, not a ration.
 `detail_deferred` reports rows that went out unplaced because the cap was hit — a quality number,
@@ -132,19 +141,82 @@ not a pacing statistic, and it is logged per tick.
 
 ### What this costs
 
-**About 1.01 requests per row: ~15 per target cold, ~23 s at a 1.5 s pace.**
+Two thirds of rows need a request, so a 15-row target costs about **2 search + 10 detail = 12
+requests cold**.
 
 Cold is the wrong number to plan on. `filter_new` runs **before** enrichment, so a re-poll pays
 for the two page requests plus only the genuinely new rows.
 
-| | targets/tick | full sweep (528 targets) |
+| | targets/tick | full sweep (588 targets) |
 |---|---|---|
-| cold start (every row new) | ~8 | 2.2 h |
-| steady state (3 new rows/target) | ~24 | **0.7 h** |
+| cold start (every row new) | ~10 | ~2.0 h |
+| steady state (3 new rows/target) | ~24 | **~0.8 h** |
 
 Steady state clears the 2 h freshness floor comfortably. The cold start is expensive and happens
 once. During it the tick's 90 s wall-clock guard binds before the per-tick budget does, so
 `proxied_deferred` will be non-zero — the queue behaving correctly, oldest first.
+
+---
+
+## 4a. The harvest — coverage, fields, dates (2026-08-07)
+
+Method from the checklist: run the full matrix once, keep every raw field, score offline.
+**546 targets, 14,274 rows, 4,255 unique matrix jobs, 45 minutes, exactly ONE 429 in the run.**
+
+### Fields and dates
+
+| field | populated | Indeed |
+|---|---|---|
+| title, url, company, location, date | **100%** | 100% (location was 0.9% city pre-fix) |
+| **sub-day date precision** | **99.8%** | 15.7% |
+| normalises to a city | **98.7%** | 92.4% |
+| fails the India gate | **0%** | — |
+| benefits | 84.0% | — |
+| salary | 0% | 0% |
+
+**4,169 of 4,176 jobs carried `job-search-card__listdate--new`** — the class jobspy does not
+match. The 59-of-60 sample was not a fluke.
+
+Age reads min 19 min, median 934 min — but the harvest used a 24-hour window, so **the median
+reflects the window width, not our speed**. Only the minimum is meaningful here; the real latency
+figure has to come from a production tick at a 6-hour window.
+
+### Coverage — the matrix had holes
+
+17 terms deliberately outside the matrix found **192 jobs the whole matrix had missed — 40%
+marginal**, against Indeed's 32%. Five were added; see `CATEGORY_TERMS` for which and why.
+
+**Rank probes on KEPT-new jobs, not on raw marginal.** Marginal lies on this board, because an
+unknown term returns broader results rather than nothing (§2). `kotlin developer` looked busy and
+returned 0 new. `release engineer` returned 11 new of which almost none were about releases.
+`golang developer` scored badly on word-overlap yet 13 of 13 of its jobs survive the classifier.
+
+Per-term exclusive yield also says the matrix has genuine redundancy at its weak end —
+`linux administrator` found 262 jobs of which **4** were exclusive, `react developer` 269 for 5.
+Those are candidates for a slower tier, not deletion: `listing_targets.total_new` measures the
+same thing continuously in production, which is the right place to act on it.
+
+### Category
+
+Drop rate **22.3%** (Indeed 23.4%), and the split is what matters:
+
+| what the title is | share of drops | verdict |
+|---|---|---|
+| generic / unplaceable | 74.0% | correct |
+| names a non-tech role | 15.4% | correct |
+| other engineering (mech / civil / VLSI) | 9.2% | correct **for this feed** |
+| **our domain** | **1.4%** | our blind spot → now **0.0%** |
+
+**The first audit of this was wrong and worth recording.** A regex matching a bare "engineer"
+called 68 titles a blind spot, sweeping in *Die Design Engineer*, *Aerostructures Design
+Engineer* and *Design engineer (BIW)* — mechanical roles this feed is right to drop. The lesson
+is the checklist's own: a drop rate means nothing until you have read what is being dropped, and
+the audit heuristic needs auditing too.
+
+The 13 real misses were lost because the rules are built from role words while these titles name
+a **rank, a tier or a platform**: `Chief Information Security Officer`, `SOC L2 Sentinel`,
+`SIEM Secops`, `Workday HCM Consulting`, `Web Development Specialist`, `DBA Consultant`,
+`Sr Scrum lead`, `AS400_COBOL`. All now kept, re-scored over the same corpus.
 
 ---
 
@@ -190,18 +262,17 @@ must fail. That is the signal the jobspy path never had.
 
 ## 8. Still to do
 
-1. **Coverage measurement** — the full-matrix harvest and marginal-yield scoring (checklist §2).
-2. **The real sustainable rate** (checklist §8). Known: 10 back-to-back calls gave 2× 429; 26
+1. **The real sustainable rate** (checklist §8). Known: 10 back-to-back calls gave 2× 429; 26
    calls at 1.2 s apart were clean. The tick sizing still carries values chosen for jobspy's cost
    profile and must be re-derived from §4's numbers.
-3. **Does LinkedIn need the proxy at all?** Every measurement here was taken **unproxied** from a
+2. **Does LinkedIn need the proxy at all?** Every measurement here was taken **unproxied** from a
    residential line and never refused. If that holds, LinkedIn moves to the free budget and stops
    competing with Naukri for phone capacity. It must be re-tested from the OCI box first — a
    datacenter IP is treated far more harshly.
-4. **Depth.** `RESULTS_PER_QUERY["linkedin"] = 15` was chosen when a row cost 0.55 s of jobspy's
+3. **Depth.** `RESULTS_PER_QUERY["linkedin"] = 15` was chosen when a row cost 0.55 s of jobspy's
    sleep. At 0.05 s/row that rationale is void, and the paging probe reached 260 rows on one
    query without a refusal.
-5. **The URL shape changed** from `www.linkedin.com/jobs/view/{id}` to the canonical
+4. **The URL shape changed** from `www.linkedin.com/jobs/view/{id}` to the canonical
    `in.linkedin.com/jobs/view/{slug}-{id}`. Dedup identity is `md5(url)`, so existing LinkedIn
    rows will not match new ones — a one-time re-ingest, harmless while delivery is off.
 
