@@ -122,6 +122,18 @@ class ProxyPool:
             if not usable:
                 return None, None
             best = usable[0]                        # already in priority order
+            # Optional: spread concurrent work across every healthy phone.
+            #
+            # This is worth a real number. The pace is PER PHONE, so two targets running through
+            # ONE phone now queue behind the same interval and concurrency buys nothing at all.
+            # Two phones are two independent rate budgets: 38 req/min each, 76 combined, which
+            # halves the sweep -- 2.7h to 1.35h on the current 912-target matrix.
+            #
+            # It is OFF by default because it is not a performance decision. PROXY_URL_2 is a
+            # friend's phone, and spreading load means it carries about half the traffic instead
+            # of being a fallback. That is the founder's call, not the scheduler's.
+            if _cfg("PROXY_SPREAD_LOAD", False) and len(usable) > 1:
+                return min(usable, key=lambda p: p.last_used).label,                     min(usable, key=lambda p: p.last_used).url
             if best.latency_ms and best.latency_n >= min_n:
                 for p in usable[1:]:
                     if (p.latency_ms and p.latency_n >= min_n

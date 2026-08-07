@@ -319,3 +319,44 @@ class TestAPathologicallySlowPreferredProxy:
         st = {p["proxy"]: p for p in pool.stats()}
         assert st["proxy_1"]["latency_ms"] == 1300
         assert st["proxy_2"]["latency_ms"] is None
+
+
+class TestSpreadingLoadAcrossPhones:
+    """The pace is PER PHONE, so two targets through ONE phone queue behind the same interval
+    and concurrency buys nothing. Two phones are two independent 38 req/min budgets -- 76
+    combined, which halves the LinkedIn sweep from 2.7h to 1.35h.
+
+    OFF by default on purpose: PROXY_URL_2 is a friend's phone, so this is a decision about
+    whose device carries the traffic, not a tuning knob.
+    """
+
+    def _pool(self, monkeypatch, spread):
+        from src.sources.proxy_pool import ProxyPool
+        monkeypatch.setattr(Config, "PROXY_SPREAD_LOAD", spread, raising=False)
+        return ProxyPool(["http://a@1", "http://b@2"])
+
+    def test_off_by_default_keeps_the_friends_phone_as_a_fallback(self, monkeypatch):
+        pool = self._pool(monkeypatch, False)
+        assert [pool.choose()[0] for _ in range(5)] == ["proxy_1"] * 5
+
+    def test_on_it_alternates_by_least_recently_used(self, monkeypatch):
+        pool = self._pool(monkeypatch, True)
+        picks = []
+        for _ in range(4):
+            label, _url = pool.choose()
+            picks.append(label)
+            pool.pace(label)          # what a real caller does; advances that phone's clock
+        assert set(picks) == {"proxy_1", "proxy_2"}, picks
+        assert picks.count("proxy_2") >= 1
+
+    def test_it_never_picks_a_benched_phone(self, monkeypatch):
+        pool = self._pool(monkeypatch, True)
+        for _ in range(5):
+            pool.report("proxy_2", "blocked")
+        assert [pool.choose()[0] for _ in range(3)] == ["proxy_1"] * 3
+
+    def test_a_single_phone_is_unaffected(self, monkeypatch):
+        from src.sources.proxy_pool import ProxyPool
+        monkeypatch.setattr(Config, "PROXY_SPREAD_LOAD", True, raising=False)
+        pool = ProxyPool(["http://only@1"])
+        assert pool.choose()[0] == "proxy_1"

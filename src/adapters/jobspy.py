@@ -370,8 +370,11 @@ class JobSpyAdapter:
                         return [], {"verdict": js.PROXY_ERROR, "rows_seen": 0, "new_rows": 0,
                                     "blocked_reason": "no healthy proxy"}, None
                     label = None
-                else:
-                    pool.pace(label)
+                # NOTE: no pool.pace() here any more. It used to be called ONCE per target,
+                # which spaced target STARTS but not the requests inside them -- so at
+                # concurrency 2 the phone emitted ~80 requests/minute against the ~38/minute the
+                # harvest demonstrated safe. The pacer is now handed to the fetcher so it fires
+                # before EVERY request through that phone. See linkedin._externally_paced.
 
             t0 = time.perf_counter()
             try:
@@ -379,7 +382,10 @@ class JobSpyAdapter:
                 # Indeed pages deep for free, LinkedIn does not. See js.results_for.
                 rows, meta = js.fetch_target(
                     target, lambda hs: listings.filter_new("jobspy", hs), proxy_url=url,
-                    results=self.results_per_query, hours=self.hours_old)
+                    results=self.results_per_query, hours=self.hours_old,
+                    # Per-PHONE, shared across every target in flight. A per-IP rate limit can
+                    # only be honoured by a pacer the whole pool shares.
+                    pace_fn=((lambda lb=label: pool.pace(lb)) if (needs and label) else None))
             except Exception as e:
                 logger.exception("JobSpy target raised", extra={
                     "event": "jobspy_target_failed", "service": "JobSpy", "site": site,

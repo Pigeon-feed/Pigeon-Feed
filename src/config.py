@@ -271,7 +271,12 @@ class Config:
     # BUDGET refused, `jobspy_tick_timeboxed` counts work the CLOCK refused. If the logs show the
     # clock binding while the throttle sits at 1.0, the lever is proxy latency or concurrency --
     # raising this number would change nothing.
-    JOBSPY_PROXIED_PER_TICK = 16
+    # Raised 16 -> 20 on 2026-08-07: LinkedIn's own term list grew to 76 (912 targets) after the
+    # second probe round, and with Naukri's 588 the proxied queue is 1,500. A 3h sweep of that
+    # needs 12,000 target-polls/day and 16/tick only provides 11,520. This is a CEILING, not a
+    # rate -- the wall-clock guard binds at ~11 targets/tick through one phone -- but a ceiling
+    # below what the queue promises makes the pace tier a lie again.
+    JOBSPY_PROXIED_PER_TICK = 20
 
     # How late a tick may start and still run, as a multiple of its own interval.
     # APScheduler's default is 1 second, which drops any run that cannot start instantly.
@@ -346,7 +351,15 @@ class Config:
     JOBSPY_RESULTS_PER_QUERY = 20
     # Seconds to wait between requests through the SAME proxy. A mobile proxy is one IP, so
     # parallel or rapid requests look like a burst from one phone.
-    JOBSPY_PROXY_PACE_SECONDS = 2.0
+    # Seconds between requests leaving the SAME phone -- now enforced per request, not per
+    # target, because LinkedIn rate-limits an IP. 1.6s is 37.5 req/min, which is the rate the
+    # 2026-08-07 harvest actually sustained: 1,700 requests over 45 minutes at 38/min, ONE 429
+    # (0.06%). A duty-cycled hour at 6/min saw zero. The only pattern that reliably refuses is a
+    # burst -- 10 requests with no pause at all gave 2 of 10.
+    #
+    # This is the number that decides both the block rate and the sweep time, so it should move
+    # only with a measurement behind it.
+    JOBSPY_PROXY_PACE_SECONDS = 1.6
     # NOTE: there is no request-timeout setting here on purpose. `scrape_jobs` takes no timeout
     # argument, so a JOBSPY_REQUEST_TIMEOUT constant used to sit here reading as if it were doing
     # something while nothing ever read it. jobspy uses its own 10s connect timeout with internal
@@ -400,6 +413,12 @@ class Config:
     # With that reversed, strict priority would sweep in 6.5h against 1.2h -- 5.3x worse -- and
     # miss the freshness target outright. 3x is wide enough that ordinary variation never trips
     # it. Set the ratio very high to restore strict priority.
+    # Use every healthy phone at once instead of one at a time. The pace is per phone, so two
+    # phones are two independent 38 req/min budgets -- 76 combined, which halves the LinkedIn
+    # sweep from 2.7h to 1.35h. OFF by default because it is a decision about whose phone
+    # carries the traffic, not a tuning knob: proxy 2 belongs to someone else.
+    PROXY_SPREAD_LOAD = _flag("PROXY_SPREAD_LOAD")
+
     PROXY_PREFER_FASTER_RATIO = 3.0
     PROXY_LATENCY_MIN_SAMPLES = 5     # never switch on one unlucky request
 

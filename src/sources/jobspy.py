@@ -141,6 +141,48 @@ CATEGORY_TERMS = [
     "golang developer",
 ]
 
+# Terms measured on ONE board and not (yet) on the others.
+#
+# The matrix is shared by design, but a term's value is not: it is a property of how that board
+# indexes its titles. Adding a term to every site because it paid on one is the same
+# unmeasured-assumption mistake this tier keeps being bitten by -- and it is not free, because
+# every term is 12 more targets on every site, which is queue pressure and, on Indeed, pressure
+# against the pace tier it promises.
+#
+# LinkedIn, measured 2026-08-07 (second probe round, after the first five were added): 27 terms
+# with no query of their own were run at country level, 3 pages each. **All 27 paid**, together
+# reaching 493 unique jobs the 49-term matrix could not see, most at 73-100% kept-new. That is
+# not a saturated matrix -- it says LinkedIn indexes tool names and role vocabularies far more
+# literally than a role-word matrix can reach.
+#
+#   react native 29 kept-new | ai engineer 29 | prompt engineer 29 | node js 28 | nlp 28
+#   generative ai 27 | vue 26 | spark 26 | llm 26 | rpa 25 | sharepoint 25 | unity 25
+#   devsecops 25 | power platform 24 | snowflake 24 | odoo 24 | computer vision 24
+#   oracle developer 23 | informatica 23 | databricks 23 | flutter 23 | blockchain 22
+#   pl/sql 22 | angular 22 | ios 22 | tableau 20 | middleware 13
+#
+# Indeed keeps the base list until the same probe is run against IT. Its depth is free but its
+# queue is not, and 27 terms would be 324 more targets against a `hot` tier it must still serve.
+EXTRA_TERMS = {
+    "linkedin": [
+        "ios developer", "react native developer", "flutter developer",
+        "ai engineer", "generative ai engineer", "llm engineer", "nlp engineer",
+        "computer vision engineer", "prompt engineer",
+        "angular developer", "node js developer", "vue developer",
+        "snowflake developer", "databricks engineer", "spark developer", "tableau developer",
+        "informatica developer",
+        "rpa developer", "power platform developer", "sharepoint developer",
+        "oracle developer", "pl sql developer", "odoo developer",
+        "blockchain developer", "unity developer", "devsecops engineer",
+        "middleware administrator",
+    ],
+}
+
+
+def terms_for(site):
+    """The query list for one board: the shared base plus anything measured on that board."""
+    return CATEGORY_TERMS + EXTRA_TERMS.get(site, [])
+
 # Indian tech hubs. Each city returned mostly-different jobs from the country-wide query
 # (80-93% marginal), so these are not redundant with "India".
 DEFAULT_LOCATIONS = ["India", "Bengaluru, India", "Hyderabad, India", "Pune, India",
@@ -479,7 +521,8 @@ def native_fetcher_for(site):
     return None
 
 
-def fetch_target(target, filter_new, proxy_url=None, scrape=None, results=None, hours=None):
+def fetch_target(target, filter_new, proxy_url=None, scrape=None, results=None, hours=None,
+                 pace_fn=None):
     """Fetch ONE (term x location x site) -> (rows, meta).
 
     `filter_new(url_hashes) -> set of hashes not processed before` is injected, so this module
@@ -496,7 +539,8 @@ def fetch_target(target, filter_new, proxy_url=None, scrape=None, results=None, 
     if scrape is None:
         native = native_fetcher_for(site)
         if native is not None:
-            return native(target, filter_new, proxy_url=proxy_url, results=results, hours=hours)
+            return native(target, filter_new, proxy_url=proxy_url, results=results, hours=hours,
+                          pace_fn=pace_fn)
     term, location = _split_slug(target.get("slug", ""))
     results = int(results if results is not None else results_for(site))
     hours = int(hours if hours is not None else _cfg("JOBSPY_HOURS_OLD", 6))
@@ -615,12 +659,14 @@ def seed_specs(terms=None, locations=None, sites=None):
     against per-tick budgets of 5 and 3 on a 2-minute tick (3,600 and 2,160/day). Both fit with
     headroom, which is what keeps the queue drainable instead of permanently behind.
     """
-    terms = terms if terms is not None else CATEGORY_TERMS
     sites = sites if sites is not None else DEFAULT_SITES
     out = []
     for site in sites:
+        # PER SITE: a term's value is a property of how that board indexes titles, and the
+        # LinkedIn probe was not run against Indeed. See EXTRA_TERMS.
+        site_terms = terms if terms is not None else terms_for(site)
         locs = locations if locations is not None else locations_for(site)
-        for t in terms:
+        for t in site_terms:
             for loc in locs:
                 out.append({"source": "jobspy", "kind": site, "slug": make_slug(t, loc),
                             "page": 1, "floor_tier": floor_tier_for(site),

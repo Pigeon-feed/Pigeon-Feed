@@ -346,6 +346,19 @@ def _apply_detail(row, detail):
 
 # ---------------------------------------------------------------- fetch
 
+def _externally_paced(http, pace_fn):
+    """Space requests using someone else's clock -- proxy_pool's per-phone pacer.
+
+    The pool holds one `last_used` per proxy behind a lock, so every caller sharing that phone
+    queues behind the same interval however many targets are in flight. That is the only way a
+    per-IP rate limit can actually be honoured under concurrency.
+    """
+    def get(url, params=None):
+        pace_fn()
+        return http(url, params)
+    return get
+
+
 def _verdict_for_status(status):
     """A refusal is a status code here, not a log line to be scraped.
 
@@ -376,7 +389,7 @@ def _is_transport(err):
 
 
 def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, http=None,
-                 detail_budget=None, now=None):
+                 detail_budget=None, now=None, pace_fn=None):
     """Fetch ONE (term x location) from LinkedIn -> (rows, meta).
 
     Same contract as the jobspy path, so nothing above this function changes.
@@ -396,9 +409,19 @@ def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, h
     if http is None:
         session = _session(proxy_url)
         http = _default_http(session, timeout)
-    # Pacing wraps the transport, so every request -- search AND detail -- is spaced by the same
-    # rule, and an injected `http` in tests is left alone (tests supply their own timing).
-    paced = _paced(http, pace) if session is not None else http
+    # Pacing wraps the transport, so every request -- search AND detail -- is spaced by the
+    # same rule, and an injected `http` in tests is left alone (tests supply their own timing).
+    #
+    # `pace_fn` is the PER-PHONE pacer from proxy_pool, and passing it is what makes the rate
+    # limit mean anything under concurrency. LinkedIn rate-limits an IP, so the interval that
+    # matters is between requests leaving the PHONE -- not between requests inside one target.
+    # With a per-target pacer only, two concurrent targets each spaced themselves 1.5s apart and
+    # the phone actually emitted ~80 requests/minute, against the ~38/minute the harvest
+    # demonstrated at a 0.06% refusal rate. Same code, double the tested rate.
+    if session is not None:
+        paced = _paced(http, pace) if pace_fn is None else _externally_paced(http, pace_fn)
+    else:
+        paced = http
     try:
         return _fetch(filter_new, paced, want, hours, budget, term, location, now)
     finally:
