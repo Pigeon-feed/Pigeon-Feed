@@ -97,7 +97,20 @@ _COMPANY_CONTEXT_RE = re.compile(
     r"combined experience|track record|legacy|established in|founded|we have been|"
     r"has been a|our (?:history|journey|presence|legacy)|years in the market|"
     r"serving (?:clients|customers|the industry)|experience serving|"
-    r"trusted (?:by|for)|proudly serving|in operation)", re.I)
+    r"trusted (?:by|for)|proudly serving|in operation|"
+    # Measured on live LinkedIn JDs 2026-08-07, after the first version of this guard still let
+    # three jobs through at "25+ years":
+    #   "With over 25 years AS AN engineering services provider, we believe ..."   (Quest Global)
+    #   "For over 25 years, WE'VE scaled with soul, building trusted partnerships"
+    # The tell is what FOLLOWS the figure. "N years as a <company noun>" is the company
+    # describing itself, while "N years as a Java developer" is a requirement -- so the noun has
+    # to be named, not just the "as a".
+    r"years?\s+as\s+(?:an?|the)\s+(?:\w+[\s-]+){0,3}"
+    r"(?:provider|company|firm|organi[sz]ation|business|partner|agency|consultancy|"
+    r"enterprise|brand|institution|group|integrator)|"
+    # A first-person company clause hanging off the figure: "For over 25 years, we've ..."
+    r"years?\s*,?\s*we\s*(?:'|’)?\s*(?:ve|re|have|are|had|believe|serve|deliver|help)\b|"
+    r"we\s+believe|we\s*(?:'|’)?\s*ve\s+(?:been|scaled|grown|built|served|helped))", re.I)
 
 
 def extract_experience_from_jd(jd_text):

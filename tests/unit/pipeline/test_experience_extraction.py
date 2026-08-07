@@ -341,3 +341,45 @@ class TestSeniorityTiersAreMappedNotPassedThrough:
             got = smartrecruiters_exp(label)
             assert got is None or got in ("Entry-level", "Senior-level"), \
                 f"{label!r} leaked through as {got!r}"
+
+
+class TestTheRealBoilerplateSentencesFromLiveJDs:
+    """Verbatim from LinkedIn job descriptions, 2026-08-07. The FIRST version of the
+    company-context guard still let all three through at "25+ years", because it guessed at the
+    phrasing instead of reading it. These are the actual sentences."""
+
+    QUEST = ("At Quest Global, it's not just what we do but how and why we do it that makes us "
+             "different. With over 25 years as an engineering services provider, we believe in "
+             "the power of engineering.")
+    SCALED = ("We deliver customer experience management, back office processing and AI "
+              "services. For over 25 years, we've scaled with soul, building trusted long-term "
+              "partnerships.")
+
+    def test_years_as_a_company_noun_is_not_a_requirement(self):
+        assert extract_experience_from_jd(self.QUEST) is None
+
+    def test_years_followed_by_a_first_person_clause_is_not_a_requirement(self):
+        assert extract_experience_from_jd(self.SCALED) is None
+
+    def test_the_real_requirement_later_in_the_same_jd_still_wins(self):
+        """The Business Analyst posting carried BOTH. Skipping the company's number must not
+        abandon the JD -- finditer keeps scanning."""
+        jd = (self.SCALED + " As a Business Analyst, You Have a Degree in Computer Science or "
+              "equivalent experience 3-5 years of practical business analysis experience.")
+        assert extract_experience_from_jd(jd) == "3-5 years"
+
+    def test_years_as_a_ROLE_is_still_a_requirement(self):
+        """The discriminator is the NOUN. "25 years as an engineering services provider" is the
+        company; "5+ years as a Java developer" is the candidate. Only company nouns are named,
+        so a role must survive."""
+        assert extract_experience_from_jd(
+            "You must have 5+ years as a Java developer.") == "5+ years"
+        assert extract_experience_from_jd(
+            "Minimum 4 years as a data engineer.") == "4+ years"
+
+    def test_a_first_person_hiring_sentence_is_not_boilerplate(self):
+        """"we" alone cannot mean company-boilerplate -- most hiring sentences use it."""
+        assert extract_experience_from_jd(
+            "We are looking for someone with 5+ years of Python.") == "5+ years"
+        assert extract_experience_from_jd(
+            "We require at least 3 years of Kubernetes experience.") == "3+ years"
