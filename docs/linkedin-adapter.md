@@ -145,8 +145,10 @@ Two thirds of rows need a request, so a 15-row target costs about **2 search + 1
 requests cold**.
 
 Cold is the wrong number to plan on. `filter_new` runs **before** enrichment, so a re-poll pays
-for the two page requests plus only the genuinely new rows — measured at median 1 and p90 4 new
-jobs per target per 2 h sweep, so **~5 requests per target at steady state**.
+for the two page requests plus only the genuinely new rows — **2.7–3.0 requests per target at
+steady state**, because a target yields about one new job per poll. See §4b for the measured
+table; an earlier "~5" here was a p90, and using it for capacity planning understated throughput
+by nearly half.
 
 What that turns into as a sweep depends entirely on proxy latency, and **every latency figure in
 this section is unproxied**. See §4b for the numbers that actually apply in production.
@@ -284,6 +286,60 @@ requests/day, an average of 0.41 req/s.
 
 `tests/unit/sources/test_linkedin_source.py::TestTheSweepMeetsTheFreshnessTarget` pins this
 arithmetic, so widening the matrix cannot quietly push the sweep past the target.
+
+### Frequency is what buys the freshness, not sweep time
+
+**The product target is posted -> delivered, and it is not the sweep.** They differ by the
+delivery tail, and confusing them overstates the promise by half an hour:
+
+```
+posted -> detected    = uniform(0, poll_interval)     worst case = the interval
+detected -> delivered = enrichment grace + delivery poll   (~35 min worst)
+```
+
+And the poll interval is not simply the tier:
+
+```
+effective interval = max(tier interval, capacity sweep time)
+```
+
+because a tier the queue cannot serve is a promise, not a schedule.
+
+**Cost per poll, measured over 543 harvested targets.** A poll is 2 search pages plus one detail
+request per new row that needs one (67.5% do), and a shorter interval is *cheaper* per poll
+because it finds fewer new rows:
+
+| window | new jobs/target | requests/poll |
+|---|---|---|
+| 1 h | 1.05 | **2.71** |
+| 2 h | 1.43 | 2.97 |
+| 6 h | 2.29 | 3.54 |
+
+**What that buys, at 912 targets and 37.5 requests/min per phone:**
+
+| phones | tier | capacity sweep | effective interval | **calls/query/day** | **worst posted→delivered** |
+|---|---|---|---|---|---|
+| 1 | hot (1h) | 1.46 h | 1.46 h | **16.4×** | **2.05 h** |
+| 1 | fast (2h) | 1.60 h | 2.00 h | 12.0× | 2.58 h |
+| 2 | hot (1h) | 0.89 h | 1.00 h | **24.0×** | **1.58 h** |
+| 3 | hot (1h) | 0.89 h | 1.00 h | 24.0× | 1.58 h |
+
+**Minimum phones to keep a tier honest:** `fast` (2h) needs **1**; `hot` (1h) needs **2**. A
+third adds resilience, not throughput — at two phones the per-tick ceiling and the 1 h tier are
+already binding, not the phones.
+
+> **Correction.** An earlier version of this section reported a 2.70 h sweep and a 3.29 h
+> worst case on one phone, and called it a miss. That used **5 requests per target**, which is
+> the COLD-START cost with every row new. The measured steady-state figure is 2.7–3.0, because a
+> target yields about one new job per poll, not four. One healthy phone does meet the 3 h target.
+
+### The queue allocates frequency by yield, so weak terms cost less than they look
+
+`next_tier` moves a target one step faster when it produces and one step slower when it does
+not, clamped at LinkedIn's `fast` floor. So `linux administrator` — 262 jobs found, **4
+exclusive** — settles at 2 h while `software engineer` sits at 1 h, without anyone trimming a
+list. That is the answer to "minimum queries for maximum coverage": the matrix stays wide for
+reach, and frequency is spent where jobs actually appear.
 
 ### It does not compete with the other sources for the box
 
