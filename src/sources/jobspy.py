@@ -432,10 +432,21 @@ def native_fetcher_for(site):
     pool, the health model or the alerting". LinkedIn took it 2026-08-06 -- see
     src/sources/linkedin.py for the measurements that justified the swap.
 
-    Flag-gated so production can fall back to the library by changing the environment rather
-    than by shipping a revert.
+    **There is deliberately no fall-back-to-jobspy switch for LinkedIn.** One was written and
+    then removed, because it could not do the job it looked like it was doing:
+
+      * It protects against nothing. jobspy reads the SAME guest endpoint with the SAME card
+        classes, so the two most likely failures -- LinkedIn changing its markup, or refusing
+        our IP -- take out both paths identically.
+      * It is actively harmful if it ever fires. jobspy loses the posting date on ~98% of fresh
+        jobs, so falling back would keep returning rows, keep reporting `verdict=ok`, and
+        quietly gut the one field this product is built on. That is the same
+        healthy-verdict-hiding-a-quality-loss failure the session-lifetime bug caused, promoted
+        to a config option.
+
+    If our client breaks it must break LOUDLY -- BROKEN, alert, fix the parser.
     """
-    if site == "linkedin" and _cfg("LINKEDIN_NATIVE_CLIENT", True):
+    if site == "linkedin":
         from src.sources import linkedin
         return linkedin.fetch_target
     return None

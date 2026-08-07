@@ -388,22 +388,37 @@ def _fetch(filter_new, http, want, hours, budget, pace, term, location, now):
     if not rows:
         return [], meta
 
-    # The detail fragment is one extra request per job, so it is budgeted and spent where it is
-    # worth most: rows whose TITLE told us nothing about experience. Indeed's measurement is the
-    # precedent -- title alone reached 35.8%, title plus the full JD reached 82.4%.
     if budget > 0:
         rows = _enrich(rows, budget, http, pace, meta)
     return rows, meta
 
 
-def _enrich(rows, budget, http, pace, meta):
-    """Spend the detail budget on the rows that need it most."""
-    from src.pipeline.normalize import guess_experience
+def needs_detail(title):
+    """True when the TITLE alone cannot place this job's experience level.
 
-    ranked = sorted(rows, key=lambda r: bool(guess_experience(r.get("title") or "")))
-    for row in ranked[:budget]:
-        if not row.get("id"):
-            continue
+    This is the whole cost-control rule for this source, and it is a quality decision before it
+    is a cost one. `guess_experience` returns None for a title with no seniority word, and the
+    bot's scorer treats an unknown experience as MATCH-ALL -- so that job is sent to freshers and
+    to seniors alike. The reader opens it, reads to the requirements, finds it is out of their
+    league, and comes back. A handful of those and the feed stops being worth opening.
+
+    So "Senior Backend Engineer", "Software Engineer Intern" and "Java Developer - 5 years" cost
+    us nothing: the title is already decisive and the pipeline infers the band from it. A bare
+    "Software Engineer" is the one we pay a request for.
+    """
+    from src.pipeline.categorize import guess_experience
+    return guess_experience(title or "") is None
+
+
+def _enrich(rows, budget, http, pace, meta):
+    """Fetch the detail fragment for every row whose title left the experience unknown.
+
+    `budget` is a safety cap, not a ration -- see Config.LINKEDIN_DETAIL_PER_TARGET. Rows whose
+    title is already decisive are skipped entirely, which is what pays for the rest.
+    """
+    need = [r for r in rows if r.get("id") and needs_detail(r.get("title"))]
+    meta["detail_skipped"] = len(rows) - len(need)
+    for row in need[:budget]:
         try:
             status, body = http(DETAIL_URL.format(row["id"]), None)
             meta["detail_calls"] += 1
@@ -420,4 +435,7 @@ def _enrich(rows, budget, http, pace, meta):
                 "job_id": row.get("id"), "error_type": type(e).__name__})
             break
         time.sleep(pace)
+    # What the tick could not afford. Non-zero here means jobs went out with an unknown
+    # experience, which is the quality number to watch, not a pacing detail.
+    meta["detail_deferred"] = max(0, len(need) - budget)
     return rows

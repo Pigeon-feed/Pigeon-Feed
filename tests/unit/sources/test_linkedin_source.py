@@ -258,6 +258,34 @@ class TestDetailEnrichment:
                         results=10, detail_budget=3)
         assert len([c for c in calls if "jobPosting" in c]) == 3
 
+    def test_a_decisive_title_costs_no_request(self, li):
+        """The cost-control rule, and it is a quality rule first. A title that already places
+        the experience needs nothing from the JD; a bare one does, because the scorer treats an
+        unknown experience as MATCH-ALL and the job then goes to interns and seniors alike."""
+        assert li.needs_detail("Software Engineer") is True
+        for decisive in ("Senior Backend Engineer", "Software Engineer Intern",
+                         "Junior Data Analyst", "Lead DevOps Engineer",
+                         "Java Developer - 5 years", "Fresher QA Engineer"):
+            assert li.needs_detail(decisive) is False, decisive
+
+    def test_only_the_undecided_rows_are_fetched(self, li):
+        calls = []
+        rows, meta = li.fetch_target(_target(), ALL_NEW,
+                                     http=_http([(200, SEARCH_HTML)], calls=calls),
+                                     results=10, detail_budget=20)
+        undecided = [r for r in rows if li.needs_detail(r["title"])]
+        assert len([c for c in calls if "jobPosting" in c]) == len(undecided)
+        assert meta["detail_skipped"] == len(rows) - len(undecided)
+        assert meta["detail_skipped"] > 0, "the fixture should contain some decisive titles"
+
+    def test_deferred_detail_is_reported(self, li):
+        """Rows we could not afford to enrich go out with an unknown experience. That is a
+        QUALITY number, not a pacing detail, so it must be visible per tick."""
+        _r, meta = li.fetch_target(_target(), ALL_NEW, http=_http([(200, SEARCH_HTML)]),
+                                   results=10, detail_budget=1)
+        assert meta["detail_calls"] == 1
+        assert meta["detail_deferred"] >= 1
+
     def test_zero_budget_makes_no_detail_call(self, li):
         calls = []
         li.fetch_target(_target(), ALL_NEW, http=_http([(200, SEARCH_HTML)], calls=calls),
@@ -331,22 +359,23 @@ class TestDetailEnrichment:
 
 
 class TestTheSeam:
-    def test_jobspy_dispatches_linkedin_to_our_client(self, li, monkeypatch):
+    def test_jobspy_dispatches_linkedin_to_our_client(self, li):
         from src.sources import jobspy as js
-        monkeypatch.setattr(Config, "LINKEDIN_NATIVE_CLIENT", True, raising=False)
         assert js.native_fetcher_for("linkedin") is li.fetch_target
 
-    def test_indeed_and_naukri_stay_on_jobspy(self, monkeypatch):
+    def test_indeed_and_naukri_stay_on_jobspy(self):
         from src.sources import jobspy as js
-        monkeypatch.setattr(Config, "LINKEDIN_NATIVE_CLIENT", True, raising=False)
         assert js.native_fetcher_for("indeed") is None
         assert js.native_fetcher_for("naukri") is None
 
-    def test_the_flag_falls_back_to_the_library(self, monkeypatch):
-        """Production must be able to revert by changing the environment, not by shipping."""
+    def test_there_is_no_fallback_to_jobspy_for_linkedin(self):
+        """A fallback switch was written and removed. It protects against nothing -- jobspy
+        reads the SAME endpoint with the SAME card classes, so a markup change or a refusal
+        takes out both paths -- while silently returning rows with no posting date on ~98% of
+        fresh jobs. If our parser breaks it has to break loudly."""
         from src.sources import jobspy as js
-        monkeypatch.setattr(Config, "LINKEDIN_NATIVE_CLIENT", False, raising=False)
-        assert js.native_fetcher_for("linkedin") is None
+        assert not hasattr(Config, "LINKEDIN_NATIVE_CLIENT")
+        assert js.native_fetcher_for("linkedin") is not None
 
     def test_the_row_shape_matches_what_the_adapter_maps(self, li):
         """The adapter's `_to_raw` reads these keys. A rename here would silently blank fields

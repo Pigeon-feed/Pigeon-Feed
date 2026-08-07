@@ -345,25 +345,23 @@ class Config:
     JOBSPY_ALLOW_DIRECT = False
 
     # --- LinkedIn, our own client (src/sources/linkedin.py) ---
-    # Use it instead of python-jobspy. Measured 2026-08-06: jobspy loses the posting date on 59
-    # of 60 fresh jobs (it matches only `job-search-card__listdate`, while anything inside ~24h
-    # carries `job-search-card__listdate--new`), skips whole ranges of results because it pages
-    # with `start += len(running_total)`, and costs 0.55s/row against 0.05s/row -- almost all of
-    # which is its own sleep between pages. Flag-gated so a bad day can fall back to the library
-    # by changing the environment instead of shipping a revert.
-    # Default "1": _flag compares against the string "1", so a bool default here would read as OFF.
-    LINKEDIN_NATIVE_CLIENT = _flag("LINKEDIN_NATIVE_CLIENT", default="1")
+    # There is no "fall back to python-jobspy" switch, on purpose. jobspy reads the same guest
+    # endpoint with the same card classes, so it fails in exactly the ways ours would -- while
+    # losing the posting date on ~98% of fresh jobs. A fallback would keep returning rows and
+    # reporting ok while gutting the field the product is built on. See native_fetcher_for().
+    #
     # Seconds between LinkedIn requests. Measured: 10 back-to-back calls with no pause gave
     # 8x 200 and 2x 429, while 26 calls at 1.2s apart were completely clean. 1.5s keeps a margin.
     # This is a WITHIN-target pace, between pages of one query; the proxy pool paces across them.
     LINKEDIN_PACE_SECONDS = 1.5
     LINKEDIN_TIMEOUT_SECONDS = 25
-    # The job detail fragment carries the description, seniority, employment type and job
-    # function -- none of which are on the search card -- but it costs ONE REQUEST PER JOB, so it
-    # is the dominant cost of this source and has to be budgeted. Spent on the rows whose title
-    # revealed no experience, which is where Indeed measured the largest gain (35.8% -> 82.4%).
-    # Deliberately conservative until the harvest in the hardening pass prices it properly.
-    LINKEDIN_DETAIL_PER_TARGET = 5
+    # Max detail-fragment requests per target. This is a SAFETY CAP, not a ration: the fragment
+    # is only requested for rows whose TITLE revealed no experience, because an unknown
+    # experience is treated as match-all by the scorer -- the job is then sent to interns and
+    # seniors alike, and the reader opens something out of their league. On a board this size
+    # that is the difference between a feed worth opening and one worth muting, so the requests
+    # are worth paying for. Sized to cover a full page of results rather than to limit it.
+    LINKEDIN_DETAIL_PER_TARGET = 20
 
     # --- Proxy health (src/sources/proxy_pool.py) ---
     # Consecutive failures before a proxy is benched, and how long it sits out. A block earns a
