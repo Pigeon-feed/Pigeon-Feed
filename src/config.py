@@ -251,7 +251,12 @@ class Config:
     # targets all at 1h need 528 polls/hour. At 12/tick the queue was 47% oversubscribed, so the
     # promotion was a lie -- a target marked `hot` was really served every 1.5h. Sizing for the
     # best case is what makes the pace tiers mean what they say.
-    JOBSPY_MAX_TARGETS_PER_TICK = 18         # non-proxied (indeed)
+    # Raised 18 -> 20 on 2026-08-07: the LinkedIn harvest added five terms to the shared matrix
+    # (sap abap, servicenow developer, mainframe developer, technical writer, golang developer),
+    # which is 60 more Indeed targets -- 588 in all, past what 18/tick could serve at 1h. The
+    # terms are shared by design and depth on Indeed is free, so the headroom is bought rather
+    # than the coverage cut: 20 calls is 32s of a 120s tick.
+    JOBSPY_MAX_TARGETS_PER_TICK = 20         # non-proxied (indeed)
     # A CEILING for the throttle to discover, not a target. Measured capacity through one phone
     # was ~2 calls/min serial, so this is well above what a single device sustains -- deliberately,
     # because the ceiling has to be high enough to be worth discovering once the second phone is

@@ -282,7 +282,19 @@ CATEGORY_RULES = [
     ("cybersecurity and infosec", ["security engineer", "infosec", "cybersecurity", "cyber security",
         "penetration", "appsec", "devsecops", "soc analyst", "threat", "vulnerability", "security analyst",
         "security architect", "iam ", "grc ", "red team", "blue team", "incident response", "malware",
-        "cryptograph", "ethical hack", "pentest", "pen test", "security operations"]),
+        "cryptograph", "ethical hack", "pentest", "pen test", "security operations",
+        # Measured on 4,255 live LinkedIn titles 2026-08-07. The list above is built from
+        # engineer/analyst role words, so the security roles titled OFFICER or by tier fell
+        # through it entirely: "Chief Information Security Officer", "Information Security
+        # Officer", "SOC Specialist", "SOC L2 Sentinel", "SIEM Google Secops-Associate 2".
+        # Two things deliberately NOT here, both because bucket keywords are read BEFORE the
+        # non-tech veto: a bare "soc" (in this corpus SoC also means System-on-Chip, which is
+        # silicon work) and a bare "security officer" (in India that is overwhelmingly a
+        # security GUARD -- the existing audit suite pins it as manual labour). "information
+        # security" covers both real cases, "Chief Information Security Officer" and
+        # "Information Security Officer", without reaching the guard.
+        "information security", "ciso", "siem", "secops",
+        "soc specialist", "soc engineer", "soc l1", "soc l2", "security operations center"]),
     ("data science and ai", ["data scientist", "data science", "data engineer", "machine learning",
         "ml engineer",
         "applied scientist", "research scientist", "data analyst", "analytics engineer", "nlp",
@@ -308,7 +320,11 @@ CATEGORY_RULES = [
         "ux researcher", "design system"]),
     ("product and project management", ["product manager", "program manager", "project manager",
         "product owner", "scrum master", "technical program", "associate product", "apm", "product analyst",
-        "delivery manager", "agile coach", "technical product"]),
+        "delivery manager", "agile coach", "technical product",
+        # "Sr Scrum lead" and "Senior Digital Delivery Lead, Scrum" were dropped because only the
+        # exact phrase "scrum master" was listed. "scrum" names its own domain, so it is safe
+        # ahead of the non-tech veto -- there is no non-technical role called scrum anything.
+        "scrum"]),
     ("it support and administration", ["it support", "help desk", "helpdesk", "system administrator",
         "sysadmin", "it admin", "desktop support", "technical support engineer", "it technician",
         "it operations", "it executive", "it engineer", "network admin", "service desk", "noc ",
@@ -320,7 +336,11 @@ CATEGORY_RULES = [
         # captured "Customer Support Executive" and filed a call-centre role under IT support --
         # beating the "customer support" drop rule sitting right there in NON_TECH_RE.
         "technical support", "application support", "production support",
-        "desktop engineer", "l1 support", "l2 support"]),
+        "desktop engineer", "l1 support", "l2 support",
+        # Database and legacy-platform administration. "DBA Consultant" and "Mainframe Storage
+        # Administration" matched nothing at all: "database" was in BROAD_TECH_RE but the
+        # abbreviation was not, and no bucket named the role at all.
+        "dba", "database administrator", "database admin", "storage administration"]),
     ("software engineering and development", ["software engineer", "software developer", "sde", "swe",
         # Measured on live Indeed titles 2026-08-05. Each of these fell through step 1 and then
         # got dropped by a stray word in its description: "Jr. Software Dev Engineer",
@@ -334,7 +354,7 @@ CATEGORY_RULES = [
         "wordpress developer", "dotnet developer", "angular developer", "node developer",
         "mern stack", "mean stack", "ios developer", "mobile developer", "sdet engineer",
         "backend", "back end", "frontend", "front end", "full stack", "fullstack", "full-stack",
-        "android", "ios ", "mobile engineer", "web developer", "api engineer",
+        "android", "ios ", "mobile engineer", "web developer", "web development", "api engineer",
         "software architect", "solution architect", "solutions engineer", "developer advocate",
         "application developer", "integration engineer", "automation engineer", "embedded", "firmware",
         "blockchain", "solidity", "web3", "golang", "rust developer", "python developer", "java developer",
@@ -401,7 +421,11 @@ BROAD_TECH_RE = re.compile(
     r"\baws\b|azure|\bgcp\b|oracle|mysql|postgres|mongodb|redis|kafka|hadoop|databricks|"
     r"data bricks|snowflake|teradata|informatica|\betl\b|tableau|power ?bi|"
     r"linux|unix|vmware|citrix|cisco|servicenow|sharepoint|sailpoint|peoplesoft|"
-    r"shopify|magento|wordpress|webflow|\bzoho\b|abap|\bhana\b|"
+    r"shopify|magento|wordpress|webflow|\bzoho\b|abap|\bhana\b|workday|"
+    # Legacy enterprise stack, measured on 4,255 live LinkedIn titles 2026-08-07. India carries
+    # a lot of mainframe maintenance work (TCS/Infosys/Cognizant hire heavily for it), and these
+    # titles name ONLY the platform: "AS400_COBOL", "AS400", "Sr Software Engineer - Iseries".
+    r"\bcobol\b|\bas400\b|as/400|iseries|mainframe|\bjcl\b|\bdb2\b|"
     r"selenium|cypress|appium|\bjunit\b|\btesting\b|\btester\b)",
     re.I)
 

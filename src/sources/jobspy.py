@@ -119,6 +119,26 @@ CATEGORY_TERMS = [
     # employers in India (Infosys, TCS, Accenture, Deloitte all hire heavily here).
     "erp consultant", "sap consultant", "salesforce developer",
     "technical lead", "technical architect", "solution architect", "embedded engineer",
+    # Added 2026-08-07 from the LinkedIn harvest (4,255 unique jobs, then 17 probe terms
+    # deliberately outside the matrix). Those probes found 192 jobs the whole matrix had missed
+    # -- a 40% marginal rate, so LinkedIn's matrix had the same kind of hole Indeed's did (32%).
+    #
+    # Chosen on KEPT-new jobs, not on raw marginal. A probe's marginal can lie here: LinkedIn
+    # answers an unknown term with broader results rather than with nothing, so "kotlin
+    # developer" looked busy and returned 0 new, while "release engineer" returned 11 new of
+    # which almost none were about releases. What each of these actually contributed:
+    #
+    #   sap abap             22 new, 22 kept   erp/legacy vocabulary the matrix never reached
+    #   servicenow developer 23 new, 22 kept   a whole ITSM job market with no query of its own
+    #   mainframe developer  26 new, 19 kept   AS400/COBOL/iSeries maintenance, big in India
+    #   technical writer     29 new, 18 kept   96.7% marginal -- nothing else finds these
+    #   golang developer     13 new, 13 kept   100% kept; Go roles titled only by their stack
+    #
+    # Not added: kotlin developer (0 new), bi analyst (1), platform engineer (5), etl developer
+    # and data warehouse engineer (6 each), and the presales/solutions pair, which returned
+    # mostly sales-engineer roles the classifier drops anyway.
+    "sap abap", "servicenow developer", "mainframe developer", "technical writer",
+    "golang developer",
 ]
 
 # Indian tech hubs. Each city returned mostly-different jobs from the country-wide query
