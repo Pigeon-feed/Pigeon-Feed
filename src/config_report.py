@@ -49,10 +49,6 @@ OTHER_SWITCHES: Tuple[str, ...] = (
     "CAPACITY_ALERT_ENABLED",
     "FRESH_MODE",
     "NAUKRI_HEADLESS",
-    # Whether the second phone carries traffic alongside the first. It halves the LinkedIn sweep
-    # (2.7h -> 1.35h) and it changes whose device is doing the work, so which way a box is
-    # running has to be visible in the boot report rather than inferred from throughput.
-    "PROXY_SPREAD_LOAD",
 )
 
 

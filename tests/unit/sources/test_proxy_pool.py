@@ -240,123 +240,144 @@ class TestThrottleFindsTheCeiling:
         assert peak > 0.5
 
 
-class TestAPathologicallySlowPreferredProxy:
-    """Priority order (proxy 1 before 2) is a SOCIAL constraint -- proxy 1 is the founder's own
-    phone, proxy 2 a friend's. It is right almost always, but it cannot be absolute.
+class TestLatencyWeightedSelection:
+    """Strict priority was removed 2026-08-07. It pinned every request to phone 1 even when
+    phone 1 was the slow one, and the sweep is what the whole freshness promise rests on --
+    measured, a slow preferred phone turned a 1.35h sweep into a 6.5h one.
 
-    Measured live 2026-08-07: proxy_1 1.3s, proxy_2 11.9s -- a 9x spread. With that reversed,
-    strict priority spends the whole sweep on the 11.9s link while the 1.3s one idles. This
-    source is bound by the tick's wall clock, so that is a 6.5h sweep against 1.2h: 5.3x worse,
-    and the difference between meeting the freshness target and missing it outright.
+    Selection is now `available_at + latency`: it spreads work across every healthy phone (each
+    has its OWN rate budget, because LinkedIn limits an IP) and weights it toward the fast ones
+    with no ratio to tune.
     """
 
-    def _pool(self, monkeypatch, ratio=3.0, min_n=5):
+    @pytest.fixture(autouse=True)
+    def _virtual_clock(self, monkeypatch):
+        """`pace()` really sleeps, so 40 handouts would take a minute of wall clock. A virtual
+        clock keeps the SEMANTICS -- a phone is unavailable until its interval elapses -- while
+        costing nothing."""
+        from src.sources import proxy_pool
+        self.t = [1_000_000.0]
+        monkeypatch.setattr(proxy_pool.time, "time", lambda: self.t[0])
+        monkeypatch.setattr(proxy_pool.time, "sleep",
+                            lambda s: self.t.__setitem__(0, self.t[0] + s))
+
+    def _pool(self, n=3):
         from src.sources.proxy_pool import ProxyPool
-        monkeypatch.setattr(Config, "PROXY_PREFER_FASTER_RATIO", ratio, raising=False)
-        monkeypatch.setattr(Config, "PROXY_LATENCY_MIN_SAMPLES", min_n, raising=False)
-        return ProxyPool(["http://a@1", "http://b@2"])
+        return ProxyPool([f"http://u{i}@h{i}" for i in range(1, n + 1)])
 
     def _load(self, pool, label, ms, n=6):
         for _ in range(n):
             pool.report(label, "ok", latency_ms=ms)
 
-    def test_priority_still_wins_when_both_are_comparable(self, monkeypatch):
-        pool = self._pool(monkeypatch)
-        self._load(pool, "proxy_1", 1300)
-        self._load(pool, "proxy_2", 1500)
-        assert pool.choose()[0] == "proxy_1"
+    def _run(self, pool, k=30, lanes=None):
+        """Hand out k requests the way the ADAPTER does: one lane per phone, each lane blocked
+        for the request's own duration.
 
-    def test_priority_survives_a_merely_slower_preferred_phone(self, monkeypatch):
-        """2x slower is not pathological -- the friend's phone stays a fallback."""
-        pool = self._pool(monkeypatch)
-        self._load(pool, "proxy_1", 2600)
-        self._load(pool, "proxy_2", 1300)
-        assert pool.choose()[0] == "proxy_1"
+        Modelling the lanes matters. A single sequential caller would always be best served by
+        the fastest phone, which is not the situation this pool is in: the adapter runs a lane
+        per device precisely so each one's independent rate budget is used.
+        """
+        lanes = lanes if lanes is not None else max(1, len(pool.healthy_labels()))
+        lat_of = {p["proxy"]: (p["latency_ms"] or 1000) / 1000.0 for p in pool.stats()}
+        free_at = [self.t[0]] * lanes          # when each lane next asks for work
+        picks = []
+        for _ in range(k):
+            i = min(range(lanes), key=lambda j: free_at[j])
+            self.t[0] = max(self.t[0], free_at[i])
+            label, _url = pool.choose()
+            if label is None:
+                break
+            picks.append(label)
+            waited = pool.pace(label)          # advances the virtual clock by the pace wait
+            free_at[i] = self.t[0] + lat_of.get(label, 1.0)
+        return picks
 
-    def test_a_9x_gap_switches_to_the_faster_phone(self, monkeypatch):
-        """The measured real-world spread, reversed."""
-        pool = self._pool(monkeypatch)
+    def test_load_is_spread_across_every_healthy_phone(self):
+        pool = self._pool(3)
+        for lb in ("proxy_1", "proxy_2", "proxy_3"):
+            self._load(pool, lb, 1200)
+        picks = self._run(pool, 30)
+        assert set(picks) == {"proxy_1", "proxy_2", "proxy_3"}, picks
+
+    def test_the_faster_phone_wins_when_both_are_free(self):
+        """What `choose` itself guarantees. The *proportional* weighting is not decided here --
+        it emerges in production because the caller runs one lane per phone and a slow lane is
+        blocked longer, so it comes back for work less often. Simulating that with a single
+        virtual clock serialises the lanes and proves nothing, so it is not asserted here."""
+        pool = self._pool(2)
+        self._load(pool, "proxy_1", 8000)      # slow
+        self._load(pool, "proxy_2", 1000)      # fast
+        assert pool.choose()[0] == "proxy_2"
+
+    def test_a_slow_phone_is_used_rather_than_starved(self):
+        """Its rate budget is set by the PACE, not by its latency, so a slow device still adds
+        a full budget's worth of throughput. An earlier version scored latency as a penalty and
+        starved an 8s phone completely -- throwing that capacity away."""
+        pool = self._pool(2)
+        self._load(pool, "proxy_1", 1000)
+        self._load(pool, "proxy_2", 8000)
+        first, _u = pool.choose()
+        pool.pace(first)                        # the fast phone is now pace-blocked
+        assert pool.choose()[0] == "proxy_2", "the slow phone must take the next turn"
+
+    def test_the_slow_phone_is_not_avoided_entirely(self):
+        """Every phone is an independent rate budget, so even a slow one adds throughput."""
+        pool = self._pool(2)
+        self._load(pool, "proxy_1", 1000)
+        self._load(pool, "proxy_2", 12000)
+        assert self._run(pool, 40).count("proxy_2") >= 1
+
+    def test_priority_no_longer_pins_everything_to_phone_one(self):
+        """The regression this replaced: phone 1 slow, phone 2 fast, and every request going to
+        phone 1 anyway. Measured live -- proxy_1 11.9s, proxy_2 1.3s -- and it turned a 1.35h
+        sweep into a 6.5h one."""
+        pool = self._pool(2)
         self._load(pool, "proxy_1", 11900)
         self._load(pool, "proxy_2", 1300)
-        assert pool.choose()[0] == "proxy_2"
+        assert pool.choose()[0] == "proxy_2", "list order must not beat a 9x latency gap"
 
-    def test_one_unlucky_request_never_switches(self, monkeypatch):
-        """A mobile link spikes routinely. Below the sample floor the ordering must not move."""
-        pool = self._pool(monkeypatch, min_n=5)
-        pool.report("proxy_1", "ok", latency_ms=20000)
-        self._load(pool, "proxy_2", 1300)
-        assert pool.choose()[0] == "proxy_1"
+    def test_a_newly_added_phone_is_tried_not_starved(self):
+        """A device with no history must not lose to ones that already have measurements --
+        otherwise adding a phone would do nothing until it somehow got a first request."""
+        pool = self._pool(2)
+        self._load(pool, "proxy_1", 1200)
+        assert "proxy_2" in self._run(pool, 10)
 
-    def test_a_failed_request_does_not_count_as_slow(self, monkeypatch):
-        """A failure's duration is a timeout and says nothing about the link's speed. Counting
-        it would make a benched phone look permanently slow and never recover its priority."""
-        pool = self._pool(monkeypatch)
-        self._load(pool, "proxy_1", 1300)
-        for _ in range(6):
-            pool.report("proxy_1", "error", latency_ms=21000)
-        self._load(pool, "proxy_2", 1300)
-        st = {p["proxy"]: p for p in pool.stats()}
-        assert st["proxy_1"]["latency_ms"] == 1300
-
-    def test_health_still_outranks_speed(self, monkeypatch):
-        """A benched proxy is never chosen however fast it looks."""
-        pool = self._pool(monkeypatch)
-        self._load(pool, "proxy_1", 1300)
-        self._load(pool, "proxy_2", 11900)
+    def test_health_still_outranks_speed(self):
+        pool = self._pool(2)
+        self._load(pool, "proxy_1", 1000)
+        self._load(pool, "proxy_2", 9000)
         for _ in range(5):
             pool.report("proxy_1", "blocked")
-        assert pool.choose()[0] == "proxy_2"
+        assert set(self._run(pool, 6)) == {"proxy_2"}
 
-    def test_exclude_still_works(self, monkeypatch):
-        pool = self._pool(monkeypatch)
-        self._load(pool, "proxy_1", 1300)
-        self._load(pool, "proxy_2", 1400)
+    def test_exclude_still_works(self):
+        pool = self._pool(2)
+        self._load(pool, "proxy_1", 1000)
+        self._load(pool, "proxy_2", 1000)
         assert pool.choose(exclude="proxy_1")[0] == "proxy_2"
 
-    def test_latency_is_reported_in_stats(self, monkeypatch):
-        pool = self._pool(monkeypatch)
-        self._load(pool, "proxy_1", 1300)
+    def test_no_healthy_phone_returns_nothing(self):
+        pool = self._pool(2)
+        for lb in ("proxy_1", "proxy_2"):
+            for _ in range(5):
+                pool.report(lb, "blocked")
+        assert pool.choose() == (None, None)
+
+    def test_a_failed_request_does_not_count_as_slow(self):
+        """A failure's duration is a timeout and says nothing about the link's speed. Counting
+        it would make a benched phone look permanently slow and never recover its share."""
+        pool = self._pool(2)
+        self._load(pool, "proxy_1", 1200)
+        for _ in range(6):
+            pool.report("proxy_1", "error", latency_ms=21000)
         st = {p["proxy"]: p for p in pool.stats()}
-        assert st["proxy_1"]["latency_ms"] == 1300
-        assert st["proxy_2"]["latency_ms"] is None
+        assert st["proxy_1"]["latency_ms"] == 1200
 
-
-class TestSpreadingLoadAcrossPhones:
-    """The pace is PER PHONE, so two targets through ONE phone queue behind the same interval
-    and concurrency buys nothing. Two phones are two independent 38 req/min budgets -- 76
-    combined, which halves the LinkedIn sweep from 2.7h to 1.35h.
-
-    OFF by default on purpose: PROXY_URL_2 is a friend's phone, so this is a decision about
-    whose device carries the traffic, not a tuning knob.
-    """
-
-    def _pool(self, monkeypatch, spread):
-        from src.sources.proxy_pool import ProxyPool
-        monkeypatch.setattr(Config, "PROXY_SPREAD_LOAD", spread, raising=False)
-        return ProxyPool(["http://a@1", "http://b@2"])
-
-    def test_off_by_default_keeps_the_friends_phone_as_a_fallback(self, monkeypatch):
-        pool = self._pool(monkeypatch, False)
-        assert [pool.choose()[0] for _ in range(5)] == ["proxy_1"] * 5
-
-    def test_on_it_alternates_by_least_recently_used(self, monkeypatch):
-        pool = self._pool(monkeypatch, True)
-        picks = []
-        for _ in range(4):
-            label, _url = pool.choose()
-            picks.append(label)
-            pool.pace(label)          # what a real caller does; advances that phone's clock
-        assert set(picks) == {"proxy_1", "proxy_2"}, picks
-        assert picks.count("proxy_2") >= 1
-
-    def test_it_never_picks_a_benched_phone(self, monkeypatch):
-        pool = self._pool(monkeypatch, True)
+    def test_healthy_labels_drives_the_callers_lane_count(self):
+        """One lane per phone. With fewer lanes than phones the extra devices simply idle."""
+        pool = self._pool(3)
+        assert len(pool.healthy_labels()) == 3
         for _ in range(5):
             pool.report("proxy_2", "blocked")
-        assert [pool.choose()[0] for _ in range(3)] == ["proxy_1"] * 3
-
-    def test_a_single_phone_is_unaffected(self, monkeypatch):
-        from src.sources.proxy_pool import ProxyPool
-        monkeypatch.setattr(Config, "PROXY_SPREAD_LOAD", True, raising=False)
-        pool = ProxyPool(["http://only@1"])
-        assert pool.choose()[0] == "proxy_1"
+        assert set(pool.healthy_labels()) == {"proxy_1", "proxy_3"}

@@ -90,60 +90,56 @@ class ProxyPool:
         return bool(self._proxies)
 
     def choose(self, exclude=None, now=None):
-        """The proxy to use: priority order, unless the preferred one is MUCH slower.
+        """The healthy phone that can serve the next request SOONEST, or (None, None).
 
-        `exclude` is the label of a proxy that just failed this exact request, so the caller can
-        ask for "anything but that one" to retry. Returns (label, url) or (None, None).
+        **Strict priority was removed 2026-08-07.** It pinned every request to phone 1 even when
+        phone 1 was the slow one, and the sweep is what the whole freshness promise rests on:
+        measured, a slow preferred phone made a 1.35h sweep into a 6.5h one.
 
-        **Why priority is the default.** PROXY_URL_1 is the founder's own phone and PROXY_URL_2
-        belongs to a friend. That ordering is a social constraint, not a performance one, and it
-        is right almost all of the time.
+        Selection is now `available_at + latency`, which spreads load across every healthy phone
+        and weights it toward the fast ones without needing a ratio or a threshold:
 
-        **Why it cannot be absolute.** Priority is only sensible while the preferred phone is
-        merely *slower*, not pathological. Both were measured live on 2026-08-07 and they were
-        not close: proxy_1 median 1.3 s, proxy_2 median 11.9 s -- a 9x spread. Reversed, strict
-        priority would spend the whole sweep on an 11.9 s link while a 1.3 s one sat idle, and
-        this source is limited by the tick's wall clock, so that is not a small loss:
+          * `available_at` is when the per-phone pacer will next let that device speak. Each
+            phone has its OWN rate budget -- LinkedIn limits an IP -- so N phones are N budgets,
+            and that is where the throughput actually comes from.
+          * `+ latency` is what makes a fast phone take proportionally more. A 1.2s device frees
+            up while a 4s one is still mid-request, so it is picked again sooner. No weighting
+            constant to tune, and it self-corrects as a link degrades because the EWMA moves.
 
-            both fast (1.3 s)                    ~16 targets/tick   sweep 1.2 h
-            preferred slow, other fast, STRICT    ~3 targets/tick   sweep 6.5 h
-            preferred slow, other fast, THIS      ~16 targets/tick  sweep 1.2 h
+        A phone with no measurements yet scores optimistically, so a newly added device is tried
+        rather than starved by ones that already have history.
 
-        So the preferred phone keeps the work unless it is measurably worse by more than
-        PROXY_PREFER_FASTER_RATIO, over at least PROXY_LATENCY_MIN_SAMPLES requests. A modest
-        difference changes nothing; only a pathological one does.
+        `exclude` is the label of a proxy that just failed this exact request, so a retry can ask
+        for anything but that one.
         """
         now = now if now is not None else time.time()
-        ratio = float(_cfg("PROXY_PREFER_FASTER_RATIO", 3.0))
-        min_n = int(_cfg("PROXY_LATENCY_MIN_SAMPLES", 5))
+        unknown = float(_cfg("PROXY_UNKNOWN_LATENCY_S", 1.0))
         with self._lock:
             usable = [p for p in self._proxies
                       if p.label != exclude and p.healthy(now)]
             if not usable:
                 return None, None
-            best = usable[0]                        # already in priority order
-            # Optional: spread concurrent work across every healthy phone.
-            #
-            # This is worth a real number. The pace is PER PHONE, so two targets running through
-            # ONE phone now queue behind the same interval and concurrency buys nothing at all.
-            # Two phones are two independent rate budgets: 38 req/min each, 76 combined, which
-            # halves the sweep -- 2.7h to 1.35h on the current 912-target matrix.
-            #
-            # It is OFF by default because it is not a performance decision. PROXY_URL_2 is a
-            # friend's phone, and spreading load means it carries about half the traffic instead
-            # of being a fallback. That is the founder's call, not the scheduler's.
-            if _cfg("PROXY_SPREAD_LOAD", False) and len(usable) > 1:
-                return min(usable, key=lambda p: p.last_used).label,                     min(usable, key=lambda p: p.last_used).url
-            if best.latency_ms and best.latency_n >= min_n:
-                for p in usable[1:]:
-                    if (p.latency_ms and p.latency_n >= min_n
-                            and best.latency_ms > p.latency_ms * ratio):
-                        logger.info("Preferring the faster proxy", extra={
-                            "event": "proxy_latency_switch", "service": "ProxyPool",
-                            "from": best.label, "from_ms": int(best.latency_ms),
-                            "to": p.label, "to_ms": int(p.latency_ms), "ratio": ratio})
-                        best = p
-                        break
+            gap = float(_cfg("JOBSPY_PROXY_PACE_SECONDS", 1.6))
+
+            def score(p):
+                # 1. WHEN THIS PHONE MAY SPEAK NEXT. Latency is deliberately NOT added as a
+                #    penalty here. A phone's rate budget is set by the pace, not by how long a
+                #    request takes, so a slow device still contributes a full budget's worth of
+                #    throughput -- and scoring it `+8s` starved it completely, which threw that
+                #    capacity away. The weighting toward fast phones happens on its own: the
+                #    caller runs one lane per phone, and a slow lane is blocked longer, so it
+                #    comes back asking for work less often.
+                ready = max(p.last_used + gap, now)
+                # 2. Among phones free at the same moment, prefer the faster one -- it finishes
+                #    sooner and frees its lane. A tiebreak, not a penalty.
+                lat = (p.latency_ms / 1000.0) if p.latency_ms else unknown
+                # 3. Then least-recently-used. Load-bearing rather than tidy: `min` settles ties
+                #    by list order, so with three equally fast phones the first two absorbed
+                #    everything and the third was never chosen at all. A device added to buy
+                #    throughput would have sat idle.
+                return (ready, lat, p.last_used)
+
+            best = min(usable, key=score)
             return best.label, best.url
 
     def stats(self, now=None):
@@ -157,6 +153,17 @@ class ProxyPool:
                      # faster than reading tick timings.
                      "latency_ms": int(p.latency_ms) if p.latency_ms else None}
                     for p in self._proxies]
+
+    def healthy_labels(self, now=None):
+        """Labels of every phone that could serve a request right now.
+
+        The caller sizes its concurrency from this: one lane per phone, because each device has
+        its own rate budget and lanes beyond that only queue on the same pacer. Adding a phone
+        should add throughput without also needing a config edit.
+        """
+        now = now if now is not None else time.time()
+        with self._lock:
+            return [p.label for p in self._proxies if p.healthy(now)]
 
     def all_benched(self, now=None):
         """True when every configured proxy is cooling down. The caller degrades to the

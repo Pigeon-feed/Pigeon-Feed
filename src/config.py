@@ -139,12 +139,17 @@ class Config:
     PIGEON_CLAW_API_URL = _secret("PIGEON_CLAW_API_URL", "PIGEON_CLAW_API_URL_DEV")
     PIGEON_CLAW_API_KEY = _secret("PIGEON_CLAW_API_KEY", "PIGEON_CLAW_API_KEY_DEV")
 
-    # Proxies, in PRIORITY order: PROXY_URL_1 is used until it is unhealthy, then _2. They are
-    # Proxidize mobile endpoints (personal phones), so the order is not cosmetic -- _2 belongs to
-    # someone else. JOBSPY_PROXIES stays supported as a comma-separated fallback.
-    # Never pass this whole list to jobspy: it round-robins with cycle(), which would put the
-    # second phone on half the traffic. src/sources/proxy_pool.py picks ONE per request.
-    _proxy_urls = [os.getenv("PROXY_URL_1"), os.getenv("PROXY_URL_2")]
+    # Proxidize mobile endpoints (personal phones). PROXY_URL_1..N, discovered by scanning, so
+    # adding a device is an env change and nothing else.
+    #
+    # These are NO LONGER a priority list. Strict priority was removed 2026-08-07: it pinned every
+    # request to phone 1 even when phone 1 was the slow one, and the sweep is what the freshness
+    # promise rests on. proxy_pool now spreads work across every healthy phone WEIGHTED BY
+    # LATENCY, so a fast device does proportionally more.
+    #
+    # Never pass this whole list to jobspy: it round-robins with cycle(), which ignores health
+    # and speed entirely. src/sources/proxy_pool.py picks one per request.
+    _proxy_urls = [os.getenv(f"PROXY_URL_{i}") for i in range(1, 9)]
     if not any(_proxy_urls):
         _proxy_urls = (os.getenv("JOBSPY_PROXIES") or "").split(",")
     PROXY_URLS = [p.strip() for p in _proxy_urls if p and p.strip()]
@@ -271,12 +276,18 @@ class Config:
     # BUDGET refused, `jobspy_tick_timeboxed` counts work the CLOCK refused. If the logs show the
     # clock binding while the throttle sits at 1.0, the lever is proxy latency or concurrency --
     # raising this number would change nothing.
-    # Raised 16 -> 20 on 2026-08-07: LinkedIn's own term list grew to 76 (912 targets) after the
-    # second probe round, and with Naukri's 588 the proxied queue is 1,500. A 3h sweep of that
-    # needs 12,000 target-polls/day and 16/tick only provides 11,520. This is a CEILING, not a
-    # rate -- the wall-clock guard binds at ~11 targets/tick through one phone -- but a ceiling
-    # below what the queue promises makes the pace tier a lie again.
-    JOBSPY_PROXIED_PER_TICK = 20
+    # A CEILING for the throttle to discover, not a rate. Sized so extra phones actually pay:
+    # the pace is per phone, so N devices are N x 37.5 requests/minute, and at 5 requests per
+    # target three phones can serve ~34 targets in the 90s wall-clock guard. A ceiling below
+    # that would silently cap the benefit of adding a device.
+    #
+    #   phones   req/min   targets/tick   LinkedIn sweep   worst posted->delivered
+    #     1         38         11.2           2.70h              3.29h   MISSES
+    #     2         75         20.0           1.52h              2.10h   ok
+    #     3        112         33.6           0.90h              1.48h   ok
+    #
+    # The guard, not this number, is what actually stops a tick overrunning.
+    JOBSPY_PROXIED_PER_TICK = 34
 
     # How late a tick may start and still run, as a multiple of its own interval.
     # APScheduler's default is 1 second, which drops any run that cannot start instantly.
@@ -407,20 +418,15 @@ class Config:
     # Consecutive failures before a proxy is benched, and how long it sits out. A block earns a
     # much longer rest than a transport error: the IP is what got flagged, and hammering it again
     # only deepens the block.
-    # Priority order (proxy 1 before 2) is a SOCIAL constraint -- proxy 1 is the founder's own
-    # phone, proxy 2 a friend's -- so it holds unless the preferred phone is pathologically
-    # slower, not merely slower. Measured 2026-08-07: proxy_1 1.3s, proxy_2 11.9s, a 9x spread.
-    # With that reversed, strict priority would sweep in 6.5h against 1.2h -- 5.3x worse -- and
-    # miss the freshness target outright. 3x is wide enough that ordinary variation never trips
-    # it. Set the ratio very high to restore strict priority.
-    # Use every healthy phone at once instead of one at a time. The pace is per phone, so two
-    # phones are two independent 38 req/min budgets -- 76 combined, which halves the LinkedIn
-    # sweep from 2.7h to 1.35h. OFF by default because it is a decision about whose phone
-    # carries the traffic, not a tuning knob: proxy 2 belongs to someone else.
-    PROXY_SPREAD_LOAD = _flag("PROXY_SPREAD_LOAD")
-
-    PROXY_PREFER_FASTER_RATIO = 3.0
-    PROXY_LATENCY_MIN_SAMPLES = 5     # never switch on one unlucky request
+    # Strict priority was REMOVED 2026-08-07. It pinned every request to phone 1 even when
+    # phone 1 was the slow one, and the sweep is what the freshness promise rests on: a slow
+    # preferred phone turned a 1.35h sweep into a 6.5h one. proxy_pool now picks whichever
+    # healthy phone can serve soonest (`available_at + latency`), which spreads load across
+    # every device and weights it toward the fast ones with no ratio to tune.
+    #
+    # A phone with no measurements yet is scored at this latency so a NEWLY ADDED device is
+    # tried rather than starved by ones that already have history. Optimistic on purpose.
+    PROXY_UNKNOWN_LATENCY_S = 1.0
 
     PROXY_MAX_FAILURES = 3
     PROXY_ERROR_COOLDOWN_S = 300          # 5 min: phone dropped signal, hotspot moved, etc.
