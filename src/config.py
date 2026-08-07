@@ -262,6 +262,15 @@ class Config:
     # because the ceiling has to be high enough to be worth discovering once the second phone is
     # back and concurrency is in play. The throttle holds the real rate; `proxied_deferred` says
     # whether this number is what is actually limiting us.
+    #
+    # NB since LinkedIn moved to its own client this number is usually NOT the binding
+    # constraint -- the tick's wall-clock guard is. A LinkedIn target costs 2 search requests
+    # plus one detail request per row whose title left the experience unknown (~3 at steady
+    # state), and through a phone at the last measured 3.9s median that is ~9 targets in the 90s
+    # guard, not 16. The two are deliberately reported apart: `proxied_deferred` counts work the
+    # BUDGET refused, `jobspy_tick_timeboxed` counts work the CLOCK refused. If the logs show the
+    # clock binding while the throttle sits at 1.0, the lever is proxy latency or concurrency --
+    # raising this number would change nothing.
     JOBSPY_PROXIED_PER_TICK = 16
 
     # How late a tick may start and still run, as a multiple of its own interval.

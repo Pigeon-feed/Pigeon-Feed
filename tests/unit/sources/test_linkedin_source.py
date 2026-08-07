@@ -455,3 +455,79 @@ class TestPacingCountsTheRequestsOwnLatency:
             get("u")
         gaps = [round(b - a, 2) for a, b in zip(starts, starts[1:])]
         assert all(g >= 1.5 for g in gaps), gaps
+
+
+class TestTheSweepMeetsTheFreshnessTarget:
+    """LinkedIn's whole reason for existing is being early: a posting collects tens of
+    applications within the hour. The product target is every job seen inside 2-3 hours.
+
+    That is a property of (targets x cost per target x budget x wall-clock guard), and all four
+    drift independently -- terms get added, the detail rule changes, the guard moves. This pins
+    the arithmetic so widening the matrix cannot quietly push the sweep past the target.
+
+    Cost model, measured 2026-08-07:
+      2 search requests per target (depth 15 = 2 pages of 10)
+      + 1 detail request per row whose title left the experience unknown; 67.5% of rows need
+        one, and a target yields ~1-4 new rows per 2h sweep -> ~3 at steady state
+    """
+
+    TICK_MIN = 2.0
+    GUARD_FRACTION = 0.75
+    STEADY_REQUESTS = 5          # 2 search + ~3 detail
+    TARGET_HOURS = 3.0           # the outer edge of what the product tolerates
+
+    def _targets(self):
+        from src.sources import jobspy as js
+        return len(js.CATEGORY_TERMS) * len(js.DEFAULT_LOCATIONS)
+
+    def _sweep_hours(self, latency, concurrency, budget):
+        from src.config import Config
+        guard = self.TICK_MIN * 60 * self.GUARD_FRACTION
+        # Pacing is spacing-aware, so a request costs max(latency, pace) -- not their sum.
+        per_req = max(latency, Config.LINKEDIN_PACE_SECONDS)
+        by_clock = guard * concurrency / (self.STEADY_REQUESTS * per_req)
+        per_tick = max(0.1, min(by_clock, budget))
+        return self._targets() / per_tick * self.TICK_MIN / 60.0
+
+    def test_a_healthy_phone_sweeps_inside_the_target(self):
+        """3.9s per request is the last real measurement of a Proxidize phone
+        (docs/jobspy-adapter-design.md 6.11): 1.8-19.1s, median 3.9s."""
+        from src.config import Config
+        hours = self._sweep_hours(3.9, Config.JOBSPY_PROXY_CONCURRENCY,
+                                  Config.JOBSPY_PROXIED_PER_TICK)
+        assert hours <= self.TARGET_HOURS, (
+            f"{self._targets()} targets sweep in {hours:.1f}h through a 3.9s phone, past the "
+            f"{self.TARGET_HOURS}h the product tolerates. Adding terms is not free here.")
+
+    def test_spacing_aware_pacing_buys_most_of_the_headroom(self):
+        """Guard against a regression to sleeping a flat pace AFTER each request.
+
+        Measured at the 3.9s phone median: spacing-aware sweeps in ~2.1h, the flat sleep-after
+        in ~2.9h. Both are inside the 3h the product tolerates -- the flat version does NOT
+        blow the target outright, and claiming it did would be overstating the fix. What it
+        does is spend the entire margin between the 2h tier floor and the 3h ceiling on idle
+        time, leaving nothing for a phone having a bad hour.
+        """
+        from src.config import Config
+        guard = self.TICK_MIN * 60 * self.GUARD_FRACTION
+        naive_per_req = 3.9 + Config.LINKEDIN_PACE_SECONDS
+        naive_tick = guard * Config.JOBSPY_PROXY_CONCURRENCY / (self.STEADY_REQUESTS * naive_per_req)
+        naive_hours = self._targets() / naive_tick * self.TICK_MIN / 60.0
+        real_hours = self._sweep_hours(3.9, Config.JOBSPY_PROXY_CONCURRENCY,
+                                       Config.JOBSPY_PROXIED_PER_TICK)
+        assert real_hours < naive_hours * 0.8, (
+            f"spacing-aware {real_hours:.2f}h vs flat-sleep {naive_hours:.2f}h — the fix should "
+            f"be worth at least 20%; if it is not, the cost model here has drifted")
+
+    def test_the_depth_covers_a_sweeps_worth_of_new_jobs(self):
+        """Measured across 543 targets: new jobs per target within 2h is median 1, p99 7, max 7.
+        Depth must clear the p99 with room, or high-volume queries lose their tail every sweep."""
+        from src.sources import jobspy as js
+        assert js.results_for("linkedin") >= 10, "must clear the measured p99 of 7 with margin"
+
+    def test_the_detail_cap_covers_a_full_page(self):
+        """The cap is a safety valve, not a ration. If it is below the depth, some rows go out
+        with an unknown experience every single tick -- which the scorer reads as match-all."""
+        from src.config import Config
+        from src.sources import jobspy as js
+        assert Config.LINKEDIN_DETAIL_PER_TARGET >= js.results_for("linkedin")

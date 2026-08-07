@@ -160,12 +160,19 @@ DEFAULT_SITES = ["indeed", "linkedin", "naukri"]
 # shallow and gets its coverage from the width of the matrix instead.
 # Naukri has never answered us (406 from every IP tried), so its number is a placeholder.
 #
-# LinkedIn's 15 is chosen so a FULL proxied budget still fits the tick's wall-clock guard:
-# 8 calls x 15 rows x 0.55s = 66s, inside the 90s a 2-minute tick allows. At 25 rows the guard
-# would truncate the budget every tick, which would quietly turn the configured number into a
-# lie and make `proxied_deferred` mean two different things. Spending LinkedIn's fixed ~0.55s/row
-# on BREADTH rather than depth is also the better trade: a new term is 88% new jobs, while rows
-# 16-25 of a query we already ran are the tail of one search.
+# LinkedIn's 15 was originally sized against jobspy's 0.55s/row. Our own client pages at
+# ~0.05s/row (src/sources/linkedin.py), so that rationale is void -- but 15 is still right, for
+# a better reason. Measured over the 2026-08-07 harvest, across 543 targets, the number of NEW
+# jobs a target produces inside one sweep interval is:
+#
+#   within 2h   median 1, p90 4, p99 7, max 7
+#   within 3h   median 1, p90 4, p99 7, max 8
+#   within 6h   median 2, p90 5, p99 7, max 10
+#
+# So at any cadence we would actually run, 15 covers the tail on EVERY target -- 0 of 543 lose
+# anything. Depth past that is spent re-reading jobs the seen-cache already knows, and on this
+# board a request is the scarce resource: it goes through one phone, and a job whose experience
+# we cannot place costs a detail request anyway.
 RESULTS_PER_QUERY = {"indeed": 100, "linkedin": 15, "naukri": 50}
 
 # Substrings that mean "refused", not "broken". Read out of the site's own log line.

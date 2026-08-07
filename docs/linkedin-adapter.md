@@ -145,16 +145,11 @@ Two thirds of rows need a request, so a 15-row target costs about **2 search + 1
 requests cold**.
 
 Cold is the wrong number to plan on. `filter_new` runs **before** enrichment, so a re-poll pays
-for the two page requests plus only the genuinely new rows.
+for the two page requests plus only the genuinely new rows — measured at median 1 and p90 4 new
+jobs per target per 2 h sweep, so **~5 requests per target at steady state**.
 
-| | targets/tick | full sweep (588 targets) |
-|---|---|---|
-| cold start (every row new) | ~10 | ~2.0 h |
-| steady state (3 new rows/target) | ~24 | **~0.8 h** |
-
-Steady state clears the 2 h freshness floor comfortably. The cold start is expensive and happens
-once. During it the tick's 90 s wall-clock guard binds before the per-tick budget does, so
-`proxied_deferred` will be non-zero — the queue behaving correctly, oldest first.
+What that turns into as a sweep depends entirely on proxy latency, and **every latency figure in
+this section is unproxied**. See §4b for the numbers that actually apply in production.
 
 ---
 
@@ -220,6 +215,98 @@ a **rank, a tier or a platform**: `Chief Information Security Officer`, `SOC L2 
 
 ---
 
+## 4b. Pacing, the block threshold, and the 2–3 hour target (2026-08-07)
+
+### Does the rate limit have memory?
+
+The question that decides whether this source depends on IP rotation — which we cannot do
+often, because the proxy is a personal phone. A short-window bucket forgives; an accumulating
+reputation score does not, and the two look identical in a single burst.
+
+Run as a realistic duty cycle instead: a tick's worth of work, then idle, for an hour.
+
+```
+15 rounds x 25 requests, 4 min apart   375 requests, 0 refused
+first half refusal rate   0.00%
+second half refusal rate  0.00%        -> FLAT. No memory.
+```
+
+Together with the other two measurements the shape is clear:
+
+| pattern | rate | refusals |
+|---|---|---|
+| 10 requests, **no pause at all** | ~20/s | **2 of 10** |
+| 1,700 requests over 45 min (the harvest) | 38/min | 1 (0.06%) |
+| 375 requests, duty-cycled over 1 h | 6/min | **0** |
+
+**Only bursting triggers it.** A paced request stream does not accumulate penalty, so periodic
+fetching on one IP is sustainable and rotation is not a dependency.
+
+Two honest limits on that claim: one hour rules out short and medium-term accumulation, not a
+slow multi-day reputation score; and the harvest at 38/min is the closer analogue to
+production's ~24/min, so **0.06% is the refusal rate to plan for, not 0%**. A 429 is handled as
+`blocked` with backoff, so that rate costs nothing.
+
+### Pacing must count the request's own latency
+
+The rate limit is about how often LinkedIn is *asked*, so what matters is the interval between
+request **starts**. Sleeping a flat pace *after* each call gets that wrong the moment the link
+is slow — and in production every request goes through a phone (last measured: 1.8–19.1 s,
+median 3.9 s).
+
+`_paced` wraps the transport and sleeps only the remainder. At the 3.9 s median that is 3.9 s
+per request instead of 5.4 s. A test also caught a second waste: the wrapper is built per target
+and started its clock at zero, so the first request of every target waited a full pace against a
+clock it had never used — 15 s of every 90 s guard, idle.
+
+### Can it sweep in 2–3 hours?
+
+**The binding constraint is the tick's wall-clock guard, not the per-tick budget.** 588 targets,
+2-minute tick, 90 s guard, concurrency 2, ~5 requests per target at steady state:
+
+| latency/request | targets/tick | sweep | |
+|---|---|---|---|
+| 0.5 s (unproxied) | 16 (budget-bound) | 1.2 h | |
+| 2.0 s (healthy phone) | 16 (budget-bound) | 1.2 h | |
+| **3.9 s (last measured)** | **9.2 (clock-bound)** | **2.1 h** | inside the 3 h tolerance |
+| 8.0 s (degraded phone) | 4.5 | 4.4 h | **misses** |
+
+So at the last measured phone latency this lands at **2.1 h — just past the 2 h tier floor and
+comfortably inside the 3 h the product tolerates**. Flat sleep-after would have made it 2.9 h:
+still inside 3 h, but spending the entire margin on idle time.
+
+**Cold start is different and will not meet the target.** With every row new a target costs 12
+requests, not 5, so the first full sweep through a 3.9 s phone takes ~7 h. It is one-time and
+self-resolving, but the first day is slower than steady state.
+
+**Frequency:** each target polled every 2 h = 12×/day → ~7,000 target-polls and ~35,000
+requests/day, an average of 0.41 req/s.
+
+`tests/unit/sources/test_linkedin_source.py::TestTheSweepMeetsTheFreshnessTarget` pins this
+arithmetic, so widening the matrix cannot quietly push the sweep past the target.
+
+### It does not compete with the other sources for the box
+
+The OCI shape is burstable and answers sustained CPU with steal time, so this had to be measured
+rather than assumed. Parsing is the only CPU LinkedIn adds:
+
+| | |
+|---|---|
+| search page (30 KB, 10 cards) | 7.6 ms |
+| detail fragment (64 KB) | 15.0 ms |
+| **steady-state tick** | **0.60 s of CPU per 120 s = 0.5% of one core** |
+| full-budget tick | 2.64 s = 2.2% of one core |
+
+LinkedIn's cost is **waiting**, which overlaps, not work that competes. That is the opposite of
+the original steal incident, which came from handing 800 boards to a 32-thread pool at once.
+
+One real consequence to know: a jobspy tick can now occupy one of the scheduler's **three**
+blocking workers for up to 90 s of its 120 s interval. The sources are staggered by offset (ats
+0 s, niche 20 s, workday 40 s, jobspy 60 s) with ±5% jitter, so ticks do not land together — but
+jobspy is no longer a short job.
+
+---
+
 ## 5. Location needed no work, and that is the point
 
 LinkedIn states the city itself: **91.7% "City, State, India"** over 60 fresh jobs, against
@@ -262,16 +349,16 @@ must fail. That is the signal the jobspy path never had.
 
 ## 8. Still to do
 
-1. **The real sustainable rate** (checklist §8). Known: 10 back-to-back calls gave 2× 429; 26
-   calls at 1.2 s apart were clean. The tick sizing still carries values chosen for jobspy's cost
-   profile and must be re-derived from §4's numbers.
-2. **Does LinkedIn need the proxy at all?** Every measurement here was taken **unproxied** from a
-   residential line and never refused. If that holds, LinkedIn moves to the free budget and stops
-   competing with Naukri for phone capacity. It must be re-tested from the OCI box first — a
-   datacenter IP is treated far more harshly.
-3. **Depth.** `RESULTS_PER_QUERY["linkedin"] = 15` was chosen when a row cost 0.55 s of jobspy's
-   sleep. At 0.05 s/row that rationale is void, and the paging probe reached 260 rows on one
-   query without a refusal.
+1. **A live run through the phone.** Every latency number here is unproxied. The 2.1 h sweep
+   rests on a 3.9 s median measured on 2026-08-05, on a phone that was intermittent at the time.
+   The difference between 3.9 s and 8 s is the difference between meeting the target and missing
+   it by 50%, so this needs one real measurement once both proxies are healthy.
+2. **End to end** — `tests/manual_tests/dev_run_once.py jobspy` restricted to LinkedIn, through
+   to the live bot, then merge with the flag off and run `JOBSPY_DELIVER=0` for a few days.
+3. **Naukri still holds 588 targets in the same proxied queue** and answers `406` from every IP.
+   A block puts the whole site in a 1 h cooldown, so the waste is bounded at roughly one tick's
+   proxied budget per hour (~3%), but it is waste. Deliberately left in place until the Naukri
+   browser adapter is built, at which point the overlap is resolved properly.
 4. **The URL shape changed** from `www.linkedin.com/jobs/view/{id}` to the canonical
    `in.linkedin.com/jobs/view/{slug}-{id}`. Dedup identity is `md5(url)`, so existing LinkedIn
    rows will not match new ones — a one-time re-ingest, harmless while delivery is off.
