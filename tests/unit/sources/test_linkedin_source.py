@@ -659,3 +659,31 @@ class TestAFlappingLinkMustNotCostCoverage:
         rows, meta = li.fetch_target(_target(), ALL_NEW, http=self._flaky(set(range(1, 40))),
                                      results=10, detail_budget=20)
         assert len(rows) == 10 and meta["verdict"] == li.OK
+
+
+class TestDoubleEncodedEntitiesReachTheReader:
+    """LinkedIn double-encodes some titles: the HTML holds `&amp;#8211;`, so BeautifulSoup
+    correctly decodes it once to the literal `&#8211;` and stops. That string went to Mongo and
+    out to Telegram verbatim -- measured on a live delivery, "DevOps Engineer &#8211; Jenkins |
+    Ci/Cd | AWS". Rare (1 of 227) and cosmetic, but it is the part a reader actually sees."""
+
+    def test_a_double_encoded_dash_is_decoded(self, li):
+        from bs4 import BeautifulSoup
+        node = BeautifulSoup("<h3>DevOps Engineer &amp;#8211; Jenkins</h3>", "html.parser").h3
+        assert li._text(node) == "DevOps Engineer \u2013 Jenkins"
+
+    def test_a_real_ampersand_is_left_alone(self, li):
+        from bs4 import BeautifulSoup
+        for raw, want in (("<h3>R&amp;D Engineer</h3>", "R&D Engineer"),
+                          ("<h3>AT&amp;T Network Engineer</h3>", "AT&T Network Engineer"),
+                          ("<h3>Data &amp; Analytics Lead</h3>", "Data & Analytics Lead")):
+            node = BeautifulSoup(raw, "html.parser").h3
+            assert li._text(node) == want
+
+    def test_the_saved_fixture_still_parses_clean(self, li):
+        import re as _re
+        rows, _ = li.fetch_target(_target(), ALL_NEW, http=_http([(200, SEARCH_HTML)]),
+                                  results=10, detail_budget=0)
+        for r in rows:
+            assert not _re.search(r"&[#a-zA-Z0-9]+;", r["title"]), r["title"]
+            assert not _re.search(r"&[#a-zA-Z0-9]+;", r["company"]), r["company"]

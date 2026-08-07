@@ -82,7 +82,18 @@ EMBED               = True   # run the embedding sweep after ingest
 # validate the ingest half (fetch -> pipeline -> write -> embed) without starting the bot.
 DELIVER             = os.getenv("DEV_NO_DELIVER", "0") != "1"
 DELIVER_LIMIT       = 10     # cap deliveries so your Telegram gets a handful, not a flood
-DEV_FRESHNESS_HOURS = 720    # widen the 24h delivery gate for dev (30d) so older-dated jobs still send
+# The delivery gate for this run, in hours. NOT a "make everything eligible" knob -- it decides
+# WHICH jobs get the DELIVER_LIMIT slots, and getting it wrong silently tests nothing.
+#
+# `deliver_pending` sorts published_time ASCENDING (oldest first, so jobs about to age past the
+# cutoff are not starved) and then caps at DELIVER_LIMIT. At the old 720h setting there were
+# 4,344 deliverable jobs and the 10 slots always went to the OLDEST -- the internshala/cutshort
+# backlog. A source you just fetched is the FRESHEST thing in the database, so it is last in
+# that queue and never delivered at all. Measured 2026-08-07: three "delivered=10, failed=0"
+# runs in a row, zero LinkedIn jobs among them.
+#
+# 6h matches JOBSPY_HOURS_OLD, so only jobs this run actually just found are eligible.
+DEV_FRESHNESS_HOURS = 6
 RESET_DELIVERED     = True   # re-mark fresh processed jobs undelivered so re-runs re-deliver
 # ATS: force N boards for EACH of these platform kinds, so every fetcher is exercised --
 # incl. Keka ('ke'), the source behind the job_type=2 bug. Set to None to force N TOTAL.

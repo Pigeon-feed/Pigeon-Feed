@@ -48,6 +48,7 @@ generic jobs. Harmless for correctness because every row is re-classified from i
 but it means marginal-yield numbers must be read with that in mind.
 """
 import hashlib
+import html as _htmllib
 import re
 import time
 from datetime import datetime, timezone
@@ -205,7 +206,20 @@ def _cards(html):
 
 
 def _text(node):
-    return node.get_text(strip=True) if node else ""
+    """Card text, with entities decoded ONE MORE TIME than BeautifulSoup does.
+
+    LinkedIn double-encodes some titles: the HTML holds `&amp;#8211;`, so get_text() correctly
+    decodes it to the literal string `&#8211;` and stops. That string then goes to Mongo and out
+    to a subscriber's Telegram exactly as written -- measured on a live run, "DevOps Engineer
+    &#8211; Jenkins | Ci/Cd | AWS". Rare (1 of 227 rows) and purely cosmetic, but it is the part
+    a reader actually sees.
+
+    Unescaping plain text is a no-op, and the ampersands that appear in real titles ("R&D",
+    "AT&T") are not valid entities, so they are left alone.
+    """
+    if not node:
+        return ""
+    return _htmllib.unescape(node.get_text(strip=True)).strip()
 
 
 def _card_id(card):
