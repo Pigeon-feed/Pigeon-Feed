@@ -388,3 +388,70 @@ class TestTheSeam:
         assert job.source == "linkedin.com"
         assert job.title and job.url and job.location
         assert job.source_tag.startswith("linkedin:")
+
+
+class TestPacingCountsTheRequestsOwnLatency:
+    """The rate limit is about how often LinkedIn is ASKED, so what matters is the interval
+    between request starts -- not idle time added after one finishes.
+
+    In production every request goes through a mobile phone whose measured median latency is
+    3.9s. A flat sleep-after would make that 5.4s per request when the link had already spaced
+    them by 3.9s, and against the tick's wall-clock guard that is a 2.9h sweep instead of a 2.1h
+    one -- the difference between missing and meeting the freshness target.
+    """
+
+    def _clock(self, monkeypatch, li):
+        now = [0.0]
+        slept = []
+        monkeypatch.setattr(li.time, "monotonic", lambda: now[0])
+        monkeypatch.setattr(li.time, "sleep", lambda s: (slept.append(s), now.__setitem__(0, now[0] + s)))
+        return now, slept
+
+    def test_a_slow_link_adds_no_sleep(self, li, monkeypatch):
+        now, slept = self._clock(monkeypatch, li)
+
+        def slow(url, params=None):
+            now[0] += 3.9          # the request itself already spaced us out
+            return 200, EMPTY_HTML
+
+        get = li._paced(slow, 1.5)
+        for _ in range(4):
+            get("u")
+        assert not [s for s in slept if s > 0], f"slept {slept} on a 3.9s link"
+
+    def test_the_first_request_of_a_target_does_not_wait(self, li, monkeypatch):
+        """A fresh wrapper is built per target. Starting its clock at 0 made the first request
+        wait a full pace against a clock it had never used -- 15s of a 90s guard at 10 targets
+        a tick, spent idle before any work happened."""
+        now, slept = self._clock(monkeypatch, li)
+        get = li._paced(lambda u, p=None: (200, EMPTY_HTML), 1.5)
+        get("u")
+        assert not [s for s in slept if s > 0], f"first request slept {slept}"
+
+    def test_a_fast_link_still_waits_out_the_pace(self, li, monkeypatch):
+        now, slept = self._clock(monkeypatch, li)
+
+        def fast(url, params=None):
+            now[0] += 0.5
+            return 200, EMPTY_HTML
+
+        get = li._paced(fast, 1.5)
+        for _ in range(3):
+            get("u")
+        assert [round(s, 2) for s in slept if s > 0] == [1.0, 1.0], \
+            f"a 0.5s request must still wait the remaining 1.0s, got {slept}"
+
+    def test_the_interval_between_starts_is_never_shorter_than_the_pace(self, li, monkeypatch):
+        now, _slept = self._clock(monkeypatch, li)
+        starts = []
+
+        def rec(url, params=None):
+            starts.append(now[0])
+            now[0] += 0.2
+            return 200, EMPTY_HTML
+
+        get = li._paced(rec, 1.5)
+        for _ in range(5):
+            get("u")
+        gaps = [round(b - a, 2) for a, b in zip(starts, starts[1:])]
+        assert all(g >= 1.5 for g in gaps), gaps

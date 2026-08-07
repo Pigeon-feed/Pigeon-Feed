@@ -132,6 +132,37 @@ def _default_http(session, timeout):
     return get
 
 
+def _paced(http, pace):
+    """Space requests at least `pace` apart, counting each request's OWN latency toward the gap.
+
+    The rate limit is about how often LinkedIn is asked, so the thing to control is the interval
+    between request STARTS -- not the idle time we add after one finishes.
+
+    Sleeping a flat `pace` after every call gets that wrong the moment the link is slow, and in
+    production every LinkedIn request goes through a mobile phone. Measured on one
+    (docs/jobspy-adapter-design.md 6.11): 1.8-19.1 s, median 3.9 s. A flat sleep makes that 5.4 s
+    per request when the link had already spaced them by 3.9 s -- 28% of the tick spent waiting
+    for a limit that was already satisfied. Against the wall-clock guard that is the difference
+    between a 2.9 h sweep and a 2.1 h one, which is the difference between missing and meeting
+    the freshness target.
+
+    Unproxied it changes nothing: a 0.5 s request still waits out the remaining 1.0 s.
+    """
+    # -inf, not 0: a fresh wrapper is built per target, and starting at 0 made the FIRST request
+    # of every target wait a full pace against a clock it had never used. At 10 targets a tick
+    # that is 15s of the 90s guard spent idle before any work happens. Cross-target spacing is
+    # the proxy pool's job (`pool.pace`), not this wrapper's.
+    last = [float("-inf")]
+
+    def get(url, params=None):
+        gap = pace - (time.monotonic() - last[0])
+        if gap > 0:
+            time.sleep(gap)
+        last[0] = time.monotonic()
+        return http(url, params)
+    return get
+
+
 # ---------------------------------------------------------------- parsing
 
 def _cards(html):
@@ -300,8 +331,11 @@ def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, h
     if http is None:
         session = _session(proxy_url)
         http = _default_http(session, timeout)
+    # Pacing wraps the transport, so every request -- search AND detail -- is spaced by the same
+    # rule, and an injected `http` in tests is left alone (tests supply their own timing).
+    paced = _paced(http, pace) if session is not None else http
     try:
-        return _fetch(filter_new, http, want, hours, budget, pace, term, location, now)
+        return _fetch(filter_new, paced, want, hours, budget, term, location, now)
     finally:
         # AFTER enrichment, not after the page walk. An earlier version closed the session at
         # the end of the paging block, so every detail request then failed with SessionClosed
@@ -314,7 +348,7 @@ def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, h
                 pass
 
 
-def _fetch(filter_new, http, want, hours, budget, pace, term, location, now):
+def _fetch(filter_new, http, want, hours, budget, term, location, now):
     meta = {"verdict": EMPTY, "rows_seen": 0, "new_rows": 0, "blocked_reason": "",
             "pages": 0, "detail_calls": 0}
     cards, seen_ids, start = [], set(), 0
@@ -354,8 +388,6 @@ def _fetch(filter_new, http, want, hours, budget, pace, term, location, now):
             if fresh_on_page == 0:
                 break                 # the walk stopped producing anything new
             start += PAGE_SIZE
-            if len(cards) < want:
-                time.sleep(pace)
     except Exception as e:
         verdict = PROXY_ERROR if _is_transport(e) else BROKEN
         meta.update(verdict=verdict,
@@ -389,7 +421,7 @@ def _fetch(filter_new, http, want, hours, budget, pace, term, location, now):
         return [], meta
 
     if budget > 0:
-        rows = _enrich(rows, budget, http, pace, meta)
+        rows = _enrich(rows, budget, http, meta)
     return rows, meta
 
 
@@ -410,7 +442,7 @@ def needs_detail(title):
     return guess_experience(title or "") is None
 
 
-def _enrich(rows, budget, http, pace, meta):
+def _enrich(rows, budget, http, meta):
     """Fetch the detail fragment for every row whose title left the experience unknown.
 
     `budget` is a safety cap, not a ration -- see Config.LINKEDIN_DETAIL_PER_TARGET. Rows whose
@@ -434,7 +466,6 @@ def _enrich(rows, budget, http, pace, meta):
                 "event": "linkedin_detail_failed", "service": "LinkedIn",
                 "job_id": row.get("id"), "error_type": type(e).__name__})
             break
-        time.sleep(pace)
     # What the tick could not afford. Non-zero here means jobs went out with an unknown
     # experience, which is the quality number to watch, not a pacing detail.
     meta["detail_deferred"] = max(0, len(need) - budget)
