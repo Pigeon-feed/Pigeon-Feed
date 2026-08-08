@@ -175,6 +175,52 @@ EXTRA_TERMS = {
         "oracle developer", "pl sql developer", "odoo developer",
         "blockchain developer", "unity developer", "devsecops engineer",
         "middleware administrator",
+        # --- round 3, 2026-08-08. The first round with a MEASURED coverage figure behind
+        # it rather than a marginal rate. An independent sample -- LinkedIn's own keyword-less
+        # feed for one city, so our vocabulary is not involved at all -- put the 76-term matrix
+        # at 62% of that city's tech jobs. The 38% missed was two coherent families: enterprise
+        # product ECOSYSTEMS (SAP/Oracle/Workday/Shopify are module markets, not one job each)
+        # and MANAGER-level titles, of which the matrix had almost none.
+        #
+        # The candidate list was not invented either. CATEGORY_RULES is a map of how Indian tech
+        # jobs are actually titled, built by reading real titles across every source, and 132 of
+        # its multi-word vocabularies had no query of their own -- software developer (one of
+        # India's most common titles; we only searched software engineer), project manager,
+        # program manager, quality assurance, help desk, cloud architect, ml engineer.
+        #
+        # Scored against a baseline fetched IN THE SAME RUN. The first attempt scored against a
+        # 20-hour-old harvest, so today's jobs counted as new by construction and 134 of 135
+        # terms "passed" -- it measured the clock, not coverage. Redone properly: 70 add, 41
+        # marginal, 21 skip, which is a real distribution.
+        #
+        # What did NOT pay is as informative as what did: node developer, mobile developer,
+        # back end, mean stack, deep learning, red team, pen test, ui designer and bi engineer
+        # are all already reachable through terms we run. Those were skipped.
+        #
+        # Cost, at 2.71 requests per poll: 912 -> 1,752 targets. Two phones sweep that in 1.72h
+        # (worst posted->delivered 2.30h, inside the 3h target); ONE phone takes 2.81h (3.40h,
+        # over). That is a deliberate trade -- the promise holds in the normal two-phone state
+        # and degrades on a single phone, rather than permanently capping coverage for a
+        # failure mode. Queue order protects the jobs that matter either way: `hot` targets
+        # carry an earlier next_poll_at, so the productive queries are served first.
+        "ai scientist", "api engineer", "application developer", "application engineer",
+        "application support", "applications developer", "applications engineer", "applied scientist",
+        "associate product", "aws engineer", "azure engineer", "cloud architect",
+        "cloud native", "data platform", "data science manager", "decision scientist",
+        "delivery manager", "design system", "desktop engineer", "developer advocate",
+        "development engineer", "engineering manager", "game developer", "gcp engineer",
+        "guidewire developer", "integration engineer", "kafka developer", "l1 support",
+        "magento developer", "member of technical staff", "ml ops", "murex developer",
+        "performance test", "platform engineer", "product analyst", "product owner",
+        "production support", "program manager", "project manager", "quality analyst",
+        "quality engineer", "release manager", "rust developer", "sap ariba",
+        "sap fico", "sap hana", "sap mm", "sap sd",
+        "sap successfactors", "security architect", "shopify developer", "sitecore developer",
+        "software dev", "software developer", "software development", "solutions engineer",
+        "storage administration", "systems engineer", "teamcenter developer", "technical product",
+        "technical program", "technical project manager", "test analyst", "test engineer",
+        "validation engineer", "verification engineer", "wordpress developer", "workday consultant",
+        "workday integration", "zoho developer",
     ],
 }
 

@@ -287,6 +287,49 @@ requests/day, an average of 0.41 req/s.
 `tests/unit/sources/test_linkedin_source.py::TestTheSweepMeetsTheFreshnessTarget` pins this
 arithmetic, so widening the matrix cannot quietly push the sweep past the target.
 
+### How much of LinkedIn do we actually see? 62% -> 85%
+
+Every earlier coverage number measured MARGINAL yield -- "does adding a term help?" -- which
+tells you whether to keep widening but never what share you hold. This measures the share.
+
+**Method: an independent sample.** LinkedIn's guest search accepts NO keyword, and then returns
+its own feed for a location, ranked by date and untouched by our vocabulary. So the overlap with
+our matrix is a direct coverage reading:
+
+```
+S        = keyword-less city feed, 24h     (independent of our terms)
+tech_S   = the rows of S the classifier keeps
+M        = what our matrix finds, SAME city, SAME window, same run
+COVERAGE = |tech_S AND M| / |tech_S|      matched on job id, not title
+```
+
+| matrix | hit / sample | coverage | 95% CI |
+|---|---|---|---|
+| 76 terms | 142 / 229 | **62.0%** | 56–68% |
+| **146 terms** | **61 / 72** | **84.7%** | **77–93%** |
+
+Both are LOWER BOUNDS: the matrix side is one city, while production also runs the country-wide
+query and eleven other cities, neither of which counted here.
+
+**Two flaws in the first attempts, recorded because both produced confident wrong numbers:**
+
+- **A country-level comparison read 13.3%.** LinkedIn's country feed is 89% non-tech global
+  content, and a TITLE classifier happily keeps "Instagram Stories vs. Feed" and "Talent
+  Intelligence — What is it?". Eleven of 45 "tech" jobs were articles. A city-scoped feed is 35–38%
+  tech and far cleaner.
+- **A depth-vs-vocabulary split matched jobs by TITLE TEXT.** "Python Developer found on page 1"
+  was almost certainly a different job of the same name. Discarded rather than reported.
+
+**The remaining ~15%** is a long tail with no single family left: `Oracle Fusion - HCM`,
+`Oracle EPM - ARCS`, `MDM Developer`, `Media Engineer`, `Senior Staff Manager - SDE`. The Oracle
+module terms scored *marginal* (4–7 kept-new) rather than ADD, so they are available headroom
+rather than an oversight.
+
+**Caveat on the second sample:** the keyword-less walk hit a 429 at page 21, so it is 72 tech
+jobs against the first run's 229. The confidence interval is correspondingly wider, and the
+honest reading of the improvement is "62% to somewhere in the low-to-high eighties", not a
+precise 84.7%.
+
 ### Frequency is what buys the freshness, not sweep time
 
 **The product target is posted -> delivered, and it is not the sweep.** They differ by the
