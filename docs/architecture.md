@@ -3,7 +3,7 @@
 The feed is a long-lived worker process ([`main.py`](../main.py)) that ingests jobs from many
 sources, filters them to India-relevant tech roles, and hands them to the bot. Everything runs
 under one APScheduler `AsyncIOScheduler` with a **bounded blocking thread pool**
-(`ThreadPoolExecutor(max_workers=3)`) for the CPU/IO-bound jobs, plus one foreground async task.
+(`ThreadPoolExecutor(max_workers=5)`) for the CPU/IO-bound jobs, plus one foreground async task.
 
 ---
 
@@ -162,6 +162,15 @@ gauntlet:
 - **`run_id` via contextvars.** One correlation id threads a whole run's logs across await and
   thread boundaries with zero call-site plumbing — the raw-executor wrap (`in_current_context`)
   is the one place this is non-obvious, and it's deliberate.
-- **Bounded blocking pool.** A `max_workers=3` pool caps concurrent heavy jobs on a 2 GB box; the
-  per-board fetch fan-out happens *inside* a source's own thread pool, not by flooding the
-  scheduler.
+- **Bounded blocking pool.** A `max_workers=5` pool caps concurrent scheduled jobs on a 2 GB
+  box; the per-board fetch fan-out happens *inside* a source's own thread pool (ATS 8, Workday
+  4), not by flooding the scheduler.
+
+  Raised from 3 on 2026-08-08. The slots are mostly held by jobs that are ASLEEP rather than
+  working: a LinkedIn tick occupies one for up to 90s of its 120s interval and the detail-enrich
+  sweep for ~64s of its 240s, both spending over 90% of that waiting out a per-request pace they
+  owe to LinkedIn's rate limit, not to this box. Measured duty cycle across every scheduled job
+  is ~150% of one slot — fine on average, and not at the peak, where those two overlap and leave
+  a single slot for ats, niche and the embed sweep. A sleeping thread costs a stack; the thing
+  that would actually hurt this shape is concurrent WORK, and that stays bounded by the
+  per-source fetch pools, the proxy pacer and the per-tick batches.

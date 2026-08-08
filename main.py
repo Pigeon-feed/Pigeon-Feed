@@ -204,7 +204,20 @@ async def main():
     if start_metrics_server(metrics_port):
         logger.info("Metrics server started", extra={"event": "metrics_server_started", "port": metrics_port})
 
-    executors = {"blocking_pool": ThreadPoolExecutor(max_workers=3)}
+    # Five, raised from three on 2026-08-08 when the JobSpy tier grew a second paced stage.
+    #
+    # These slots are held by jobs that are almost entirely ASLEEP, not busy. A LinkedIn tick
+    # holds one for up to 90s of its 120s interval and the detail-enrich sweep for ~64s of its
+    # 240s -- both spend over 90% of that waiting out a 1.6s-per-request pace, because the limit
+    # they respect is LinkedIn's, not this box's. Measured duty cycle across every scheduled job
+    # is ~150% of one slot, so three is enough on AVERAGE and not at the peak: when those two
+    # overlap, two of three slots are gone and ats/niche/embed contend for the last one.
+    #
+    # A sleeping thread costs a stack and nothing else -- no CPU, no sockets, no memory worth
+    # counting on a 2 GiB box. The thing that would actually hurt this shape is CONCURRENT WORK,
+    # and that is bounded elsewhere: each source's own fetch pool (ATS 8, Workday 4), the
+    # proxy pacer, and the per-tick batches. Raising this number adds waiting room, not load.
+    executors = {"blocking_pool": ThreadPoolExecutor(max_workers=5)}
     scheduler = AsyncIOScheduler(executors=executors)
 
     # --- RSS discovery (async). Gated by RSS_ENABLED so a structured-only run (e.g. ATS-only)
