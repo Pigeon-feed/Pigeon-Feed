@@ -16,7 +16,7 @@ Every source has the same shape:
 | ats | 2 min | 80 boards | 57,600 | `ats_boards` (SQLite) |
 | niche | 2 min | 8 pages | 5,760 | `listing_targets` (SQLite) |
 | workday | 10 min | 8 boards | 1,152 | `workday_boards` (SQLite) |
-| jobspy | 60 min | whole run | — | none yet |
+| jobspy | 2 min | 20 free + 34 proxied targets | — | `listing_targets` (SQLite) |
 | naukri / wellfound | 180 min | whole run | — | none yet |
 
 Each source also has an `offset_seconds` so two ticks never fire on the same second, plus ±5%
@@ -66,6 +66,21 @@ Only the peak changes:
 The old capacity was the part nobody noticed. A full sweep of 37,863 boards took 23.7 hours
 against a 24-hour floor. The floor was being met with 1.4% to spare, and would have broken
 silently as the catalog grew.
+
+### Paced work holds a scheduler slot without using it
+
+The blocking pool is **5 workers** (raised from 3 on 2026-08-08). The extra slots are not for
+more work — they are waiting room.
+
+A LinkedIn tick holds a slot for up to 90s of its 120s interval and the detail-enrich sweep for
+~64s of its 240s, both spending over 90% of that asleep between paced requests, because the
+interval they respect is **LinkedIn's rate limit, not this box's capacity**. Measured duty cycle
+across every scheduled job is ~150% of one slot: fine on average, and not at the peak, where
+those two overlap and leave a single slot for ats, niche and the embed sweep.
+
+A sleeping thread costs a stack. Concurrent WORK is what would hurt a 2 GiB box, and that stays
+bounded elsewhere — each source's own fetch pool (ATS 8, Workday 4), the per-phone proxy pacer,
+and the per-tick batches.
 
 ### Sizing rule
 

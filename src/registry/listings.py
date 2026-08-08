@@ -39,13 +39,22 @@ def get_due_targets(limit, now=None, source=None):
 
     The cap is what bounds a tick's wall-clock, memory and outbound request rate — it is the
     whole reason this design produces a flat trickle instead of a burst.
+
+    `source` may be one name or a list of them. **An adapter must always pass its own**, because
+    this table is SHARED by every listing source. Draining it unfiltered takes whatever happens
+    to be due, including another adapter's targets — which then fail (a niche fetcher cannot
+    fetch a jobspy target), and get MARKED failed, corrupting a queue the caller does not own.
+    Measured 2026-08-06: niche drained unfiltered and produced 43 x `unknown listing source:
+    'jobspy'`, backing off 23 jobspy rows it should never have touched.
     """
     now = now if now is not None else _now()
     sql = (f"SELECT * FROM {TABLE} WHERE is_active=1 AND next_poll_at<=?")
     args = [now]
     if source:
-        sql += " AND source=?"
-        args.append(source)
+        names = [source] if isinstance(source, str) else [s for s in source if s]
+        if names:
+            sql += f" AND source IN ({','.join('?' * len(names))})"
+            args.extend(names)
     sql += " ORDER BY next_poll_at ASC LIMIT ?"
     args.append(int(limit))
     with rdb._lock:

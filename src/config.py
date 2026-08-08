@@ -139,12 +139,17 @@ class Config:
     PIGEON_CLAW_API_URL = _secret("PIGEON_CLAW_API_URL", "PIGEON_CLAW_API_URL_DEV")
     PIGEON_CLAW_API_KEY = _secret("PIGEON_CLAW_API_KEY", "PIGEON_CLAW_API_KEY_DEV")
 
-    # Proxies, in PRIORITY order: PROXY_URL_1 is used until it is unhealthy, then _2. They are
-    # Proxidize mobile endpoints (personal phones), so the order is not cosmetic -- _2 belongs to
-    # someone else. JOBSPY_PROXIES stays supported as a comma-separated fallback.
-    # Never pass this whole list to jobspy: it round-robins with cycle(), which would put the
-    # second phone on half the traffic. src/sources/proxy_pool.py picks ONE per request.
-    _proxy_urls = [os.getenv("PROXY_URL_1"), os.getenv("PROXY_URL_2")]
+    # Proxidize mobile endpoints (personal phones). PROXY_URL_1..N, discovered by scanning, so
+    # adding a device is an env change and nothing else.
+    #
+    # These are NO LONGER a priority list. Strict priority was removed 2026-08-07: it pinned every
+    # request to phone 1 even when phone 1 was the slow one, and the sweep is what the freshness
+    # promise rests on. proxy_pool now spreads work across every healthy phone WEIGHTED BY
+    # LATENCY, so a fast device does proportionally more.
+    #
+    # Never pass this whole list to jobspy: it round-robins with cycle(), which ignores health
+    # and speed entirely. src/sources/proxy_pool.py picks one per request.
+    _proxy_urls = [os.getenv(f"PROXY_URL_{i}") for i in range(1, 9)]
     if not any(_proxy_urls):
         _proxy_urls = (os.getenv("JOBSPY_PROXIES") or "").split(",")
     PROXY_URLS = [p.strip() for p in _proxy_urls if p and p.strip()]
@@ -251,13 +256,38 @@ class Config:
     # targets all at 1h need 528 polls/hour. At 12/tick the queue was 47% oversubscribed, so the
     # promotion was a lie -- a target marked `hot` was really served every 1.5h. Sizing for the
     # best case is what makes the pace tiers mean what they say.
-    JOBSPY_MAX_TARGETS_PER_TICK = 18         # non-proxied (indeed)
+    # Raised 18 -> 20 on 2026-08-07: the LinkedIn harvest added five terms to the shared matrix
+    # (sap abap, servicenow developer, mainframe developer, technical writer, golang developer),
+    # which is 60 more Indeed targets -- 588 in all, past what 18/tick could serve at 1h. The
+    # terms are shared by design and depth on Indeed is free, so the headroom is bought rather
+    # than the coverage cut: 20 calls is 32s of a 120s tick.
+    JOBSPY_MAX_TARGETS_PER_TICK = 20         # non-proxied (indeed)
     # A CEILING for the throttle to discover, not a target. Measured capacity through one phone
     # was ~2 calls/min serial, so this is well above what a single device sustains -- deliberately,
     # because the ceiling has to be high enough to be worth discovering once the second phone is
     # back and concurrency is in play. The throttle holds the real rate; `proxied_deferred` says
     # whether this number is what is actually limiting us.
-    JOBSPY_PROXIED_PER_TICK = 16
+    #
+    # NB since LinkedIn moved to its own client this number is usually NOT the binding
+    # constraint -- the tick's wall-clock guard is. A LinkedIn target costs 2 search requests
+    # plus one detail request per row whose title left the experience unknown (~3 at steady
+    # state), and through a phone at the last measured 3.9s median that is ~9 targets in the 90s
+    # guard, not 16. The two are deliberately reported apart: `proxied_deferred` counts work the
+    # BUDGET refused, `jobspy_tick_timeboxed` counts work the CLOCK refused. If the logs show the
+    # clock binding while the throttle sits at 1.0, the lever is proxy latency or concurrency --
+    # raising this number would change nothing.
+    # A CEILING for the throttle to discover, not a rate. Sized so extra phones actually pay:
+    # the pace is per phone, so N devices are N x 37.5 requests/minute, and at 5 requests per
+    # target three phones can serve ~34 targets in the 90s wall-clock guard. A ceiling below
+    # that would silently cap the benefit of adding a device.
+    #
+    #   phones   req/min   targets/tick   LinkedIn sweep   worst posted->delivered
+    #     1         38         11.2           2.70h              3.29h   MISSES
+    #     2         75         20.0           1.52h              2.10h   ok
+    #     3        112         33.6           0.90h              1.48h   ok
+    #
+    # The guard, not this number, is what actually stops a tick overrunning.
+    JOBSPY_PROXIED_PER_TICK = 34
 
     # How late a tick may start and still run, as a multiple of its own interval.
     # APScheduler's default is 1 second, which drops any run that cannot start instantly.
@@ -332,7 +362,15 @@ class Config:
     JOBSPY_RESULTS_PER_QUERY = 20
     # Seconds to wait between requests through the SAME proxy. A mobile proxy is one IP, so
     # parallel or rapid requests look like a burst from one phone.
-    JOBSPY_PROXY_PACE_SECONDS = 2.0
+    # Seconds between requests leaving the SAME phone -- now enforced per request, not per
+    # target, because LinkedIn rate-limits an IP. 1.6s is 37.5 req/min, which is the rate the
+    # 2026-08-07 harvest actually sustained: 1,700 requests over 45 minutes at 38/min, ONE 429
+    # (0.06%). A duty-cycled hour at 6/min saw zero. The only pattern that reliably refuses is a
+    # burst -- 10 requests with no pause at all gave 2 of 10.
+    #
+    # This is the number that decides both the block rate and the sweep time, so it should move
+    # only with a measurement behind it.
+    JOBSPY_PROXY_PACE_SECONDS = 1.6
     # NOTE: there is no request-timeout setting here on purpose. `scrape_jobs` takes no timeout
     # argument, so a JOBSPY_REQUEST_TIMEOUT constant used to sit here reading as if it were doing
     # something while nothing ever read it. jobspy uses its own 10s connect timeout with internal
@@ -344,10 +382,52 @@ class Config:
     # IP is already dynamic -- which is how the dev harness tests these two boards.
     JOBSPY_ALLOW_DIRECT = False
 
+    # --- LinkedIn, our own client (src/sources/linkedin.py) ---
+    # There is no "fall back to python-jobspy" switch, on purpose. jobspy reads the same guest
+    # endpoint with the same card classes, so it fails in exactly the ways ours would -- while
+    # losing the posting date on ~98% of fresh jobs. A fallback would keep returning rows and
+    # reporting ok while gutting the field the product is built on. See native_fetcher_for().
+    #
+    # Seconds between LinkedIn requests. Measured: 10 back-to-back calls with no pause gave
+    # 8x 200 and 2x 429, while 26 calls at 1.2s apart were completely clean. 1.5s keeps a margin.
+    # This is a WITHIN-target pace, between pages of one query; the proxy pool paces across them.
+    LINKEDIN_PACE_SECONDS = 1.5
+    LINKEDIN_TIMEOUT_SECONDS = 25
+    # Max detail-fragment requests per target. This is a SAFETY CAP, not a ration: the fragment
+    # is only requested for rows whose TITLE revealed no experience, because an unknown
+    # experience is treated as match-all by the scorer -- the job is then sent to interns and
+    # seniors alike, and the reader opens something out of their league. On a board this size
+    # that is the difference between a feed worth opening and one worth muting, so the requests
+    # are worth paying for. Sized to cover a full page of results rather than to limit it.
+    LINKEDIN_DETAIL_PER_TARGET = 20
+
+    # --- Second-chance detail enrichment (src/pipeline/enrich_detail.py) ---
+    # LinkedIn publishes the experience only in the job description, one extra request per job.
+    # When a phone is slow or benched mid-tick those rows are written unplaced, and the scorer
+    # reads an unknown experience as MATCH-ALL -- the job goes to freshers and seniors alike.
+    # Measured 2026-08-07, same code, minutes apart: 85.0% banded on a healthy proxy, 65.3% when
+    # it was benched. This sweep makes quality independent of whether a phone was awake.
+    DETAIL_ENRICH_PER_SWEEP = 40
+    DETAIL_ENRICH_MISS_LIMIT = 3       # consecutive failures before giving the phone a rest
+    DETAIL_ENRICH_MINUTES = 4          # how often the sweep runs
+    # How long delivery waits for that sweep before sending a job unplaced. A GRACE PERIOD, not
+    # a gate: past it the job goes anyway, because being early is this source's whole value.
+    DELIVER_DETAIL_GRACE_MINUTES = 20
+
     # --- Proxy health (src/sources/proxy_pool.py) ---
     # Consecutive failures before a proxy is benched, and how long it sits out. A block earns a
     # much longer rest than a transport error: the IP is what got flagged, and hammering it again
     # only deepens the block.
+    # Strict priority was REMOVED 2026-08-07. It pinned every request to phone 1 even when
+    # phone 1 was the slow one, and the sweep is what the freshness promise rests on: a slow
+    # preferred phone turned a 1.35h sweep into a 6.5h one. proxy_pool now picks whichever
+    # healthy phone can serve soonest (`available_at + latency`), which spreads load across
+    # every device and weights it toward the fast ones with no ratio to tune.
+    #
+    # A phone with no measurements yet is scored at this latency so a NEWLY ADDED device is
+    # tried rather than starved by ones that already have history. Optimistic on purpose.
+    PROXY_UNKNOWN_LATENCY_S = 1.0
+
     PROXY_MAX_FAILURES = 3
     PROXY_ERROR_COOLDOWN_S = 300          # 5 min: phone dropped signal, hotspot moved, etc.
     PROXY_BLOCKED_COOLDOWN_S = 3600       # 1 h: the IP itself was flagged

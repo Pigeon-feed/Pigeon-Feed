@@ -111,3 +111,52 @@ def test_run_delivery_runs_when_enabled(mocker):
 def test_bot_client_no_url_returns_false(mocker):
     mocker.patch.object(bot_client.Config, "BOT_SERVICE_URL", None, create=True)
     assert BotClient().post_job_alert({"id": "x"}) is False
+
+
+class TestAJobStillOwedItsDescriptionWaitsBriefly:
+    """A LinkedIn row whose job description a fetch tick could not reach has an UNKNOWN
+    experience, and the bot's scorer reads unknown as MATCH-ALL -- so sending it immediately
+    means a fresher and a ten-year engineer both receive it, and one opens something out of
+    their league.
+
+    The enrichment sweep runs every few minutes, so the wait is short. It is a GRACE PERIOD, not
+    a gate: past it the job goes anyway, because being early is this source's whole value.
+    """
+
+    def _query(self, mocker, now=NOW):
+        """Run a delivery and hand back the Mongo filter it built."""
+        db = _fake_db([])
+        mocker.patch.object(worker.time, "sleep")
+        deliver_pending(db=db, client=MagicMock(), now=now, max_age_hours=24)
+        return db.jobs.find.call_args[0][0]
+
+    def test_pending_rows_are_excluded_until_the_grace_expires(self, mocker):
+        from src.config import Config
+        q = self._query(mocker)
+        clauses = q["$or"]
+        assert {"detail_status": {"$ne": "pending"}} in clauses, \
+            "a row still owed its JD must not be delivered as match-all straight away"
+        cut = next(c["first_seen"]["$lte"] for c in clauses if "first_seen" in c
+                   and "$lte" in c["first_seen"])
+        assert (NOW - cut).total_seconds() == Config.DELIVER_DETAIL_GRACE_MINUTES * 60, \
+            "grace must be the configured window"
+
+    def test_the_grace_is_not_a_gate(self, mocker):
+        """Past the window the job is delivered anyway. Slightly worse targeting beats never
+        sending it at all."""
+        q = self._query(mocker)
+        assert any("first_seen" in c and "$lte" in c["first_seen"] for c in q["$or"]), \
+            "there must be an escape clause on age, or an unenriched job is stuck forever"
+
+    def test_a_job_that_never_owed_anything_is_unaffected(self, mocker):
+        """Every other source sets no detail_status at all. Those docs must still deliver, so
+        the clause has to tolerate a MISSING field, not just a non-pending one."""
+        q = self._query(mocker)
+        assert {"first_seen": {"$exists": False}} in q["$or"]
+
+    def test_the_freshness_and_quality_gates_are_untouched(self, mocker):
+        q = self._query(mocker)
+        assert q["status"] == "processed"
+        assert q["delivered"] == {"$ne": True}
+        assert q["quality_tier"] == {"$ne": "low_signal"}
+        assert "published_time" in q

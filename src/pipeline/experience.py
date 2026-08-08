@@ -85,6 +85,34 @@ _EXP_RE = re.compile(
 _MD_ESCAPE_RE = re.compile(r"\\([^A-Za-z0-9\s])")
 
 
+# Sentence boundaries, for scoping the company-context check below. Bullets and pipes count:
+# JDs are full of "• 5+ years Java | About us: serving clients for 20 years".
+_SENT_SPLIT = re.compile("[.!?;\n\r•|]")
+
+# Phrases that mean the number belongs to the COMPANY, not to the candidate. Matched within
+# the match's own sentence. Kept deliberately narrow -- each one only ever appears in an
+# "about us" sentence, so a real requirement cannot trip it.
+_COMPANY_CONTEXT_RE = re.compile(
+    r"(of excellence|in business|market leader|leader (?:for|in)|in the industry|"
+    r"combined experience|track record|legacy|established in|founded|we have been|"
+    r"has been a|our (?:history|journey|presence|legacy)|years in the market|"
+    r"serving (?:clients|customers|the industry)|experience serving|"
+    r"trusted (?:by|for)|proudly serving|in operation|"
+    # Measured on live LinkedIn JDs 2026-08-07, after the first version of this guard still let
+    # three jobs through at "25+ years":
+    #   "With over 25 years AS AN engineering services provider, we believe ..."   (Quest Global)
+    #   "For over 25 years, WE'VE scaled with soul, building trusted partnerships"
+    # The tell is what FOLLOWS the figure. "N years as a <company noun>" is the company
+    # describing itself, while "N years as a Java developer" is a requirement -- so the noun has
+    # to be named, not just the "as a".
+    r"years?\s+as\s+(?:an?|the)\s+(?:\w+[\s-]+){0,3}"
+    r"(?:provider|company|firm|organi[sz]ation|business|partner|agency|consultancy|"
+    r"enterprise|brand|institution|group|integrator)|"
+    # A first-person company clause hanging off the figure: "For over 25 years, we've ..."
+    r"years?\s*,?\s*we\s*(?:'|’)?\s*(?:ve|re|have|are|had|believe|serve|deliver|help)\b|"
+    r"we\s+believe|we\s*(?:'|’)?\s*ve\s+(?:been|scaled|grown|built|served|helped))", re.I)
+
+
 def extract_experience_from_jd(jd_text):
     """Extract experience requirement from job description text.
 
@@ -96,6 +124,33 @@ def extract_experience_from_jd(jd_text):
     if not text:
         return None
 
+    # A COMPANY'S age is not a candidate's requirement, and reading one as the other is worse
+    # than reading nothing: an unknown experience makes a job match-all, but "25+ years" makes an
+    # entry-level Android role match only veterans, so the people who should see it never do.
+    #
+    # Found in dev Mongo 2026-08-07 on live LinkedIn rows: "Android Developer", "Business
+    # Analyst" and "ISMS Executive" all banded 25+ years, and four BairesDev postings banded
+    # 15+ years off "has been a market leader for 15+ years".
+    #
+    # The existing guard only demanded a qualifier for a BARE "N years"; the "N+ years" form
+    # walked straight past it. So the check is on CONTEXT instead: if the words around the match
+    # are describing the company, skip that match and keep scanning -- a real requirement later
+    # in the same JD still wins.
+    # Scoped to the match's own SENTENCE. A fixed character window reached across the full stop
+    # and threw away a real requirement: "We are a market leader. Requirements: 4+ years of Java
+    # experience." An "about us" claim and the requirement that follows it are different
+    # sentences, and that is exactly what separates them.
+    def _is_company_boilerplate(text, start, end):
+        lo_bound = max(0, start - 250)
+        last = None
+        for last in _SENT_SPLIT.finditer(text, lo_bound, start):
+            pass
+        # finditer over a slice still reports ABSOLUTE offsets, so no rebasing is needed.
+        lo = last.end() if last else lo_bound
+        after = _SENT_SPLIT.search(text, end, end + 250)
+        hi = after.start() if after else min(len(text), end + 250)
+        return bool(_COMPANY_CONTEXT_RE.search(text[lo:hi]))
+
     # NOTE on the range guards: `lo` may be ZERO. "0-2 years" / "0-3 years" is the standard
     # way Indian JDs write a fresher/entry role, and the old `0 < lo` rejected exactly that.
     # It did not merely lose the value -- finditer keeps scanning, so an unrelated figure
@@ -103,6 +158,8 @@ def extract_experience_from_jd(jd_text):
     # lead with 10+ years experience." returned '10+ years', labelling a fresher role senior.
     # `hi` must still be > 0 (a "0-0 years" range is meaningless).
     for m in _EXP_RE.finditer(text):
+        if _is_company_boilerplate(text, m.start(), m.end()):
+            continue
         g = m.groups()
         if g[0] and g[1]:          # alt 1: qualified range "at least 3-5 years"
             lo, hi = int(g[0]), int(g[1])
@@ -135,7 +192,10 @@ def extract_experience_from_jd(jd_text):
     return None
 
 
-# SmartRecruiters experienceLevel → normalize_experience compatible string
+# Seniority-tier vocabulary. SmartRecruiters and LinkedIn publish the SAME seven labels, so one
+# map serves both -- and both need it, because none of these strings survives
+# `normalize_experience` on its own: "Associate" and "Executive" match no pattern there and fall
+# through to `s[:40]`, so they reach a subscriber as their own "experience band".
 _SR_EXP_MAP = {
     "internship": "Entry-level",
     "entry level": "Entry-level",

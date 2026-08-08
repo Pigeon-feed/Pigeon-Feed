@@ -61,7 +61,7 @@ jobs as deliverable). **Both default OFF.** A source can run ingest-only (`*_ENA
 | ATS (Greenhouse/Lever/Ashby/SmartRecruiters/Workable/Breezy/…) | `ATS_INGESTER_ENABLED` | `ATS_DELIVER` | Registry-backed; 2-min tick draining a bounded batch. |
 | Workday | `WORKDAY_ENABLED` | `WORKDAY_DELIVER` | Registry-backed; 10-min tick. |
 | Niche (Unstop/Cutshort/Internshala) | `NICHE_ENABLED` | `NICHE_DELIVER` | Queue-backed; 2-min tick. See [niche-adapter](./niche-adapter.md). |
-| JobSpy (Indeed/Naukri/LinkedIn) | `JOBSPY_ENABLED` | `JOBSPY_DELIVER` | `JOBSPY_PROXIES` required to unlock Naukri/LinkedIn. |
+| JobSpy (Indeed/LinkedIn/Naukri) | `JOBSPY_ENABLED` | `JOBSPY_DELIVER` | One switch, three sites. LinkedIn uses [our own client](./linkedin-adapter.md), not the library. A proxy is required for LinkedIn/Naukri unless `JOBSPY_ALLOW_DIRECT=1`. |
 | Naukri (headed browser) | `NAUKRI_ENABLED` | `NAUKRI_DELIVER` | Needs xvfb. Intended for the second server. |
 | Wellfound (headed browser) | `WELLFOUND_ENABLED` | `WELLFOUND_DELIVER` | DataDome; needs xvfb. Intended for the second server. |
 | RSS / Google-Alerts | `RSS_ENABLED` (default **`1`**) | n/a | The one source ON by default. |

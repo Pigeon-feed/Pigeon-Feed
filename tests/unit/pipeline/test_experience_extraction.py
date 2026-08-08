@@ -266,3 +266,120 @@ class TestTrailingQualifier:
         """The bracketed word is what keeps this tight. A bare 'N years' must stay unmatched, or
         a company's age becomes the candidate's required experience."""
         assert extract_experience_from_jd(jd) is None
+
+
+class TestCompanyAgeIsNotACandidateRequirement:
+    """Found on live LinkedIn rows in dev Mongo, 2026-08-07.
+
+    "Android Developer", "Business Analyst" and "ISMS Executive" were all banded **25+ years**,
+    and four BairesDev postings banded 15+ years off "has been a market leader for 15+ years".
+
+    A WRONG experience is worse than none. An unknown one makes a job match-all, so everyone
+    sees it; "25+ years" makes an entry-level Android role match only veterans, so the people it
+    was written for never see it at all.
+
+    The old guard only demanded a qualifier for a BARE "N years" -- the "N+ years" form walked
+    straight past it.
+    """
+
+    @pytest.mark.parametrize("jd", [
+        "We are a leading firm with 25+ years of excellence in the industry.",
+        "BairesDev has been a market leader for 15+ years, connecting top talent.",
+        "Join a company with over 20 years of experience serving global clients.",
+        "With 25+ years in business, we deliver quality software.",
+        "Our team of 500+ engineers has 15+ years of combined experience.",
+        "About us: proudly serving India for 30 years.",
+        "Established in 2001, we bring 20+ years of expertise.",
+    ])
+    def test_company_age_is_not_read_as_a_requirement(self, jd):
+        assert extract_experience_from_jd(jd) is None
+
+    @pytest.mark.parametrize("jd,expected", [
+        ("Requirements: 3-5 years of experience in Android development.", "3-5 years"),
+        ("The ideal candidate has 5+ years of hands-on backend experience.", "5+ years"),
+        ("Minimum 2 years experience required.", "2+ years"),
+        ("0-2 years. Fresher role.", "0-2 years"),
+        # The boilerplate check is scoped to the match's own SENTENCE. A flat character window
+        # reached across the full stop and threw these away.
+        ("We are a market leader. Requirements: 4+ years of Java experience.", "4+ years"),
+        ("About us: 25 years in business. | Role: 3+ years Python required.", "3+ years"),
+        ("Founded in 1999. You will need at least 6 years of DevOps experience.", "6+ years"),
+    ])
+    def test_a_real_requirement_still_wins(self, jd, expected):
+        assert extract_experience_from_jd(jd) == expected
+
+    def test_boilerplate_first_then_a_real_requirement(self):
+        """finditer keeps scanning, so skipping the company's number must not abandon the JD."""
+        jd = ("About Us: we have been a market leader for 25+ years. "
+              "Responsibilities: build APIs. Requirements: 3-5 years of Python.")
+        assert extract_experience_from_jd(jd) == "3-5 years"
+
+
+class TestSeniorityTiersAreMappedNotPassedThrough:
+    """LinkedIn and SmartRecruiters publish the SAME seven labels, and `normalize_experience`
+    matches none of "Associate", "Executive" or "Not Applicable" -- each falls through to
+    `s[:40]` and reaches a subscriber as its own experience band. Measured in dev Mongo: 5 jobs
+    banded "Associate"."""
+
+    @pytest.mark.parametrize("label,expected", [
+        ("Entry level", "Entry-level"),
+        ("Internship", "Entry-level"),
+        ("Associate", "Entry-level"),
+        ("Director", "Senior-level"),
+        ("Executive", "Senior-level"),
+        ("Not Applicable", None),
+        ("Mid-Senior level", None),      # too vague to band; the JD is asked instead
+    ])
+    def test_every_tier_maps_or_yields(self, label, expected):
+        from src.pipeline.experience import smartrecruiters_exp
+        assert smartrecruiters_exp(label) == expected
+
+    def test_no_tier_label_survives_as_a_band(self):
+        from src.pipeline.experience import smartrecruiters_exp
+        for label in ("Associate", "Executive", "Not Applicable", "Mid-Senior level",
+                      "Entry level", "Director", "Internship"):
+            got = smartrecruiters_exp(label)
+            assert got is None or got in ("Entry-level", "Senior-level"), \
+                f"{label!r} leaked through as {got!r}"
+
+
+class TestTheRealBoilerplateSentencesFromLiveJDs:
+    """Verbatim from LinkedIn job descriptions, 2026-08-07. The FIRST version of the
+    company-context guard still let all three through at "25+ years", because it guessed at the
+    phrasing instead of reading it. These are the actual sentences."""
+
+    QUEST = ("At Quest Global, it's not just what we do but how and why we do it that makes us "
+             "different. With over 25 years as an engineering services provider, we believe in "
+             "the power of engineering.")
+    SCALED = ("We deliver customer experience management, back office processing and AI "
+              "services. For over 25 years, we've scaled with soul, building trusted long-term "
+              "partnerships.")
+
+    def test_years_as_a_company_noun_is_not_a_requirement(self):
+        assert extract_experience_from_jd(self.QUEST) is None
+
+    def test_years_followed_by_a_first_person_clause_is_not_a_requirement(self):
+        assert extract_experience_from_jd(self.SCALED) is None
+
+    def test_the_real_requirement_later_in_the_same_jd_still_wins(self):
+        """The Business Analyst posting carried BOTH. Skipping the company's number must not
+        abandon the JD -- finditer keeps scanning."""
+        jd = (self.SCALED + " As a Business Analyst, You Have a Degree in Computer Science or "
+              "equivalent experience 3-5 years of practical business analysis experience.")
+        assert extract_experience_from_jd(jd) == "3-5 years"
+
+    def test_years_as_a_ROLE_is_still_a_requirement(self):
+        """The discriminator is the NOUN. "25 years as an engineering services provider" is the
+        company; "5+ years as a Java developer" is the candidate. Only company nouns are named,
+        so a role must survive."""
+        assert extract_experience_from_jd(
+            "You must have 5+ years as a Java developer.") == "5+ years"
+        assert extract_experience_from_jd(
+            "Minimum 4 years as a data engineer.") == "4+ years"
+
+    def test_a_first_person_hiring_sentence_is_not_boilerplate(self):
+        """"we" alone cannot mean company-boilerplate -- most hiring sentences use it."""
+        assert extract_experience_from_jd(
+            "We are looking for someone with 5+ years of Python.") == "5+ years"
+        assert extract_experience_from_jd(
+            "We require at least 3 years of Kubernetes experience.") == "3+ years"

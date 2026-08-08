@@ -53,7 +53,9 @@ class NicheAdapter:
 
     def __init__(self, sources: Optional[list] = None, fresh: bool = True,
                  max_targets: Optional[int] = None, detail_budget: Optional[int] = None):
-        self.sources = sources
+        # The queue is shared with every other listing source, so this is not cosmetic: it is
+        # the filter that keeps this adapter inside its own three platforms. See fetch().
+        self.sources = list(sources) if sources else list(SRC_DOMAIN)
         self.fresh = fresh
         self.max_targets = int(max_targets if max_targets is not None
                                else _cfg("NICHE_MAX_TARGETS_PER_TICK", 8))
@@ -75,7 +77,13 @@ class NicheAdapter:
         if listings.count_targets("unstop") + listings.count_targets("internshala") == 0:
             listings.seed_targets(ns.seed_specs())
 
-        due = listings.get_due_targets(self.max_targets)
+        # ALWAYS filtered to this adapter's own platforms. `listing_targets` is shared with
+        # JobSpy (and, later, the browser sources), and an unfiltered drain takes whatever is
+        # due -- then fails on it, and marks it failed. Measured 2026-08-06: 43 x
+        # `ValueError: unknown listing source: 'jobspy'`, with 23 jobspy rows backed off by an
+        # adapter that cannot fetch them. Latent in production only because no jobspy targets
+        # were seeded there yet.
+        due = listings.get_due_targets(self.max_targets, source=self.sources)
         session = ns._session()
         out, attempted, ok_count = [], 0, 0
         per_source = {}

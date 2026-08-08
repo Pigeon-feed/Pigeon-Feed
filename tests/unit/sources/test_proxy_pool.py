@@ -238,3 +238,146 @@ class TestThrottleFindsTheCeiling:
         t.note_block()
         assert t.stats()["best_seen"] == peak, "a later block does not erase what worked"
         assert peak > 0.5
+
+
+class TestLatencyWeightedSelection:
+    """Strict priority was removed 2026-08-07. It pinned every request to phone 1 even when
+    phone 1 was the slow one, and the sweep is what the whole freshness promise rests on --
+    measured, a slow preferred phone turned a 1.35h sweep into a 6.5h one.
+
+    Selection is now `available_at + latency`: it spreads work across every healthy phone (each
+    has its OWN rate budget, because LinkedIn limits an IP) and weights it toward the fast ones
+    with no ratio to tune.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _virtual_clock(self, monkeypatch):
+        """`pace()` really sleeps, so 40 handouts would take a minute of wall clock. A virtual
+        clock keeps the SEMANTICS -- a phone is unavailable until its interval elapses -- while
+        costing nothing."""
+        from src.sources import proxy_pool
+        self.t = [1_000_000.0]
+        monkeypatch.setattr(proxy_pool.time, "time", lambda: self.t[0])
+        monkeypatch.setattr(proxy_pool.time, "sleep",
+                            lambda s: self.t.__setitem__(0, self.t[0] + s))
+
+    def _pool(self, n=3):
+        from src.sources.proxy_pool import ProxyPool
+        return ProxyPool([f"http://u{i}@h{i}" for i in range(1, n + 1)])
+
+    def _load(self, pool, label, ms, n=6):
+        for _ in range(n):
+            pool.report(label, "ok", latency_ms=ms)
+
+    def _run(self, pool, k=30, lanes=None):
+        """Hand out k requests the way the ADAPTER does: one lane per phone, each lane blocked
+        for the request's own duration.
+
+        Modelling the lanes matters. A single sequential caller would always be best served by
+        the fastest phone, which is not the situation this pool is in: the adapter runs a lane
+        per device precisely so each one's independent rate budget is used.
+        """
+        lanes = lanes if lanes is not None else max(1, len(pool.healthy_labels()))
+        lat_of = {p["proxy"]: (p["latency_ms"] or 1000) / 1000.0 for p in pool.stats()}
+        free_at = [self.t[0]] * lanes          # when each lane next asks for work
+        picks = []
+        for _ in range(k):
+            i = min(range(lanes), key=lambda j: free_at[j])
+            self.t[0] = max(self.t[0], free_at[i])
+            label, _url = pool.choose()
+            if label is None:
+                break
+            picks.append(label)
+            waited = pool.pace(label)          # advances the virtual clock by the pace wait
+            free_at[i] = self.t[0] + lat_of.get(label, 1.0)
+        return picks
+
+    def test_load_is_spread_across_every_healthy_phone(self):
+        pool = self._pool(3)
+        for lb in ("proxy_1", "proxy_2", "proxy_3"):
+            self._load(pool, lb, 1200)
+        picks = self._run(pool, 30)
+        assert set(picks) == {"proxy_1", "proxy_2", "proxy_3"}, picks
+
+    def test_the_faster_phone_wins_when_both_are_free(self):
+        """What `choose` itself guarantees. The *proportional* weighting is not decided here --
+        it emerges in production because the caller runs one lane per phone and a slow lane is
+        blocked longer, so it comes back for work less often. Simulating that with a single
+        virtual clock serialises the lanes and proves nothing, so it is not asserted here."""
+        pool = self._pool(2)
+        self._load(pool, "proxy_1", 8000)      # slow
+        self._load(pool, "proxy_2", 1000)      # fast
+        assert pool.choose()[0] == "proxy_2"
+
+    def test_a_slow_phone_is_used_rather_than_starved(self):
+        """Its rate budget is set by the PACE, not by its latency, so a slow device still adds
+        a full budget's worth of throughput. An earlier version scored latency as a penalty and
+        starved an 8s phone completely -- throwing that capacity away."""
+        pool = self._pool(2)
+        self._load(pool, "proxy_1", 1000)
+        self._load(pool, "proxy_2", 8000)
+        first, _u = pool.choose()
+        pool.pace(first)                        # the fast phone is now pace-blocked
+        assert pool.choose()[0] == "proxy_2", "the slow phone must take the next turn"
+
+    def test_the_slow_phone_is_not_avoided_entirely(self):
+        """Every phone is an independent rate budget, so even a slow one adds throughput."""
+        pool = self._pool(2)
+        self._load(pool, "proxy_1", 1000)
+        self._load(pool, "proxy_2", 12000)
+        assert self._run(pool, 40).count("proxy_2") >= 1
+
+    def test_priority_no_longer_pins_everything_to_phone_one(self):
+        """The regression this replaced: phone 1 slow, phone 2 fast, and every request going to
+        phone 1 anyway. Measured live -- proxy_1 11.9s, proxy_2 1.3s -- and it turned a 1.35h
+        sweep into a 6.5h one."""
+        pool = self._pool(2)
+        self._load(pool, "proxy_1", 11900)
+        self._load(pool, "proxy_2", 1300)
+        assert pool.choose()[0] == "proxy_2", "list order must not beat a 9x latency gap"
+
+    def test_a_newly_added_phone_is_tried_not_starved(self):
+        """A device with no history must not lose to ones that already have measurements --
+        otherwise adding a phone would do nothing until it somehow got a first request."""
+        pool = self._pool(2)
+        self._load(pool, "proxy_1", 1200)
+        assert "proxy_2" in self._run(pool, 10)
+
+    def test_health_still_outranks_speed(self):
+        pool = self._pool(2)
+        self._load(pool, "proxy_1", 1000)
+        self._load(pool, "proxy_2", 9000)
+        for _ in range(5):
+            pool.report("proxy_1", "blocked")
+        assert set(self._run(pool, 6)) == {"proxy_2"}
+
+    def test_exclude_still_works(self):
+        pool = self._pool(2)
+        self._load(pool, "proxy_1", 1000)
+        self._load(pool, "proxy_2", 1000)
+        assert pool.choose(exclude="proxy_1")[0] == "proxy_2"
+
+    def test_no_healthy_phone_returns_nothing(self):
+        pool = self._pool(2)
+        for lb in ("proxy_1", "proxy_2"):
+            for _ in range(5):
+                pool.report(lb, "blocked")
+        assert pool.choose() == (None, None)
+
+    def test_a_failed_request_does_not_count_as_slow(self):
+        """A failure's duration is a timeout and says nothing about the link's speed. Counting
+        it would make a benched phone look permanently slow and never recover its share."""
+        pool = self._pool(2)
+        self._load(pool, "proxy_1", 1200)
+        for _ in range(6):
+            pool.report("proxy_1", "error", latency_ms=21000)
+        st = {p["proxy"]: p for p in pool.stats()}
+        assert st["proxy_1"]["latency_ms"] == 1200
+
+    def test_healthy_labels_drives_the_callers_lane_count(self):
+        """One lane per phone. With fewer lanes than phones the extra devices simply idle."""
+        pool = self._pool(3)
+        assert len(pool.healthy_labels()) == 3
+        for _ in range(5):
+            pool.report("proxy_2", "blocked")
+        assert set(pool.healthy_labels()) == {"proxy_1", "proxy_3"}

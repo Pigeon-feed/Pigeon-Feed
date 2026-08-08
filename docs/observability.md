@@ -135,6 +135,28 @@ and it would lose the `up` signal and metric TTL that a scrape target gives you 
 
 ---
 
+### Events the JobSpy/LinkedIn tier emits
+
+None of these are metrics — they are fields on the per-tick wide event, because they are
+diagnostic rather than dashboard material.
+
+| field / event | what it answers |
+|---|---|
+| `per_site.<site>.detail` | second-stage requests spent on job descriptions |
+| `per_site.<site>.detail_skipped` | rows whose TITLE already placed the experience — the free half |
+| **`per_site.<site>.detail_deferred`** | **rows delivered with an UNKNOWN experience.** A quality number, not a pacing one: the scorer reads unknown as match-all, so these reach freshers and seniors alike |
+| `proxied_deferred` | work the per-tick BUDGET refused |
+| `jobspy_tick_timeboxed` | work the WALL CLOCK refused — distinct on purpose, because raising a budget the clock is already capping changes nothing |
+| `proxies[].latency_ms` | per-phone EWMA that `choose` reads; a big gap between phones explains a slow sweep faster than reading tick timings |
+| `proxy_latency_switch` | selection moved off the preferred phone because it was much slower |
+| `detail_enrich_complete` | the second-chance sweep: `scanned / enriched / unavailable / still_pending` |
+| `detail_enrich_skipped` | no healthy phone, so the debt was kept rather than silently closed |
+| `linkedin_detail_failed` | one detail request failed; two consecutive stop that target |
+
+**Watch `detail_deferred` and `still_pending` together.** Both non-zero over a sustained period
+means jobs are going out unplaced, which shows up to users as a noisier feed long before it
+shows up in any error count.
+
 ## Grafana Alloy (host-native, replaced promtail)
 
 Logs and metrics reach Grafana Cloud through **Grafana Alloy running as a native systemd service

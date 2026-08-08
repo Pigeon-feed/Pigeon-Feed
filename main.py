@@ -34,6 +34,24 @@ async def run_job_discoverer():
                                  extra={"event": "rss_discovery_failed", "service": "JobDiscovererService"})
 
 
+def run_detail_enrich_sweep():
+    """Second-chance enrichment: fill in the experience for jobs whose job description a fetch
+    tick could not reach (a slow or benched phone). Best-effort, off the ingest write path.
+
+    Why it exists: an unknown experience is read by the bot's scorer as MATCH-ALL, so the job is
+    sent to freshers and seniors alike. Nothing revisited those rows before -- the structured
+    sources set needs_enrichment=False. Measured 2026-08-07: 85.0% of jobs banded on a healthy
+    proxy against 65.3% when it was benched, from identical code minutes apart.
+    """
+    from src.database.db import Database
+    from src.pipeline.enrich_detail import enrich_pending_details
+    with run_context("detail_enrich"):
+        res = enrich_pending_details(Database())
+        if res.get("scanned"):
+            logger.info("Detail enrich sweep", extra={
+                "event": "detail_enrich_sweep", "service": "DetailEnrich", **res})
+
+
 def run_embed_sweep():
     """Universal embedding (Phase 2 L0): drain embedding_status='pending' jobs into Mongo
     BinData vectors, best-effort + off the ingest write path. Runs on the blocking pool."""
@@ -186,7 +204,20 @@ async def main():
     if start_metrics_server(metrics_port):
         logger.info("Metrics server started", extra={"event": "metrics_server_started", "port": metrics_port})
 
-    executors = {"blocking_pool": ThreadPoolExecutor(max_workers=3)}
+    # Five, raised from three on 2026-08-08 when the JobSpy tier grew a second paced stage.
+    #
+    # These slots are held by jobs that are almost entirely ASLEEP, not busy. A LinkedIn tick
+    # holds one for up to 90s of its 120s interval and the detail-enrich sweep for ~64s of its
+    # 240s -- both spend over 90% of that waiting out a 1.6s-per-request pace, because the limit
+    # they respect is LinkedIn's, not this box's. Measured duty cycle across every scheduled job
+    # is ~150% of one slot, so three is enough on AVERAGE and not at the peak: when those two
+    # overlap, two of three slots are gone and ats/niche/embed contend for the last one.
+    #
+    # A sleeping thread costs a stack and nothing else -- no CPU, no sockets, no memory worth
+    # counting on a 2 GiB box. The thing that would actually hurt this shape is CONCURRENT WORK,
+    # and that is bounded elsewhere: each source's own fetch pool (ATS 8, Workday 4), the
+    # proxy pacer, and the per-tick batches. Raising this number adds waiting room, not load.
+    executors = {"blocking_pool": ThreadPoolExecutor(max_workers=5)}
     scheduler = AsyncIOScheduler(executors=executors)
 
     # --- RSS discovery (async). Gated by RSS_ENABLED so a structured-only run (e.g. ATS-only)
@@ -296,6 +327,14 @@ async def main():
     scheduler.add_job(run_embed_sweep, trigger="interval", minutes=3, id="embed_sweep_job",
                       executor="blocking_pool", jitter=20,
                       start_date=_now + timedelta(seconds=15))
+
+    # Second-chance detail enrichment. Runs OFTEN and just after the embed sweep, because the
+    # delivery worker only holds an unplaced job for DELIVER_DETAIL_GRACE_MINUTES before sending
+    # it anyway -- this has to win that race most of the time to be worth anything.
+    scheduler.add_job(run_detail_enrich_sweep, trigger="interval",
+                      minutes=float(getattr(Config, "DETAIL_ENRICH_MINUTES", 4)),
+                      id="detail_enrich_job", executor="blocking_pool", jitter=15,
+                      start_date=_now + timedelta(seconds=75))
 
     # --- Delivery: the single pusher. Polls processed+undelivered+fresh, posts to the
     # bot, paced. Self-gates on DELIVERY_ENABLED (default OFF). ---

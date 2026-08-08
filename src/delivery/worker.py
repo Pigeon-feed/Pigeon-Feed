@@ -36,9 +36,21 @@ def deliver_pending(db=None, client=None, max_deliver: Optional[int] = None,
     # the pipeline no longer PRODUCES low_signal/likely_ghost (ghost retired, framework §9.5) — so
     # this gate now only filters LEGACY docs; per-user quality is the bot's source_bar.
     t0 = time.perf_counter()
+    # A job still OWED its description is held back briefly. Its experience is unknown, and the
+    # bot's scorer reads unknown as MATCH-ALL -- so sending it now means a fresher and a
+    # ten-year engineer both receive it, and one of them opens something out of their league.
+    # The enrichment sweep runs every few minutes, so the wait is short.
+    #
+    # It is a GRACE PERIOD, not a gate: past it the job is delivered anyway, unplaced. Being
+    # slightly less well targeted beats never being sent, and this source's whole value is being
+    # early. `$or` keeps every doc that never owed anything (detail_status missing or null).
+    grace = now - timedelta(minutes=float(getattr(Config, "DELIVER_DETAIL_GRACE_MINUTES", 20)))
     deliverable_q = {"status": "processed", "delivered": {"$ne": True},
                      "published_time": {"$gte": cutoff},
-                     "quality_tier": {"$ne": "low_signal"}}
+                     "quality_tier": {"$ne": "low_signal"},
+                     "$or": [{"detail_status": {"$ne": "pending"}},
+                             {"first_seen": {"$lte": grace}},
+                             {"first_seen": {"$exists": False}}]}
     docs = list(db.jobs.find(deliverable_q).sort("published_time", 1).limit(max_deliver))
     # Count the WHOLE deliverable set, not this batch. Setting the gauge to len(docs) made it
     # saturate at max_deliver (200), so the one number that had to be uncapped -- "is the

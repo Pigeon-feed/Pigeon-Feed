@@ -71,7 +71,8 @@ neighborhoods/tech-parks, and global-remote patterns.
 |---|---|---|---|---|
 | ATS (6 global + 4 India-native ATS) | `ats` | urllib JSON APIs | False | yes (job-level) |
 | Workday | `workday` | curl_cffi JSON (`wday/cxs`) | False | yes (job-level) |
-| JobSpy (Indeed/LinkedIn) | `jobspy` | `jobspy` library (DataFrame) | True | no (India-native) |
+| JobSpy (Indeed/Naukri) | `jobspy` | `jobspy` library (DataFrame) | False | no (India-native) |
+| LinkedIn | `jobspy` (same queue) | **our own guest-API client** | False | no (India-native) |
 | Naukri | `naukri` | headed stealth browser | True | no |
 | Niche (Unstop/Cutshort/Internshala) | `niche` | curl_cffi JSON/HTML | False (per-job `extra`) | no |
 | Wellfound | `wellfound` | headed stealth browser | True | no |
@@ -141,11 +142,22 @@ Transport is `curl_cffi` with Chrome impersonation. Boards from the registry; ou
 
 ### JobSpy ([`adapters/jobspy.py`](../src/adapters/jobspy.py))
 
-The T1 volume tier. Indeed India works without proxies; LinkedIn/Naukri are added only when
-`JOBSPY_PROXIES` is set (residential proxies unlock LinkedIn's rate-limit and Naukri's
-recaptcha). Uses the `jobspy` library (lazy-imported; returns a pandas DataFrame), iterating the
-8 tech category seed terms × India locations. `_pub` is pandas-aware (handles NaN,
-`Timestamp`, ISO, `date`) → real datetime or `None`.
+The T1 volume tier, queue-backed: a target is one **(term × location × site)** drawn from
+`listing_targets`, 44 terms × 12 locations × 3 sites. Indeed answers a plain IP; LinkedIn and
+Naukri are proxied. Separate per-tick budgets for proxied and non-proxied work, so a dead phone
+cannot starve the board that never needed one.
+
+**Not one transport any more.** `sources/jobspy.py::native_fetcher_for` is a seam: a site with
+its own client is dispatched to it, and everything above — queue, proxy pool, throttle, verdicts,
+tiering, metrics, alerting — is unchanged.
+
+| Site | Transport | Why |
+|---|---|---|
+| Indeed | `jobspy` library + `indeed_raw.py` | jobspy's cursor paging is correct; the raw capture recovers the date and city it discards |
+| **LinkedIn** | **`sources/linkedin.py`, ours** | jobspy loses the posting date on ~98% of fresh jobs and skips whole ranges of results — see [linkedin-adapter](./linkedin-adapter.md) |
+| Naukri | `jobspy` library | answers `406 recaptcha required` from every IP; the working path is the headed browser below |
+
+`_pub` is pandas-aware (handles NaN, `Timestamp`, ISO, `date`) → real datetime or `None`.
 
 ### Naukri & Wellfound (headed browsers)
 

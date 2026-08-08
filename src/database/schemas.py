@@ -106,6 +106,12 @@ class JobSchema(BaseModel):
     embedding_status: str = Field(
         default="pending", description="pending | done | failed (universal-embedding sweep state)"
     )
+    detail_status: Optional[str] = Field(
+        None,
+        description=("pending | done | unavailable. Set when a source could not fetch the job "
+                     "description it needed to place the experience, so a later sweep can. "
+                     "None means nothing was owed."),
+    )
 
     # --- Phase 1 delivery / retention ---
     delivered: bool = Field(

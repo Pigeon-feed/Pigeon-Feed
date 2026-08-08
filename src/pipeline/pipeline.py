@@ -53,6 +53,9 @@ def to_schema(raw, category: str, *, status: str, expire_at: datetime,
         category=category,
         published_time=raw.published,
         experience_required=normalize_experience(raw.experience, title),
+        # Only 'owed' when the source says so AND the title could not place it either.
+        detail_status=("pending" if getattr(raw, "detail_pending", False)
+                       and not normalize_experience(raw.experience, title) else None),
         job_summary=_summary(category, raw.company),
         status=status,
         updated_at=now,

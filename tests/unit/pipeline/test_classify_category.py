@@ -273,3 +273,54 @@ class TestFreeTextJdIsWeakerEvidenceThanAStructuredField:
     def test_default_is_structured_so_existing_callers_are_unchanged(self):
         assert classify_category("Graduate Engineer Trainee",
                                  "Sales and Business Development") is None
+
+
+class TestLinkedInHarvestRecoveries:
+    """Titles the LinkedIn harvest (4,255 unique live jobs, 2026-08-07) proved we were losing.
+
+    Every one is in one of this feed's eight categories and every one was DROPPED, because the
+    rules were built from role words ("engineer", "analyst", "developer") and these titles name
+    a rank, a tier or a platform instead. 13 of 945 drops -- small, but they are senior and
+    enterprise roles, which is the opposite of noise.
+    """
+
+    @pytest.mark.parametrize("title,expected", [
+        ("Chief Information Security Officer", "cybersecurity and infosec"),
+        ("Information Security Officer", "cybersecurity and infosec"),
+        ("SOC Specialist", "cybersecurity and infosec"),
+        ("SOC L2 Sentinel", "cybersecurity and infosec"),
+        ("SIEM Google Secops-Associate 2", "cybersecurity and infosec"),
+        ("Web Development Specialist", "software engineering and development"),
+        ("Workday HCM Consulting (Global Delivery Center)", "software engineering and development"),
+        ("AS400_COBOL", "software engineering and development"),
+        ("Sr Software Engineer - Iseries", "software engineering and development"),
+        ("DBA Consultant", "it support and administration"),
+        ("Mainframe Storage Administration", "it support and administration"),
+        ("Sr Scrum lead", "product and project management"),
+        ("Senior Digital Delivery Lead, Scrum - Ahmedabad, India",
+         "product and project management"),
+    ])
+    def test_recovered(self, title, expected):
+        assert classify_category(title) == expected
+
+    @pytest.mark.parametrize("title", [
+        # A bare "security officer" was tried and reverted: in India that is overwhelmingly a
+        # security GUARD, and bucket keywords are read BEFORE the non-tech veto. "information
+        # security" reaches the two real cases without reaching this one.
+        "Security Officer",
+        "Security Guard",
+        # Bucket keywords must NAME their domain. These are the shapes that would break if any
+        # of the new keywords were loosened.
+        "Software Sales Executive",
+        "Customer Support Executive",
+        "Account Manager - AWS India",
+        # Engineering, but not THIS feed's engineering. 9.2% of drops are these and they are
+        # correct drops -- the first pass of the audit wrongly counted them as a blind spot.
+        "Die Design Engineer",
+        "Aerostructures Design Engineer",
+        "Mechanical / Industrial Design Engineer",
+        "Design engineer (BIW)",
+        "Field Service Engineer",
+    ])
+    def test_still_dropped(self, title):
+        assert classify_category(title) is None

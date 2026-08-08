@@ -119,7 +119,115 @@ CATEGORY_TERMS = [
     # employers in India (Infosys, TCS, Accenture, Deloitte all hire heavily here).
     "erp consultant", "sap consultant", "salesforce developer",
     "technical lead", "technical architect", "solution architect", "embedded engineer",
+    # Added 2026-08-07 from the LinkedIn harvest (4,255 unique jobs, then 17 probe terms
+    # deliberately outside the matrix). Those probes found 192 jobs the whole matrix had missed
+    # -- a 40% marginal rate, so LinkedIn's matrix had the same kind of hole Indeed's did (32%).
+    #
+    # Chosen on KEPT-new jobs, not on raw marginal. A probe's marginal can lie here: LinkedIn
+    # answers an unknown term with broader results rather than with nothing, so "kotlin
+    # developer" looked busy and returned 0 new, while "release engineer" returned 11 new of
+    # which almost none were about releases. What each of these actually contributed:
+    #
+    #   sap abap             22 new, 22 kept   erp/legacy vocabulary the matrix never reached
+    #   servicenow developer 23 new, 22 kept   a whole ITSM job market with no query of its own
+    #   mainframe developer  26 new, 19 kept   AS400/COBOL/iSeries maintenance, big in India
+    #   technical writer     29 new, 18 kept   96.7% marginal -- nothing else finds these
+    #   golang developer     13 new, 13 kept   100% kept; Go roles titled only by their stack
+    #
+    # Not added: kotlin developer (0 new), bi analyst (1), platform engineer (5), etl developer
+    # and data warehouse engineer (6 each), and the presales/solutions pair, which returned
+    # mostly sales-engineer roles the classifier drops anyway.
+    "sap abap", "servicenow developer", "mainframe developer", "technical writer",
+    "golang developer",
 ]
+
+# Terms measured on ONE board and not (yet) on the others.
+#
+# The matrix is shared by design, but a term's value is not: it is a property of how that board
+# indexes its titles. Adding a term to every site because it paid on one is the same
+# unmeasured-assumption mistake this tier keeps being bitten by -- and it is not free, because
+# every term is 12 more targets on every site, which is queue pressure and, on Indeed, pressure
+# against the pace tier it promises.
+#
+# LinkedIn, measured 2026-08-07 (second probe round, after the first five were added): 27 terms
+# with no query of their own were run at country level, 3 pages each. **All 27 paid**, together
+# reaching 493 unique jobs the 49-term matrix could not see, most at 73-100% kept-new. That is
+# not a saturated matrix -- it says LinkedIn indexes tool names and role vocabularies far more
+# literally than a role-word matrix can reach.
+#
+#   react native 29 kept-new | ai engineer 29 | prompt engineer 29 | node js 28 | nlp 28
+#   generative ai 27 | vue 26 | spark 26 | llm 26 | rpa 25 | sharepoint 25 | unity 25
+#   devsecops 25 | power platform 24 | snowflake 24 | odoo 24 | computer vision 24
+#   oracle developer 23 | informatica 23 | databricks 23 | flutter 23 | blockchain 22
+#   pl/sql 22 | angular 22 | ios 22 | tableau 20 | middleware 13
+#
+# Indeed keeps the base list until the same probe is run against IT. Its depth is free but its
+# queue is not, and 27 terms would be 324 more targets against a `hot` tier it must still serve.
+EXTRA_TERMS = {
+    "linkedin": [
+        "ios developer", "react native developer", "flutter developer",
+        "ai engineer", "generative ai engineer", "llm engineer", "nlp engineer",
+        "computer vision engineer", "prompt engineer",
+        "angular developer", "node js developer", "vue developer",
+        "snowflake developer", "databricks engineer", "spark developer", "tableau developer",
+        "informatica developer",
+        "rpa developer", "power platform developer", "sharepoint developer",
+        "oracle developer", "pl sql developer", "odoo developer",
+        "blockchain developer", "unity developer", "devsecops engineer",
+        "middleware administrator",
+        # --- round 3, 2026-08-08. The first round with a MEASURED coverage figure behind
+        # it rather than a marginal rate. An independent sample -- LinkedIn's own keyword-less
+        # feed for one city, so our vocabulary is not involved at all -- put the 76-term matrix
+        # at 62% of that city's tech jobs. The 38% missed was two coherent families: enterprise
+        # product ECOSYSTEMS (SAP/Oracle/Workday/Shopify are module markets, not one job each)
+        # and MANAGER-level titles, of which the matrix had almost none.
+        #
+        # The candidate list was not invented either. CATEGORY_RULES is a map of how Indian tech
+        # jobs are actually titled, built by reading real titles across every source, and 132 of
+        # its multi-word vocabularies had no query of their own -- software developer (one of
+        # India's most common titles; we only searched software engineer), project manager,
+        # program manager, quality assurance, help desk, cloud architect, ml engineer.
+        #
+        # Scored against a baseline fetched IN THE SAME RUN. The first attempt scored against a
+        # 20-hour-old harvest, so today's jobs counted as new by construction and 134 of 135
+        # terms "passed" -- it measured the clock, not coverage. Redone properly: 70 add, 41
+        # marginal, 21 skip, which is a real distribution.
+        #
+        # What did NOT pay is as informative as what did: node developer, mobile developer,
+        # back end, mean stack, deep learning, red team, pen test, ui designer and bi engineer
+        # are all already reachable through terms we run. Those were skipped.
+        #
+        # Cost, at 2.71 requests per poll: 912 -> 1,752 targets. Two phones sweep that in 1.72h
+        # (worst posted->delivered 2.30h, inside the 3h target); ONE phone takes 2.81h (3.40h,
+        # over). That is a deliberate trade -- the promise holds in the normal two-phone state
+        # and degrades on a single phone, rather than permanently capping coverage for a
+        # failure mode. Queue order protects the jobs that matter either way: `hot` targets
+        # carry an earlier next_poll_at, so the productive queries are served first.
+        "ai scientist", "api engineer", "application developer", "application engineer",
+        "application support", "applications developer", "applications engineer", "applied scientist",
+        "associate product", "aws engineer", "azure engineer", "cloud architect",
+        "cloud native", "data platform", "data science manager", "decision scientist",
+        "delivery manager", "design system", "desktop engineer", "developer advocate",
+        "development engineer", "engineering manager", "game developer", "gcp engineer",
+        "guidewire developer", "integration engineer", "kafka developer", "l1 support",
+        "magento developer", "member of technical staff", "ml ops", "murex developer",
+        "performance test", "platform engineer", "product analyst", "product owner",
+        "production support", "program manager", "project manager", "quality analyst",
+        "quality engineer", "release manager", "rust developer", "sap ariba",
+        "sap fico", "sap hana", "sap mm", "sap sd",
+        "sap successfactors", "security architect", "shopify developer", "sitecore developer",
+        "software dev", "software developer", "software development", "solutions engineer",
+        "storage administration", "systems engineer", "teamcenter developer", "technical product",
+        "technical program", "technical project manager", "test analyst", "test engineer",
+        "validation engineer", "verification engineer", "wordpress developer", "workday consultant",
+        "workday integration", "zoho developer",
+    ],
+}
+
+
+def terms_for(site):
+    """The query list for one board: the shared base plus anything measured on that board."""
+    return CATEGORY_TERMS + EXTRA_TERMS.get(site, [])
 
 # Indian tech hubs. Each city returned mostly-different jobs from the country-wide query
 # (80-93% marginal), so these are not redundant with "India".
@@ -140,12 +248,19 @@ DEFAULT_SITES = ["indeed", "linkedin", "naukri"]
 # shallow and gets its coverage from the width of the matrix instead.
 # Naukri has never answered us (406 from every IP tried), so its number is a placeholder.
 #
-# LinkedIn's 15 is chosen so a FULL proxied budget still fits the tick's wall-clock guard:
-# 8 calls x 15 rows x 0.55s = 66s, inside the 90s a 2-minute tick allows. At 25 rows the guard
-# would truncate the budget every tick, which would quietly turn the configured number into a
-# lie and make `proxied_deferred` mean two different things. Spending LinkedIn's fixed ~0.55s/row
-# on BREADTH rather than depth is also the better trade: a new term is 88% new jobs, while rows
-# 16-25 of a query we already ran are the tail of one search.
+# LinkedIn's 15 was originally sized against jobspy's 0.55s/row. Our own client pages at
+# ~0.05s/row (src/sources/linkedin.py), so that rationale is void -- but 15 is still right, for
+# a better reason. Measured over the 2026-08-07 harvest, across 543 targets, the number of NEW
+# jobs a target produces inside one sweep interval is:
+#
+#   within 2h   median 1, p90 4, p99 7, max 7
+#   within 3h   median 1, p90 4, p99 7, max 8
+#   within 6h   median 2, p90 5, p99 7, max 10
+#
+# So at any cadence we would actually run, 15 covers the tail on EVERY target -- 0 of 543 lose
+# anything. Depth past that is spent re-reading jobs the seen-cache already knows, and on this
+# board a request is the scarce resource: it goes through one phone, and a job whose experience
+# we cannot place costs a detail request anyway.
 RESULTS_PER_QUERY = {"indeed": 100, "linkedin": 15, "naukri": 50}
 
 # Substrings that mean "refused", not "broken". Read out of the site's own log line.
@@ -424,16 +539,54 @@ def _row_to_dict(r, site, location):
     }
 
 
-def fetch_target(target, filter_new, proxy_url=None, scrape=None, results=None, hours=None):
+def native_fetcher_for(site):
+    """The site's OWN client, or None to use python-jobspy.
+
+    This is the seam §5 of the design doc promised: "if jobspy is the limit on Naukri or
+    LinkedIn, a direct client for that one site drops in without touching the queue, the proxy
+    pool, the health model or the alerting". LinkedIn took it 2026-08-06 -- see
+    src/sources/linkedin.py for the measurements that justified the swap.
+
+    **There is deliberately no fall-back-to-jobspy switch for LinkedIn.** One was written and
+    then removed, because it could not do the job it looked like it was doing:
+
+      * It protects against nothing. jobspy reads the SAME guest endpoint with the SAME card
+        classes, so the two most likely failures -- LinkedIn changing its markup, or refusing
+        our IP -- take out both paths identically.
+      * It is actively harmful if it ever fires. jobspy loses the posting date on ~98% of fresh
+        jobs, so falling back would keep returning rows, keep reporting `verdict=ok`, and
+        quietly gut the one field this product is built on. That is the same
+        healthy-verdict-hiding-a-quality-loss failure the session-lifetime bug caused, promoted
+        to a config option.
+
+    If our client breaks it must break LOUDLY -- BROKEN, alert, fix the parser.
+    """
+    if site == "linkedin":
+        from src.sources import linkedin
+        return linkedin.fetch_target
+    return None
+
+
+def fetch_target(target, filter_new, proxy_url=None, scrape=None, results=None, hours=None,
+                 pace_fn=None):
     """Fetch ONE (term x location x site) -> (rows, meta).
 
     `filter_new(url_hashes) -> set of hashes not processed before` is injected, so this module
     never touches the registry and stays trivially testable. `scrape` is injected for the same
     reason; it defaults to python-jobspy.
 
+    A site with its own client is dispatched to it here, and everything above -- the queue, the
+    proxy pool, the throttle, the tiering, the metrics, the alerting -- is unchanged. Passing
+    `scrape` explicitly forces the jobspy path, which is what the library-level tests want.
+
     meta: verdict / rows_seen / new_rows / blocked_reason.
     """
     site = target["kind"]
+    if scrape is None:
+        native = native_fetcher_for(site)
+        if native is not None:
+            return native(target, filter_new, proxy_url=proxy_url, results=results, hours=hours,
+                          pace_fn=pace_fn)
     term, location = _split_slug(target.get("slug", ""))
     results = int(results if results is not None else results_for(site))
     hours = int(hours if hours is not None else _cfg("JOBSPY_HOURS_OLD", 6))
@@ -552,12 +705,14 @@ def seed_specs(terms=None, locations=None, sites=None):
     against per-tick budgets of 5 and 3 on a 2-minute tick (3,600 and 2,160/day). Both fit with
     headroom, which is what keeps the queue drainable instead of permanently behind.
     """
-    terms = terms if terms is not None else CATEGORY_TERMS
     sites = sites if sites is not None else DEFAULT_SITES
     out = []
     for site in sites:
+        # PER SITE: a term's value is a property of how that board indexes titles, and the
+        # LinkedIn probe was not run against Indeed. See EXTRA_TERMS.
+        site_terms = terms if terms is not None else terms_for(site)
         locs = locations if locations is not None else locations_for(site)
-        for t in terms:
+        for t in site_terms:
             for loc in locs:
                 out.append({"source": "jobspy", "kind": site, "slug": make_slug(t, loc),
                             "page": 1, "floor_tier": floor_tier_for(site),

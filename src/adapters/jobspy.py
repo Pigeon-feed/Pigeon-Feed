@@ -118,6 +118,14 @@ class JobSpyAdapter:
             agg["targets"] += 1
             agg["rows"] += meta.get("rows_seen", 0)
             agg["new"] += meta.get("new_rows", 0)
+            # Second-stage detail fetches, where a site has them (LinkedIn). `deferred` is the
+            # one to watch and it is a QUALITY number, not a pacing one: those rows went out
+            # with an unknown experience, and the scorer treats unknown as match-all -- so the
+            # job reaches freshers and seniors alike. Non-zero here means the feed got noisier.
+            for k, mk in (("detail", "detail_calls"), ("detail_skipped", "detail_skipped"),
+                          ("detail_deferred", "detail_deferred")):
+                if meta.get(mk):
+                    agg[k] = agg.get(k, 0) + meta[mk]
 
             verdict = meta.get("verdict")
             if verdict in (js.OK, js.EMPTY):
@@ -362,8 +370,11 @@ class JobSpyAdapter:
                         return [], {"verdict": js.PROXY_ERROR, "rows_seen": 0, "new_rows": 0,
                                     "blocked_reason": "no healthy proxy"}, None
                     label = None
-                else:
-                    pool.pace(label)
+                # NOTE: no pool.pace() here any more. It used to be called ONCE per target,
+                # which spaced target STARTS but not the requests inside them -- so at
+                # concurrency 2 the phone emitted ~80 requests/minute against the ~38/minute the
+                # harvest demonstrated safe. The pacer is now handed to the fetcher so it fires
+                # before EVERY request through that phone. See linkedin._externally_paced.
 
             t0 = time.perf_counter()
             try:
@@ -371,7 +382,10 @@ class JobSpyAdapter:
                 # Indeed pages deep for free, LinkedIn does not. See js.results_for.
                 rows, meta = js.fetch_target(
                     target, lambda hs: listings.filter_new("jobspy", hs), proxy_url=url,
-                    results=self.results_per_query, hours=self.hours_old)
+                    results=self.results_per_query, hours=self.hours_old,
+                    # Per-PHONE, shared across every target in flight. A per-IP rate limit can
+                    # only be honoured by a pacer the whole pool shares.
+                    pace_fn=((lambda lb=label: pool.pace(lb)) if (needs and label) else None))
             except Exception as e:
                 logger.exception("JobSpy target raised", extra={
                     "event": "jobspy_target_failed", "service": "JobSpy", "site": site,
@@ -383,7 +397,13 @@ class JobSpyAdapter:
             if needs and label:
                 v = meta.get("verdict")
                 pool.report(label, "blocked" if v == js.BLOCKED
-                            else "error" if v == js.PROXY_ERROR else "ok")
+                            else "error" if v == js.PROXY_ERROR else "ok",
+                            # Per-TARGET wall clock over the requests it made, so the pool
+                            # compares like with like: a target that paged twice and enriched
+                            # ten rows is not "slower" than one that did two requests.
+                            latency_ms=(meta["latency_ms"] //
+                                        max(1, meta.get("pages", 0) + meta.get("detail_calls", 0))
+                                        if meta.get("latency_ms") else None))
 
             # Retry once on the other phone, but only for failures an IP change could fix --
             # and only if we were on a phone at all. Retrying a direct call just repeats it.
@@ -449,6 +469,8 @@ class JobSpyAdapter:
             source=SITE_SOURCE.get(site, site),
             source_tag=r.get("source_tag") or f"jobspy:{site}",
             extra=(r.get("extra") or "")[:400],
+            # Owed a job description. The re-enrich sweep picks these up.
+            detail_pending=bool(r.get("detail_pending")),
         )
 
     # ------------------------------------------------------------------ commit
