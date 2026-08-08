@@ -343,10 +343,12 @@ detected -> delivered = enrichment grace + delivery poll   (~35 min worst)
 And the poll interval is not simply the tier:
 
 ```
-effective interval = max(tier interval, capacity sweep time)
+effective interval = nominal tier + shared queue lag L
 ```
 
-because a tier the queue cannot serve is a promise, not a schedule.
+A tier the queue cannot serve does not become meaningless — every target waits the same extra
+`L`, so `hot` stays proportionally faster than `fast`. See "Does the 1h tier ever actually
+happen?" below for the solved numbers.
 
 **Cost per poll, measured over 543 harvested targets.** A poll is 2 search pages plus one detail
 request per new row that needs one (67.5% do), and a shorter interval is *cheaper* per poll
@@ -421,6 +423,40 @@ new jobs whose age <= time since last poll:  89 / 89  (100%)
 **The interval is the worst-case detection lag.** That is what makes the table above a
 prediction rather than a hope — and it means the freshness promise is bought with FREQUENCY,
 not with anything else.
+
+### Does the 1h tier ever actually happen? No — but the tiers still differentiate
+
+An earlier version of this doc said `effective interval = max(tier interval, capacity sweep)`.
+That is too crude, and it hides the thing worth understanding.
+
+**The correct model.** Targets are served oldest-`next_poll_at` first. A `hot` target re-enters
+the queue 1h after being served, a `fast` one 2h after. When the queue is oversubscribed every
+target waits the SAME extra queue lag `L`, so:
+
+```
+hot polls every  (1 + L) hours        fast polls every  (2 + L) hours
+solve:   H/(1+L) + F/(2+L) = capacity
+```
+
+The lag is shared, so **the ratio between the tiers survives** — `hot` stays roughly 1.7×
+more frequent than `fast`. The tiers are not cancelled by oversubscription; they are shifted.
+
+**Measured hot share: 58%** of targets produce at least one new job per poll (over 543
+harvested targets), so 58% sit at `hot` and 42% decay to the `fast` floor.
+
+| | capacity | queue lag L | **hot** | **fast** | worst posted→delivered (hot / fast) |
+|---|---|---|---|---|---|
+| 1 phone | 623 polls/h | 1.47 h | 2.47 h (9.7×/day) | 3.47 h | 3.05 h / 4.05 h |
+| **2 phones** | 1,020 polls/h | **0.42 h** | **1.42 h (16.9×/day)** | 2.42 h (9.9×/day) | **2.00 h / 3.00 h** |
+
+**So nothing ever polls at the nominal 1h.** The real floor with two phones is 1.42h, and that
+is set by capacity, not by the tier. The `hot` label means "first in line", not "every hour".
+
+**Why this is still the right answer for the product.** A target is `hot` *because* it keeps
+producing, so the jobs are concentrated in exactly the queries polled most often. The 2.00h
+figure covers where the jobs actually are; the 3.00h applies to queries that rarely have
+anything to find. Widening the matrix therefore costs the QUIET tail its frequency first, which
+is the correct thing to sacrifice.
 
 ### The queue allocates frequency by yield, so weak terms cost less than they look
 
