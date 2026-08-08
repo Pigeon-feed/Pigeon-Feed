@@ -145,3 +145,85 @@ class TestNoHealthyProxyKeepsTheDebt:
         res = E.enrich_pending_details(db)
         assert res["still_pending"] == 1
         assert db.jobs.find_one({"_id": "a"})["detail_status"] == "pending"
+
+
+class TestTheSweepSharesThePhoneWithTheFetchTick:
+    """LinkedIn rate-limits an IP, and this sweep talks to the SAME phone the JobSpy tick does.
+
+    The first version used its own private pacer, so the two ran as independent 37.5 req/min
+    streams -- ~75/min through one device, double the rate the 2026-08-07 harvest demonstrated
+    safe at a 0.06% refusal rate. Only a SHARED pacer can honour a shared limit.
+
+    It also never reported outcomes, so a phone that died mid-sweep was never benched and its
+    latency average never moved -- `choose` would keep handing work to a dead device. That is
+    the same failure the jobspy path had before TransportError.
+    """
+
+    def test_it_uses_the_pools_pacer_not_a_private_one(self, E, db, monkeypatch):
+        from src.sources import linkedin as li
+        from src.sources.proxy_pool import ProxyPool
+        db.jobs.insert_one(_job("a"))
+        paced_with = []
+        monkeypatch.setattr(li, "_session", lambda url=None: _FakeSession())
+        monkeypatch.setattr(li, "_externally_paced",
+                            lambda http, fn: (paced_with.append(fn), http)[1])
+        monkeypatch.setattr(li, "_paced",
+                            lambda *a, **k: pytest.fail("must not use the private pacer"))
+        pool = ProxyPool(["http://u@h"])
+        monkeypatch.setattr("src.sources.proxy_pool.get_pool", lambda: pool)
+        E.enrich_pending_details(db)
+        assert paced_with, "the sweep must be wrapped in the pool's pacer"
+
+    def test_a_dead_phone_is_reported_so_it_can_be_benched(self, E, db, monkeypatch):
+        from src.sources import linkedin as li
+        from src.sources.proxy_pool import ProxyPool
+        for i in range(5):
+            db.jobs.insert_one(_job(f"j{i}"))
+        pool = ProxyPool(["http://u@h"])
+        monkeypatch.setattr("src.sources.proxy_pool.get_pool", lambda: pool)
+        monkeypatch.setattr(li, "_session", lambda url=None: _FakeSession(raises=True))
+        E.enrich_pending_details(db)
+        st = pool.stats()[0]
+        assert st["errors"] >= 1, "the pool must see the failures"
+
+    def test_a_refusal_is_reported_as_blocked(self, E, db, monkeypatch):
+        from src.sources import linkedin as li
+        from src.sources.proxy_pool import ProxyPool
+        db.jobs.insert_one(_job("a"))
+        pool = ProxyPool(["http://u@h"])
+        monkeypatch.setattr("src.sources.proxy_pool.get_pool", lambda: pool)
+        monkeypatch.setattr(li, "_session", lambda url=None: _FakeSession(status=429))
+        E.enrich_pending_details(db)
+        assert pool.stats()[0]["blocks"] >= 1
+
+    def test_a_deleted_posting_does_not_blame_the_phone(self, E, db, monkeypatch):
+        """410 is the JOB being gone. Counting it against the proxy would bench a healthy phone
+        for someone else's deleted posting."""
+        from src.sources import linkedin as li
+        from src.sources.proxy_pool import ProxyPool
+        db.jobs.insert_one(_job("a"))
+        pool = ProxyPool(["http://u@h"])
+        monkeypatch.setattr("src.sources.proxy_pool.get_pool", lambda: pool)
+        monkeypatch.setattr(li, "_session", lambda url=None: _FakeSession(status=410))
+        E.enrich_pending_details(db)
+        st = pool.stats()[0]
+        assert st["blocks"] == 0 and st["errors"] == 0
+
+
+class _FakeSession:
+    def __init__(self, status=200, raises=False):
+        self.status, self.raises = status, raises
+
+    def get(self, url, params=None, timeout=None):
+        if self.raises:
+            raise OSError("connection reset")
+
+        class R:
+            pass
+        r = R()
+        r.status_code = self.status
+        r.text = DETAIL_HTML
+        return r
+
+    def close(self):
+        pass

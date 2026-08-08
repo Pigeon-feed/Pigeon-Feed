@@ -82,10 +82,24 @@ def enrich_pending_details(db, limit=None, http=None, now=None):
                     "pending": len(docs)})
                 return out
             session = li._session(url)
-            http = li._paced(li._default_http(session, float(_cfg("LINKEDIN_TIMEOUT_SECONDS", 25))),
-                             float(_cfg("LINKEDIN_PACE_SECONDS", 1.5)))
+            # The POOL's pacer, not a private one. This sweep and the JobSpy tick both talk to
+            # the same phone, and LinkedIn rate-limits an IP -- so two independent pacers means
+            # two independent 37.5 req/min streams through one device, ~75/min combined, double
+            # the rate the harvest demonstrated safe. Only a shared pacer can honour a shared
+            # limit. Same reason the adapter hands its pacer to the fetcher.
+            http = li._externally_paced(
+                li._default_http(session, float(_cfg("LINKEDIN_TIMEOUT_SECONDS", 25))),
+                lambda lb=label: pool.pace(lb))
 
         misses = 0
+        # Only report health for a proxy we actually chose. With an injected `http` (tests) or
+        # a direct run there is no phone to attribute anything to.
+        if session is not None:
+            def report(outcome, ms=None):
+                pool.report(label, outcome, latency_ms=ms)
+        else:
+            def report(outcome, ms=None):
+                return None
         try:
             for d in docs:
                 jid = _linkedin_job_id(d.get("job_url"))
@@ -99,6 +113,10 @@ def enrich_pending_details(db, limit=None, http=None, now=None):
                 try:
                     status, body = http(li.DETAIL_URL.format(jid), None)
                 except Exception as e:
+                    # The pool has to SEE these. Without it a phone that dies mid-sweep is never
+                    # benched and its latency average never moves, so `choose` keeps handing
+                    # work to a dead device -- the same failure the jobspy path had.
+                    report("error")
                     logger.warning("Detail enrichment fetch failed", extra={
                         "event": "detail_enrich_failed", "service": "DetailEnrich",
                         "job_id": d["_id"], "error_type": type(e).__name__})
@@ -108,6 +126,9 @@ def enrich_pending_details(db, limit=None, http=None, now=None):
                         break
                     continue
                 if status != 200:
+                    # A 404/410 is the POSTING being gone, which says nothing about the phone.
+                    # Anything else is the board refusing us, and that is the proxy's problem.
+                    report("ok" if status in (404, 410) else "blocked")
                     # 410/404 means the posting is gone -- there is no description to get, ever.
                     # A refusal is temporary, so that row stays pending.
                     if status in (404, 410):
@@ -122,6 +143,7 @@ def enrich_pending_details(db, limit=None, http=None, now=None):
                             break
                     continue
                 misses = 0
+                report("ok", int((time.perf_counter() - t0) * 1000))
                 _apply(db, d, li._parse_detail(body), out)
         finally:
             if session is not None:
