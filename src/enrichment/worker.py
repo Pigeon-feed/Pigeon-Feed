@@ -21,7 +21,7 @@ class EnrichmentWorker(JobWorkerService):
     """JobWorkerService, minus the bot push (delivery is decoupled) and minus Qdrant
     (Phase 2 embeds all jobs locally into Mongo via the L0 sweep)."""
 
-    # Skip the Qdrant/sentence-transformers VectorStore entirely (saves RAM on the 2GB
+    # Skip the Qdrant/sentence-transformers VectorStore entirely (saves RAM on the 1GB
     # box); RSS jobs get their Mongo BinData vector from embed_pending_jobs like every
     # other source.
     USE_VECTOR_STORE = False

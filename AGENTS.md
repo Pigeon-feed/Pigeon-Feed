@@ -19,7 +19,7 @@ shared corpus, and deliver the fresh ones instantly. Precision (who sees what) i
 ### Where it sits (two-service system)
 
 ```
-FEED (OCI, 2GB ARM box)                         BOT (Render)
+FEED (OCI, 1GB ARM box)                         BOT (Render)
   adapters → pipeline → jobs (Mongo) ──shared──► per-user matching, caps, dedup
                           │                      Telegram delivery
                           └── delivery worker ──HTTP POST /api/v1/job-alert──►
@@ -27,7 +27,9 @@ FEED (OCI, 2GB ARM box)                         BOT (Render)
 
 - The feed and bot share the **MongoDB `jobs`** collection and communicate over **HTTP**
   (`POST {BOT_SERVICE_URL}/api/v1/job-alert`, bearer `WORKER_API_KEY`).
-- The **feed** runs on an **OCI 2 GB ARM** box; the **bot** runs on **Render**.
+- The feed runs on an **OCI 1 GB ARM** box (1 OCPU, 1 GB RAM, **2 GB swap**); the bot runs on **Render**.
+
+  The swap is what makes 1 GB workable, and it changes which failure to watch for. With swap the box does not usually OOM-kill; it slows down. On a single core that shows up as ticks taking longer and the scheduler falling behind, not as a crash — so **memory pressure here presents as a latency problem**, and the thing to read is tick duration and queue lag rather than any kill counter.
 - Feed **delivers**; bot **matches, caps, and dedups per user**.
 
 See [docs/architecture.md](./docs/architecture.md) for the full picture.

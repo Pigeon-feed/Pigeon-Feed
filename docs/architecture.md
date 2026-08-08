@@ -127,7 +127,7 @@ gauntlet:
 ## Where the feed sits (two-service system)
 
 ```
-   ┌───────────────── FEED (OCI, 2GB ARM box) ─────────────────┐
+   ┌───────────────── FEED (OCI, 1GB ARM box) ─────────────────┐
    │  adapters → pipeline → jobs (Mongo)  →  delivery worker    │
    │                     ▲                          │           │
    │        SQLite registry (local, off-Atlas)      │           │
@@ -140,7 +140,9 @@ gauntlet:
    └───────────────────────────────────────────────────────────┘
 ```
 
-- The feed runs on an **OCI 2 GB ARM** box; the bot runs on **Render**.
+- The feed runs on an **OCI 1 GB ARM** box (1 OCPU, 1 GB RAM, **2 GB swap**); the bot runs on **Render**.
+
+  The swap is what makes 1 GB workable, and it changes which failure to watch for. With swap the box does not usually OOM-kill; it slows down. On a single core that shows up as ticks taking longer and the scheduler falling behind, not as a crash — so **memory pressure here presents as a latency problem**, and the thing to read is tick duration and queue lag rather than any kill counter.
 - They share the **MongoDB `jobs`** collection and communicate over **HTTP**
   (`POST {BOT_SERVICE_URL}/api/v1/job-alert`, bearer `WORKER_API_KEY`).
 - The feed **delivers**; the bot **matches, caps, and dedups per user**. See
@@ -162,7 +164,8 @@ gauntlet:
 - **`run_id` via contextvars.** One correlation id threads a whole run's logs across await and
   thread boundaries with zero call-site plumbing — the raw-executor wrap (`in_current_context`)
   is the one place this is non-obvious, and it's deliberate.
-- **Bounded blocking pool.** A `max_workers=5` pool caps concurrent scheduled jobs on a 2 GB
+- **Bounded blocking pool.** A `max_workers=5` pool caps concurrent scheduled jobs on a 1 GB,
+  1-OCPU
   box; the per-board fetch fan-out happens *inside* a source's own thread pool (ATS 8, Workday
   4), not by flooding the scheduler.
 

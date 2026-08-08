@@ -3,7 +3,7 @@ MongoDB as BinData.
 
 Design decisions (see .plan/specs/2026-07-10-phase2-filter-design.md):
   - LOCAL model, no API: all-MiniLM-L6-v2 (384-dim) via fastembed's ONNX int8 build
-    (~4x less RAM than PyTorch sentence-transformers, faster on the 2GB ARM box).
+    (~4x less RAM than PyTorch sentence-transformers, faster on the 1GB ARM box).
   - Vectors live in Mongo as BSON BinData float32 (~1.5 KB, 3x smaller than a raw
     array). No Qdrant — the instant-push match is in-app cosine (bot side), not ANN.
   - BEST-EFFORT + DECOUPLED: this runs as a sweep over embedding_status='pending'

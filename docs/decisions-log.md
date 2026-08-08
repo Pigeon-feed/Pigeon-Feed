@@ -299,5 +299,5 @@ truth for ownership. **Why:** avoid double-paging. **Status: Active.**
 ### Production-branch deploy model
 **Decision:** CI on all branches; deploy only on push to `production` (advanced by fast-forwarding
 `main`); the box pulls a prebuilt arm64 image from GHCR; secrets self-hydrate from OCI Vault via
-`OCI_SECRET_ID`. **Why:** explicit deployed-commit pointer; never build on the 2 GB box; no secrets
+`OCI_SECRET_ID`. **Why:** explicit deployed-commit pointer; never build on the 1 GB box; no secrets
 on disk. **Status: Active.** See [ci-cd-and-deploy](./ci-cd-and-deploy.md).

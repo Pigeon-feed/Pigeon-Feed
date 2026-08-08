@@ -3,7 +3,7 @@ services:
     container_name: pigeon_feed
     restart: always
     # CI/CD: the OCI server PULLS this pre-built arm64 image (built by GitHub Actions) so it
-    # never builds on the 2GB box. `build:` stays for local dev (`docker compose build`).
+    # never builds on the 1GB box. `build:` stays for local dev (`docker compose build`).
     image: ghcr.io/pigeon-feed/pigeon-feed:${IMAGE_TAG:-latest}
     build:
       context: .
@@ -23,7 +23,7 @@ services:
       - ./temp_files:/app/temp_files
       - registry_data:/app/data     # persist the SQLite board registry across redeploys
       # Persist the 90 MB fastembed MiniLM ONNX model. Without this every container
-      # replacement re-downloads it on the 2 GB box before the first embed sweep can run.
+      # replacement re-downloads it on the 1 GB box before the first embed sweep can run.
       - model_cache:/app/cache
     logging:
       driver: "json-file"

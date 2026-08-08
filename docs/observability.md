@@ -188,7 +188,7 @@ host wiring is manual:
 3. Add the `alloy` user to the **`docker` group** so it can read `/var/run/docker.sock` (or use
    the commented-out `loki.source.journal` journald variant instead).
 4. Pin the Alloy version (avoid v1.14.0's empty-lines regression; cap `GOMEMLIMIT=300MiB` on the
-   2 GB box).
+   1 GB box).
 5. Retire promtail (already removed from `compose.yaml`), then `systemctl restart alloy`.
 
 ---

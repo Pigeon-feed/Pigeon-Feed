@@ -81,7 +81,7 @@ interval they respect is **LinkedIn's rate limit, not this box's capacity**. Mea
 across every scheduled job is ~150% of one slot: fine on average, and not at the peak, where
 those two overlap and leave a single slot for ats, niche and the embed sweep.
 
-A sleeping thread costs a stack. Concurrent WORK is what would hurt a 2 GiB box, and that stays
+A sleeping thread costs a stack. Concurrent WORK is what would hurt a 1 GiB box, and that stays
 bounded elsewhere — each source's own fetch pool (ATS 8, Workday 4), the per-phone proxy pacer,
 and the per-tick batches.
 
