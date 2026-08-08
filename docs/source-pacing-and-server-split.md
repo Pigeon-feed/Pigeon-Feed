@@ -17,7 +17,10 @@ Every source has the same shape:
 | niche | 2 min | 8 pages | 5,760 | `listing_targets` (SQLite) |
 | workday | 10 min | 8 boards | 1,152 | `workday_boards` (SQLite) |
 | jobspy | 2 min | 20 free + 34 proxied targets | — | `listing_targets` (SQLite) |
-| naukri / wellfound | 180 min | whole run | — | none yet |
+| wellfound | 180 min | whole run | — | none yet |
+
+Naukri left this table 2026-08-08. It is no longer its own source: it runs inside the `jobspy`
+row above, which is also why the second server is no longer needed for it.
 
 Each source also has an `offset_seconds` so two ticks never fire on the same second, plus ±5%
 jitter so they do not drift back together.
@@ -154,9 +157,11 @@ like a browser. Move it later if it proves heavy — that is a flag change, not 
 Every source is gated by its own `*_ENABLED` flag, and the single pusher by `DELIVERY_ENABLED`.
 So server 2 is a config difference only:
 
+Naukri no longer needs server 2 at all -- it stopped being a browser source 2026-08-08 and now
+runs in the JobSpy tier on server 1. Wellfound is the only remaining reason for the split.
+
 ```bash
 # server 2
-NAUKRI_ENABLED=1
 WELLFOUND_ENABLED=1
 ATS_INGESTER_ENABLED=0
 WORKDAY_ENABLED=0

@@ -11,8 +11,9 @@ the pipeline ingests and runs correctly. Fix these in a future iteration.
   and after 3 consecutive runs tripped the source circuit breaker (admin-alerted). The same shape
   of bug - `(field or "").strip()` on a raw API value in a per-item loop with no try/except, plus
   `parse_relative_date` on a non-string - still exists in the adapters that are currently OFF:
-  **niche** (`src/adapters/niche.py`), **naukri** (`src/adapters/naukri.py`), **wellfound**
-  (`src/adapters/wellfound.py`). When any board they read returns a non-string `title`/`location`
+  **niche** (`src/adapters/niche.py`) and **wellfound** (`src/adapters/wellfound.py`).
+  (`src/adapters/naukri.py` was deleted 2026-08-08; the client that replaced it coerces its raw
+  fields with `str(...)` and drops an unusable row rather than raising.) When any board they read returns a non-string `title`/`location`
   (or a bad `posted`), the whole source run aborts and its breaker trips.
   → Before bringing a source online, wrap its per-item loop body in try/except (skip + count the
   bad row) or `str(...)`-coerce the raw fields the way **jobspy** already does
@@ -25,11 +26,27 @@ the pipeline ingests and runs correctly. Fix these in a future iteration.
 
 ## JobSpy / LinkedIn tier — open before or soon after enabling
 
-- **Naukri holds 588 proxied targets that cannot succeed.** It answers `406 recaptcha required`
-  from every IP, so ~25% of the proxied queue produces nothing. The verdict logic handles it
-  correctly (blocked, site cooled 1h, no alert, no run failure) but the budget is wasted.
-  Deliberately left in place until the headed-browser adapter lands; removing `"naukri"` from
-  `DEFAULT_SITES` reclaims it in one line.
+- ~~Naukri holds 588 proxied targets that cannot succeed.~~ **FIXED 2026-08-08.** The `406` was
+  never a captcha: the endpoint gates on one computable header. Naukri now runs on its own client
+  inside this tier and returned 692 jobs on its first live run. See
+  [sources-and-adapters.md](./sources-and-adapters.md).
+- **A rotated `nkparam` key would look exactly like throttling.** `406` means both "this IP has
+  been asked too much" (the normal case, measured) and "your token is structurally wrong" (what
+  happens if Naukri rotates the RSA key or changes the plaintext). The client maps it to BLOCKED,
+  which is right for the common case, so a key rotation would present as a permanently blocked
+  source rather than an alert. The distinguishing signal is that a rotation fails on EVERY proxy
+  at once and never recovers -- nothing watches for that yet.
+- **The per-IP volume ceiling is bounded but not pinned.** One phone served 400 consecutive
+  requests over 20 minutes (~1,200/h) with zero refusals, while a laptop that had made roughly
+  800 requests in 40 minutes was refused for at least 20 minutes afterwards. So the wall is
+  somewhere above 400 and it is cumulative, not a burst rate. Pacing does not avoid it; only
+  volume per IP does.
+- **~1.5% of Naukri rows are not software jobs.** Naukri's "Engineering - Software & QA"
+  department contains some mechanical and HVAC roles, and the title classifier keeps a few of
+  them: 6 of 400 sampled ("Senior Engineer- Injection Mold Design", "HVAC Application Engineer",
+  "Mechanical Technical Assistant", "Site Coordinator"). Well inside the product bar, and fixing
+  it means adding drop signals to the SHARED classifier, which affects every source -- so it is
+  recorded rather than rushed.
 - **One phone does not meet the freshness target at the current matrix size.** 1,752 LinkedIn
   targets need two healthy devices: 2 phones give a 1.42h hot interval (~2.0h worst
   posted→delivered), 1 phone gives 2.47h (~3.05h, over). The promise holds in the normal state

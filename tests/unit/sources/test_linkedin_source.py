@@ -371,10 +371,14 @@ class TestTheSeam:
         from src.sources import jobspy as js
         assert js.native_fetcher_for("linkedin") is li.fetch_target
 
-    def test_indeed_and_naukri_stay_on_jobspy(self):
+    def test_indeed_stays_on_jobspy(self):
+        """Indeed is the one board jobspy still serves, and that is deliberate -- its scraper
+        reads a GraphQL endpoint that returns a full page at a time and it has been tested
+        rigorously. Naukri left for its own client 2026-08-08 (see test_naukri_source.py); the
+        seam is per-site precisely so one board can move without the others."""
         from src.sources import jobspy as js
         assert js.native_fetcher_for("indeed") is None
-        assert js.native_fetcher_for("naukri") is None
+        assert js.native_fetcher_for("naukri") is not None
 
     def test_there_is_no_fallback_to_jobspy_for_linkedin(self):
         """A fallback switch was written and removed. It protects against nothing -- jobspy

@@ -65,9 +65,11 @@ def test_enabled_sources_respects_config(mocker):
     assert [s.name for s in enabled_sources()] == ["niche"]
 
 
-def test_registry_has_all_six_sources():
+def test_registry_has_all_five_sources():
+    # "naukri" was removed 2026-08-08: it stopped being a headed-browser source of its own and
+    # moved inside the JobSpy tier, which already serves it alongside Indeed and LinkedIn.
     assert {s.name for s in orchestrator.SOURCES} == {
-        "ats", "jobspy", "niche", "naukri", "workday", "wellfound"}
+        "ats", "jobspy", "niche", "workday", "wellfound"}
 
 
 def test_run_all_runs_only_enabled(mocker):

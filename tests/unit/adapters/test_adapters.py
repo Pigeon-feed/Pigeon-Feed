@@ -11,7 +11,6 @@ import pytest
 
 from src.adapters.base import RawJob, SourceAdapter
 from src.adapters.wellfound import WellfoundAdapter
-from src.adapters.naukri import NaukriAdapter
 from src.adapters.niche import NicheAdapter
 from src.adapters.jobspy import JobSpyAdapter
 from src.adapters.ats import AtsAdapter
@@ -43,18 +42,15 @@ class TestWellfoundAdapter:
         assert (a.name, a.needs_enrichment, a.source_scoped) == ("wellfound", False, True)
 
 
-class TestNaukriAdapter:
-    def test_parses_relative_posted_date(self, mocker):
-        rows = [{"title": "Full Stack Developer", "company": "Acme", "location": "Pune",
-                 "exp": "2-4 yrs", "url": "https://naukri.com/j/1", "published": "3 Days Ago"}]
-        mocker.patch("src.sources.naukri.fetch_naukri", return_value=rows)
-
-        jobs = NaukriAdapter().fetch()
-
-        assert len(jobs) == 1
-        assert jobs[0].source == "naukri.com"
-        assert jobs[0].experience == "2-4 yrs"
-        assert jobs[0].published is not None    # "3 Days Ago" -> real datetime
+# NaukriAdapter was DELETED 2026-08-08. Naukri was its own headed-browser source that had never
+# returned a row; it now runs inside the JobSpy tier through src/sources/naukri.py, which is
+# covered by tests/unit/sources/test_naukri_source.py. The one thing worth pinning here is that
+# it does not come back as a second, duplicate source.
+def test_naukri_is_not_a_separate_source_any_more():
+    """Two Naukri sources would fetch the same board twice through the same phones."""
+    from src.orchestrator import SOURCES_BY_NAME
+    assert "naukri" not in SOURCES_BY_NAME
+    assert "jobspy" in SOURCES_BY_NAME
 
 
 class TestNicheAdapter:
@@ -209,7 +205,7 @@ class TestWorkdayAdapter:
 
 
 @pytest.mark.parametrize("adapter", [
-    WellfoundAdapter(), NaukriAdapter(), NicheAdapter(), JobSpyAdapter(),
+    WellfoundAdapter(), NicheAdapter(), JobSpyAdapter(),
     AtsAdapter(), WorkdayAdapter(),
 ])
 def test_adapters_satisfy_protocol(adapter):

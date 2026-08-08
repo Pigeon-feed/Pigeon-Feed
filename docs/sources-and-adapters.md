@@ -155,18 +155,50 @@ tiering, metrics, alerting — is unchanged.
 |---|---|---|
 | Indeed | `jobspy` library + `indeed_raw.py` | jobspy's cursor paging is correct; the raw capture recovers the date and city it discards |
 | **LinkedIn** | **`sources/linkedin.py`, ours** | jobspy loses the posting date on ~98% of fresh jobs and skips whole ranges of results — see [linkedin-adapter](./linkedin-adapter.md) |
-| Naukri | `jobspy` library | answers `406 recaptcha required` from every IP; the working path is the headed browser below |
+| **Naukri** | **`sources/naukri.py`, ours** | jobspy sends an `Nkparam` captured in 2024, so every request is refused `406`; minting that one header returns 100 complete rows per request — see the Naukri section below |
 
 `_pub` is pandas-aware (handles NaN, `Timestamp`, ISO, `date`) → real datetime or `None`.
 
-### Naukri & Wellfound (headed browsers)
+### Naukri ([`sources/naukri.py`](../src/sources/naukri.py))
 
-Both need a **headed** stealth browser (`patchright`, a stealth Playwright), because plain HTTP
-is blocked (Naukri: Akamai "Access Denied"; Wellfound: DataDome). Run under **xvfb** on the
-server; `NAUKRI_HEADLESS` must stay `0`. Naukri intercepts the `jobapi/v3/search` XHR JSON (no
-DOM scraping, no captcha solver) and dates via the "Posted N Days Ago" footer; Wellfound reads
-`/role/l/{role}/india` SEO pages, walks the `__NEXT_DATA__` Apollo state, and dates from the
-`liveStartAt` epoch. Both are OFF by default.
+**Inside the JobSpy tier, not a source of its own.** Naukri used to be a headed-browser adapter
+here, needing patchright, xvfb and a second server -- and it had never returned a single row.
+Since 2026-08-08 it is a plain HTTP client on the same seam LinkedIn uses, gated by
+`JOBSPY_ENABLED` with the other two boards.
+
+**What the 406 was.** `jobapi/v3/search` answers `406 recaptcha required` to python-jobspy from
+every IP, which read like an unbeatable captcha wall. It is neither a captcha nor a wall: the
+endpoint gates on ONE header, `nkparam`, and jobspy sends a hardcoded value from 2024. The header
+is computable --
+
+    nkparam = base64( RSA_PKCS1v15( "v0|<epoch_millis>|121_srp" ) )
+
+against a 512-bit public key shipped in the page bundle. Minted per request (~50µs), because a
+token is tracked by ciphertext and dies ~4 minutes after minting.
+
+**It needs no second request.** The search row carries `createdDate` (exact epoch millis),
+`experienceText`, the full `jobDescription`, salary and skills, and returns **100 rows** per
+request. So none of LinkedIn's second-stage machinery applies -- no `detail_status`, no
+enrichment sweep, no delivery grace period. Measured on a live run: 692 jobs written, 100% with
+a banded experience and 100% with a posting time.
+
+**Coverage comes from two paths.** Naukri publishes its own department taxonomy
+(`functionAreaIdGid`), so a `dept:tech` target asks for "all fresh jobs in the four tech
+departments" -- coverage by construction rather than by vocabulary, and ~50x cheaper per job. It
+is not sufficient alone (only 75% of tech jobs carry one of those departments; the rest sit in
+`Other` or under `Consulting`), so the 146-term keyword matrix runs too. Union ≈99% of the
+population the two sample from.
+
+**One location, not twelve.** The city split exists to buy depth on a board that returns few rows
+per query. Naukri returns 100 and pages by freshness, and its India-wide feed was measured to
+already contain **217 of 217** of every city's fresh jobs across 3 terms x 6 cities. So
+`locations_for("naukri")` is `["India"]` -- 147 targets instead of 1,752, with nothing lost.
+
+### Wellfound (headed browser)
+
+Needs a **headed** stealth browser (`patchright`, a stealth Playwright) because DataDome blocks
+plain HTTP. Run under **xvfb** on the server. It reads `/role/l/{role}/india` SEO pages, walks
+the `__NEXT_DATA__` Apollo state, and dates from the `liveStartAt` epoch. OFF by default.
 
 ### Niche ([`adapters/niche.py`](../src/adapters/niche.py) + [`sources/niche.py`](../src/sources/niche.py))
 

@@ -337,8 +337,8 @@ class TestSearchMatrix:
         assert js.needs_proxy("indeed") is False
         assert js.needs_proxy("linkedin") is True and js.needs_proxy("naukri") is True
 
-    @pytest.mark.parametrize("site", ["indeed", "linkedin", "naukri"])
-    def test_every_site_gets_the_full_location_list(self, site):
+    @pytest.mark.parametrize("site", ["indeed", "linkedin"])
+    def test_shallow_boards_get_the_full_location_list(self, site):
         """Coverage is set by the product requirement, not by a guess about the phone.
 
         An earlier version gave the proxied boards a shorter list sized to assumed capacity.
@@ -347,6 +347,20 @@ class TestSearchMatrix:
         adapts now (see the throttle), never the coverage.
         """
         assert js.locations_for(site) == js.DEFAULT_LOCATIONS
+
+    def test_naukri_needs_only_the_country_query(self):
+        """The exception, and it is coverage-NEUTRAL rather than a capacity cut.
+
+        The city split buys DEPTH on a board that returns few rows per query. Naukri returns 100
+        and pages by freshness, so its country feed is a strict superset: measured over 3 terms
+        x 6 cities in a 6h window, the India-wide feed already contained 217 of 217 of every
+        city's fresh jobs. Keeping the 11 extra queries per term would re-fetch jobs we have --
+        and 1,752 + 1,752 proxied targets does not fit a 3h sweep at any budget the phones can
+        serve, while 1,752 + 147 does.
+        """
+        assert js.locations_for("naukri") == ["India"]
+        naukri = [s for s in js.seed_specs() if s["kind"] == "naukri"]
+        assert len(naukri) == len(js.terms_for("naukri")) + 1      # + the department sweep
 
     @pytest.mark.parametrize("site", ["indeed", "linkedin", "naukri"])
     def test_every_site_holds_the_same_freshness_floor(self, site):

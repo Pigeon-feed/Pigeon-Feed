@@ -20,7 +20,6 @@ from src.pipeline import pipeline
 from src.adapters.ats import AtsAdapter
 from src.adapters.jobspy import JobSpyAdapter
 from src.adapters.niche import NicheAdapter
-from src.adapters.naukri import NaukriAdapter
 from src.adapters.workday import WorkdayAdapter
 from src.adapters.wellfound import WellfoundAdapter
 
@@ -101,10 +100,14 @@ SOURCES: List[SourceSpec] = [
     SourceSpec("jobspy", lambda b: JobSpyAdapter(max_targets=b),
                _cfg("JOBSPY_TICK_MINUTES", 2.0), _cfg("JOBSPY_MAX_TARGETS_PER_TICK", 5), 60,
                "JOBSPY_ENABLED", "JOBSPY_DELIVER"),
+    # Naukri used to sit here as its own headed-browser source. It was REMOVED 2026-08-08:
+    # `jobapi/v3/search` turned out to gate on a single computable header, so Naukri now runs
+    # inside the JobSpy tier through src/sources/naukri.py -- with the queue, the verdicts, the
+    # proxy pool and the tiering it never had here. Keeping both would have fetched Naukri twice
+    # and cost a Chromium, an xvfb display and a second server for the privilege.
+    #
     # WIP browser sources. They keep a whole-run cadence until each is hardened and moved onto
     # the queue (a target there is one listing page). `batch=None` means "adapter default".
-    SourceSpec("naukri", lambda b: NaukriAdapter(pages=(3 if _fresh() else 8)),
-               180.0, None, 80, "NAUKRI_ENABLED", "NAUKRI_DELIVER"),
     SourceSpec("wellfound", lambda b: WellfoundAdapter(),
                180.0, None, 100, "WELLFOUND_ENABLED", "WELLFOUND_DELIVER"),
 ]

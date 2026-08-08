@@ -183,9 +183,9 @@ class Config:
     JOBSPY_ENABLED = _flag("JOBSPY_ENABLED")
     JOBSPY_DELIVER = _flag("JOBSPY_DELIVER")
 
-    NAUKRI_ENABLED = _flag("NAUKRI_ENABLED")
-    NAUKRI_DELIVER = _flag("NAUKRI_DELIVER")
-    NAUKRI_HEADLESS = _flag("NAUKRI_HEADLESS")   # keep 0; headless gets Access-Denied
+    # NAUKRI_ENABLED / NAUKRI_DELIVER / NAUKRI_HEADLESS were removed 2026-08-08. Naukri is no
+    # longer its own headed-browser source -- it runs inside the JobSpy tier and is gated by
+    # JOBSPY_ENABLED / JOBSPY_DELIVER with the other two boards. See src/sources/naukri.py.
 
     WELLFOUND_ENABLED = _flag("WELLFOUND_ENABLED")
     WELLFOUND_DELIVER = _flag("WELLFOUND_DELIVER")
@@ -400,6 +400,22 @@ class Config:
     # that is the difference between a feed worth opening and one worth muting, so the requests
     # are worth paying for. Sized to cover a full page of results rather than to limit it.
     LINKEDIN_DETAIL_PER_TARGET = 20
+
+    # --- Naukri (src/sources/naukri.py) ---
+    # Seconds between Naukri requests. There IS a wall and it was found: after roughly 800
+    # requests in ~40 minutes one IP started answering 406 to everything, while two other IPs
+    # minting tokens from the same code in the same seconds kept returning 200. So the limit is
+    # per-IP and cumulative, not a burst rate -- 40 back-to-back requests with no pacing at all
+    # were completely clean, and so were 60 at 1.2s on a fresh phone.
+    #
+    # Pacing therefore does not prevent the block; only VOLUME does. This value exists to share
+    # the phone politely with LinkedIn (which does have a burst limit), and the real control is
+    # the target matrix plus the pool's existing block-backoff.
+    NAUKRI_PACE_SECONDS = 1.2
+    NAUKRI_TIMEOUT_SECONDS = 30
+    # There is no NAUKRI_DETAIL_* setting and there never will be: the search row already
+    # carries the description, the experience range and an exact posting timestamp, so this
+    # source has no second stage to budget.
 
     # --- Second-chance detail enrichment (src/pipeline/enrich_detail.py) ---
     # LinkedIn publishes the experience only in the job description, one extra request per job.

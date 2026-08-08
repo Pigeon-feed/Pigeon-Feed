@@ -603,7 +603,8 @@ must fail. That is the signal the jobspy path never had.
    lever, exactly as §6.11 of the jobspy design concluded.
 2. **Run with `JOBSPY_DELIVER=0` for a few days** once merged, and read the steady-state numbers
    before turning delivery on.
-3. **Naukri still holds 588 targets in the same proxied queue** and answers `406` from every IP.
+3. ~~**Naukri still holds 588 targets in the same proxied queue** and answers `406` from every IP.~~ **RESOLVED 2026-08-08** -- the 406 was one stale header in jobspy. Naukri now has its own client and 147 targets (one location, not twelve). Original note follows.
+   Naukri answered `406` from every IP.
    A block puts the whole site in a 1 h cooldown, so the waste is bounded at roughly one tick's
    proxied budget per hour (~3%), but it is waste. Deliberately left in place until the Naukri
    browser adapter is built, at which point the overlap is resolved properly.

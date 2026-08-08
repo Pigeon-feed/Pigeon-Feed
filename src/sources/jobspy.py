@@ -224,10 +224,41 @@ EXTRA_TERMS = {
     ],
 }
 
+# Naukri runs the same 146 terms LinkedIn does. The round-3 probe was scored on LinkedIn, but
+# what it measured is how INDIAN TECH JOBS ARE TITLED -- "software developer" beats "software
+# engineer", SAP is a module market, manager-level titles were missing -- and that is a property
+# of the employers, not of the board. Both boards index the same postings from the same
+# companies. Re-running the probe on Naukri is worth doing, but starting from the base 49 when
+# 146 are already known to work would be throwing away the finding for no reason.
+EXTRA_TERMS["naukri"] = EXTRA_TERMS["linkedin"]
+
 
 def terms_for(site):
     """The query list for one board: the shared base plus anything measured on that board."""
     return CATEGORY_TERMS + EXTRA_TERMS.get(site, [])
+
+
+# Naukri publishes its OWN department taxonomy and lets us filter on it, which no other board in
+# this tier does. That turns coverage from a vocabulary problem into a filter, and it is ~50x
+# cheaper per job: measured over one 3h window, the 146-term matrix found 249 tech jobs in 146
+# requests while this sweep found 178 in THREE.
+#
+# It does not replace the keyword matrix. Reading the true `functionalArea` of 180 keyword-found
+# tech jobs, only 75% carried one of the four tech departments -- the rest sit in `Other` (the
+# employer never classified it) or under `Consulting`. The union of the two paths covers ~99% of
+# the population they sample from. See src/sources/naukri.py for the full measurement.
+DEPARTMENT_TERMS = {"naukri": ["dept:tech"]}
+
+
+def department_specs(site, locations):
+    """Queue targets for the department sweep, or [] for a board that has no such taxonomy."""
+    out = []
+    for term in DEPARTMENT_TERMS.get(site, []):
+        for loc in locations:
+            out.append({"source": "jobspy", "kind": site, "slug": make_slug(term, loc),
+                        "page": 1, "floor_tier": floor_tier_for(site),
+                        "poll_tier": floor_tier_for(site)})
+    return out
 
 # Indian tech hubs. Each city returned mostly-different jobs from the country-wide query
 # (80-93% marginal), so these are not redundant with "India".
@@ -261,7 +292,13 @@ DEFAULT_SITES = ["indeed", "linkedin", "naukri"]
 # anything. Depth past that is spent re-reading jobs the seen-cache already knows, and on this
 # board a request is the scarce resource: it goes through one phone, and a job whose experience
 # we cannot place costs a detail request anyway.
-RESULTS_PER_QUERY = {"indeed": 100, "linkedin": 15, "naukri": 50}
+#
+# Naukri's 100 is a HARD SERVER LIMIT, not a choice: `noOfResults=150` returns a 400 naming the
+# threshold. Depth there is nearly free the way Indeed's is -- one request returns a full page of
+# 100 complete rows with no second stage behind any of them -- and the client stops paging as
+# soon as a row falls outside the freshness window, so a quiet term still costs exactly one
+# request. A department target is the one that actually uses the depth.
+RESULTS_PER_QUERY = {"indeed": 100, "linkedin": 15, "naukri": 100}
 
 # Substrings that mean "refused", not "broken". Read out of the site's own log line.
 _BLOCK_MARKERS = ("recaptcha", "429", "too many requests", "403", "406", "captcha",
@@ -564,6 +601,15 @@ def native_fetcher_for(site):
     if site == "linkedin":
         from src.sources import linkedin
         return linkedin.fetch_target
+    if site == "naukri":
+        # Taken 2026-08-08. jobspy could NEVER reach Naukri -- it sends a hardcoded `Nkparam`
+        # from 2024 and every request came back `406 recaptcha required`, from every IP, which
+        # is why 588 Naukri targets had sat in the proxied queue producing nothing. Our client
+        # mints that header instead of hardcoding it. Same reasoning as LinkedIn applies to the
+        # absence of a fallback: jobspy's path is not a degraded version of this one, it is a
+        # path that returns zero rows.
+        from src.sources import naukri
+        return naukri.fetch_target
     return None
 
 
@@ -657,18 +703,40 @@ def needs_proxy(site):
     return site not in NO_PROXY_SITES
 
 
-def locations_for(site):
-    """Every site gets the FULL location list.
+# Naukri is the one board that needs no city split, and the reason is NOT capacity.
+#
+# The city list exists to buy DEPTH on a board that returns few rows per query: LinkedIn hands
+# back 15, so "python developer @ India" cannot reach the Bengaluru jobs sitting below the cut.
+# Naukri returns 100 rows per request, pages cleanly by freshness, and its country query is a
+# strict superset of its city queries. Measured 2026-08-08 over 3 terms x 6 cities in a 6h
+# window: the India-wide feed already contained **217 of 217** of every city's fresh jobs, with
+# nothing missing in any cell.
+#
+# So this is coverage-NEUTRAL, which is what separates it from the earlier mistake of giving the
+# proxied boards a shorter list "sized to what one phone could take". That cut real coverage to
+# fit a guess. This drops 11 of 12 queries per term because they were returning jobs we already
+# had -- and it is what keeps the proxied matrix sweepable: 1,752 + 1,752 targets does not fit
+# a 3h sweep at any budget the phones can serve, while 1,752 + 147 does.
+_SINGLE_LOCATION_SITES = {"naukri"}
 
-    An earlier version gave the proxied boards a shorter list, sized to a guess about what one
+
+def locations_for(site):
+    """The location list for one board -- the full set, unless the board pages deep enough.
+
+    An earlier version gave every proxied board a shorter list, sized to a guess about what one
     phone could take. That was backwards twice over: LinkedIn and Naukri are where 70-80% of
     Indian companies post, so they are the last place to cut coverage -- and pre-shrinking the
     matrix to a guessed capacity guarantees we never learn the real one.
 
     Coverage is now set by the product requirement. The phone's actual ceiling is discovered by
     the adaptive throttle in proxy_pool (blocks halve the per-tick budget, clean ticks ramp it
-    back), which also reports what it settled on. That is the number we currently do not have.
+    back), which also reports what it settled on.
+
+    Naukri is the exception, and only because it was MEASURED to lose nothing -- see
+    _SINGLE_LOCATION_SITES.
     """
+    if site in _SINGLE_LOCATION_SITES:
+        return ["India"]
     return DEFAULT_LOCATIONS
 
 
@@ -717,4 +785,8 @@ def seed_specs(terms=None, locations=None, sites=None):
                 out.append({"source": "jobspy", "kind": site, "slug": make_slug(t, loc),
                             "page": 1, "floor_tier": floor_tier_for(site),
                             "poll_tier": floor_tier_for(site)})
+        # Only Naukri has these. They are added when the caller did not pin an explicit term
+        # list, because a caller passing `terms=` is asking for exactly those queries.
+        if terms is None:
+            out.extend(department_specs(site, locs))
     return out

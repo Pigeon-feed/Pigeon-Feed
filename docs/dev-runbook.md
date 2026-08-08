@@ -7,8 +7,8 @@ Telegram bot. Dev creds only; nothing touches prod.
 
 ## Prerequisites
 
-- **`feed/.venv`** (Python 3.12). No xvfb/browser needed for ATS/Workday (plain HTTP) — only
-  Naukri/Wellfound need a headed browser.
+- **`feed/.venv`** (Python 3.12). No xvfb/browser needed for ATS/Workday/JobSpy (all plain
+  HTTP) — only Wellfound still needs a headed browser. Naukri stopped needing one 2026-08-08.
 - **Dev Mongo** — connected via `DEVELOPMENT_MODE=1` (uses your `*_DEV` creds, skips OCI Vault).
   It already holds the seeded `ats_boards` catalog.
 - **A dev Telegram bot** you've subscribed to, with onboarding finished (`preferences_set=True`)
@@ -40,7 +40,7 @@ ATS_DELIVER=1            # mark ATS jobs deliverable
 DELIVERY_ENABLED=1       # the delivery worker pushes to the bot
 BOT_SERVICE_URL=http://localhost:8000
 WORKER_API_KEY=<same value as the bot's WORKER_API_KEY_DEV>
-# leave JOBSPY/NICHE/NAUKRI/WORKDAY/WELLFOUND *_ENABLED unset (=0)
+# leave JOBSPY/NICHE/WORKDAY/WELLFOUND *_ENABLED unset (=0)
 ```
 
 Set `DELIVERY_ENABLED=0` to test ingest only (no bot needed — jobs just land in `jobs`).

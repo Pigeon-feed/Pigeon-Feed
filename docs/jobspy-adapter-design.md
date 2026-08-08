@@ -11,7 +11,8 @@ an afternoon.
 > fresh LinkedIn jobs, skips whole ranges of results while paging, and costs 10× per row. See
 > **[linkedin-adapter](./linkedin-adapter.md)**. Everything in *this* document about the queue,
 > the proxy pool, the throttle, the verdicts, the budgets and the alerting is unchanged and
-> still applies to all three sites. Indeed and Naukri still call the library.
+> still applies to all three sites. **Only Indeed still calls the library** -- LinkedIn took
+> the seam 2026-08-06 and Naukri 2026-08-08.
 
 Where the pieces live:
 
@@ -54,7 +55,7 @@ collection held zero documents from `indeed.com`, `linkedin.com`, `naukri.com` o
 | Problem | Detail |
 |---|---|
 | **No tests** | `find tests -name "*jobspy*"` returns nothing. Every other adapter has them. |
-| **Naukri can never run** | The default site list is `["indeed"] + (["linkedin"] if proxies else [])`. Naukri is in `SITE_SOURCE` and in the module docstring, but never in the list — even with proxies configured. |
+| **Naukri can never run** | The default site list was `["indeed"] + (["linkedin"] if proxies else [])`. Naukri was in `SITE_SOURCE` and in the module docstring, but never in the list — even with proxies configured. *Fixed; and since 2026-08-08 it runs on its own client with 147 targets.* |
 | **`source_scoped = True`** | Tells the classifier "keep anything you cannot place". This is the same blanket-trust flag that was measured wrong for the niche tier (30% of Unstop intake was telecalling and telesales). Unverified here. |
 | **No India filter** | ATS and Workday both call `is_india()` per row. JobSpy relies only on `country_indeed="india"` and the location term. |
 | **No health verdict** | A failed query just `continue`s. If every query failed the run still records `ok=True`, the breaker never counts it, and the only signal is the much later zero-fetch alert. |
@@ -74,7 +75,7 @@ re-run them.
 |---|---|---|
 | **Indeed** | works, no proxy | ~0.8–1.1 s per query, **100% of rows dated** |
 | **LinkedIn** | works, **no proxy**, at `results_wanted=10` | The known rate-limit is about paging *deep*, not about querying at all |
-| **Naukri** | `406 recaptcha required` without a proxy | Needs a proxy |
+| **Naukri** | ~~`406 recaptcha required` without a proxy~~ **Superseded 2026-08-08:** the 406 is one stale header in jobspy, not a proxy problem. See sources-and-adapters.md. | Own client |
 
 ### 3.2 The failure surface — this is the important table
 
@@ -194,7 +195,7 @@ linkedin "software engineer" @ India:  3h -> 66 rows   6h -> 96   24h -> 96   72
 So one LinkedIn query has roughly 66 fresh jobs in 3 hours. At a 2h pace tier the 6h recency
 window (`JOBSPY_HOURS_OLD`) is a 3x safety factor, which is right — a missed tick still catches up.
 
-**Naukri answers nothing, from any IP.** Zero rows in 0.4s, every window, every depth. Running it
+**Naukri answers nothing, from any IP.** Zero rows in 0.4s, every window, every depth. *(Corrected 2026-08-08: this is true of JOBSPY, not of Naukri. The library sends an `Nkparam` captured in 2024; minting it makes the same endpoint return 100 rows per request. The conclusion below about waiting upstream was drawn from a library bug.)* Running it
 through the production path confirms the hardening works on a live board:
 
 ```
@@ -856,7 +857,13 @@ Lowering `JOBSPY_HOURS_OLD` toward the 6h production value is what should move i
 
 ---
 
-## 8. Known overlap: Naukri twice
+## 8. Known overlap: Naukri twice -- RESOLVED 2026-08-08
+
+Resolved by deleting the browser path. `src/adapters/naukri.py` and the `naukri` SourceSpec are
+gone; Naukri runs only inside this tier, through `src/sources/naukri.py`. The section below is
+kept because the reasoning is still the right reasoning -- it just no longer applies to Naukri.
+
+### (historical)
 
 Naukri is reachable two ways — through JobSpy here, and through the headed-browser adapter
 (`src/adapters/naukri.py`, currently a 38-line stub) destined for the second server. Running both

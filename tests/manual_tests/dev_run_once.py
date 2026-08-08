@@ -38,7 +38,6 @@ RUN = {
     "workday":   False,
     "jobspy":    False,   # queue-backed; see docs/jobspy-adapter-design.md
     "niche":     True,    # queue-backed; see docs/niche-adapter.md
-    "naukri":    False,   # WIP - headed browser, not finished
     "wellfound": False,   # WIP - headed browser, not finished
 }
 BOARDS_PER_SOURCE   = 25     # registry sources: India boards to force-due (ATS = N per kind)
@@ -76,7 +75,7 @@ JOBSPY_RESET_CACHE  = True   # durable by design; clear it so each E2E run start
 # Restrict the run to some boards. Three at once is hard to read when only one is being worked
 # on, and Indeed needs no proxy so it can be finished independently of the phones.
 # None = all of them. e.g. ["indeed"]
-JOBSPY_ONLY_SITES   = ["linkedin"]
+JOBSPY_ONLY_SITES   = ["naukri"]
 EMBED               = True   # run the embedding sweep after ingest
 # deliver to the LIVE bot (needs the bot running -- pre-checked). Set DEV_NO_DELIVER=1 to
 # validate the ingest half (fetch -> pipeline -> write -> embed) without starting the bot.
@@ -123,10 +122,10 @@ os.environ.setdefault("DEVELOPMENT_MODE", "1")
 os.environ["DELIVERY_ENABLED"] = "1" if DELIVER else "0"
 _ENABLE_FLAG = {"ats": "ATS_INGESTER_ENABLED", "workday": "WORKDAY_ENABLED",
                 "jobspy": "JOBSPY_ENABLED", "niche": "NICHE_ENABLED",
-                "naukri": "NAUKRI_ENABLED", "wellfound": "WELLFOUND_ENABLED"}
+                "wellfound": "WELLFOUND_ENABLED"}
 _DELIVER_FLAG = {"ats": "ATS_DELIVER", "workday": "WORKDAY_DELIVER",
                  "jobspy": "JOBSPY_DELIVER", "niche": "NICHE_DELIVER",
-                 "naukri": "NAUKRI_DELIVER", "wellfound": "WELLFOUND_DELIVER"}
+                 "wellfound": "WELLFOUND_DELIVER"}
 for _name in SELECTED:
     os.environ[_ENABLE_FLAG[_name]] = "1"     # enable the source
     os.environ[_DELIVER_FLAG[_name]] = "1"    # mark its jobs deliverable (pipeline `deliverable`)
