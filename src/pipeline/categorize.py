@@ -363,6 +363,23 @@ CATEGORY_RULES = [
 ]
 
 # Clearly NON-tech roles -> drop even if a broad tech word appears (e.g. "Sales Engineer").
+# Checked BEFORE the bucket match, which is the whole point of it existing separately.
+#
+# The normal veto (NON_TECH_RE) runs at step 2, after a category keyword in the title has already
+# won at step 1 -- so "HVAC Application Engineer" was kept because `application engineer` is a
+# bucket keyword, and "quality engineer electroplating" because `quality engineer` is. The veto
+# never got a turn. Reordering the whole function would let every soft non-tech word outrank a
+# genuine tech title, which is the failure the step-1-first design was built to avoid.
+#
+# So this list is deliberately TINY and holds one kind of word: a trade term with no software
+# reading whatsoever. Nothing here can appear in a real software title, which is why it is safe
+# to let it beat a bucket. If a term is even slightly dual-use it belongs in NON_TECH_RE instead
+# -- that is where "pharma" and "biotech" would go if we ever added them, and why we have not.
+HARD_NON_TECH_RE = re.compile(
+    r"\b(hvac|electroplating|injection mold(ing)?|injection mould(ing)?|tool and die|"
+    r"foundry|forging|sheet metal|quantity survey(or|ing)?|draughts(man|men)|draftsman|"
+    r"highway|piping)\b", re.I)
+
 NON_TECH_RE = re.compile(
     r"\b(sales|business development|\bbd\b|marketing|\bseo\b|content writer|copywriter|social media|"
     r"human resource|\bhr\b|recruit(er|ment|ing)|talent acquisition|finance|account(ant|ing|s)|auditor|"
@@ -370,10 +387,33 @@ NON_TECH_RE = re.compile(
     r"professor|lecturer|driver|delivery boy|warehouse|chef|cook|waiter|receptionist|front desk|telecaller|"
     r"call cent(er|re)|\bbpo\b|field sales|retail|cashier|housekeeping|security guard|security officer|"
     r"watchman|bouncer|electrician|plumber|"
-    r"civil engineer|mechanical engineer|electrical engineer|chemical engineer|production engineer|site engineer|"
-    r"mechatronics engineer|design engineer|aerospace engineer|automotive engineer|hardware engineer|"
-    r"structural engineer|industrial engineer|process engineer|plant engineer|thermal engineer|"
-    r"sales engineer|service engineer|interior design|jewellery|real estate|insurance|"
+    # `engineer(ing)?`, not `engineer`. The alternation sits inside \b(...)\b, so "mechanical
+    # engineer" could not match "Mechanical ENGINEERING Professional" -- the trailing \b fails
+    # between "engineer" and "ing". Every one of these disciplines was reachable that way, and
+    # live Naukri rows walked straight through the gap.
+    r"civil engineer(ing)?|mechanical engineer(ing)?|electrical engineer(ing)?|"
+    r"chemical engineer(ing)?|production engineer(ing)?|site engineer(ing)?|"
+    r"mechatronics engineer(ing)?|design engineer(ing)?|aerospace engineer(ing)?|"
+    r"automotive engineer(ing)?|hardware engineer(ing)?|structural engineer(ing)?|"
+    r"industrial engineer(ing)?|process engineer(ing)?|plant engineer(ing)?|"
+    r"thermal engineer(ing)?|sales engineer(ing)?|service engineer(ing)?|"
+    # Disciplines Naukri files under "Engineering - Software & QA" that are not software at all.
+    # Measured 2026-08-08 against a keyword-less city feed: these were the only jobs our matrix
+    # "missed", and every one was this classifier keeping a job it should have dropped --
+    # "Assistant Highway Engineer", "Estimation and Planning Engineer" at a property developer,
+    # "Graduate Engineer" at a construction firm, "Senior Engineer- Injection Mold Design".
+    #
+    # Each term here has NO software reading, which is the bar for adding one. Deliberately NOT
+    # added: bare "pharma", "biotech" or "project engineer" -- a real "Software Engineer, Pharma"
+    # exists and a bare veto on the domain would drop it.
+    r"environmental engineer(ing)?|biomedical engineer(ing)?|marine engineer(ing)?|"
+    r"petroleum engineer(ing)?|mining engineer(ing)?|agricultur(e|al) engineer(ing)?|"
+    r"\bhighway\b|\bhvac\b|\bpiping\b|electroplating|injection mold(ing)?|injection mould(ing)?|"
+    r"tool and die|sheet metal|foundry|forging|\bcasting\b|"
+    r"quantity survey(or|ing)?|estimation engineer|cost estimation|estimation and planning|"
+    r"billing engineer|site supervisor|site coordinator|\bmechanical\b|"
+    r"safety engineer|fire safety|\behs\b|"
+    r"interior design|jewellery|real estate|insurance|"
     r"relationship manager|branch manager|store manager|barista|beautician|counsell?or|dietitian|"
     # "Account Manager" is a sales role. It has to be named here because BROAD_TECH_RE now knows
     # technology names, and titles like "Account Manager - TSG, ITS, AWS India" would otherwise
@@ -495,6 +535,8 @@ def classify_category(title, extra="", source_scoped=False, extra_is_prose=False
     # at its very start or end too.
     title_norm = " " + " ".join(_norm(title).split()) + " "
     extra_norm = " " + " ".join(_norm(extra).split()) + " "
+    if HARD_NON_TECH_RE.search(title_norm):    # 0) a trade word no software job can carry
+        return None
     for cat, kws in _CATEGORY_RULES_NORM:      # 1) specific tech bucket in the TITLE wins
         if any(k in title_norm for k in kws):
             return cat

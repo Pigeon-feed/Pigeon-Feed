@@ -179,6 +179,21 @@ COVERAGE = |tech_S AND M| / |tech_S|
       TITLE classifier happily keeps "Instagram Stories vs. Feed" as tech. 11 of 45 "tech" rows
       were not jobs. A city-scoped feed was 35–38% tech; the country one was 11%.
 - [ ] **Report a confidence interval.** 61/72 is 84.7% with a 95% CI of 76–93%. Quote the range.
+- [ ] **A coverage miss is often a CLASSIFIER bug, not a fetch bug.** Naukri measured 182/190 =
+      95.8%, and all 8 "misses" turned out to be jobs our own classifier had wrongly called tech
+      -- "Assistant Highway Engineer", "Graduate Engineer" at a construction firm, "Inside B2B
+      Sales Executive". Of the real tech jobs we had found 182 of 182. Always read the misses
+      before spending a single request on widening the matrix: the fix may be in the rules.
+- [ ] **When you tighten a SHARED rule, diff it over real stored rows first.** The classifier is
+      used by every source, and Indeed's behaviour is not to be disturbed. Snapshot how every
+      stored job classifies, make the change, re-classify, and print every row that MOVED --
+      then read them. 11 of 4,601 moved, all correct drops, none newly kept, none re-bucketed.
+      Pair it with a must-survive list of real tech titles containing the risky words, because a
+      drop rule that removes a real job is worse than the leak it fixes.
+- [ ] **Check WHERE in the function your rule lands.** A veto added to the general non-tech list
+      still lost to a category-bucket match that runs earlier, so "HVAC Application Engineer"
+      stayed. A rule that must always win needs its own check ahead of the bucket step -- and
+      then it may only hold words with no dual meaning at all.
 - [ ] **Read the MISSES, not the percentage.** They name the vocabulary you lack, and they
       cluster. LinkedIn's were two families: enterprise product ECOSYSTEMS (SAP/Oracle/Workday/
       Shopify are module markets, not one job each) and MANAGER-level titles.
@@ -382,10 +397,11 @@ A drop rate is only meaningful once you know *what* is being dropped.
       back door too: a per-board block must not accumulate toward the device-wide failure count.
 - [ ] **Measure RECOVERY, not just the threshold.** Knowing where the wall is only helps if you
       can also come back from it, and a mobile IP cannot be rotated on demand -- it needs
-      airplane mode on a phone somebody is using. Measured on Naukri: a lightly used IP stayed
-      clean, one that spent 400 requests in 20 minutes was FLAPPING 40 minutes later, and one
-      that spent ~2,000 over a session was refused for over an hour. So the block outlives its
-      cause and clears gradually.
+      airplane mode on a phone somebody is using. Measured on Naukri over a 3-hour watch: a
+      lightly used IP stayed clean, one that spent 400 requests in 20 minutes never stabilised
+      (still alternating 200/406 at 3 hours), and one that spent ~2,000 was refused for the whole
+      3 hours with no recovery. The block long outlives its cause -- so plan on losing that
+      device for the day, not for a cooldown.
 - [ ] **Prefer a voluntary ceiling to a recovery strategy.** When recovery is slow and the IP
       cannot be swapped, the useful engineering is never reaching the limit. Cap requests per
       phone per board per hour, sized from measured production volume with real headroom

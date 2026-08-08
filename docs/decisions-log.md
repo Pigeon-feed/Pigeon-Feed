@@ -114,6 +114,21 @@ edge; the bot owns per-user volume. **Status: Active.**
 
 ## LinkedIn / the JobSpy tier
 
+### Trade engineering is dropped, with a hard veto that outranks the bucket match
+
+**2026-08-08.** Two changes to the shared classifier. `NON_TECH_RE` gained the trade disciplines
+and `engineer(ing)?` on each; a new, small `HARD_NON_TECH_RE` is checked BEFORE the category
+bucket. **Why the second one exists:** step 1 returns as soon as a CATEGORY_RULES keyword matches
+the title, so "HVAC Application Engineer" was kept by `application engineer` and "quality engineer
+electroplating" by `quality engineer` -- the veto never ran. Reordering the whole function would
+let any soft non-tech word outrank a genuine tech title, which is the failure step-1-first was
+designed to prevent, so the hard list is a scalpel: only words that cannot appear in a real
+software title. **Why "pharma" and "biotech" are in NEITHER list:** a real "Software Engineer,
+Pharma" exists and a domain veto would drop it; the cost is that "Manager QA(Biotech)" is still
+kept, which is the right side to err on. **Validated** against 4,601 stored jobs from 8 sources:
+11 changed, all correct drops, none newly kept, none re-bucketed, and 36 risky-but-real tech
+titles all survived.
+
 ### A block cools one BOARD; only a transport error benches the phone
 
 **2026-08-08.** `proxy_pool.report(..., site=...)` puts a BLOCKED verdict on a `(phone, board)`

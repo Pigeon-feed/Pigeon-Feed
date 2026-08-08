@@ -324,3 +324,75 @@ class TestLinkedInHarvestRecoveries:
     ])
     def test_still_dropped(self, title):
         assert classify_category(title) is None
+
+
+class TestTradeEngineeringIsNotSoftwareEngineering:
+    """Naukri files mechanical, civil and HVAC roles under "Engineering - Software & QA", and the
+    classifier kept them because it sees the bare word "engineer".
+
+    Found 2026-08-08 by the coverage measurement: the only jobs our matrix appeared to MISS were
+    jobs this classifier should never have called tech in the first place. Verified against 4,601
+    stored jobs from 8 sources -- 11 changed, all of them correct drops, none newly kept and none
+    re-bucketed.
+    """
+
+    @pytest.mark.parametrize("title", [
+        # the (ing)? gap: the alternation sits inside \b(...)\b, so "mechanical engineer" could
+        # never match "Mechanical ENGINEERING Professional" -- the trailing \b fails mid-word.
+        "Mechanical Engineering Professional", "Civil Engineering Lead",
+        "Electrical Engineering Manager", "Process Engineering- Sr. Engineer",
+        "Chemical Engineering & Biotechnology", "Structural Engineering Specialist",
+        # disciplines with no software reading
+        "Environmental Engineer", "Biomedical Engineer", "Marine Engineer",
+        "Assistant Highway Engineer", "Piping Design Engineer", "Quantity Surveyor",
+        "Draughtsman - Mechanical", "Sheet Metal Design Engineer", "Safety Engineer",
+        "Cost and Estimation Engineer", "Estimation and Planning Engineer",
+        "Billing Engineer (Civil)", "Site Coordinator", "Mechanical Technical Assistant",
+        "Graduate Engineer Trainee - Mechanical",
+        "Senior Engineer: Data Center - Mechanical & Thermal",
+    ])
+    def test_trade_engineering_titles_are_dropped(self, title):
+        assert classify_category(title) is None
+
+    @pytest.mark.parametrize("title", [
+        "HVAC Application Engineer @ PUNE",       # `application engineer` is a bucket keyword
+        "quality engineer electroplating",        # `quality engineer` is a bucket keyword
+        "Senior Engineer- Injection Mold Design & Development",
+    ])
+    def test_a_hard_veto_beats_a_bucket_match(self, title):
+        """These were kept because a CATEGORY_RULES keyword wins at step 1, before the non-tech
+        veto ever runs. HARD_NON_TECH_RE is checked first for exactly this reason -- and it holds
+        only trade words that cannot appear in a real software title."""
+        assert classify_category(title) is None
+
+    @pytest.mark.parametrize("title", [
+        # each of these contains a word the new rules touch, and each is a real tech job
+        "Site Reliability Engineer", "Site Reliability Engineering Manager",
+        "Software Engineer - Pharma Domain", "Biotech Data Scientist",
+        "Broadcasting Platform Engineer", "Data Pipeline Engineer",
+        "Build and Release Engineer", "Embedded Software Engineer", "Firmware Engineer",
+        "Engineering Manager", "Principal Engineer - Distributed Systems",
+        "Cloud Infrastructure Engineer", "Systems Engineer", "Platform Engineer",
+        "Application Security Engineer", "Performance Engineer",
+        "Software Development Engineer in Test",
+    ])
+    def test_real_tech_titles_still_survive(self, title):
+        """A drop rule that also removes a real tech job is worse than the leak it fixes -- the
+        reader never sees the job at all. All 36 checked titles survived."""
+        assert classify_category(title) is not None
+
+    def test_dual_use_domains_are_deliberately_not_vetoed(self):
+        """"pharma" and "biotech" are NOT in either list, on purpose: a real "Software Engineer,
+        Pharma" exists, and a bare domain veto would drop it. The cost is that "Manager
+        QA(Biotech)" is still kept -- one job, and the right side to err on."""
+        from src.pipeline.categorize import HARD_NON_TECH_RE, NON_TECH_RE
+        for term in ("pharma", "biotech"):
+            assert not HARD_NON_TECH_RE.search(f" {term} ")
+            assert not NON_TECH_RE.search(f" {term} ")
+
+    def test_the_hard_list_stays_small(self):
+        """It beats a bucket match, so every entry must be a word no software title can carry.
+        If this fails because the list grew, check each new term against that bar."""
+        from src.pipeline.categorize import HARD_NON_TECH_RE
+        terms = HARD_NON_TECH_RE.pattern.count("|")
+        assert terms <= 20, "HARD_NON_TECH_RE is a scalpel; put dual-use words in NON_TECH_RE"

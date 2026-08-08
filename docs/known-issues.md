@@ -39,14 +39,17 @@ the pipeline ingests and runs correctly. Fix these in a future iteration.
 - **The per-IP volume ceiling is bounded but not pinned, and recovery is slow.** Measured
   2026-08-08:
 
-  | IP | volume spent | outcome |
+  Watched for **three hours** afterwards, one probe every four minutes:
+
+  | IP | volume spent | outcome over the 3h watch |
   |---|---|---|
   | proxy 2 | light use only | clean throughout |
-  | proxy 1 | 400 requests in 20 min (~1,200/h) | clean at the time, then FLAPPING 40 min later (200/406/406/200/406) |
-  | laptop | ~2,000 requests over the session | refused continuously for **over an hour** |
+  | proxy 1 | 400 requests in 20 min (~1,200/h) | **never stabilised** -- still alternating 200/406 at the 3h mark |
+  | laptop | ~2,000 requests over the session | **refused for the entire 3 hours** (~4h since throttle), no recovery at all |
 
-  So the wall is cumulative per IP, the block outlives the burst that caused it, and it clears
-  gradually as the rolling window advances rather than at a fixed deadline.
+  So the wall is cumulative per IP, the block long outlives the burst that caused it, and a
+  heavily burned IP does not come back the same working day. An earlier note here said it
+  "clears gradually" -- that was written from the first 40 minutes and was too optimistic.
 
   **Production is far under it.** 147 Naukri targets polled every ~1.9h at ~1 request each is
   **~41 requests/hour/phone on two phones** (83 on one) -- roughly 3% of the rate that caused
@@ -61,12 +64,16 @@ the pipeline ingests and runs correctly. Fix these in a future iteration.
   Engineer", "Assistant Highway Engineer", "Graduate Engineer" at a construction firm,
   "Estimation and Planning Engineer" at a property developer, "Inside B2B Sales Executive". Of the
   real tech jobs in that sample we found **182 of 182**. So the work left is precision, not reach.
-- **~1.5% of Naukri rows are not software jobs.** Naukri's "Engineering - Software & QA"
-  department contains some mechanical and HVAC roles, and the title classifier keeps a few of
-  them: 6 of 400 sampled ("Senior Engineer- Injection Mold Design", "HVAC Application Engineer",
-  "Mechanical Technical Assistant", "Site Coordinator"). Well inside the product bar, and fixing
-  it means adding drop signals to the SHARED classifier, which affects every source -- so it is
-  recorded rather than rushed.
+- ~~~1.5% of Naukri rows are not software jobs.~~ **FIXED 2026-08-08.** `NON_TECH_RE` gained the
+  trade disciplines and an `(ing)?` on each (the alternation sits inside `\b(...)\b`, so
+  "mechanical engineer" could never match "Mechanical ENGINEERING Professional"), plus a small
+  `HARD_NON_TECH_RE` checked BEFORE the bucket match -- needed because "HVAC Application
+  Engineer" was kept by the `application engineer` bucket at step 1, before any veto ran.
+  Validated against 4,601 stored jobs from 8 sources: **11 changed, all correct drops, none newly
+  kept, none re-bucketed**, and all 36 hand-picked risky tech titles survived (Site Reliability
+  Engineer, Software Engineer - Pharma Domain, Broadcasting Platform Engineer).
+  **Residual: one title**, "Manager QA(Biotech)". Vetoing "biotech" outright would drop a real
+  "Biotech Data Scientist", so the dual-use domains are deliberately left out of both lists.
 - **One phone does not meet the freshness target at the current matrix size.** 1,752 LinkedIn
   targets need two healthy devices: 2 phones give a 1.42h hot interval (~2.0h worst
   posted→delivered), 1 phone gives 2.47h (~3.05h, over). The promise holds in the normal state
