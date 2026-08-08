@@ -92,6 +92,26 @@ store — that caches the last-reconciled fingerprint.)
 
 ---
 
+### `detail_status` — a row that still owes its job description
+
+`pending | done | unavailable | (absent)`. Set when a source needed a second request to place the
+experience and could not make it — a slow or benched proxy, a refused detail fetch.
+
+It exists because **an unknown experience is not neutral**: the bot's scorer reads it as
+match-all, so the job is delivered to a fresher and a ten-year engineer alike. Nothing used to
+revisit those rows — the structured sources set `needs_enrichment = False`, so the RSS worker
+skips them by design, and a row kept its unknown experience for its whole 14-day life. Measured
+on identical code minutes apart: **85.0% of jobs banded on a healthy proxy, 65.3% when it was
+benched.**
+
+`src/pipeline/enrich_detail.py` settles the debt on a 4-minute sweep, and the delivery worker
+holds a `pending` row for `DELIVER_DETAIL_GRACE_MINUTES` before sending it anyway. `done` means
+the description was READ — including when it genuinely states no requirement, because re-reading
+it would never change that. `unavailable` means there is nothing to fetch (no id, or a 404/410).
+
+**Absent means nothing was ever owed**, which is every other source, so any query filtering on it
+must tolerate a missing field.
+
 ## SQLite registry (`data/registry.db`)
 
 WAL-mode, single cached connection, a process-wide `RLock` serializing all access. Two

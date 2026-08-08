@@ -112,6 +112,54 @@ edge; the bot owns per-user volume. **Status: Active.**
 
 ---
 
+## LinkedIn / the JobSpy tier
+
+### LinkedIn has its own client; Indeed and Naukri stay on python-jobspy
+**Status:** Active (2026-08-06). **Decision:** `sources/jobspy.py::native_fetcher_for` dispatches
+LinkedIn to `sources/linkedin.py`; the queue, proxy pool, throttle, verdicts, tiering, metrics and
+alerting are unchanged. **Why:** jobspy loses the posting date on ~98% of fresh LinkedIn jobs (it
+matches only `job-search-card__listdate`, while anything inside ~24h carries
+`...--new`), pages with `start += len(running_total)` so it never fetches whole ranges of
+results, and costs 0.55s/row against 0.05s — almost all of it its own sleep. Indeed is
+deliberately untouched: `indeed_raw.py` already reads the raw GraphQL payload, so a rewrite there
+would gain nothing, and its remaining coarseness is Indeed's own data.
+
+### There is deliberately NO fallback from our client to jobspy
+**Status:** Active. **Decision:** a `LINKEDIN_NATIVE_CLIENT` switch was written and removed the
+same day. **Why:** jobspy reads the *same* endpoint with the *same* card classes, so a markup
+change or a refusal takes out both paths identically — it protects against nothing. And if it
+ever fired it would keep returning rows and reporting `ok` while losing the date, which is a
+quality loss hidden behind a healthy verdict. A broken parser must break loudly.
+
+### Experience is BOUGHT with a second request, and the debt survives a failure
+**Status:** Active (2026-08-07). **Decision:** the job description is fetched for every row whose
+TITLE could not place the experience; rows that could not be reached carry `detail_status:
+pending` and a 4-minute sweep settles them, with delivery holding them 20 minutes. **Why:** the
+scorer reads an unknown experience as match-all, so the job goes to freshers and seniors alike.
+Measured on identical code minutes apart: 85.0% banded on a healthy proxy, 65.3% on a benched
+one. Decoupling makes freshness a property of the fetch and quality independent of the network.
+
+### Proxy selection is latency-weighted; strict priority was removed
+**Status:** Active (2026-08-07), supersedes "priority, never round-robin" for SELECTION only.
+**Decision:** `choose` picks the healthy phone that can serve soonest — `(ready_by_pace, latency,
+last_used)` — across every device. **Why:** priority pinned every request to phone 1 even when
+phone 1 was the slow one; measured, that turned a 1.35h sweep into a 6.5h one. Latency is a
+TIEBREAK, not a penalty: a phone's rate budget is set by the pace, so a slow device still adds a
+full budget's throughput, and scoring it `+latency` starved an 8s phone completely.
+
+### The pacer belongs with whatever the rate limit applies to
+**Status:** Active. **Decision:** the per-phone pacer in `proxy_pool` is handed to the fetcher and
+to the enrichment sweep, and fires before EVERY request. **Why:** this broke twice. A per-target
+pacer let two concurrent targets emit ~80 req/min against a demonstrated-safe ~38; a per-sweep
+pacer let enrichment run its own 37.5 req/min stream alongside the fetch tick's, through the same
+device. LinkedIn limits an IP, so the interval lives with the phone.
+
+### Search terms are per-site
+**Status:** Active (2026-08-07). **Decision:** `EXTRA_TERMS[site]` on top of the shared
+`CATEGORY_TERMS`; LinkedIn runs 146 terms, Indeed and Naukri 49. **Why:** a term's value is a
+property of how that board indexes titles, and the LinkedIn probes were never run against Indeed.
+Adding them everywhere is 324 more Indeed targets against a `hot` tier it must still serve.
+
 ## Observability & deploy
 
 ### Canonical wide events + `/metrics` pull server

@@ -107,6 +107,36 @@ into a live queue.
 
 ---
 
+## What a pace tier means when the queue is oversubscribed
+
+A tier is a nominal interval, not a guarantee, and the difference matters once a matrix outgrows
+its capacity. It does **not** mean the tiers stop working.
+
+Targets are served **oldest `next_poll_at` first**. A `hot` target re-enters the queue 1h after
+being served, a `fast` one 2h after. Under oversubscription every target waits the *same* extra
+queue lag `L`, so:
+
+```
+hot polls every (1 + L)      fast polls every (2 + L)
+solve:  H/(1+L) + F/(2+L) = capacity
+```
+
+Because `L` is shared, **the ratio between the tiers survives** — `hot` stays roughly 1.7×
+more frequent than `fast`. An earlier model of `effective = max(tier, sweep)` was wrong: it
+collapsed both tiers into one number and made it look as though the tiers were cancelled.
+
+Worked from LinkedIn's measured 58% hot share, 1,752 targets:
+
+| | queue lag `L` | hot | fast |
+|---|---|---|---|
+| 1 phone (623 polls/h) | 1.47 h | 2.47 h (9.7×/day) | 3.47 h |
+| 2 phones (1,020 polls/h) | 0.42 h | **1.42 h (16.9×/day)** | 2.42 h (9.9×/day) |
+
+**So nothing polls at the nominal 1h.** `hot` means "first in line", not "hourly". That is still
+the right behaviour for the product: a target is `hot` *because* it keeps producing, so the jobs
+concentrate in the queries polled most often, and widening a matrix costs the QUIET tail its
+frequency first.
+
 ## Bootstrap & reconcile (event-driven sync)
 
 `main.py` wires two operations, both gated on the source being enabled:

@@ -23,6 +23,31 @@ the pipeline ingests and runs correctly. Fix these in a future iteration.
   type to a safe default; the ATS + Workday adapter loops `str(...)`-coerce `title`/`location`;
   and `parse_relative_date` no longer throws on a non-string.
 
+## JobSpy / LinkedIn tier — open before or soon after enabling
+
+- **Naukri holds 588 proxied targets that cannot succeed.** It answers `406 recaptcha required`
+  from every IP, so ~25% of the proxied queue produces nothing. The verdict logic handles it
+  correctly (blocked, site cooled 1h, no alert, no run failure) but the budget is wasted.
+  Deliberately left in place until the headed-browser adapter lands; removing `"naukri"` from
+  `DEFAULT_SITES` reclaims it in one line.
+- **One phone does not meet the freshness target at the current matrix size.** 1,752 LinkedIn
+  targets need two healthy devices: 2 phones give a 1.42h hot interval (~2.0h worst
+  posted→delivered), 1 phone gives 2.47h (~3.05h, over). The promise holds in the normal state
+  and degrades on a single phone — a deliberate trade against permanently capping coverage.
+- **Cold start is ~2.8h per sweep** (every row new, so ~12 requests per target instead of ~2.7).
+  One-time and self-resolving, but the first day is slower than steady state.
+- **Coverage is ~85%, not 100%.** Measured against an independent sample for one city; the
+  residual is a long tail with no family left (`Oracle Fusion HCM`, `Oracle EPM`, `MDM
+  Developer`). Those Oracle terms scored *marginal* (4–7 kept-new) rather than ADD, so they are
+  headroom rather than an oversight.
+- **`linux administrator` classifies as ui/ux and product design.** A classifier bug, not a
+  search one: it inflates that bucket and hides an infrastructure term.
+- **The `broken` verdict has never fired against the live board.** Every other verdict was
+  confirmed live; `broken` (markup changed) is verified only synthetically.
+- **No multi-day soak has been run.** Everything is single-run plus a validated lag model. The
+  steady-state distribution needs the scheduler running for hours, which belongs after merge
+  behind `JOBSPY_DELIVER=0`.
+
 ## Cosmetic / stale docs
 
 - **`tests/manual_tests/dev_run_once.py` docstring is stale.** The script runs ATS *and* Workday,

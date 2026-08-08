@@ -32,6 +32,21 @@ or unknown-date jobs are never delivered** — the freshness filter excludes the
 
 ---
 
+### The grace period for a row that still owes its description
+
+`deliver_pending` holds back a job with `detail_status: "pending"` until it is
+`DELIVER_DETAIL_GRACE_MINUTES` (20) old. Such a row has an unknown experience, and the bot's
+scorer reads unknown as **match-all** — so sending it immediately means a fresher and a ten-year
+engineer both receive it, and one of them opens something out of their league.
+
+It is a **grace period, not a gate**. Past the window the job is delivered anyway, unplaced:
+slightly worse targeting beats never being sent, and being early is the whole value of the
+aggregator tier. The enrichment sweep runs every 4 minutes, so it usually wins the race.
+
+The clause is `$or` over `detail_status != pending`, `first_seen <= grace`, and `first_seen`
+missing — the last one because **every other source sets no `detail_status` at all** and must be
+unaffected.
+
 ## The feed↔bot contract
 
 `BotClient` ([`src/delivery/bot_client.py`](../src/delivery/bot_client.py)) POSTs (via
