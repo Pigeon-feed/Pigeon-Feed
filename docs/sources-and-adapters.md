@@ -182,6 +182,17 @@ request. So none of LinkedIn's second-stage machinery applies -- no `detail_stat
 enrichment sweep, no delivery grace period. Measured on a live run: 692 jobs written, 100% with
 a banded experience and 100% with a posting time.
 
+**Coverage: 95.8%, measured properly (95% CI 92-98%).** The baseline is a **keyword-less,
+department-less feed scoped to one city** -- city is independent of what the job IS, so it cannot
+correlate with our vocabulary or with the employer's department tag. It has to be a CITY feed
+because Naukri only sorts a result set it can hold: a city feed (~13k) is strictly monotonic by
+freshness, the country feed (669k) is not. An earlier attempt used the unfiltered country feed and
+produced a figure that had to be thrown away.
+
+Reading the 8 misses matters more than the number: every one is our classifier keeping a non-tech
+job ("Assistant Highway Engineer", "Graduate Engineer" at a construction firm, "Inside B2B Sales
+Executive"). Of the real tech jobs in that sample, **182 of 182** were found.
+
 **Coverage comes from two paths.** Naukri publishes its own department taxonomy
 (`functionAreaIdGid`), so a `dept:tech` target asks for "all fresh jobs in the four tech
 departments" -- coverage by construction rather than by vocabulary, and ~50x cheaper per job. It

@@ -362,7 +362,9 @@ class JobSpyAdapter:
         for attempt in (1, 2):
             label, url = (None, None)
             if needs:
-                label, url = pool.choose(exclude=tried)
+                # `site` matters: a phone cooling because Naukri refused it is still
+                # a good phone for LinkedIn.
+                label, url = pool.choose(exclude=tried, site=site)
                 if not url:
                     # With JOBSPY_ALLOW_DIRECT the caller has accepted using the plain IP for
                     # these boards, so a missing phone degrades to direct instead of failing.
@@ -398,6 +400,12 @@ class JobSpyAdapter:
                 v = meta.get("verdict")
                 pool.report(label, "blocked" if v == js.BLOCKED
                             else "error" if v == js.PROXY_ERROR else "ok",
+                            # Scope a BLOCK to this board. A transport error is reported without
+                            # a site inside `report` and stays device-wide.
+                            site=site,
+                            # The real number of HTTP calls, not 1 per target -- the hourly
+                            # allowance is about requests, and a target may page several times.
+                            requests=max(1, meta.get("pages", 0) + meta.get("detail_calls", 0)),
                             # Per-TARGET wall clock over the requests it made, so the pool
                             # compares like with like: a target that paged twice and enriched
                             # ten rows is not "slower" than one that did two requests.

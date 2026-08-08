@@ -36,11 +36,31 @@ the pipeline ingests and runs correctly. Fix these in a future iteration.
   which is right for the common case, so a key rotation would present as a permanently blocked
   source rather than an alert. The distinguishing signal is that a rotation fails on EVERY proxy
   at once and never recovers -- nothing watches for that yet.
-- **The per-IP volume ceiling is bounded but not pinned.** One phone served 400 consecutive
-  requests over 20 minutes (~1,200/h) with zero refusals, while a laptop that had made roughly
-  800 requests in 40 minutes was refused for at least 20 minutes afterwards. So the wall is
-  somewhere above 400 and it is cumulative, not a burst rate. Pacing does not avoid it; only
-  volume per IP does.
+- **The per-IP volume ceiling is bounded but not pinned, and recovery is slow.** Measured
+  2026-08-08:
+
+  | IP | volume spent | outcome |
+  |---|---|---|
+  | proxy 2 | light use only | clean throughout |
+  | proxy 1 | 400 requests in 20 min (~1,200/h) | clean at the time, then FLAPPING 40 min later (200/406/406/200/406) |
+  | laptop | ~2,000 requests over the session | refused continuously for **over an hour** |
+
+  So the wall is cumulative per IP, the block outlives the burst that caused it, and it clears
+  gradually as the rolling window advances rather than at a fixed deadline.
+
+  **Production is far under it.** 147 Naukri targets polled every ~1.9h at ~1 request each is
+  **~41 requests/hour/phone on two phones** (83 on one) -- roughly 3% of the rate that caused
+  trouble. `Config.PROXY_SITE_HOURLY_CAP` rests a phone at 300/h so a runaway matrix cannot reach
+  the wall either. What is NOT yet proven is a full day at production volume; the measurements
+  above are burst tests, and only a soak will confirm there is no daily ceiling underneath.
+  This matters more than it looks: a mobile IP cannot be rotated on demand -- it needs airplane
+  mode on a phone somebody is using -- so a burned IP cannot simply be replaced.
+- **The classifier over-keeps on Naukri, and it is the ONLY coverage gap left.** Measured against
+  a keyword-less, department-less city feed (see below), coverage is **182/190 = 95.8%** -- and all
+  8 misses are our own classifier's false positives, not jobs Naukri hid: "Environmental
+  Engineer", "Assistant Highway Engineer", "Graduate Engineer" at a construction firm,
+  "Estimation and Planning Engineer" at a property developer, "Inside B2B Sales Executive". Of the
+  real tech jobs in that sample we found **182 of 182**. So the work left is precision, not reach.
 - **~1.5% of Naukri rows are not software jobs.** Naukri's "Engineering - Software & QA"
   department contains some mechanical and HVAC roles, and the title classifier keeps a few of
   them: 6 of 400 sampled ("Senior Engineer- Injection Mold Design", "HVAC Application Engineer",

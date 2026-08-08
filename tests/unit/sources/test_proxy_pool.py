@@ -381,3 +381,164 @@ class TestLatencyWeightedSelection:
         for _ in range(5):
             pool.report("proxy_2", "blocked")
         assert set(pool.healthy_labels()) == {"proxy_1", "proxy_3"}
+
+
+class TestABlockIsPerBoardNotPerPhone:
+    """A board refusing an IP is not the same as the phone being unreachable.
+
+    Naukri's refusal is a CUMULATIVE per-IP volume limit, so it is the block most likely to
+    actually fire -- and a mobile IP cannot be rotated on demand, it needs airplane mode on a
+    phone somebody is using. Benching the device for it took that phone away from LinkedIn for a
+    full hour over a problem LinkedIn did not have; with two phones that is half the LinkedIn
+    capacity gone for nothing.
+    """
+
+    def _pool(self):
+        return ProxyPool(urls=["http://u:p@a:1", "http://u:p@b:2"])
+
+    def test_a_naukri_block_leaves_the_phone_available_to_linkedin(self):
+        pool = self._pool()
+        pool.report("proxy_1", BLOCKED, site="naukri")
+        assert "proxy_1" not in pool.healthy_labels(site="naukri")
+        assert "proxy_1" in pool.healthy_labels(site="linkedin")
+
+    def test_choose_skips_the_phone_only_for_the_blocked_board(self):
+        pool = self._pool()
+        pool.report("proxy_1", BLOCKED, site="naukri")
+        for _ in range(4):
+            assert pool.choose(site="naukri")[0] != "proxy_1"
+        # LinkedIn may still be handed either phone, including the one Naukri refused.
+        assert {pool.choose(site="linkedin", now=1000 + i)[0] for i in range(6)}
+
+    def test_a_transport_error_still_benches_the_whole_device(self):
+        """A phone that cannot be reached cannot be reached by anyone."""
+        pool = self._pool()
+        for _ in range(3):
+            pool.report("proxy_1", ERROR)
+        assert "proxy_1" not in pool.healthy_labels(site="naukri")
+        assert "proxy_1" not in pool.healthy_labels(site="linkedin")
+        assert "proxy_1" not in pool.healthy_labels()
+
+    def test_repeated_site_blocks_never_bench_the_device_by_the_back_door(self):
+        """Three Naukri blocks must not reach PROXY_MAX_FAILURES and take LinkedIn's phone."""
+        pool = self._pool()
+        for _ in range(6):
+            pool.report("proxy_1", BLOCKED, site="naukri")
+        assert "proxy_1" in pool.healthy_labels(site="linkedin")
+        assert "proxy_1" in pool.healthy_labels()
+
+    def test_a_block_with_no_site_stays_device_wide(self):
+        """Backwards compatible: an unaware caller loses nothing."""
+        pool = self._pool()
+        pool.report("proxy_1", BLOCKED)
+        assert "proxy_1" not in pool.healthy_labels()
+        assert "proxy_1" not in pool.healthy_labels(site="linkedin")
+
+    def test_one_board_recovering_does_not_clear_another_boards_cooldown(self):
+        pool = self._pool()
+        pool.report("proxy_1", BLOCKED, site="naukri")
+        pool.report("proxy_1", OK, site="linkedin", latency_ms=800)
+        assert "proxy_1" not in pool.healthy_labels(site="naukri")
+
+    def test_the_cooldown_expires(self):
+        pool = self._pool()
+        t = 1000.0
+        pool.report("proxy_1", BLOCKED, now=t, site="naukri")
+        cool = float(getattr(Config, "PROXY_BLOCKED_COOLDOWN_S", 3600))
+        assert "proxy_1" not in pool.healthy_labels(now=t + cool - 1, site="naukri")
+        assert "proxy_1" in pool.healthy_labels(now=t + cool + 1, site="naukri")
+
+    def test_all_benched_is_about_the_device_not_one_board(self):
+        """Both phones refused by Naukri must NOT read as 'no phones', because the caller uses
+        that to decide whether to degrade to the boards that need no proxy at all."""
+        pool = self._pool()
+        pool.report("proxy_1", BLOCKED, site="naukri")
+        pool.report("proxy_2", BLOCKED, site="naukri")
+        assert pool.all_benched() is False
+        assert pool.healthy_labels(site="naukri") == []
+
+    def test_stats_shows_the_per_board_cooldown(self):
+        pool = self._pool()
+        pool.report("proxy_1", BLOCKED, site="naukri")
+        row = next(r for r in pool.stats() if r["proxy"] == "proxy_1")
+        assert row["healthy"] is True, "the device is fine; only one board is cooling"
+        assert row["site_cooldown_s"].get("naukri", 0) > 0
+
+
+class TestTheHourlyAllowanceStopsUsBeforeTheBoardDoes:
+    """Naukri refuses on CUMULATIVE volume per IP, and a mobile IP cannot be rotated on demand --
+    it needs airplane mode on a phone somebody is using. Measured: a laptop pushed past
+    ~1,200 requests/hour was still refused an hour later. So the useful control is not recovering
+    from the block, it is never reaching it.
+
+    Production needs ~41 Naukri requests/hour/phone. The cap is 300.
+    """
+
+    def _pool(self):
+        return ProxyPool(urls=["http://u:p@a:1", "http://u:p@b:2"])
+
+    def test_production_volume_is_far_under_the_cap(self):
+        """The guard must not bind in normal operation, or it becomes the bottleneck itself."""
+        cap = (getattr(Config, "PROXY_SITE_HOURLY_CAP", {}) or {}).get("naukri")
+        assert cap and cap >= 150, "a cap near production volume would throttle us, not protect us"
+
+    def test_a_phone_rests_for_that_board_once_the_hour_is_spent(self):
+        pool = self._pool()
+        cap = Config.PROXY_SITE_HOURLY_CAP["naukri"]
+        pool.report("proxy_1", OK, now=1000.0, site="naukri", requests=cap)
+        assert "proxy_1" not in pool.healthy_labels(now=1000.0, site="naukri")
+
+    def test_the_allowance_is_per_board(self):
+        """Spending Naukri's hour must not cost LinkedIn its phone."""
+        pool = self._pool()
+        cap = Config.PROXY_SITE_HOURLY_CAP["naukri"]
+        pool.report("proxy_1", OK, now=1000.0, site="naukri", requests=cap)
+        assert "proxy_1" in pool.healthy_labels(now=1000.0, site="linkedin")
+
+    def test_the_allowance_is_per_phone(self):
+        pool = self._pool()
+        cap = Config.PROXY_SITE_HOURLY_CAP["naukri"]
+        pool.report("proxy_1", OK, now=1000.0, site="naukri", requests=cap)
+        assert pool.healthy_labels(now=1000.0, site="naukri") == ["proxy_2"]
+
+    def test_the_window_rolls(self):
+        pool = self._pool()
+        cap = Config.PROXY_SITE_HOURLY_CAP["naukri"]
+        pool.report("proxy_1", OK, now=1000.0, site="naukri", requests=cap)
+        assert "proxy_1" not in pool.healthy_labels(now=1000.0 + 3599, site="naukri")
+        assert "proxy_1" in pool.healthy_labels(now=1000.0 + 3601, site="naukri")
+
+    def test_refused_requests_still_spend_the_allowance(self):
+        """A 406 cost the IP its budget too -- that is what a VOLUME limit means."""
+        pool = self._pool()
+        cap = Config.PROXY_SITE_HOURLY_CAP["naukri"]
+        pool.report("proxy_1", BLOCKED, now=1000.0, site="naukri", requests=cap)
+        assert pool._proxies[0].site_rate("naukri", 1000.0) == cap
+
+    def test_requests_counts_calls_not_targets(self):
+        """The caller reports once per target, but a target may page several times."""
+        pool = self._pool()
+        pool.report("proxy_1", OK, now=1000.0, site="naukri", requests=6)
+        assert pool._proxies[0].site_rate("naukri", 1000.0) == 6
+
+    def test_a_board_with_no_entry_is_uncapped(self):
+        """LinkedIn's limit is a BURST limit; the pacer handles it, not this."""
+        pool = self._pool()
+        pool.report("proxy_1", OK, now=1000.0, site="linkedin", requests=100000)
+        assert "proxy_1" in pool.healthy_labels(now=1000.0, site="linkedin")
+
+    def test_choose_avoids_a_rested_phone_for_that_board_only(self):
+        pool = self._pool()
+        cap = Config.PROXY_SITE_HOURLY_CAP["naukri"]
+        pool.report("proxy_1", OK, now=1000.0, site="naukri", requests=cap)
+        assert pool.choose(now=1000.0, site="naukri")[0] == "proxy_2"
+
+    def test_the_device_is_still_reported_healthy(self):
+        """Resting a phone for one board is not a fault, and must not read like one."""
+        pool = self._pool()
+        cap = Config.PROXY_SITE_HOURLY_CAP["naukri"]
+        pool.report("proxy_1", OK, now=1000.0, site="naukri", requests=cap)
+        row = next(r for r in pool.stats(now=1000.0) if r["proxy"] == "proxy_1")
+        assert row["healthy"] is True
+        assert row["failures"] == 0
+        assert row["site_rate_1h"]["naukri"] == cap

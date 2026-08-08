@@ -114,6 +114,42 @@ edge; the bot owns per-user volume. **Status: Active.**
 
 ## LinkedIn / the JobSpy tier
 
+### A block cools one BOARD; only a transport error benches the phone
+
+**2026-08-08.** `proxy_pool.report(..., site=...)` puts a BLOCKED verdict on a `(phone, board)`
+pair instead of the device, and a per-board block no longer counts toward the device-wide failure
+tally. **Why:** naukri.com and linkedin.com are different hosts keeping different counters, and
+benching the device took a phone away from LinkedIn for a full hour over a Naukri refusal --
+on two phones, half of LinkedIn's capacity for nothing. Naukri makes this urgent rather than
+theoretical: its refusal is a cumulative per-IP volume limit, so it is the block most likely to
+actually fire. A transport error stays device-wide, because a phone that cannot be reached cannot
+be reached by anyone. `all_benched()` also stays device-wide, since the caller uses it to decide
+whether to fall back to the boards that need no proxy at all.
+
+### A voluntary hourly allowance per phone per board
+
+**2026-08-08.** `Config.PROXY_SITE_HOURLY_CAP = {"naukri": 300}` rests a phone for one board once
+it has spent that many requests in a rolling hour. **Why a ceiling rather than a recovery
+strategy:** the block outlives the burst that caused it and clears only gradually -- an IP that
+spent ~2,000 requests was still refused an hour later -- and a mobile IP cannot be rotated on
+demand, it needs airplane mode on a phone somebody is using. So not reaching the limit is worth
+much more than recovering from it. **Sizing:** production needs ~41 requests/hour/phone on two
+phones (147 targets, polled every ~1.9h, ~1 request each) and trouble began above ~1,200/hour, so
+300 is ~7x production headroom and ~4x below the observed wall. It counts REQUESTS, not targets,
+because the caller reports once per target and a target may page several times. Boards with no
+entry are uncapped: LinkedIn's limit is a burst limit and the pacer already handles it.
+
+### Naukri's coverage is measured against a city feed, not the country feed
+
+**2026-08-08.** The baseline for the coverage measurement is a keyword-less, department-less feed
+scoped to ONE CITY. **Why city:** it is independent of what the job is, so it cannot correlate
+with our title vocabulary or with the employer's department tag. **Why not country-wide:** Naukri
+only sorts a result set it can hold -- a ~13k city feed is strictly monotonic by freshness while
+the 669k country feed jumps 9.9h to 0.2h to 72.9h to 409h and repeats rows. The first attempt used
+that feed and its 53% figure was discarded. **Result:** 182/190 = 95.8% (95% CI 92-98%), and all
+8 misses are our own classifier's false positives, so of the real tech jobs in the sample we found
+182 of 182.
+
 ### Naukri gets its own client too; only Indeed stays on python-jobspy
 
 **2026-08-08.** Naukri's `jobapi/v3/search` gates on a single header, `nkparam`, which is

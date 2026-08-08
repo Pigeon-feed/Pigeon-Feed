@@ -374,6 +374,23 @@ A drop rate is only meaningful once you know *what* is being dropped.
       PHONE — not between requests inside one target (two concurrent targets then emitted ~80
       req/min against a demonstrated-safe ~38) and not per sweep (the second-chance enrichment
       ran its own 37.5 req/min stream alongside the fetch tick's, through the same device).
+- [ ] **Scope a BLOCK to the board, not the device.** A phone that cannot be reached cannot be
+      reached by anyone, so a TRANSPORT error benches it everywhere. But "naukri.com refused this
+      IP" says nothing about linkedin.com -- different hosts, different counters. Benching the
+      device on a Naukri block took a phone away from LinkedIn for an hour over a problem
+      LinkedIn did not have, and on two phones that is half of LinkedIn's capacity. Watch for the
+      back door too: a per-board block must not accumulate toward the device-wide failure count.
+- [ ] **Measure RECOVERY, not just the threshold.** Knowing where the wall is only helps if you
+      can also come back from it, and a mobile IP cannot be rotated on demand -- it needs
+      airplane mode on a phone somebody is using. Measured on Naukri: a lightly used IP stayed
+      clean, one that spent 400 requests in 20 minutes was FLAPPING 40 minutes later, and one
+      that spent ~2,000 over a session was refused for over an hour. So the block outlives its
+      cause and clears gradually.
+- [ ] **Prefer a voluntary ceiling to a recovery strategy.** When recovery is slow and the IP
+      cannot be swapped, the useful engineering is never reaching the limit. Cap requests per
+      phone per board per hour, sized from measured production volume with real headroom
+      (Naukri: production ~41/h/phone, cap 300/h, trouble above ~1,200/h) -- so even a runaway
+      matrix or a mis-set budget cannot burn a device.
 - [ ] **Separate a BURST limit from a VOLUME limit -- pacing only fixes one.** LinkedIn refuses a
       burst: 10 back-to-back calls gave 2x 429, and 1.2s spacing was clean. Naukri does the
       opposite. 40 back-to-back requests with no pacing at all were clean, and 400 consecutive
@@ -454,6 +471,9 @@ Every one of these cost a live bug. They are not specific to Indeed.
 | **One status code meaning two opposite things** | 406 is throttling AND a bad token; BROKEN would have alerted falsely on every busy day |
 | **Copying another board's location matrix** | 12 cities buys depth on a 15-row board and re-fetches known jobs on a 100-row one |
 | **Trusting an unfiltered "everything" feed** | Naukri's keyword-less feed is not freshness sorted; the same sort is monotonic once filtered |
+| **Benching a device for one board's opinion of it** | a Naukri 406 took the phone away from LinkedIn for an hour, halving its capacity for nothing |
+| **Measuring a limit without measuring recovery** | the block outlived its burst by more than an hour, and a mobile IP cannot be rotated on demand |
+| **A baseline feed too big for the board to sort** | a 13k city feed is monotonic; the same query country-wide (669k) is not |
 | **`git add -A` in a shared worktree** | swept a parallel agent's observability work into a jobspy commit |
 
 ---

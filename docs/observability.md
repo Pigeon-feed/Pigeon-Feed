@@ -149,6 +149,9 @@ diagnostic rather than dashboard material.
 | `jobspy_tick_timeboxed` | work the WALL CLOCK refused — distinct on purpose, because raising a budget the clock is already capping changes nothing |
 | `proxies[].latency_ms` | per-phone EWMA that `choose` reads; a big gap between phones explains a slow sweep faster than reading tick timings |
 | `proxy_latency_switch` | selection moved off the preferred phone because it was much slower |
+| **`proxy_site_benched`** | a board refused this phone. **The device is still healthy** -- only that one board is cooling. Naukri's is a cumulative per-IP volume limit, so this is the block most likely to fire |
+| `proxies[].site_cooldown_s` | `{board: seconds}` -- which boards this phone is resting for. `healthy: true` alongside a non-empty value is normal and correct |
+| `proxies[].site_rate_1h` | requests spent per board this rolling hour. Read next to `PROXY_SITE_HOURLY_CAP` to see how close a phone is to being rested voluntarily |
 | `detail_enrich_complete` | the second-chance sweep: `scanned / enriched / unavailable / still_pending` |
 | `detail_enrich_skipped` | no healthy phone, so the debt was kept rather than silently closed |
 | `linkedin_detail_failed` | one detail request failed; two consecutive stop that target |

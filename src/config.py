@@ -412,6 +412,16 @@ class Config:
     # the phone politely with LinkedIn (which does have a burst limit), and the real control is
     # the target matrix plus the pool's existing block-backoff.
     NAUKRI_PACE_SECONDS = 1.2
+    # Requests one PHONE may spend on one board per rolling hour before the pool rests it for
+    # that board only. This is the real control for Naukri, because its refusal is cumulative
+    # volume per IP rather than a burst rate -- pacing cannot prevent it.
+    #
+    # Sizing: production needs ~41 requests/hour/phone (147 targets, polled every ~1.9h, ~1
+    # request each, two phones). Trouble started somewhere above ~1,200/hour on one IP. 300 is
+    # ~7x production headroom and ~4x below the observed wall, so a runaway matrix or a
+    # misconfigured budget still cannot reach it. No entry = uncapped, which is every other
+    # board; LinkedIn's is a burst limit and the pacer handles that.
+    PROXY_SITE_HOURLY_CAP = {"naukri": 300}
     NAUKRI_TIMEOUT_SECONDS = 30
     # There is no NAUKRI_DETAIL_* setting and there never will be: the search row already
     # carries the description, the experience range and an exact posting timestamp, so this
