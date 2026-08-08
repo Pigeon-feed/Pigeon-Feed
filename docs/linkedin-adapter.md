@@ -333,6 +333,52 @@ already binding, not the phones.
 > the COLD-START cost with every row new. The measured steady-state figure is 2.7–3.0, because a
 > target yields about one new job per poll, not four. One healthy phone does meet the 3 h target.
 
+### Measured on TWO live phones (2026-08-08)
+
+proxy_1 and proxy_2 both healthy; proxy_3 configured but not listening on its port.
+
+| | |
+|---|---|
+| proxy_1 | 5/5, median **1.4 s** |
+| proxy_2 | 5/5, median **3.2 s** in isolation, **1.7 s** under the run's own pacing |
+| proxy_3 | TCP timeout on port 2165 — tried 3×, benched, no alert |
+
+**Both phones carried equal load — 9 requests each over three ticks.** That is the
+latency-weighted selection doing its job: proxy_2's measured latency converged to 1,675 ms
+against proxy_1's 1,750 ms, so an even split is the correct answer, and it was reached without
+a ratio or a flag. proxy_3 was tried optimistically (unknown latency scores well), failed three
+times, and was benched — which is exactly the path a newly added device should take.
+
+Field quality over 246 jobs written:
+
+| | |
+|---|---|
+| experience present | **80.1%** (Indeed 82.4%) |
+| posting date / real time of day | **100% / 100%** |
+| city-level location | **98.4%** |
+| still owed a description | **1 of 246** |
+| wrong or junk experience bands | **1** |
+
+### The lag, measured honestly
+
+The run reported a 5.04 h median posted→delivered. **That number is cold start and must not be
+quoted.** The harness fetches a 72 h window, so a first-ever look discovers jobs that were
+already hours old — the checklist's own rule about labelling cold-start numbers.
+
+The half that *is* ours is fast: **first_seen → delivered, median 2.9 minutes.** The pipeline is
+not the delay; the poll interval is.
+
+So the model was validated directly instead. Six targets were re-polled and every new job's age
+compared against the gap since their last poll:
+
+```
+new jobs whose age <= time since last poll:  89 / 89  (100%)
+```
+
+**The interval is the worst-case detection lag.** That is what makes the table above a
+prediction rather than a hope — and it means the freshness promise is bought with FREQUENCY,
+not with anything else.
+
 ### The queue allocates frequency by yield, so weak terms cost less than they look
 
 `next_tier` moves a target one step faster when it produces and one step slower when it does
