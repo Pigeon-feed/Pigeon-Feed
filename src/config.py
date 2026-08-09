@@ -422,6 +422,13 @@ class Config:
     # misconfigured budget still cannot reach it. No entry = uncapped, which is every other
     # board; LinkedIn's is a burst limit and the pacer handles that.
     PROXY_SITE_HOURLY_CAP = {"naukri": 300}
+    # Consecutive blocked runs before the founder is paged, PER BOARD. Naukri gets 1: its block
+    # is a cumulative per-IP volume limit that was measured not to clear for hours (a phone that
+    # spent ~2,000 requests was still refused 3h later), and the only fix is a new IP -- which
+    # means physically toggling airplane mode on that phone. Waiting five runs would cost an hour
+    # of India biggest board before saying anything. Other boards keep the default 5, because a
+    # LinkedIn burst-refusal clears on its own and a false page costs a real interruption.
+    PROXY_BLOCK_ALERT_RUNS_PER_SITE = {"naukri": 1}
     NAUKRI_TIMEOUT_SECONDS = 30
     # There is no NAUKRI_DETAIL_* setting and there never will be: the search row already
     # carries the description, the experience range and an exact posting timestamp, so this
