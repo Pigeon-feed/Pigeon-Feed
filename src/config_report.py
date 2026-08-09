@@ -35,8 +35,9 @@ SOURCE_SWITCHES: Tuple[Tuple[str, str], ...] = (
     ("ATS_INGESTER_ENABLED", "ATS_DELIVER"),
     ("WORKDAY_ENABLED", "WORKDAY_DELIVER"),
     ("NICHE_ENABLED", "NICHE_DELIVER"),
+    # JOBSPY covers Indeed, LinkedIn AND Naukri. Naukri lost its own pair 2026-08-08 when it
+    # moved off the headed browser and into this tier.
     ("JOBSPY_ENABLED", "JOBSPY_DELIVER"),
-    ("NAUKRI_ENABLED", "NAUKRI_DELIVER"),
     ("WELLFOUND_ENABLED", "WELLFOUND_DELIVER"),
 )
 
@@ -48,7 +49,8 @@ OTHER_SWITCHES: Tuple[str, ...] = (
     "CATEGORY_LLM",
     "CAPACITY_ALERT_ENABLED",
     "FRESH_MODE",
-    "NAUKRI_HEADLESS",
+    # NAUKRI_HEADLESS was removed 2026-08-08 with the headed-browser Naukri source. There is no
+    # browser left to run headed or headless.
 )
 
 

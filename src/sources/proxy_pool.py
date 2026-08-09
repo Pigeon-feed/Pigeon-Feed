@@ -13,6 +13,15 @@ here follows from that:
     like blocks.
   * **A block rests longer than an error.** A dropped connection is the phone losing signal; a
     429 or a recaptcha means the IP itself was flagged, and retrying it soon only deepens that.
+  * **A block is PER BOARD; an error is per device.** A phone that cannot be reached cannot be
+    reached by anyone, so a transport error benches it for every site. But "naukri.com refused
+    this IP" says nothing about linkedin.com -- they are different hosts keeping different
+    counters. Benching the device globally for a Naukri block took a phone away from LinkedIn
+    for an hour over a problem LinkedIn did not have, and with two phones that is half the
+    LinkedIn capacity gone. This matters more for Naukri than for LinkedIn: Naukri's refusal is
+    a CUMULATIVE per-IP volume limit rather than a burst limit, so it is the one most likely to
+    fire, and a mobile IP cannot be rotated on demand -- it needs airplane mode on a phone
+    somebody is using.
 
 Health lives in memory. The scheduler is one long-lived process, so ticks share it; a restart
 starts everyone healthy, which is the right default (a restart is also the cheapest way to clear
@@ -39,13 +48,21 @@ def _cfg(name, default):
 
 class _Proxy:
     __slots__ = ("url", "rank", "failures", "cooldown_until", "last_used",
-                 "requests", "blocks", "errors", "latency_ms", "latency_n")
+                 "requests", "blocks", "errors", "latency_ms", "latency_n", "site_cooldown",
+                 "site_hits")
 
     def __init__(self, url, rank):
         self.url = url
         self.rank = rank            # 0 = highest priority
         self.failures = 0
+        # Device-wide: set by a transport error, and by a block reported with no site.
         self.cooldown_until = 0.0
+        # {site: until}. Set by a block that named its site. A phone cooling for Naukri is still
+        # a perfectly good phone for LinkedIn.
+        self.site_cooldown = {}
+        # {site: [window_start, requests]} -- a rolling hour, so we can stop asking a board
+        # BEFORE it stops answering. See site_capped().
+        self.site_hits = {}
         self.last_used = 0.0
         self.requests = 0
         self.blocks = 0
@@ -67,8 +84,60 @@ class _Proxy:
         """A stable name for logs that never leaks the credentials in the URL."""
         return f"proxy_{self.rank + 1}"
 
-    def healthy(self, now):
-        return now >= self.cooldown_until
+    def healthy(self, now, site=None):
+        """Can this phone serve a request right now -- for `site`, if one is named?
+
+        `site=None` asks the device-wide question, which is what `all_benched` and the stats
+        line want. A caller that knows which board it is about to fetch should pass it.
+        """
+        if now < self.cooldown_until:
+            return False
+        if site is not None and now < self.site_cooldown.get(site, 0.0):
+            return False
+        if site is not None and self.site_capped(site, now):
+            return False
+        return True
+
+    def site_cooldowns(self, now):
+        """Remaining per-site cooldowns, for the stats line. Expired entries are dropped."""
+        return {s: int(u - now) for s, u in self.site_cooldown.items() if u > now}
+
+    def note_requests(self, site, n, now):
+        """Count requests this phone spent on `site` inside the current rolling hour."""
+        if not site or n <= 0:
+            return
+        w = self.site_hits.get(site)
+        if w is None or now - w[0] >= 3600.0:
+            self.site_hits[site] = [now, int(n)]
+        else:
+            w[1] += int(n)
+
+    def site_rate(self, site, now):
+        """Requests spent on `site` in the current rolling hour."""
+        w = self.site_hits.get(site)
+        if not w or now - w[0] >= 3600.0:
+            return 0
+        return w[1]
+
+    def site_capped(self, site, now):
+        """Have we voluntarily used up this phone's hourly allowance for this board?
+
+        Naukri refuses on CUMULATIVE volume per IP, not on burst rate, and the refusal outlasts
+        the tick that caused it -- a laptop pushed to ~1,200 requests/hour was still refused an
+        hour later, while a phone that spent 400 in 20 minutes came back flapping after ~45.
+        Since the founder cannot rotate a mobile IP on demand, stopping short is worth far more
+        than recovering fast.
+
+        The cap is a ceiling, not a target: production needs about **41 requests/hour/phone** for
+        Naukri on two phones (147 targets, polled every ~1.9h, ~1 request each), so the default
+        300 leaves roughly 7x headroom while still being a third of the rate that caused trouble.
+        A board with no entry is uncapped, which is every other site -- LinkedIn's limit is a
+        BURST limit and is handled by the pacer instead.
+        """
+        cap = (_cfg("PROXY_SITE_HOURLY_CAP", {}) or {}).get(site)
+        if not cap:
+            return False
+        return self.site_rate(site, now) >= int(cap)
 
 
 class ProxyPool:
@@ -89,7 +158,7 @@ class ProxyPool:
     def configured(self):
         return bool(self._proxies)
 
-    def choose(self, exclude=None, now=None):
+    def choose(self, exclude=None, now=None, site=None):
         """The healthy phone that can serve the next request SOONEST, or (None, None).
 
         **Strict priority was removed 2026-08-07.** It pinned every request to phone 1 even when
@@ -111,12 +180,15 @@ class ProxyPool:
 
         `exclude` is the label of a proxy that just failed this exact request, so a retry can ask
         for anything but that one.
+
+        `site` skips phones that are cooling for THAT board only. Without it a Naukri block would
+        hide a phone from LinkedIn as well.
         """
         now = now if now is not None else time.time()
         unknown = float(_cfg("PROXY_UNKNOWN_LATENCY_S", 1.0))
         with self._lock:
             usable = [p for p in self._proxies
-                      if p.label != exclude and p.healthy(now)]
+                      if p.label != exclude and p.healthy(now, site)]
             if not usable:
                 return None, None
             gap = float(_cfg("JOBSPY_PROXY_PACE_SECONDS", 1.6))
@@ -151,19 +223,28 @@ class ProxyPool:
                      "requests": p.requests, "blocks": p.blocks, "errors": p.errors,
                      # What `choose` actually reads. A big gap here explains a slow sweep far
                      # faster than reading tick timings.
-                     "latency_ms": int(p.latency_ms) if p.latency_ms else None}
+                     "latency_ms": int(p.latency_ms) if p.latency_ms else None,
+                     # Per-board cooldowns, so "naukri refused this phone" is visible without
+                     # it looking like the device is down.
+                     "site_cooldown_s": p.site_cooldowns(now),
+                     # Requests spent per board this rolling hour. Read this next to
+                     # PROXY_SITE_HOURLY_CAP to see how close a phone is to being rested.
+                     "site_rate_1h": {s: p.site_rate(s, now) for s in p.site_hits}}
                     for p in self._proxies]
 
-    def healthy_labels(self, now=None):
+    def healthy_labels(self, now=None, site=None):
         """Labels of every phone that could serve a request right now.
 
         The caller sizes its concurrency from this: one lane per phone, because each device has
         its own rate budget and lanes beyond that only queue on the same pacer. Adding a phone
         should add throughput without also needing a config edit.
+
+        `site` narrows it to phones usable for that board. Left None the answer is device-wide,
+        which is what the lane count wants when a tick mixes sites.
         """
         now = now if now is not None else time.time()
         with self._lock:
-            return [p.label for p in self._proxies if p.healthy(now)]
+            return [p.label for p in self._proxies if p.healthy(now, site)]
 
     def all_benched(self, now=None):
         """True when every configured proxy is cooling down. The caller degrades to the
@@ -174,12 +255,23 @@ class ProxyPool:
 
     # ------------------------------------------------------------------ writes
 
-    def report(self, label, outcome, now=None, latency_ms=None):
+    def report(self, label, outcome, now=None, latency_ms=None, site=None, requests=1):
         """Record how a request through `label` went, and bench it if it has failed enough.
 
         `latency_ms` feeds the per-proxy round-trip average that `choose` consults. Only OK
         requests count: a failure's duration is a timeout, which says nothing about how fast the
         link is when it works, and letting it in would make a benched phone look slow forever.
+
+        `site` scopes a BLOCK to one board. An ERROR is always device-wide -- a phone that cannot
+        be reached cannot be reached by anyone -- but a block is one host's opinion of this IP,
+        and Naukri's is a cumulative volume limit that says nothing about LinkedIn. Passing no
+        site keeps the old device-wide behaviour, so an unaware caller loses nothing.
+
+        An OK for one board also does NOT clear another board's cooldown, only the failure streak.
+
+        `requests` is how many HTTP calls this report covers -- the caller reports once per target
+        but a target may page several times. It feeds the per-board hourly allowance, which only
+        means anything if it counts requests rather than targets.
         """
         now = now if now is not None else time.time()
         with self._lock:
@@ -187,6 +279,9 @@ class ProxyPool:
             if p is None:
                 return
             p.requests += 1
+            # Counted for every outcome. A refused request still cost the IP its budget, which is
+            # the whole point of a VOLUME limit.
+            p.note_requests(site, requests, now)
             if outcome == OK:
                 p.note_latency(latency_ms)
                 p.failures = 0
@@ -197,6 +292,17 @@ class ProxyPool:
                 # Bench a blocked IP immediately. Waiting for a failure count would spend the
                 # remaining tries deepening the block.
                 cooldown = float(_cfg("PROXY_BLOCKED_COOLDOWN_S", 3600))
+                if site:
+                    # THIS BOARD only. The device stays available to every other site.
+                    p.site_cooldown[site] = now + cooldown
+                    # A per-board refusal is not evidence the phone is failing, so it must not
+                    # accumulate toward the device-wide error bench -- otherwise three Naukri
+                    # blocks would take the phone away from LinkedIn by the back door.
+                    p.failures -= 1
+                    logger.warning("Proxy benched for one site", extra={
+                        "event": "proxy_site_benched", "service": "ProxyPool",
+                        "proxy": p.label, "site": site, "cooldown_s": int(cooldown)})
+                    return
             else:
                 p.errors += 1
                 if p.failures < int(_cfg("PROXY_MAX_FAILURES", 3)):

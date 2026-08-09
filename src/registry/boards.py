@@ -282,7 +282,7 @@ def reconcile_from_mongo(kind, mongo_col, now=None):
 
     # Diff on IDs ONLY -- never materialize the whole catalog. Measured at 4,848 boards:
     # full docs peak at 8.2 MB (1,697 B/board) vs 1.6 MB for ids (330 B/board), which
-    # extrapolates to 85 MB / 339 MB at 50k / 200k boards on a 2 GB box shared with the
+    # extrapolates to 85 MB / 339 MB at 50k / 200k boards on a 1 GB box shared with the
     # pipeline and the embedder. Full documents are then fetched ONLY for the ids that are
     # actually new, which after the first sync is a small set.
     mongo_ids = {d.get("_id") for d in mongo_col.find({}, {"_id": 1})}

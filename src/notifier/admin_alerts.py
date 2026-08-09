@@ -105,8 +105,9 @@ class BotApiClient:
             f"Refused on <b>{runs}</b> consecutive runs.\n"
             f"<b>Reason:</b> <code>{(reason or 'n/a')[:200]}</code>\n"
             f"<b>Proxies:</b><code>{health or ' none configured'}</code>\n\n"
-            f"<b>ACTION:</b> toggle airplane mode on the phone to get a new IP, "
-            f"then this board recovers on its own. Other boards are unaffected."
+            f"<b>ACTION:</b> toggle airplane mode on the phone above to get a new IP.\n"
+            f"This board does NOT recover on its own -- measured, a burned IP was still "
+            f"refused 3 hours later. Other boards keep using this phone normally."
         )
         return self.send_admin_alert(message)
 

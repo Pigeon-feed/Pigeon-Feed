@@ -57,7 +57,7 @@ missing. This guards against the class of bug where a dep (historically `fastemb
    switch you edited in Vault actually reached it. See
    [configuration → checking what is actually on](./configuration.md#checking-what-is-actually-on).
 
-**The server PULLS the prebuilt image** — it never builds on the 2 GB box. `compose.yaml` keeps a
+**The server PULLS the prebuilt image** — it never builds on the 1 GB box. `compose.yaml` keeps a
 `build:` block for *local* dev only; in prod `image: ghcr.io/pigeon-feed/pigeon-feed:${IMAGE_TAG}`
 (the deploy sets `IMAGE_TAG` to the sha).
 
@@ -160,7 +160,7 @@ push) is automatic.
   makes the deployed commit an explicit, revertible pointer, and lets CI run everywhere while
   deploys stay gated to one branch.
 - **Build once, in CI; pull on the box.** Cross-compiling arm64 in Actions (with cache) keeps the
-  2 GB box from ever spending its RAM/CPU on a build. The box only pulls + recreates.
+  1 GB box from ever spending its RAM/CPU on a build. The box only pulls + recreates.
 - **Health-gated deploy on `/metrics`.** The deploy only reports success when the container is
   `healthy` (the metrics endpoint responds), so a boot that fails secret-load or DB-connect fails
   the deploy loudly instead of silently running broken.

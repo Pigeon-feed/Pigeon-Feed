@@ -1,0 +1,401 @@
+{
+ "noOfJobs": 45348,
+ "jobDetails": [
+  {
+   "title": "Lead Engineer- Python",
+   "logoPath": "https://img.naukimg.com/logo_images/groups/v1/4594677.gif",
+   "logoPathV3": "https://img.naukimg.com/logo_images/groups/v1/4594677.gif",
+   "jobId": "080826012390",
+   "currency": "INR",
+   "footerPlaceholderLabel": "Just Now",
+   "footerPlaceholderColor": "green",
+   "companyName": "Experion",
+   "isSaved": false,
+   "tagsAndSkills": "Django,Rest API Services,AWS,Python,API,Engineering Leadership,Rest",
+   "placeholders": [
+    {
+     "type": "experience",
+     "label": "6-11 Yrs"
+    },
+    {
+     "type": "salary",
+     "label": "Not disclosed"
+    },
+    {
+     "type": "location",
+     "label": "Hybrid - Kochi, Thiruvananthapuram"
+    }
+   ],
+   "companyId": 1547744,
+   "jdURL": "/job-listings-lead-engineer-python-experion-kochi-thiruvananthapuram-6-to-11-years-080826012390",
+   "staticUrl": "experion-jobs-careers-1547744",
+   "ambitionBoxData": {
+    "Url": "https://www.ambitionbox.com/reviews/experion-technologies-reviews?utm_campaign=srp_ratings&utm_medium=desktop&utm_source=naukri",
+    "ReviewsCount": 174,
+    "AggregateRating": "3.9",
+    "Title": "Experion Technologies Reviews by Employees"
+   },
+   "jobDescription": "<p><strong>Role & responsibilities</strong> </p><br /><p> Good hands-on knowledge in Django or Flask.</p><p> Experience in designing & developing Microservices based applications, Unit testing using Pytest or similar, DevOps and Agile practices, Code Reviews.</p><p> Good development experience of at least 6+ years in Python + one amongst .NET, NodeJS, Angular technologies</p><p> Ability to write code in an efficiently structured and modularized manner.</p><p> Good Understanding of one of the frameworks - Flask, Django etc.</p><p> Experience with integrating code with Databases, front end application etc.</p><p> Knowledge on various databases - such as MySQL, MariaDB and working experience on integrations with NoSQL databases as well.</p><p> Working experience on templating languages such as Jinja2.</p><p> Experience on working with AWS, Azure APIs (Python) is an additional good to have skill.</p><p> Passion for best design and coding practices and a desire to develop new bold ideas</p><p> Good understanding of code versioning (Git, SVN etc.)</p><p> Nice to have: Working experience in DevOps</p><br /><p><strong>Preferred candidate profile</strong> </p><br /><p> Take senior/lead engineer role in managing tasks in a sprint, reviewing the code of team members and ensuring first time quality of code</p><p> Write clean, well-designed code</p><p> Capability to understand user stories, translate that into technical specifications and convert this into working code.</p><p> Follow modern agile based development process including TDD based unit testing</p><p> Produce detailed specifications</p><p> Troubleshoot, test and maintain the core product software and databases to ensure strong optimization and functionality</p><p> Contribute in all phases of the development lifecycle</p><p> Follow technology best practices</p><p> Participate in the full product development cycle, including brainstorming, release planning and estimation, implementing and iterating on code, coordinating with internal and external clients, internal code and design reviews, MVP and production releases, quality assurance, and product support. </p><p> Highly effective and thrive in a dynamic environment </p><p> Comfortable with proactive outward communication and technical leadership and positive about accepting challenges.</p><br />",
+   "showMultipleApply": false,
+   "groupId": 4594677,
+   "isTopGroup": 0,
+   "createdDate": 1786183756175,
+   "mode": "jp",
+   "board": "1",
+   "vacancy": 2,
+   "salaryDetail": {
+    "minimumSalary": 0,
+    "maximumSalary": 0,
+    "currency": "INR",
+    "hideSalary": true,
+    "variablePercentage": 0.0,
+    "minSalaryPerMonth": 0,
+    "maxSalaryPerMonth": 0,
+    "ctcBreakup": {}
+   },
+   "experienceText": "6-11 Yrs",
+   "minimumExperience": "6",
+   "maximumExperience": "11",
+   "applyByTime": "7:39 PM",
+   "companyApplyJob": false,
+   "walkinJob": false,
+   "segmentedTemplateId": "Template1",
+   "questionnaireIdPresent": true,
+   "brandedJD": {
+    "templateId": 8789
+   },
+   "roleCategoryGid": "1028",
+   "todaysJob": true,
+   "jobAgentEligle": true,
+   "saved": false
+  },
+  {
+   "title": "Java Full stack - Pan India",
+   "logoPath": "https://img.naukimg.com/logo_images/groups/v1/13832.gif",
+   "logoPathV3": "https://img.naukimg.com/logo_images/groups/v1/13832.gif",
+   "jobId": "141125032257",
+   "currency": "INR",
+   "footerPlaceholderLabel": "Just Now",
+   "footerPlaceholderColor": "green",
+   "companyName": "Infosys",
+   "isSaved": false,
+   "tagsAndSkills": "Java,Spring Boot,React.Js,AWS,Angular,Pan,Stack,Java Fullstack",
+   "placeholders": [
+    {
+     "type": "experience",
+     "label": "4-9 Yrs"
+    },
+    {
+     "type": "salary",
+     "label": "6-16 Lacs PA"
+    },
+    {
+     "type": "location",
+     "label": "Hyderabad, Pune, Bengaluru"
+    }
+   ],
+   "companyId": 124269780,
+   "jdURL": "/job-listings-java-full-stack-pan-india-infosys-hyderabad-pune-bengaluru-4-to-9-years-141125032257",
+   "staticUrl": "infosys-jobs-careers-11244",
+   "ambitionBoxData": {
+    "Url": "https://www.ambitionbox.com/reviews/infosys-reviews?utm_campaign=srp_ratings&utm_medium=desktop&utm_source=naukri",
+    "ReviewsCount": 50357,
+    "AggregateRating": "3.5",
+    "Title": "Infosys Reviews by Employees"
+   },
+   "jobDescription": "<p> </p><p>Hiring Java Full Stack Developer  with experience range 4 - 10  Years of experience</p><br /><p>Mandatory Skills:  java And springboot OR angular OR react OR aws</p><br /><p>Education:  Btech/BE, BCA/MCA,Bsc/MSc</p><br /><br />",
+   "showMultipleApply": false,
+   "groupId": 13832,
+   "isTopGroup": 0,
+   "createdDate": 1786183500039,
+   "brandingTags": [
+    {
+     "id": "1",
+     "label": "women"
+    }
+   ],
+   "exclusive": false,
+   "diversityTagText": "Prefers women",
+   "mode": "jp",
+   "board": "1",
+   "vacancy": 99,
+   "salaryDetail": {
+    "minimumSalary": 600000,
+    "maximumSalary": 1600000,
+    "currency": "INR",
+    "hideSalary": false,
+    "variablePercentage": 0.0
+   },
+   "experienceText": "4-9 Yrs",
+   "minimumExperience": "4",
+   "maximumExperience": "9",
+   "applyByTime": "7:35 PM",
+   "companyApplyJob": false,
+   "walkinJob": false,
+   "segmentedTemplateId": "Template1",
+   "questionnaireIdPresent": false,
+   "roleCategoryGid": "1167",
+   "todaysJob": true,
+   "jobAgentEligle": false,
+   "saved": false
+  },
+  {
+   "title": "Enovia Developer",
+   "logoPath": "https://img.naukimg.com/logo_images/groups/v1/12456676.gif",
+   "logoPathV3": "https://img.naukimg.com/logo_images/groups/v1/12456676.gif",
+   "jobId": "080826012300",
+   "currency": "INR",
+   "footerPlaceholderLabel": "Just Now",
+   "footerPlaceholderColor": "green",
+   "companyName": "Senovaire Softech",
+   "isSaved": false,
+   "tagsAndSkills": "3Dexperience,Widget Development,ENOVIA,Customization,Ekl,Jpos,Custom,Development",
+   "placeholders": [
+    {
+     "type": "experience",
+     "label": "4-9 Yrs"
+    },
+    {
+     "type": "salary",
+     "label": "6-12 Lacs PA"
+    },
+    {
+     "type": "location",
+     "label": "Hybrid - Pune"
+    }
+   ],
+   "companyId": 125560122,
+   "jdURL": "/job-listings-enovia-developer-senovaire-softech-pune-4-to-9-years-080826012300",
+   "staticUrl": "senovaire-softech-jobs-careers-125560122",
+   "jobDescription": "<p>Responsibilities:</p><ul><li>Design, develop & maintain Enovia solutions using 3DEXPERIENCE platform</li><li>Collaborate w</li><li></li><li>ith cross-functional teams on project delivery</li><li>Implement JPOS integrations for seamless data exchange</li></ul>",
+   "showMultipleApply": false,
+   "groupId": 12456676,
+   "isTopGroup": 0,
+   "createdDate": 1786183371329,
+   "mode": "jp",
+   "board": "1",
+   "vacancy": 9,
+   "salaryDetail": {
+    "minimumSalary": 600000,
+    "maximumSalary": 1200000,
+    "currency": "INR",
+    "hideSalary": false,
+    "variablePercentage": 0.0
+   },
+   "experienceText": "4-9 Yrs",
+   "minimumExperience": "4",
+   "maximumExperience": "9",
+   "applyByTime": "7:32 PM",
+   "companyApplyJob": false,
+   "walkinJob": false,
+   "segmentedTemplateId": "Template1",
+   "questionnaireIdPresent": true,
+   "roleCategoryGid": "1028",
+   "todaysJob": true,
+   "jobAgentEligle": true,
+   "saved": false
+  },
+  {
+   "title": "Fullstack Developer",
+   "logoPath": "https://img.naukimg.com/logo_images/groups/v1/8785419.gif",
+   "logoPathV3": "https://img.naukimg.com/logo_images/groups/v1/8785419.gif",
+   "jobId": "080826012176",
+   "currency": "INR",
+   "footerPlaceholderLabel": "Just Now",
+   "footerPlaceholderColor": "green",
+   "companyName": "Infocellent It Services",
+   "isSaved": false,
+   "tagsAndSkills": "PHP Laravel,React.js,Nextjs,TypeScript,Java,CSS,Rest,Linux",
+   "placeholders": [
+    {
+     "type": "experience",
+     "label": "2-4 Yrs"
+    },
+    {
+     "type": "salary",
+     "label": "2.4-6 Lacs PA"
+    },
+    {
+     "type": "location",
+     "label": "Vadodara"
+    }
+   ],
+   "companyId": 123759079,
+   "jdURL": "/job-listings-fullstack-developer-infocellent-it-services-vadodara-2-to-4-years-080826012176",
+   "staticUrl": "infocellent-it-services-jobs-careers-123759079",
+   "jobDescription": "<p>Responsibilities:</p><p>* Design, develop, test & maintain full-stack applications using React.JS, NextJS, HTML, CSS, JavaScript, PHP Laravel, Linux, Docker, TypeScript & Material UI with Java integration for REST APIs.</p>",
+   "showMultipleApply": false,
+   "groupId": 8785419,
+   "isTopGroup": 0,
+   "createdDate": 1786182674320,
+   "mode": "jp",
+   "board": "1",
+   "smbJobFields": {
+    "gender": "99"
+   },
+   "salaryDetail": {
+    "minimumSalary": 240000,
+    "maximumSalary": 600000,
+    "currency": "INR",
+    "hideSalary": false,
+    "variablePercentage": 0.0,
+    "minSalaryPerMonth": 20000,
+    "maxSalaryPerMonth": 50000
+   },
+   "experienceText": "2-4 Yrs",
+   "minimumExperience": "2",
+   "maximumExperience": "4",
+   "applyByTime": "7:21 PM",
+   "companyApplyJob": false,
+   "walkinJob": false,
+   "segmentedTemplateId": "Template1",
+   "questionnaireIdPresent": true,
+   "roleCategoryGid": "1028",
+   "todaysJob": true,
+   "jobAgentEligle": true,
+   "saved": false
+  },
+  {
+   "title": "Senior Full-Stack Engineer (Remote, India)",
+   "logoPath": "https://img.naukimg.com/logo_images/groups/v1/12484682.gif",
+   "logoPathV3": "https://img.naukimg.com/logo_images/groups/v1/12484682.gif",
+   "jobId": "080826012102",
+   "currency": "INR",
+   "footerPlaceholderLabel": "Just Now",
+   "footerPlaceholderColor": "green",
+   "companyName": "Manticoreai",
+   "isSaved": false,
+   "tagsAndSkills": "Vue.js,Fullstack Development,Frontend Development,AWS,Postgres Database,Node.js,Supabase,UX Design",
+   "placeholders": [
+    {
+     "type": "experience",
+     "label": "5-10 Yrs"
+    },
+    {
+     "type": "salary",
+     "label": "50-75 Lacs PA"
+    },
+    {
+     "type": "location",
+     "label": "Remote"
+    }
+   ],
+   "companyId": 125771482,
+   "jdURL": "/job-listings-senior-full-stack-engineer-remote-india-manticoreai-bengaluru-5-to-10-years-080826012102",
+   "staticUrl": "manticoreai-jobs-careers-125771482",
+   "jobDescription": "Full time,working with a small senior team across Singapore and the US<br><br>Preferred candidate profile <br><br>Real AWS experience",
+   "showMultipleApply": false,
+   "groupId": 12484682,
+   "isTopGroup": 0,
+   "createdDate": 1786182308752,
+   "mode": "jp",
+   "board": "1",
+   "salaryDetail": {
+    "minimumSalary": 5000000,
+    "maximumSalary": 7500000,
+    "currency": "INR",
+    "hideSalary": false,
+    "variablePercentage": 0.0
+   },
+   "experienceText": "5-10 Yrs",
+   "minimumExperience": "5",
+   "maximumExperience": "10",
+   "applyByTime": "7:15 PM",
+   "companyApplyJob": false,
+   "walkinJob": false,
+   "segmentedTemplateId": "Template1",
+   "questionnaireIdPresent": true,
+   "roleCategoryGid": "1028",
+   "todaysJob": true,
+   "jobAgentEligle": true,
+   "saved": false
+  },
+  {
+   "title": "Fullstack Developer",
+   "logoPath": "https://img.naukimg.com/logo_images/groups/v1/10178358.gif",
+   "logoPathV3": "https://img.naukimg.com/logo_images/groups/v1/10178358.gif",
+   "jobId": "080826012070",
+   "currency": "INR",
+   "footerPlaceholderLabel": "Just Now",
+   "footerPlaceholderColor": "green",
+   "companyName": "Zeplinix Technologies",
+   "isSaved": false,
+   "tagsAndSkills": "Fullstack Development,Node.js,Python,React.js,AWS,SQL,Full Stack,Development",
+   "placeholders": [
+    {
+     "type": "experience",
+     "label": "3-8 Yrs"
+    },
+    {
+     "type": "salary",
+     "label": "Not disclosed"
+    },
+    {
+     "type": "location",
+     "label": "Pune(Viman Nagar)"
+    }
+   ],
+   "companyId": 124053534,
+   "jdURL": "/job-listings-fullstack-developer-zeplinix-technologies-pune-3-to-8-years-080826012070",
+   "staticUrl": "zeplinix-technologies-jobs-careers-124053534",
+   "ambitionBoxData": {
+    "Url": "https://www.ambitionbox.com/reviews/zeplinix-technologies-reviews?utm_campaign=srp_ratings&utm_medium=desktop&utm_source=naukri",
+    "ReviewsCount": 3,
+    "AggregateRating": "4.3",
+    "Title": "Zeplinix Technologies Reviews by Employees"
+   },
+   "jobDescription": "Must possess technical expertise,leadership,mentoring,planning and end-to-end project delivery capabilities<br><br>Hiring a Full-Stack Developer with experience in Python / Node.js,React,APIs,databases,AWS,Docker and CI / CD<br><br>Seeking a skilled team lead with proven experience in Python,Node.js,React and DevOps",
+   "showMultipleApply": false,
+   "groupId": 10178358,
+   "isTopGroup": 0,
+   "createdDate": 1786182074991,
+   "mode": "jp",
+   "board": "1",
+   "vacancy": 3,
+   "salaryDetail": {
+    "minimumSalary": 0,
+    "maximumSalary": 0,
+    "currency": "INR",
+    "hideSalary": true,
+    "variablePercentage": 0.0,
+    "minSalaryPerMonth": 0,
+    "maxSalaryPerMonth": 0,
+    "ctcBreakup": {}
+   },
+   "experienceText": "3-8 Yrs",
+   "minimumExperience": "3",
+   "maximumExperience": "8",
+   "applyByTime": "7:11 PM",
+   "companyApplyJob": false,
+   "walkinJob": false,
+   "segmentedTemplateId": "Template1",
+   "questionnaireIdPresent": true,
+   "roleCategoryGid": "1028",
+   "todaysJob": true,
+   "jobAgentEligle": true,
+   "saved": false
+  }
+ ],
+ "sid": "17861839039946637",
+ "isLoggedIn": false,
+ "clusterOrder": [
+  "wfhType",
+  "experience",
+  "functionalAreaGid",
+  "citiesGid",
+  "salaryRange",
+  "business_size",
+  "roleGid",
+  "glbl_RoleCat",
+  "stipend",
+  "internshipDuration",
+  "ugCourseGid",
+  "employement",
+  "industryTypeGid",
+  "topCompanyId",
+  "topGroupId",
+  "freshness"
+ ],
+ "internshipSRP": false,
+ "showAgentPickedTag": false
+}

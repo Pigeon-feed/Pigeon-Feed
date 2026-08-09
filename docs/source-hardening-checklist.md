@@ -66,6 +66,43 @@ are unverified.
 **Test to write:** a fake that returns rows *and* logs a refusal, asserting the rows are
 discarded. A partial page during a refusal is not trustworthy.
 
+**Decide what an OVERLOADED status code means, and write down why.** Naukri returns `406` both for
+"this IP has been asked too much" (the common case) and for "your token is structurally wrong"
+(what a rotated key would do). Those want opposite verdicts and a single response cannot tell them
+apart. This client very nearly shipped mapping 406 to BROKEN, reasoning that with per-request
+minting a rejected token must mean our code is wrong -- which would have raised a false
+scraper-broken alert on the first busy day and trained us to ignore that alert. The measurement
+settled it: the throttled IP still returned 200 twice in ~45 attempts, and a structurally invalid
+token cannot succeed intermittently. So 406 is BLOCKED, the reason string names the alternative,
+and the case it gives up on (a rotation fails on EVERY proxy at once and never recovers) is
+recorded in known-issues rather than re-guessed on every request.
+
+**Do not believe the error message. Find the smallest request that works.**
+Naukri answered `{"message":"recaptcha required","statusCode":406}` to every HTTP client from
+every IP, 6/6 -- which was written down as "needs a browser to pass a captcha" and cost a headed
+Chromium, an xvfb display and a plan for a second server. There was no captcha. The endpoint
+gated on ONE header.
+
+The probe that found it took ten minutes, and its shape generalises:
+
+- [ ] **Change ONE thing per request** and record the status. The first variant that flips the
+      answer names the cause. Headers, then TLS impersonation, then cookies, then each header
+      removed individually.
+- [ ] **Break the request on purpose.** Dropping `appid` entirely returned `400 "Please provide
+      the valid App Id"`, and that 400 is what proved the request reached the application layer
+      intact -- so the 406 was a policy decision on one field, not a fingerprint block. A
+      different error code is information; keep trying to change WHICH error you get.
+- [ ] **Capture what the working client sends.** If a browser works, intercept its request and
+      replay it from plain HTTP, then strip it down. Naukri's browser request kept working with no
+      cookies, no TLS impersonation, no `clientid`, no `gid` and no referer.
+- [ ] **Read the page's own JS before assuming a token is opaque.** The generator was four lines
+      in a webpack chunk: `base64(RSA_PKCS1v15("v0|" + Date.now() + "|121_srp"))` against a
+      512-bit public key shipped in the bundle. Search the chunks for the header name, follow the
+      module ids, read the constants. A token you can compute beats a browser you cannot afford.
+- [ ] **A hardcoded credential inside a library is a BUG, not a fact about the board.** jobspy
+      ships a captured token from 2024. Every "this board is unreachable" conclusion drawn from
+      that library was really a conclusion about a stale constant.
+
 **Raise a TYPE, do not match a phrase.** LinkedIn's client first decided "was this transport?"
 by matching substrings, and it failed on the very first run through a real phone: curl_cffi says
 `Timeout: Failed to perform, curl: (28) Failed to connect to ...`, and not one marker — all
@@ -142,9 +179,57 @@ COVERAGE = |tech_S AND M| / |tech_S|
       TITLE classifier happily keeps "Instagram Stories vs. Feed" as tech. 11 of 45 "tech" rows
       were not jobs. A city-scoped feed was 35–38% tech; the country one was 11%.
 - [ ] **Report a confidence interval.** 61/72 is 84.7% with a 95% CI of 76–93%. Quote the range.
+- [ ] **A coverage miss is often a CLASSIFIER bug, not a fetch bug.** Naukri measured 182/190 =
+      95.8%, and all 8 "misses" turned out to be jobs our own classifier had wrongly called tech
+      -- "Assistant Highway Engineer", "Graduate Engineer" at a construction firm, "Inside B2B
+      Sales Executive". Of the real tech jobs we had found 182 of 182. Always read the misses
+      before spending a single request on widening the matrix: the fix may be in the rules.
+- [ ] **When you tighten a SHARED rule, diff it over real stored rows first.** The classifier is
+      used by every source, and Indeed's behaviour is not to be disturbed. Snapshot how every
+      stored job classifies, make the change, re-classify, and print every row that MOVED --
+      then read them. 11 of 4,601 moved, all correct drops, none newly kept, none re-bucketed.
+      Pair it with a must-survive list of real tech titles containing the risky words, because a
+      drop rule that removes a real job is worse than the leak it fixes.
+- [ ] **Check WHERE in the function your rule lands.** A veto added to the general non-tech list
+      still lost to a category-bucket match that runs earlier, so "HVAC Application Engineer"
+      stayed. A rule that must always win needs its own check ahead of the bucket step -- and
+      then it may only hold words with no dual meaning at all.
 - [ ] **Read the MISSES, not the percentage.** They name the vocabulary you lack, and they
       cluster. LinkedIn's were two families: enterprise product ECOSYSTEMS (SAP/Oracle/Workday/
       Shopify are module markets, not one job each) and MANAGER-level titles.
+
+**Check whether the board will answer the coverage question for you.** Before building a
+vocabulary, look for a filter on the board's OWN taxonomy -- a department, a function, an
+industry. Naukri exposes `functionAreaIdGid`, set by the employer at posting time, so asking for
+"all fresh jobs in the four tech departments" is coverage by CONSTRUCTION rather than by guessing
+titles. Measured against the keyword path over one 3h window: 178 tech jobs in **3 requests**
+against 249 in **146**.
+
+It will not be sufficient, and that has to be measured too rather than hoped. Reading the true
+`functionalArea` of 180 keyword-found tech jobs, only **75%** carried one of the four tech
+departments; the rest sat in `Other` (the employer never classified it -- "Java Full Stack
+Developer", "AWS Data Engineer") or under `Consulting -> IT Consulting` (every SAP role). The
+`Other` bucket is unreachable by any filter, which is what the keyword matrix is for. Run both
+and measure the UNION.
+
+**Two samples are enough to estimate what you are missing.** With no third independent feed,
+capture-recapture on the two paths gives a floor: `N ~ (n1 * n2) / overlap`. Naukri's union came
+to ~99% of that estimate. Quote it as a floor, not a point estimate -- the paths are not fully
+independent, since both under-sample a job that is badly titled AND badly classified.
+
+**Prove a city split is needed before paying for it.** The location list buys DEPTH on a board
+that returns few rows per query: LinkedIn hands back 15, so the country query cannot reach the
+city jobs below the cut. That reasoning does not transfer. Naukri returns 100 rows and pages
+cleanly by freshness, and its India-wide feed already contained **217 of 217** of every city's
+fresh jobs across 3 terms x 6 cities. Dropping 11 of 12 locations cost nothing and took the
+proxied matrix from 3,516 targets to 1,899 -- the difference between a 3h sweep that fits and one
+that does not. Test it with set overlap on the board's own ids; do not assume either way.
+
+**A board's "everything" feed may not be sorted.** Naukri's keyword-less, filter-less feed looks
+like the perfect independent sample and is not: its pages jump 2.4h to 0.24h to 21.7h to 0.7h and
+repeat 102 rows in 1,200. The SAME sort parameter is strictly monotonic once a keyword or a filter
+is applied. Read the timestamps per page and check monotonicity before trusting any feed as an
+ingestion path or as a baseline -- a coverage figure built on that feed had to be thrown away.
 
 **Mine your own classifier for candidates.** `CATEGORY_RULES` is a map of how jobs are really
 titled, built by reading real titles — and the search matrix is usually far narrower. On
@@ -304,6 +389,32 @@ A drop rate is only meaningful once you know *what* is being dropped.
       PHONE — not between requests inside one target (two concurrent targets then emitted ~80
       req/min against a demonstrated-safe ~38) and not per sweep (the second-chance enrichment
       ran its own 37.5 req/min stream alongside the fetch tick's, through the same device).
+- [ ] **Scope a BLOCK to the board, not the device.** A phone that cannot be reached cannot be
+      reached by anyone, so a TRANSPORT error benches it everywhere. But "naukri.com refused this
+      IP" says nothing about linkedin.com -- different hosts, different counters. Benching the
+      device on a Naukri block took a phone away from LinkedIn for an hour over a problem
+      LinkedIn did not have, and on two phones that is half of LinkedIn's capacity. Watch for the
+      back door too: a per-board block must not accumulate toward the device-wide failure count.
+- [ ] **Measure RECOVERY, not just the threshold.** Knowing where the wall is only helps if you
+      can also come back from it, and a mobile IP cannot be rotated on demand -- it needs
+      airplane mode on a phone somebody is using. Measured on Naukri over a 3-hour watch: a
+      lightly used IP stayed clean, one that spent 400 requests in 20 minutes never stabilised
+      (still alternating 200/406 at 3 hours), and one that spent ~2,000 was refused for the whole
+      3 hours with no recovery. The block long outlives its cause -- so plan on losing that
+      device for the day, not for a cooldown.
+- [ ] **Prefer a voluntary ceiling to a recovery strategy.** When recovery is slow and the IP
+      cannot be swapped, the useful engineering is never reaching the limit. Cap requests per
+      phone per board per hour, sized from measured production volume with real headroom
+      (Naukri: production ~41/h/phone, cap 300/h, trouble above ~1,200/h) -- so even a runaway
+      matrix or a mis-set budget cannot burn a device.
+- [ ] **Separate a BURST limit from a VOLUME limit -- pacing only fixes one.** LinkedIn refuses a
+      burst: 10 back-to-back calls gave 2x 429, and 1.2s spacing was clean. Naukri does the
+      opposite. 40 back-to-back requests with no pacing at all were clean, and 400 consecutive
+      requests at 1.0s through one phone were clean -- but an IP that had made roughly 800
+      requests over 40 minutes was then refused for at least 20 minutes, while two other IPs
+      minting tokens from the same code in the same seconds kept returning 200. No pace value
+      prevents that; only volume per IP does, which makes the proxy pool and the SIZE OF THE
+      MATRIX the real controls. Measure both shapes before choosing a pace.
 - [ ] **Count the request's OWN latency toward the gap.** Sleeping a flat pace *after* each call
       is wrong the moment the link is slow: at a 3.9s median it made every request cost 5.4s to
       satisfy a limit the link had already satisfied.
@@ -371,6 +482,14 @@ Every one of these cost a live bug. They are not specific to Indeed.
 | **Matching records by title instead of by the board's id** | "found on page 1" was a different job with the same name |
 | **A rate limit paced in the wrong place** | per-target and per-sweep pacers each ran their own stream through one phone |
 | **Quality that depends on whether a proxy was awake** | 85% of jobs banded on a healthy phone, 65% on a benched one, same code |
+| **Believing the error message** | `406 recaptcha required` was one stale header, and cost a browser, xvfb and a plan for a second server |
+| **A library's hardcoded credential** | jobspy ships a token captured in 2024; "the board is unreachable" was a conclusion about that constant |
+| **One status code meaning two opposite things** | 406 is throttling AND a bad token; BROKEN would have alerted falsely on every busy day |
+| **Copying another board's location matrix** | 12 cities buys depth on a 15-row board and re-fetches known jobs on a 100-row one |
+| **Trusting an unfiltered "everything" feed** | Naukri's keyword-less feed is not freshness sorted; the same sort is monotonic once filtered |
+| **Benching a device for one board's opinion of it** | a Naukri 406 took the phone away from LinkedIn for an hour, halving its capacity for nothing |
+| **Measuring a limit without measuring recovery** | the block outlived its burst by more than an hour, and a mobile IP cannot be rotated on demand |
+| **A baseline feed too big for the board to sort** | a 13k city feed is monotonic; the same query country-wide (669k) is not |
 | **`git add -A` in a shared worktree** | swept a parallel agent's observability work into a jobspy commit |
 
 ---

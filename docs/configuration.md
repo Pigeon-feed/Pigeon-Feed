@@ -61,8 +61,7 @@ jobs as deliverable). **Both default OFF.** A source can run ingest-only (`*_ENA
 | ATS (Greenhouse/Lever/Ashby/SmartRecruiters/Workable/Breezy/…) | `ATS_INGESTER_ENABLED` | `ATS_DELIVER` | Registry-backed; 2-min tick draining a bounded batch. |
 | Workday | `WORKDAY_ENABLED` | `WORKDAY_DELIVER` | Registry-backed; 10-min tick. |
 | Niche (Unstop/Cutshort/Internshala) | `NICHE_ENABLED` | `NICHE_DELIVER` | Queue-backed; 2-min tick. See [niche-adapter](./niche-adapter.md). |
-| JobSpy (Indeed/LinkedIn/Naukri) | `JOBSPY_ENABLED` | `JOBSPY_DELIVER` | One switch, three sites. LinkedIn uses [our own client](./linkedin-adapter.md), not the library. A proxy is required for LinkedIn/Naukri unless `JOBSPY_ALLOW_DIRECT=1`. |
-| Naukri (headed browser) | `NAUKRI_ENABLED` | `NAUKRI_DELIVER` | Needs xvfb. Intended for the second server. |
+| JobSpy (Indeed/LinkedIn/Naukri) | `JOBSPY_ENABLED` | `JOBSPY_DELIVER` | One switch, three sites. **LinkedIn and Naukri both use our own clients**, not the library — see [linkedin-adapter](./linkedin-adapter.md) and [sources-and-adapters](./sources-and-adapters.md). Only Indeed still calls jobspy. A proxy is required for LinkedIn/Naukri unless `JOBSPY_ALLOW_DIRECT=1`. |
 | Wellfound (headed browser) | `WELLFOUND_ENABLED` | `WELLFOUND_DELIVER` | DataDome; needs xvfb. Intended for the second server. |
 | RSS / Google-Alerts | `RSS_ENABLED` (default **`1`**) | n/a | The one source ON by default. |
 
@@ -74,7 +73,13 @@ Other switches:
 | `FRESH_MODE` | `1` | Scheduled runs fetch shallow. Set `0` for a one-off deep backfill. |
 | `CATEGORY_LLM` | `0` | Groq fallback for titles the category rules cannot place. Off to spare shared quota. |
 | `CAPACITY_ALERT_ENABLED` | `1` | Atlas storage projection alert (admin-only). |
-| `NAUKRI_HEADLESS` | `0` | Keep `0`; headless gets Access-Denied. |
+
+`NAUKRI_ENABLED`, `NAUKRI_DELIVER` and `NAUKRI_HEADLESS` were **removed 2026-08-08**. Naukri is no
+longer a browser source of its own; it is gated by `JOBSPY_ENABLED` / `JOBSPY_DELIVER`. Two
+Naukri-specific tunables live in code rather than the environment, because both are measured
+properties of the board and not deployment choices: `NAUKRI_PACE_SECONDS` (1.2) and
+`NAUKRI_TIMEOUT_SECONDS` (30). There is deliberately no `NAUKRI_DETAIL_*` — this source has no
+second stage.
 
 ## Checking what is actually on
 

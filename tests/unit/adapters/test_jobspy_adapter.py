@@ -294,18 +294,44 @@ class TestProxiedWorkRunsConcurrently:
 
 class TestAlerting:
     def test_a_sustained_block_asks_for_an_airplane_mode_toggle(self):
-        """Rotation is manual and interrupts the founder's own hotspot, so this must not fire
-        on the first refusal, and must not repeat once it has."""
+        """Rotation is manual and interrupts the founder's own hotspot, so a board that recovers
+        by itself must not fire on the first refusal, and must not repeat once it has.
+
+        Uses LINKEDIN: its refusal is a burst limit that clears within a tick or two, so waiting
+        is the right call there. Naukri is deliberately different -- see the test below.
+        """
         sent, threshold = [], 3
-        blocked = [([], _meta(js.BLOCKED, 0, 0, "406 recaptcha"))]
+        blocked = [([], _meta(js.BLOCKED, 0, 0, "429 too many requests"))]
         with patch.object(Config, "PROXY_BLOCK_ALERT_RUNS", threshold, create=True), \
+             patch.object(Config, "PROXY_BLOCK_ALERT_RUNS_PER_SITE", {}, create=True), \
              patch.object(Config, "PROXY_BLOCKED_COOLDOWN_S", 0, create=True), \
              patch("src.adapters.jobspy.try_admin_alert", side_effect=lambda f: sent.append(f)):
             for run in range(1, threshold + 3):
-                _run([_target("naukri")], blocked, max_targets=0, proxied_per_tick=1)
+                _run([_target("linkedin")], blocked, max_targets=0, proxied_per_tick=1)
                 if run < threshold:
                     assert sent == [], f"must stay quiet on run {run}"
         assert len(sent) == 1, "fires once per episode, not once per tick"
+
+    def test_naukri_pages_on_the_very_first_block(self):
+        """Naukri inverts the rule above, and the reason is measured.
+
+        Its refusal is a cumulative per-IP VOLUME limit that does not clear on its own: over a
+        3-hour watch a phone that had spent 400 requests never stabilised and one that had spent
+        ~2,000 was still refused. Nothing the code does recovers that IP -- only a new one, which
+        means the founder physically toggling airplane mode. Waiting five runs would cost an hour
+        of the board carrying ~80% of the Indian market before saying anything, when the only
+        available fix needs a human regardless.
+        """
+        sent = []
+        blocked = [([], _meta(js.BLOCKED, 0, 0, "HTTP 406 on search (nkparam/IP refused)"))]
+        with patch.object(Config, "PROXY_BLOCK_ALERT_RUNS", 5, create=True), \
+             patch.object(Config, "PROXY_BLOCK_ALERT_RUNS_PER_SITE", {"naukri": 1}, create=True), \
+             patch.object(Config, "PROXY_BLOCKED_COOLDOWN_S", 0, create=True), \
+             patch("src.adapters.jobspy.try_admin_alert", side_effect=lambda f: sent.append(f)):
+            _run([_target("naukri")], blocked, max_targets=0, proxied_per_tick=1)
+            assert len(sent) == 1, "naukri must page immediately, not after 5 runs"
+            _run([_target("naukri")], blocked, max_targets=0, proxied_per_tick=1)
+            assert len(sent) == 1, "still once per episode, not once per tick"
 
     def test_the_message_names_the_action(self):
         from src.notifier.admin_alerts import BotApiClient

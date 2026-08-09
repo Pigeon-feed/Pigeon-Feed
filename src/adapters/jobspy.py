@@ -362,7 +362,9 @@ class JobSpyAdapter:
         for attempt in (1, 2):
             label, url = (None, None)
             if needs:
-                label, url = pool.choose(exclude=tried)
+                # `site` matters: a phone cooling because Naukri refused it is still
+                # a good phone for LinkedIn.
+                label, url = pool.choose(exclude=tried, site=site)
                 if not url:
                     # With JOBSPY_ALLOW_DIRECT the caller has accepted using the plain IP for
                     # these boards, so a missing phone degrades to direct instead of failing.
@@ -398,6 +400,12 @@ class JobSpyAdapter:
                 v = meta.get("verdict")
                 pool.report(label, "blocked" if v == js.BLOCKED
                             else "error" if v == js.PROXY_ERROR else "ok",
+                            # Scope a BLOCK to this board. A transport error is reported without
+                            # a site inside `report` and stays device-wide.
+                            site=site,
+                            # The real number of HTTP calls, not 1 per target -- the hourly
+                            # allowance is about requests, and a target may page several times.
+                            requests=max(1, meta.get("pages", 0) + meta.get("detail_calls", 0)),
                             # Per-TARGET wall clock over the requests it made, so the pool
                             # compares like with like: a target that paged twice and enriched
                             # ten rows is not "slower" than one that did two requests.
@@ -433,7 +441,21 @@ class JobSpyAdapter:
             "event": "jobspy_site_blocked", "service": "JobSpy", "site": site,
             "consecutive_runs": st["blocked_runs"], "proxy": proxy_label,
             "reason": meta.get("blocked_reason", "")[:200]})
-        threshold = int(_cfg("PROXY_BLOCK_ALERT_RUNS", 5))
+        # How many consecutive blocked runs before the founder is told. Five is right for a
+        # board that refuses a BURST -- LinkedIn recovers on its own within a tick or two, and
+        # crying wolf there costs a real interruption for nothing.
+        #
+        # Naukri is the opposite and gets its own threshold of ONE. Its refusal is a cumulative
+        # per-IP VOLUME limit, and it was measured not to clear on its own for hours: over a
+        # 3-hour watch a phone that had spent 400 requests never stabilised, and one that had
+        # spent ~2,000 was still refused. Nothing we do recovers that IP -- only a new IP does,
+        # and getting one means the founder physically toggling airplane mode on that phone.
+        #
+        # So waiting for five runs would burn an hour of a board that is 80% of the Indian
+        # market before saying anything, when the only available fix needs a human anyway.
+        # Tell them on the first block, and name the phone so the action is unambiguous.
+        per_site = (_cfg("PROXY_BLOCK_ALERT_RUNS_PER_SITE", {}) or {})
+        threshold = int(per_site.get(site, _cfg("PROXY_BLOCK_ALERT_RUNS", 5)))
         if st["blocked_runs"] >= threshold and not st["alerted"]:
             st["alerted"] = True         # once per block episode, not once per tick
             try_admin_alert(lambda c: c.send_site_blocked_alert(

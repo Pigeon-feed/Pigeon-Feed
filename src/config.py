@@ -183,9 +183,9 @@ class Config:
     JOBSPY_ENABLED = _flag("JOBSPY_ENABLED")
     JOBSPY_DELIVER = _flag("JOBSPY_DELIVER")
 
-    NAUKRI_ENABLED = _flag("NAUKRI_ENABLED")
-    NAUKRI_DELIVER = _flag("NAUKRI_DELIVER")
-    NAUKRI_HEADLESS = _flag("NAUKRI_HEADLESS")   # keep 0; headless gets Access-Denied
+    # NAUKRI_ENABLED / NAUKRI_DELIVER / NAUKRI_HEADLESS were removed 2026-08-08. Naukri is no
+    # longer its own headed-browser source -- it runs inside the JobSpy tier and is gated by
+    # JOBSPY_ENABLED / JOBSPY_DELIVER with the other two boards. See src/sources/naukri.py.
 
     WELLFOUND_ENABLED = _flag("WELLFOUND_ENABLED")
     WELLFOUND_DELIVER = _flag("WELLFOUND_DELIVER")
@@ -400,6 +400,39 @@ class Config:
     # that is the difference between a feed worth opening and one worth muting, so the requests
     # are worth paying for. Sized to cover a full page of results rather than to limit it.
     LINKEDIN_DETAIL_PER_TARGET = 20
+
+    # --- Naukri (src/sources/naukri.py) ---
+    # Seconds between Naukri requests. There IS a wall and it was found: after roughly 800
+    # requests in ~40 minutes one IP started answering 406 to everything, while two other IPs
+    # minting tokens from the same code in the same seconds kept returning 200. So the limit is
+    # per-IP and cumulative, not a burst rate -- 40 back-to-back requests with no pacing at all
+    # were completely clean, and so were 60 at 1.2s on a fresh phone.
+    #
+    # Pacing therefore does not prevent the block; only VOLUME does. This value exists to share
+    # the phone politely with LinkedIn (which does have a burst limit), and the real control is
+    # the target matrix plus the pool's existing block-backoff.
+    NAUKRI_PACE_SECONDS = 1.2
+    # Requests one PHONE may spend on one board per rolling hour before the pool rests it for
+    # that board only. This is the real control for Naukri, because its refusal is cumulative
+    # volume per IP rather than a burst rate -- pacing cannot prevent it.
+    #
+    # Sizing: production needs ~41 requests/hour/phone (147 targets, polled every ~1.9h, ~1
+    # request each, two phones). Trouble started somewhere above ~1,200/hour on one IP. 300 is
+    # ~7x production headroom and ~4x below the observed wall, so a runaway matrix or a
+    # misconfigured budget still cannot reach it. No entry = uncapped, which is every other
+    # board; LinkedIn's is a burst limit and the pacer handles that.
+    PROXY_SITE_HOURLY_CAP = {"naukri": 300}
+    # Consecutive blocked runs before the founder is paged, PER BOARD. Naukri gets 1: its block
+    # is a cumulative per-IP volume limit that was measured not to clear for hours (a phone that
+    # spent ~2,000 requests was still refused 3h later), and the only fix is a new IP -- which
+    # means physically toggling airplane mode on that phone. Waiting five runs would cost an hour
+    # of India biggest board before saying anything. Other boards keep the default 5, because a
+    # LinkedIn burst-refusal clears on its own and a false page costs a real interruption.
+    PROXY_BLOCK_ALERT_RUNS_PER_SITE = {"naukri": 1}
+    NAUKRI_TIMEOUT_SECONDS = 30
+    # There is no NAUKRI_DETAIL_* setting and there never will be: the search row already
+    # carries the description, the experience range and an exact posting timestamp, so this
+    # source has no second stage to budget.
 
     # --- Second-chance detail enrichment (src/pipeline/enrich_detail.py) ---
     # LinkedIn publishes the experience only in the job description, one extra request per job.

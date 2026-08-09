@@ -152,7 +152,7 @@ catalog fingerprint.
   and removes a moving part. Retention was cut 14 → 10 days because repost memory moved to the
   longer-lived `seen_jobs` ledger, so the `jobs` docs don't need to live as long.
 - **Embeddings as BinData, local model.** float32 BinData is ~3× smaller than a raw array, and
-  a local MiniLM (fastembed ONNX int8) keeps the 2 GB ARM box under budget with no vector-DB
+  a local MiniLM (fastembed ONNX int8) keeps the 1 GB ARM box under budget with no vector-DB
   dependency — matching is in-app cosine on the bot side. See [pipeline-and-filtering](./pipeline-and-filtering.md).
 - **`quality_tier` is source-trust only.** The old `verified/likely/low/ghost` scheme and its
   brittle ghost heuristics were retired; the field now carries just `verified_ats` /

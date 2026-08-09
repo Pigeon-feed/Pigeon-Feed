@@ -14,6 +14,51 @@ from src.database.schemas import JobSchema
 
 
 @pytest.fixture(autouse=True)
+def _no_outbound_alerts(monkeypatch):
+    """No test may send a real alert. Autouse, so it cannot be forgotten.
+
+    This is not hypothetical. `try_admin_alert` builds a real `BotApiClient`, which POSTs to
+    `Config.BOT_SERVICE_URL` -- and in development that is `http://localhost:8000`, the bot
+    service the founder actually runs. So every `pytest tests/unit` run pushed the suite's
+    deliberately-broken fixtures to a real Telegram channel:
+
+        SCRAPER BROKEN: linkedin   RuntimeError: worker exploded   <- tests/unit/adapters/
+        SCRAPER BROKEN: indeed     KeyError                           test_jobspy_adapter.py
+
+    Those were read as a live incident. That is the real damage: an alert channel carrying fake
+    alerts is one you learn to ignore, and the next genuine "scraper broken" gets scrolled past.
+
+    Blocked at `_send_request`, the single point where every alert leaves the process, so the
+    formatting, the decision to alert, and the once-per-run suppression are all still exercised.
+    A test that wants to assert an alert WAS raised patches `send_admin_alert` or the alert
+    helper itself, which sits above this and is unaffected.
+    """
+    sent = []
+
+    def _blocked(self, endpoint, payload):
+        sent.append({"endpoint": endpoint, "payload": payload})
+        return False
+
+    # `src.notifier.admin_alerts` is imported eagerly because it is cheap and every alert goes
+    # through it. `src.enrichment.service` is patched ONLY IF something already imported it --
+    # importing it here would pull its heavy dependencies into the setup of all 1,800 tests and
+    # hangs the suite, which is exactly what happened the first time this fixture was written.
+    import sys
+
+    from src.notifier import admin_alerts
+    targets = [admin_alerts]
+    already = sys.modules.get("src.enrichment.service")
+    if already is not None:
+        targets.append(already)
+
+    for mod in targets:
+        client = getattr(mod, "BotApiClient", None)
+        if client is not None and hasattr(client, "_send_request"):
+            monkeypatch.setattr(client, "_send_request", _blocked, raising=False)
+    return sent
+
+
+@pytest.fixture(autouse=True)
 def _reset_db_singleton():
     """Database is a process-wide singleton; reset it around every test for isolation."""
     Database._instance = None

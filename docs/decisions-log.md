@@ -114,6 +114,121 @@ edge; the bot owns per-user volume. **Status: Active.**
 
 ## LinkedIn / the JobSpy tier
 
+### Trade engineering is dropped, with a hard veto that outranks the bucket match
+
+**2026-08-08.** Two changes to the shared classifier. `NON_TECH_RE` gained the trade disciplines
+and `engineer(ing)?` on each; a new, small `HARD_NON_TECH_RE` is checked BEFORE the category
+bucket. **Why the second one exists:** step 1 returns as soon as a CATEGORY_RULES keyword matches
+the title, so "HVAC Application Engineer" was kept by `application engineer` and "quality engineer
+electroplating" by `quality engineer` -- the veto never ran. Reordering the whole function would
+let any soft non-tech word outrank a genuine tech title, which is the failure step-1-first was
+designed to prevent, so the hard list is a scalpel: only words that cannot appear in a real
+software title. **Why "pharma" and "biotech" are in NEITHER list:** a real "Software Engineer,
+Pharma" exists and a domain veto would drop it; the cost is that "Manager QA(Biotech)" is still
+kept, which is the right side to err on. **Validated** against 4,601 stored jobs from 8 sources:
+11 changed, all correct drops, none newly kept, none re-bucketed, and 36 risky-but-real tech
+titles all survived.
+
+### A block cools one BOARD; only a transport error benches the phone
+
+**2026-08-08.** `proxy_pool.report(..., site=...)` puts a BLOCKED verdict on a `(phone, board)`
+pair instead of the device, and a per-board block no longer counts toward the device-wide failure
+tally. **Why:** naukri.com and linkedin.com are different hosts keeping different counters, and
+benching the device took a phone away from LinkedIn for a full hour over a Naukri refusal --
+on two phones, half of LinkedIn's capacity for nothing. Naukri makes this urgent rather than
+theoretical: its refusal is a cumulative per-IP volume limit, so it is the block most likely to
+actually fire. A transport error stays device-wide, because a phone that cannot be reached cannot
+be reached by anyone. `all_benched()` also stays device-wide, since the caller uses it to decide
+whether to fall back to the boards that need no proxy at all.
+
+### A voluntary hourly allowance per phone per board
+
+**2026-08-08.** `Config.PROXY_SITE_HOURLY_CAP = {"naukri": 300}` rests a phone for one board once
+it has spent that many requests in a rolling hour. **Why a ceiling rather than a recovery
+strategy:** the block outlives the burst that caused it and clears only gradually -- an IP that
+spent ~2,000 requests was still refused an hour later -- and a mobile IP cannot be rotated on
+demand, it needs airplane mode on a phone somebody is using. So not reaching the limit is worth
+much more than recovering from it. **Sizing:** production needs ~41 requests/hour/phone on two
+phones (147 targets, polled every ~1.9h, ~1 request each) and trouble began above ~1,200/hour, so
+300 is ~7x production headroom and ~4x below the observed wall. It counts REQUESTS, not targets,
+because the caller reports once per target and a target may page several times. Boards with no
+entry are uncapped: LinkedIn's limit is a burst limit and the pacer already handles it.
+
+### Naukri's coverage is measured against a city feed, not the country feed
+
+**2026-08-08.** The baseline for the coverage measurement is a keyword-less, department-less feed
+scoped to ONE CITY. **Why city:** it is independent of what the job is, so it cannot correlate
+with our title vocabulary or with the employer's department tag. **Why not country-wide:** Naukri
+only sorts a result set it can hold -- a ~13k city feed is strictly monotonic by freshness while
+the 669k country feed jumps 9.9h to 0.2h to 72.9h to 409h and repeats rows. The first attempt used
+that feed and its 53% figure was discarded. **Result:** 182/190 = 95.8% (95% CI 92-98%), and all
+8 misses are our own classifier's false positives, so of the real tech jobs in the sample we found
+182 of 182.
+
+### Naukri gets its own client too; only Indeed stays on python-jobspy
+
+**2026-08-08.** Naukri's `jobapi/v3/search` gates on a single header, `nkparam`, which is
+`base64(RSA_PKCS1v15("v0|<epoch_ms>|121_srp"))` against a 512-bit public key shipped in the page
+bundle. python-jobspy sends a value captured in 2024, which is the entire reason every request
+returned `406 recaptcha required` from every IP. **Why:** the 406 had been recorded as a captcha
+wall and had already cost a headed Chromium, an xvfb dependency and a plan for a second server --
+for a source that had never returned a single row. Minting the header costs ~50 microseconds.
+**Verified:** 1,080 rows over 3 live ticks, 692 written, zero blocks, 100% with a banded
+experience and 100% with a posting time.
+
+### Naukri needs no second request, and no enrichment machinery
+
+**2026-08-08.** The search row carries `createdDate` (exact epoch millis), `experienceText`,
+`minimumExperience`/`maximumExperience`, the full `jobDescription`, salary and skills -- and
+returns 100 rows per request against LinkedIn's 10. **Why this matters beyond cost:** the entire
+second-stage apparatus LinkedIn required (`needs_detail`, a per-target detail budget,
+`detail_status`, the 4-minute enrichment sweep, the 20-minute delivery grace period) is
+unreachable from this source. `detail_status` is never set on a Naukri row, and the delivery
+`$or` already tolerates the field being absent, which is why that clause was written that way.
+
+### 406 means BLOCKED on Naukri, not BROKEN
+
+**2026-08-08.** Reversed during implementation. The first version mapped 406 to BROKEN, reasoning
+that with per-request minting a rejected token can only mean our own code is wrong. **Why it is
+wrong:** after ~800 requests in 40 minutes the laptop IP began answering 406 to everything, while
+proxy 1 and proxy 2 -- minting tokens from the same code in the same seconds -- both returned 200,
+and the throttled IP still succeeded twice in ~45 attempts. A structurally invalid token cannot
+succeed intermittently. BROKEN would have raised a false scraper-broken alert on the first busy
+day. **The cost of the decision:** a genuine key rotation now presents as a permanently blocked
+source rather than an alert; the distinguishing signal (every proxy failing at once and never
+recovering) is recorded in known-issues, unwatched.
+
+### Naukri runs one location, not twelve
+
+**2026-08-08.** `locations_for("naukri")` returns `["India"]` while LinkedIn and Indeed keep all
+12 cities. **Why:** the city split buys DEPTH on a board that returns few rows per query -- on
+LinkedIn's 15, the country query cannot reach the city jobs below the cut. Naukri returns 100 and
+pages by freshness, and the India-wide feed was measured to already contain **217 of 217** of
+every city's fresh jobs across 3 terms x 6 cities. So this is coverage-neutral, which is what
+separates it from the earlier mistake of shrinking the proxied matrix to fit a guessed capacity.
+**What it bought:** 147 Naukri targets instead of 1,752. The proxied queue needs 15,192
+fetches/day for a 3h sweep against a 24,480 ceiling; at 1,752 it needed 28,128 and did not fit.
+
+### Naukri's coverage comes from a department sweep AND the keyword matrix
+
+**2026-08-08.** Both paths run. **Why not just the departments:** Naukri's own
+`functionAreaIdGid` is set by the employer, and a sweep of the four tech departments got 178 tech
+jobs in 3 requests against the 146-term matrix's 249 in 146 -- but reading the true
+`functionalArea` of 180 keyword-found tech jobs, only 75% carried one of those departments. The
+rest sit in `Other` (never classified by the employer) or under `Consulting`, and `Other` is
+unreachable by any filter. **Why not just the keywords:** the sweep found 8 jobs the matrix
+missed. Union ~99% of the capture-recapture estimate, quoted as a floor because the two paths are
+not independent.
+
+### The headed-browser Naukri source was deleted, not disabled
+
+**2026-08-08.** `src/adapters/naukri.py` and the `naukri` SourceSpec are gone, along with
+`NAUKRI_ENABLED`, `NAUKRI_DELIVER` and `NAUKRI_HEADLESS`. **Why:** keeping both would fetch the
+same board twice through the same phones -- the overlap §8 of the design doc had already flagged
+-- and the browser path's only advantage was reaching an endpoint that plain HTTP now reaches
+better. It also removes patchright and xvfb from Naukri's requirements entirely, which is what
+took Naukri off the second server.
+
 ### LinkedIn has its own client; Indeed and Naukri stay on python-jobspy
 **Status:** Active (2026-08-06). **Decision:** `sources/jobspy.py::native_fetcher_for` dispatches
 LinkedIn to `sources/linkedin.py`; the queue, proxy pool, throttle, verdicts, tiering, metrics and
@@ -184,5 +299,5 @@ truth for ownership. **Why:** avoid double-paging. **Status: Active.**
 ### Production-branch deploy model
 **Decision:** CI on all branches; deploy only on push to `production` (advanced by fast-forwarding
 `main`); the box pulls a prebuilt arm64 image from GHCR; secrets self-hydrate from OCI Vault via
-`OCI_SECRET_ID`. **Why:** explicit deployed-commit pointer; never build on the 2 GB box; no secrets
+`OCI_SECRET_ID`. **Why:** explicit deployed-commit pointer; never build on the 1 GB box; no secrets
 on disk. **Status: Active.** See [ci-cd-and-deploy](./ci-cd-and-deploy.md).
