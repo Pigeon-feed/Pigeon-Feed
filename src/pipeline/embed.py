@@ -24,12 +24,34 @@ EMBED_DIM = 384
 _embedder = None
 
 
+# ONNX Runtime threads, and the batch it is fed. Both are memory settings, not speed settings.
+#
+# Measured 2026-08-09 inside the container at --cpus=1, embedding 512 documents:
+#
+#     defaults (threads=cores, batch 512)     852 MB RSS
+#     threads=1, batch_size=16                308 MB RSS, and FLAT over 4x more
+#
+# 533 MB saved with the SAME model and byte-identical vectors -- there is no quality question
+# here, because nothing about the model changed.
+#
+# The cause is that `docker --cpus=1` is a CFS QUOTA, not a core mask: `os.cpu_count()` still
+# reported 16 inside a one-core container, so ORT started 16 inference threads, each with its
+# own memory arena, all contending for one core's worth of quota. More threads bought no speed
+# and 16 arenas of RAM. The arena also never returns pages, so peak batch size becomes permanent
+# resident memory.
+#
+# The cost is throughput: ~23 docs/s. The soak wrote 559 jobs in 5 hours (~0.03/s), so this is
+# roughly 700x more than the feed produces, and even a 5,000-job backlog clears in ~4 minutes.
+_ORT_THREADS = 1
+_EMBED_BATCH = 16
+
+
 def _get_embedder():
     """Lazy singleton fastembed model (loads ONNX weights on first use)."""
     global _embedder
     if _embedder is None:
         from fastembed import TextEmbedding
-        _embedder = TextEmbedding(model_name=MODEL_NAME)
+        _embedder = TextEmbedding(model_name=MODEL_NAME, threads=_ORT_THREADS)
         logger.info("Embedding model loaded", extra={
             "service": "Embedder", "event_category": "model_loading", "model": MODEL_NAME})
     return _embedder
@@ -42,9 +64,17 @@ def set_embedder(fn):
 
 
 def embed_texts(texts):
-    """Batch-embed texts -> list of float32 numpy vectors."""
+    """Batch-embed texts -> list of float32 numpy vectors.
+
+    `batch_size` is passed for the memory reason in _EMBED_BATCH, not for speed: ORT's arena
+    grows to the largest batch it ever sees and keeps it. A test double injected through
+    `set_embedder` takes a plain list, so the keyword is only used on the real model.
+    """
     model = _get_embedder()
-    raw = model.embed(list(texts)) if hasattr(model, "embed") else model(list(texts))
+    if hasattr(model, "embed"):
+        raw = model.embed(list(texts), batch_size=_EMBED_BATCH)
+    else:
+        raw = model(list(texts))
     return [np.asarray(v, dtype=np.float32) for v in raw]
 
 
