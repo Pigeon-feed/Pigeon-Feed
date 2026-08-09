@@ -50,10 +50,20 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--samples", default="soak_samples.csv")
     ap.add_argument("--since", default="6h")
+    ap.add_argument("--warmup-min", type=float, default=0.0,
+                    help="Ignore the first N minutes of SAMPLES. Use it when the run started "
+                         "from a known-dirty state, and say so in the write-up -- an exclusion "
+                         "that is printed is honest, one that is applied quietly is not.")
     a = ap.parse_args()
 
     S = load_samples(a.samples)
     E = load_events(CONTAINER, a.since)
+    if a.warmup_min:
+        before = len(S)
+        S = [r for r in S if num(r, "elapsed_min") >= a.warmup_min]
+        print(f"  [warm-up] ignoring the first {a.warmup_min:.0f} min of samples "
+              f"({before - len(S)} of {before} dropped). Log-derived checks below still cover "
+              f"the WHOLE run -- read them with that start state in mind.")
     if not S:
         print("no samples")
         return 1
@@ -133,8 +143,15 @@ def main():
 
     site_bench = [e for e in E if e.get("event") == "proxy_site_benched"]
     dev_bench = [e for e in E if e.get("event") == "proxy_benched"]
-    check("no phone benched device-wide", not dev_bench,
-          f"{len(dev_bench)} device benches, {len(site_bench)} per-board benches")
+    # A phone that is switched off SHOULD be benched device-wide, repeatedly -- that is the
+    # error path working, not a defect. The question worth asking is whether a phone was taken
+    # off every board because of a BLOCK, which is the regression the per-board scoping fixed.
+    wrongly = [e for e in dev_bench if e.get("outcome") == "blocked"]
+    dead = sorted({e.get("proxy") for e in dev_bench if e.get("outcome") == "error"})
+    check("no phone benched device-wide by a BLOCK", not wrongly,
+          f"{len(wrongly)} block-benches; {len(dev_bench)} transport-benches on {dead or 'none'} "
+          f"(a dead phone benched repeatedly is correct); "
+          f"{len(site_bench)} per-board benches")
 
     alerts = [e for e in E if e.get("event") in
               ("admin_alert_failed", "jobspy_site_blocked", "scraper_broken")]
@@ -145,7 +162,11 @@ def main():
     delivered = sum(int(e.get("delivered") or 0) for e in E
                     if e.get("event") == "delivery_run_complete")
     check("jobs were written", written > 0, f"{written} written")
-    check("jobs were delivered", delivered > 0, f"{delivered} delivered")
+    conn_err = sum(1 for e in E if "Bot job-alert error" in str(e.get("message", "")))
+    check("jobs were delivered", delivered > 0,
+          f"{delivered} delivered"
+          + (f"  -- {conn_err} ConnectionErrors to the bot: check BOT_SERVICE_URL points at the "
+             f"HOST, not the container" if conn_err else ""))
 
     if deferred:
         # Rising deferral means the queue is losing ground -- the freshness promise erodes

@@ -25,9 +25,17 @@ CONTAINER = "pigeon_feed_soak"
 METRICS = "http://127.0.0.1:9109/metrics"
 OUT = "soak_samples.csv"
 
-# Gauges worth a column. Everything else stays in the logs, which report.py reads.
-WANTED = ("jobs_written_total", "jobs_delivered_total", "listing_targets_active",
-          "listing_targets_due", "source_run_total", "proxy_requests_total")
+# Counters worth a column, using the names the app actually exports (checked against
+# /metrics -- an invented name silently writes an empty column, which is worse than no column).
+#
+# `process_resident_memory_bytes` is the PYTHON process's own RSS, which is not the same number
+# as the cgroup's `memory.current`: the cgroup also counts page cache and any child process. Both
+# are recorded because the gap between them is what says whether growth is the app or the cache.
+WANTED = ("feed_jobs_written_total", "feed_jobs_fetched_total", "feed_jobs_deduped_total",
+          "feed_source_runs_total", "feed_target_polls_total", "feed_embedding_backlog",
+          "feed_delivery_queue_depth", "feed_listing_rows_new_total",
+          "process_resident_memory_bytes", "process_open_fds",
+          "python_gc_objects_collected_total")
 
 
 def sh(*args, timeout=25):
@@ -60,18 +68,28 @@ def docker_stats():
     return to_bytes(used), to_bytes(lim), cpu
 
 
+_CG_FILES = ["/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.swap.current",
+             "/sys/fs/cgroup/memory.events", "/sys/fs/cgroup/memory.pressure",
+             "/sys/fs/cgroup/cpu.pressure"]
+_CG_KEYS = ["mem_current", "swap_bytes", "mem_events", "mem_pressure", "cpu_pressure"]
+_SENTINEL = "@@"
+
+
 def cgroup():
-    """Read the container's own cgroup counters. This is where swap and stall time live."""
+    """Read the container's own cgroup counters. This is where swap and stall time live.
+
+    ONE `docker exec` per sample, not one per file. Each exec spawns a process INSIDE the
+    container and therefore competes for the single core we are trying to measure; five of them
+    every 30 seconds would be the monitor measuring itself.
+    """
+    script = f"; echo {_SENTINEL}; ".join(f"cat {f} 2>/dev/null" for f in _CG_FILES)
+    blob = sh("docker", "exec", CONTAINER, "sh", "-c", script)
+    if not blob:
+        return {}
+    parts = blob.split(_SENTINEL)
     out = {}
-    files = {
-        "mem_current": "/sys/fs/cgroup/memory.current",
-        "swap_bytes": "/sys/fs/cgroup/memory.swap.current",
-        "mem_events": "/sys/fs/cgroup/memory.events",
-        "mem_pressure": "/sys/fs/cgroup/memory.pressure",
-        "cpu_pressure": "/sys/fs/cgroup/cpu.pressure",
-    }
-    for key, path in files.items():
-        raw = sh("docker", "exec", CONTAINER, "cat", path)
+    for key, raw in zip(_CG_KEYS, parts):
+        raw = raw.strip()
         if not raw:
             continue
         if key in ("mem_current", "swap_bytes"):

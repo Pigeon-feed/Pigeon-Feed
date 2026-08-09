@@ -52,6 +52,16 @@ services:
       # delivery worker itself go unmeasured, and those are half the product.
       - DELIVERY_ENABLED=1
       - FRESH_MODE=1
+      # `localhost` inside a container is the CONTAINER. The dev bot runs on the HOST, so
+      # the default BOT_SERVICE_URL_DEV=http://localhost:8000 produced 4,000 ConnectionErrors
+      # across the first soak and delivered exactly nothing -- the whole back half of the
+      # pipeline went unmeasured. Env set here beats .env, because load_dotenv() does not
+      # override variables that are already present.
+      - BOT_SERVICE_URL_DEV=http://host.docker.internal:8000
+    extra_hosts:
+      # Docker Desktop resolves this already; Linux hosts need it spelled out, and the
+      # soak should behave the same on the server as on a laptop.
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./.env:/app/.env:ro
       - ./temp_files:/app/temp_files
