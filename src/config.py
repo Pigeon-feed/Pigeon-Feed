@@ -434,6 +434,27 @@ class Config:
     # carries the description, the experience range and an exact posting timestamp, so this
     # source has no second stage to budget.
 
+    # --- Embedding (src/pipeline/embed.py) ---
+    # THE SINGLE SOURCE OF TRUTH FOR THE MODEL, and it is deliberately here rather than in the
+    # module that uses it.
+    #
+    # Job vectors are written by the feed; the user's `interest_vector` is written by the BOT.
+    # They are compared by cosine similarity, so they must come from the SAME model -- two
+    # models means two different vector spaces and a similarity number that looks perfectly
+    # valid while meaning nothing. That is not hypothetical: the feed moved to bge-small on
+    # 2026-08-09 while the bot was still on MiniLM, and semantic matching (40% of the score)
+    # was silently comparing across spaces until it was caught.
+    #
+    # The bot mirrors these three values in its own config, and a re-embedding tool reads them
+    # from here rather than carrying its own copy. Change the model in ONE place, in BOTH repos,
+    # and re-run the tool -- never inline a model name at a call site.
+    EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
+    EMBEDDING_DIM = 384
+    # BGE is ASYMMETRIC. A job posting is a PASSAGE and is embedded bare. The thing doing the
+    # searching -- a user's profile, a typed query -- carries this prefix. Getting it wrong does
+    # not raise; it returns a valid-looking vector that simply matches worse.
+    EMBEDDING_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+
     # --- Second-chance detail enrichment (src/pipeline/enrich_detail.py) ---
     # LinkedIn publishes the experience only in the job description, one extra request per job.
     # When a phone is slow or benched mid-tick those rows are written unplaced, and the scorer

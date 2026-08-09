@@ -2,8 +2,10 @@
 MongoDB as BinData.
 
 Design decisions (see .plan/specs/2026-07-10-phase2-filter-design.md):
-  - LOCAL model, no API: all-MiniLM-L6-v2 (384-dim) via fastembed's ONNX int8 build
-    (~4x less RAM than PyTorch sentence-transformers, faster on the 1GB ARM box).
+  - LOCAL model, no API: 384-dim via fastembed's ONNX build (~4x less RAM than PyTorch
+    sentence-transformers, faster on the 1GB ARM box). The model NAME lives in
+    Config.EMBEDDING_MODEL, not here -- the bot writes the other half of every
+    comparison and must use the identical model.
   - Vectors live in Mongo as BSON BinData float32 (~1.5 KB, 3x smaller than a raw
     array). No Qdrant — the instant-push match is in-app cosine (bot side), not ANN.
   - BEST-EFFORT + DECOUPLED: this runs as a sweep over embedding_status='pending'
@@ -16,7 +18,7 @@ module is cheap and unit tests can inject a fake embedder.
 import numpy as np
 from bson.binary import Binary, BinaryVectorDtype
 
-from src.config import logger
+from src.config import Config, logger
 
 # Switched from sentence-transformers/all-MiniLM-L6-v2 on 2026-08-09. MiniLM is the popular
 # default because it was the 2021 standard and it is tiny -- not because it is still the best at
@@ -39,8 +41,11 @@ from src.config import logger
 # Existing vectors are left alone deliberately: the features are not live yet and jobs age out in
 # 7-10 days, so the collection converges on the new model without a backfill. Do NOT compare an
 # old vector with a new one in the meantime -- different model, different space.
-MODEL_NAME = "BAAI/bge-small-en-v1.5"
-EMBED_DIM = 384
+# Read from Config, never inlined here. The bot writes the OTHER half of every comparison (the
+# user's interest_vector) and must use the identical model; a literal in this file is how the
+# two drifted apart in the first place. See Config.EMBEDDING_MODEL for the full reasoning.
+MODEL_NAME = Config.EMBEDDING_MODEL
+EMBED_DIM = Config.EMBEDDING_DIM
 
 # BGE is ASYMMETRIC: a passage is embedded bare, a QUERY must carry this prefix. Getting it wrong
 # does not error -- it quietly loses most of the gain, which is the worst kind of bug. MiniLM was
@@ -48,7 +53,7 @@ EMBED_DIM = 384
 #
 # A job posting is always a PASSAGE. The prefix is for the other side of the match: a user's
 # profile or a typed search. See embed_query().
-QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+QUERY_PREFIX = Config.EMBEDDING_QUERY_PREFIX
 
 _embedder = None
 
