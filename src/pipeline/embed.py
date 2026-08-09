@@ -18,8 +18,37 @@ from bson.binary import Binary, BinaryVectorDtype
 
 from src.config import logger
 
-MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+# Switched from sentence-transformers/all-MiniLM-L6-v2 on 2026-08-09. MiniLM is the popular
+# default because it was the 2021 standard and it is tiny -- not because it is still the best at
+# this size. Measured/published, at the SAME 384 dimensions:
+#
+#   model                      MTEB avg   retrieval   context   on disk   docs/s
+#   all-MiniLM-L6-v2              56.3       ~42.0     256 tok    92 MB     24.9
+#   bge-small-en-v1.5             62.2        51.7     512 tok    69 MB      9.9
+#   snowflake-arctic-embed-s       --         52.0     512 tok   133 MB     10.8
+#
+# Retrieval 42 -> 52 is ~+23% relative, and retrieval is the metric behind both uses this vector
+# has: matching a job to what a user clicked, and search later. Chosen over arctic-embed-s, which
+# wins retrieval by 0.3 but is retrieval-SPECIALISED -- BGE's strong all-round average is what
+# click-based personalisation (clustering, similarity) actually leans on, and it is half the size.
+#
+# It costs nothing to take: smaller on disk, DOUBLE the context (256 tokens truncated most job
+# descriptions), and the same 384 dims so nothing downstream changes. Throughput drops to ~10
+# docs/s against a feed producing ~0.03/s -- roughly 330x headroom.
+#
+# Existing vectors are left alone deliberately: the features are not live yet and jobs age out in
+# 7-10 days, so the collection converges on the new model without a backfill. Do NOT compare an
+# old vector with a new one in the meantime -- different model, different space.
+MODEL_NAME = "BAAI/bge-small-en-v1.5"
 EMBED_DIM = 384
+
+# BGE is ASYMMETRIC: a passage is embedded bare, a QUERY must carry this prefix. Getting it wrong
+# does not error -- it quietly loses most of the gain, which is the worst kind of bug. MiniLM was
+# symmetric, so this rule is new and belongs with the model that needs it.
+#
+# A job posting is always a PASSAGE. The prefix is for the other side of the match: a user's
+# profile or a typed search. See embed_query().
+QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 
 _embedder = None
 
@@ -76,6 +105,17 @@ def embed_texts(texts):
     else:
         raw = model(list(texts))
     return [np.asarray(v, dtype=np.float32) for v in raw]
+
+
+def embed_query(text):
+    """Embed the SEARCH SIDE of a match -- a user's profile or a typed query.
+
+    Jobs are passages and go through `embed_texts` bare. This one adds BGE's query prefix, which
+    is not optional: the model was trained asymmetrically, and embedding a query as if it were a
+    passage still returns a perfectly valid-looking 384-dim vector that simply matches worse.
+    There is no error to catch, so the only protection is calling the right function.
+    """
+    return embed_texts([QUERY_PREFIX + (text or "")])[0]
 
 
 def to_bindata(vec) -> Binary:
