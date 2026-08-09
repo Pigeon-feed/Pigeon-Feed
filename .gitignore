@@ -18,3 +18,6 @@ tests/manual_tests/*.txt
 
 # graphify knowledge-graph output: generated artefact + AST cache, rebuilt by `graphify update .`
 graphify-out/
+
+# Soak run artifacts (tests/soak/monitor.py) - results, not source
+soak_*.csv
