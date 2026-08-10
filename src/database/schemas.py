@@ -101,7 +101,7 @@ class JobSchema(BaseModel):
         None, description="Source-trust label: verified_ats | likely_real"
     )
     embedding: Optional[bytes] = Field(
-        None, description="384-dim MiniLM vector as BinData float32 (Phase 2 L0)"
+        None, description="384-dim bge-small vector as BinData float32; written inline pre-insert"
     )
     embedding_status: str = Field(
         default="pending", description="pending | done | failed (universal-embedding sweep state)"

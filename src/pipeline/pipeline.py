@@ -22,6 +22,7 @@ from src.config import Config, logger
 from src.database.db import Database
 from src.database.schemas import JobSchema
 from src.pipeline.categorize import classify_category
+from src.pipeline.embed import embed_schemas_inline
 from src.pipeline.ghost import hard_reject, dedup_key
 from src.pipeline.quality import quality_tier as compute_quality_tier
 from src.pipeline.normalize import (normalize_location, normalize_experience,
@@ -132,6 +133,21 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
     with metrics.pipeline_stage_seconds.labels("dedup").time():
         survivors, reposts = db.dedup_and_ledger(schemas, now=now)
     deduped = candidates - len(survivors)
+
+    # Embed BEFORE the write, so a row reaches Mongo already carrying its vector.
+    #
+    # This used to be a 3-minute sweep running after the write. Nothing ordered that sweep before
+    # delivery, so a job could be pushed to the bot with no vector and be scored with the semantic
+    # signal -- 40% of the match score -- silently absent. Doing it here makes the ordering
+    # structural rather than a race, and it costs ~25 s on the largest burst ever recorded (901
+    # rows in one minute) against the 3 minutes it removes.
+    #
+    # Best-effort by contract: on any failure the rows stay `embedding_status: pending`, are
+    # written anyway, and the retry sweep settles them. Losing a vector is recoverable; losing
+    # the job is not.
+    with metrics.pipeline_stage_seconds.labels("embed").time():
+        emb = embed_schemas_inline(survivors)
+
     with metrics.pipeline_stage_seconds.labels("write").time():
         written = db.add_jobs(survivors)
 
@@ -155,6 +171,7 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
     # succeeded, and three of them in a row trip the source's circuit breaker.
     max_age_h = getattr(Config, "MAX_DELIVER_AGE_HOURS", 24)
     deliverability = {}
+    pushable = []          # rows this run may deliver AND that are still inside the window
     for s in survivors:
         per_category[s.category] = per_category.get(s.category, 0) + 1
         band = experience_band(s.experience_required)
@@ -173,6 +190,11 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
             # source_health document for no reason.
             metrics.job_age_at_write_seconds.labels(p).observe(max(0.0, age))
             verdict = "too_old" if age > max_age_h * 3600 else "fresh"
+            if verdict == "fresh" and deliverable:
+                # Collected HERE rather than recomputed: this loop already decides freshness by
+                # the same rule the delivery sweep applies, and two copies of that rule would
+                # eventually disagree about which jobs are sendable.
+                pushable.append(s)
         # A not-for-delivery source is never "fresh" in the sense the panel means; keep the
         # verdict honest rather than inflating the deliverable rate with ingest-only sources.
         if not deliverable:
@@ -193,6 +215,11 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
         "per_platform": per_platform,
         "per_platform_written": per_platform_written,
         "deliverability": deliverability,
+        "embedded": emb["embedded"],
+        "embed_failed": emb["failed"],
+        # Rows handed to the delivery pusher: fresh, and from a source allowed to deliver.
+        # Distinct from `written`, which includes ingest-only sources and rows already too old.
+        "pushed": len(pushable),
     }
     logger.info("Pipeline ingest complete", extra={
         "event": "pipeline_ingest_complete", "service": "Pipeline",
@@ -202,5 +229,29 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
         "dropped_malformed": dropped["malformed"],
         "per_category": per_category,
         "per_experience": per_experience, "status": status,
+        "embedded": emb["embedded"], "embed_failed": emb["failed"],
+        "pushed": len(pushable),
     })
+
+    # Hand the fresh, deliverable rows straight to the pusher. THIS is what removes the
+    # 15-minute wait: they are written, embedded and inside the window, so nothing about them
+    # justifies holding them any longer.
+    #
+    # It does not POST here. `submit` drops the batch on a queue and returns immediately,
+    # because a POST is remote and unbounded while this is a blocking-pool worker the next
+    # source tick needs back. The pusher thread owns the waiting.
+    #
+    # Last statement in the function, after the stats log, so that a delivery problem can never
+    # affect the ingest that has already succeeded.
+    if pushable:
+        try:
+            from src.delivery import pusher
+            dump = getattr(db, "_dump_model", None)
+            docs = [dump(s) for s in pushable] if callable(dump) else None
+            if docs:
+                pusher.submit(docs)
+        except Exception:
+            logger.exception("Could not hand the batch to the delivery pusher", extra={
+                "event": "push_handoff_failed", "service": "Pipeline"})
+
     return stats

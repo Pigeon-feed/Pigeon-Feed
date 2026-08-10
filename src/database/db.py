@@ -74,11 +74,28 @@ class Database:
         # field and the `expireAt` TTL index land in Stage G / Stage I; this index is
         # prepared here so the delivery worker's poll is covered from day one.
         self.jobs.create_index([("status", ASCENDING), ("delivered", ASCENDING)])
-        # Embedding sweep polls {embedding_status: "pending"} (find + count) every 3 min. A
-        # PARTIAL index on ONLY the pending docs stays tiny (the backlog drains to ~0) and turns
-        # what were full-collection scans into an index seek as the jobs collection grows.
-        self.jobs.create_index([("embedding_status", ASCENDING)],
-                               partialFilterExpression={"embedding_status": "pending"})
+        # Rows with NO vector. There is no embedding sweep any more (removed 2026-08-10 --
+        # embedding is inline in pipeline.ingest), so this is no longer a queue that drains:
+        # it is the "which rows are broken" lookup, and it should always return nothing.
+        # Covers `failed` as well as `pending`, because a failed row is now the common case of
+        # the two and an index that missed it would send that count to a collection scan.
+        # PARTIAL, so it stays tiny as the jobs collection grows.
+        #
+        # EXPLICITLY NAMED, and this matters. The old index was auto-named `embedding_status_1`
+        # with `partialFilterExpression: {embedding_status: "pending"}`. Mongo refuses to
+        # recreate an existing index NAME with a different filter (IndexKeySpecsConflict, code
+        # 86) -- and because `_create_indexes` runs unguarded inside `Database.__new__`, that
+        # error does not degrade anything, it makes the whole service fail to construct a
+        # Database. Caught for real when this change first ran against the dev cluster.
+        # A new name sidesteps the conflict; the legacy index is then dropped separately so a
+        # failure to drop it costs a little disk and nothing else.
+        self.jobs.create_index(
+            [("embedding_status", ASCENDING)], name="embedding_status_novector",
+            partialFilterExpression={"embedding_status": {"$in": ["pending", "failed"]}})
+        try:
+            self.jobs.drop_index("embedding_status_1")
+        except Exception:
+            pass        # already gone, or a fresh cluster that never had it
         # Native TTL: delete each job when now > expireAt (retention lives on the doc).
         # Replaces the clear_expired_jobs janitor cron.
         self.jobs.create_index([("expireAt", ASCENDING)], expireAfterSeconds=0)

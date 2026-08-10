@@ -59,6 +59,41 @@ def _no_outbound_alerts(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _fake_embedder():
+    """No unit test may load the real ONNX model. Autouse, so it cannot be forgotten.
+
+    Embedding moved INLINE into `pipeline.ingest` on 2026-08-09, which means every test that
+    ingests anything now reaches the embedder. Without this the suite downloads a 69 MB model on
+    a cold CI runner and then runs real inference on every ingest test -- slow, and a network
+    dependency in a unit suite.
+
+    The fake is DETERMINISTIC and text-dependent: the same text always gives the same vector, and
+    different texts give different ones. So a test can still assert "this row got a vector" and
+    "these two rows got different vectors", which is all any unit test here needs.
+
+    Tests that must exercise the real wiring install their own double via `set_embedder` (the
+    contract tests do) -- this fixture is function-scoped, so it re-installs itself afterwards
+    and one test's `set_embedder(None)` cannot leak the real model into the next.
+    """
+    import hashlib
+
+    from src.pipeline import embed as _embed
+
+    def fake(texts):
+        out = []
+        for t in texts:
+            h = hashlib.sha256((t or "").encode()).digest()
+            # stretch 32 bytes to EMBED_DIM floats in [-1, 1], deterministic per text
+            raw = (h * ((_embed.EMBED_DIM // len(h)) + 1))[:_embed.EMBED_DIM]
+            out.append([(b - 127.5) / 127.5 for b in raw])
+        return out
+
+    _embed.set_embedder(fake)
+    yield fake
+    _embed.set_embedder(None)
+
+
+@pytest.fixture(autouse=True)
 def _reset_db_singleton():
     """Database is a process-wide singleton; reset it around every test for isolation."""
     Database._instance = None

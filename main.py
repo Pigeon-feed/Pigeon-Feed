@@ -52,38 +52,6 @@ def run_detail_enrich_sweep():
                 "event": "detail_enrich_sweep", "service": "DetailEnrich", **res})
 
 
-def run_embed_sweep():
-    """Universal embedding (Phase 2 L0): drain embedding_status='pending' jobs into Mongo
-    BinData vectors, best-effort + off the ingest write path. Runs on the blocking pool."""
-    from src.database.db import Database
-    from src.pipeline.embed import embed_pending_jobs
-    with run_context("embed_sweep"):
-        db = Database()
-        t0 = time.perf_counter()
-        total, batches, errors = 0, 0, 0
-        for _ in range(20):  # up to ~1280 jobs per sweep, then wait for the next tick
-            res = embed_pending_jobs(db, batch_limit=64)
-            got = res.get("embedded", 0)
-            errors += 1 if res.get("error") else 0
-            total += got
-            batches += 1
-            if got < 64:
-                break
-        try:
-            pending_remaining = db.jobs.count_documents({"embedding_status": "pending"})
-            from src.metrics import embedding_backlog
-            embedding_backlog.set(pending_remaining)
-        except Exception:
-            pending_remaining = None
-        if total or errors or pending_remaining:
-            logger.info("Embedding sweep complete", extra={
-                "event": "embedding_sweep_complete", "service": "Embedder",
-                "outcome": "error" if errors else "ok",
-                "embedded": total, "batches": batches, "errors": errors,
-                "pending_remaining": pending_remaining,
-                "duration_ms": int((time.perf_counter() - t0) * 1000)})
-
-
 def run_registry_reconcile():
     """Auto-sync the SQLite polling engine from the durable Mongo catalog so a BigQuery
     refresh (which updates Mongo externally) reaches the running server with NO manual step.
@@ -141,6 +109,16 @@ def run_capacity_check():
             projected_mb = other_mb + (ingest_24h * _RETENTION_DAYS * kb_per_job / 1024)
             pct_now = 100 * used_mb / limit_mb
             pct_proj = 100 * projected_mb / limit_mb
+
+            # Rows with no vector. Nothing walks the collection on a schedule since the
+            # embedding sweep was removed, and this job already does a periodic count, so the
+            # gauge lives here. Any non-zero value is a defect, not a queue draining.
+            try:
+                from src.metrics import embedding_backlog
+                embedding_backlog.set(db.jobs.count_documents(
+                    {"embedding_status": {"$in": ["pending", "failed"]}}))
+            except Exception:
+                pass
 
             logger.info("Capacity check", extra={
                 "event": "capacity_check", "service": "Capacity", "event_category": "maintenance",
@@ -301,6 +279,16 @@ async def main():
     # tick. For a source with no per-item poll state the tick IS the fetch, so a dropped tick
     # silently loses that window. Grace = one full cadence: start late if we must, never skip.
     #
+    # --- Load the embedding model BEFORE any source tick can run. ---
+    #
+    # Embedding is on the ingest path and has no sweep behind it, so the model failing to load is
+    # the one embedding failure that would affect every job at once. Doing it here turns that into
+    # a single loud line at boot instead of a quiet failure inside whichever source ticked first
+    # -- where it reads as "that source is broken". It also keeps the ~0.4 s ONNX load out of a
+    # tick's budget. Never fatal: a feed that cannot embed must still fetch and deliver.
+    from src.pipeline.embed import preload as _embed_preload
+    _embed_ready = _embed_preload()
+
     # `start_date` staggers the sources and `jitter` keeps them from re-converging. Without
     # both, ats and niche (each on a 2-minute interval) would fire on the same second forever
     # and rebuild in miniature exactly the simultaneous burst this design removes.
@@ -320,26 +308,34 @@ async def main():
                         "jitter_s": jitter, "deliver": spec.deliver,
                         "misfire_grace_s": grace})
 
-    # --- Universal embedding sweep (Phase 2 L0): embed pending jobs into Mongo BinData
-    # (local fastembed), best-effort + off the ingest write path. ---
-    # Jittered because this is the one periodic job that is genuinely CPU-bound (local ONNX
-    # inference), so it is the worst thing to land on top of a source tick.
-    scheduler.add_job(run_embed_sweep, trigger="interval", minutes=3, id="embed_sweep_job",
-                      executor="blocking_pool", jitter=20,
-                      start_date=_now + timedelta(seconds=15))
-
-    # Second-chance detail enrichment. Runs OFTEN and just after the embed sweep, because the
-    # delivery worker only holds an unplaced job for DELIVER_DETAIL_GRACE_MINUTES before sending
-    # it anyway -- this has to win that race most of the time to be worth anything.
+    # Second-chance detail enrichment. Runs OFTEN, because the delivery worker only holds an
+    # unplaced job for DELIVER_DETAIL_GRACE_MINUTES before sending it anyway -- this has to win
+    # that race most of the time to be worth anything.
     scheduler.add_job(run_detail_enrich_sweep, trigger="interval",
                       minutes=float(getattr(Config, "DETAIL_ENRICH_MINUTES", 4)),
                       id="detail_enrich_job", executor="blocking_pool", jitter=15,
                       start_date=_now + timedelta(seconds=75))
 
-    # --- Delivery: the single pusher. Polls processed+undelivered+fresh, posts to the
-    # bot, paced. Self-gates on DELIVERY_ENABLED (default OFF). ---
-    scheduler.add_job(run_delivery, trigger="interval", minutes=15, id="delivery_job",
-                      executor="blocking_pool")
+    # --- Delivery ---
+    #
+    # The PRIMARY path is now a push: `pipeline.ingest` hands each fresh batch to the pusher
+    # thread the moment it is written, so nothing waits on a schedule.
+    #
+    # This tick is the RETRY SWEEP: it picks up only what the push could not deliver -- a bot
+    # restart, a failed POST, a full hand-off queue, rows written before this change. Same
+    # query, same `delivered=false` flag.
+    #
+    # `misfire_grace_time` matters here and was missing (B22). APScheduler's default is ONE
+    # SECOND, and the blocking pool has 5 shared workers, so a tick that could not be dispatched
+    # instantly was DROPPED rather than deferred -- silently losing that whole window.
+    if getattr(Config, "DELIVERY_ENABLED", False):
+        from src.delivery.pusher import get_pusher
+        get_pusher().start()
+
+    _retry_min = float(getattr(Config, "DELIVERY_RETRY_MINUTES", 15))
+    scheduler.add_job(run_delivery, trigger="interval", minutes=_retry_min, id="delivery_job",
+                      executor="blocking_pool", jitter=30,
+                      misfire_grace_time=int(_retry_min * 60), coalesce=True, max_instances=1)
 
     # --- What is actually on. One list, three readers. ---
     # The old banner named only the ENABLED sources and printed to stdout, so a switch that
@@ -357,7 +353,10 @@ async def main():
         "scheduled_sources": [s.name for s in SOURCES if s.enabled]})
     print(render_text(_rows))
     print(f"  scheduled : {[s.name for s in SOURCES if s.enabled] or 'no sources enabled'}"
-          f" · embedding sweep every 3 min · delivery tick every 15 min")
+          f" · delivery tick every 15 min")
+    print(f"  delivery  : PUSH on ingest · retry sweep every {_retry_min:g} min")
+    print(f"  embedding : INLINE in the pipeline (no sweep) · model "
+          f"{'ready' if _embed_ready else 'UNAVAILABLE - jobs will ship with no vector'}")
     print("=" * 62)
 
     try:

@@ -154,7 +154,6 @@ from src.database.db import Database
 from src.registry import boards as registry, db as rdb
 from src.orchestrator import run_source, SOURCES_BY_NAME
 from src.delivery.worker import deliver_pending
-from src.pipeline.embed import embed_pending_jobs
 
 REGISTRY_SOURCES = {"ats", "workday"}     # the rest fetch directly (no board registry)
 _TABLE = {"ats": "ats_boards", "workday": "workday_boards"}

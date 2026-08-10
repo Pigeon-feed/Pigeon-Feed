@@ -21,11 +21,13 @@ under one APScheduler `AsyncIOScheduler` with a **bounded blocking thread pool**
 1. **Fetch** — a [source adapter](./sources-and-adapters.md) pulls `[RawJob]` from a platform.
    Fetch-only: no DB, no push.
 2. **Ingest** — [`pipeline.ingest`](./pipeline-and-filtering.md) runs the gauntlet
-   (normalize → classify → scam-reject → dedup → write) and is the **single writer** of `jobs`.
+   (normalize → classify → scam-reject → dedup → **embed** → write) and is the **single writer**
+   of `jobs`. Embedding happens before the write, so a row never reaches Mongo without a vector.
    Structured jobs land `status="processed"`.
 3. **Enrich** — only the RSS path uses this. The discoverer writes `status="pending"` jobs; the
    [enrichment worker](#the-rss--enrichment-path) fills them in (Jina + Groq + embed) and flips
-   them to `processed`. (A separate embedding sweep vectorizes *all* processed jobs.)
+   them to `processed`. (Structured jobs are embedded INLINE by the pipeline, before the write;
+   a 15-minute sweep only retries rows whose inline embedding failed.)
 4. **Deliver** — the [delivery worker](./delivery.md) is the **single pusher**: it polls
    `processed + undelivered + fresh` jobs and POSTs them to the bot, paced.
 
@@ -45,7 +47,7 @@ the delivery worker pushes).
 | Structured sources (one per enabled adapter) | interval `cadence_h` | blocking pool | per-source `*_ENABLED` |
 | RSS discoverer | every 20 min | async | `RSS_ENABLED` (default on) |
 | Enrichment loop | foreground async | — | `RSS_ENABLED` |
-| Embedding sweep | every 3 min | blocking pool | always |
+| Embedding retry sweep | every 15 min | blocking pool | always (idle when healthy) |
 | Delivery worker | every 15 min | blocking pool | `DELIVERY_ENABLED` |
 | Registry reconcile | `REGISTRY_RECONCILE_H` | blocking pool | ATS/Workday enabled |
 | Janitor | every 24h | blocking pool | always |

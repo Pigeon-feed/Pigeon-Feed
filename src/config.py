@@ -211,6 +211,14 @@ class Config:
     # Only jobs posted within this window are ever pushed. Older jobs are still stored for
     # dedup and corpus, so a deep backfill of months-old jobs cannot spam users.
     MAX_DELIVER_AGE_HOURS = 24
+    # How often the delivery RETRY sweep runs. Delivery itself is a push from `pipeline.ingest`
+    # since 2026-08-11, so this only picks up what the push could not deliver: a bot restart, a
+    # failed POST, a full hand-off queue, rows written before the change.
+    DELIVERY_RETRY_MINUTES = 15
+    # Caps the RETRY sweep only. The push sends whatever the tick produced -- a cap there would
+    # reintroduce the "one source fills every batch" problem (Internshala, Unstop and
+    # SmartRecruiters have delivered zero jobs ever). On the sweep a cap is genuinely wanted:
+    # it drains a backlog gently rather than firing thousands of rows at the bot at once.
     DELIVERY_MAX_PER_RUN = 200
     DELIVERY_PACE_SECONDS = 0.2      # sleep between posts, to pace the bot
 

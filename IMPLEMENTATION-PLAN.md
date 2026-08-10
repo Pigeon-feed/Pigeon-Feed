@@ -95,6 +95,99 @@ Cost: one new collection, one drain worker, and the send path becomes asynchrono
 **Rate budget:** drain per user at 1 message/second; global ceiling 30/second across all users;
 honour `Retry-After` on 429 rather than guessing.
 
+## 2.1 MEASURED 2026-08-09 - the rate limit has never been hit, and why that does not settle it
+
+All 3,262 real `pushed` events on PROD:
+
+| Measurement | Value | Limit |
+|---|---|---|
+| Min gap between two messages to the SAME chat | **1.11 s** (zero gaps under 1 s) | ~1/sec |
+| Max fan-out for one job | **15 users** | - |
+| Global peak | **15 msg/sec** | ~30/sec |
+| Per user per hour | max exactly **8**, hit 27 times, never exceeded | cap=8 |
+| Per user per day | **79 user-days at exactly 20**, one at 40 | `moderate`=20 |
+
+**The pacing is accidental, not designed.** The feed posts serially at 0.2 s and the bot does ~19
+blocking Mongo round trips per alert on the event loop, so the bot physically cannot exceed
+~1 msg/sec to one chat. **Fixing B28 (async Mongo) deletes that accidental limiter.** Removing the
+caps (R1) and pushing immediately both raise the arrival rate at the same time. So the queue is
+required for the system we are building, not for today's load.
+
+**The binding constraint today is the daily cap of 20**, not the rate limit and not the hourly 8.
+25 of 28 active users never set an intensity, and a missing intensity resolves to the `"moderate"`
+key = 20. `PER_USER_DAILY_CAP` (12) is dead code.
+
+## 2.2 MEASURED 2026-08-09 - what each storage option actually costs
+
+Measured in the bot's own venv, Python 3.14.3, **10,000 users**:
+
+| Option | Cost |
+|---|---|
+| `dict[int, float]` - rate limiter / `next_send_at` | **0.81 MB** (85 bytes/user) |
+| Outbox of **job IDs**, 50 bursting users x 100 pending | **0.26 MB** |
+| Outbox of **rendered messages**, same shape | **10.02 MB** (38x worse) |
+| One parked `asyncio.Task` per user | **12.84 MB** (1,346 bytes/user) |
+
+**A rate limiter is not a queue.** It holds timestamps, not messages, and losing it on restart is
+harmless. The "no in-memory on Render" rule should apply to the *pending messages*, not to the
+pacing table. Store **job IDs, never rendered HTML** - 38x cheaper, and re-rendering at send time
+is free.
+
+## 2.3 The cursor model - the only option whose storage does NOT grow with jobs x users
+
+The founder's objection to Mongo is correct for a **per-user pending list**: it grows as
+users x jobs. A **cursor** does not.
+
+Two fields on the `telegram_users` document that already exists:
+
+- `delivery_cursor` - timestamp: "served everything written before this point"
+- `next_send_at` - when this chat may next receive
+
+"What does user A still owe?" stops being stored and becomes a **query**: jobs written after A's
+cursor, still fresh, in A's categories. Computed on demand, never persisted.
+
+| Design | Storage growth |
+|---|---|
+| Per-user pending list (Mongo or Redis) | users **x** jobs - the founder's time bomb, correctly identified |
+| **Cursor** | **2 fields per user.** Constant in job count |
+
+**Limitation, and the resolution.** A cursor is one watermark, so it cannot express "sent job 5
+but not job 3" - it must serve in order, which is oldest-first, which is B3. Resolution: per drain,
+fetch everything past the cursor, **rank it, send best-first**, then advance the cursor past the
+whole window. What did not clear the bar in that window is simply not sent - that is R2's breadth
+dial, not a cap.
+
+It also fits the product rules better. R2 (breadth), R4 (3-minute window) and R1 (no caps) are all
+**per-user** rules, which are awkward inside today's job-centric loop and natural in a per-user
+drain.
+
+## 2.4 The founder's timer-and-flag idea - the flag works, the timer does not
+
+- **The flag works and IS R4.** Store `notify_silent_until` on the user document. On each send,
+  compare `now` against it. No task, no timer, no new storage, survives restart for free.
+- **The timer does not.** One `asyncio.Task` per user costs 1,346 bytes (12.84 MB at 10k) and,
+  decisively, **dies on every Render deploy** with no record of what it held. Replace N timers with
+  **one** drain loop that sleeps until the earliest `next_send_at`.
+
+## 2.5 Options considered and rejected
+
+| Option | Verdict |
+|---|---|
+| Redis / Render Key Value | Works, textbook answer. Rejected for now: a paid dependency and a second failure mode for a buffer under 1 MB |
+| SQLite on the bot's disk | **Blocked on a question:** Render free instances have an ephemeral filesystem wiped on every deploy. Needs a persistent disk. Ask the founder which plan the bot is on |
+| A `pending_sends` collection in Mongo | **Rejected.** This is the per-user pending list under another name, with the same users x jobs growth |
+
+## 2.6 Status - SETTLED 2026-08-11
+
+The cursor model (2.3) was **rejected**. The agreed design is in **PART 9**, and it differs on
+three points reached by measurement and by scope:
+
+| Question | Where it landed | Why |
+|---|---|---|
+| Where pending work lives | **In-memory outbox per user, job IDs only** | Measured 0.26 MB for 50 bursting users. A restart rebuilds it from fingerprints |
+| Bounded window (20/user)? | **Rejected** | Founder's call, and correct: it only earns its keep above a few thousand users. Revisit when bot memory on Render actually grows |
+| Fingerprints | **Kept, TTL 45 days -> 48 hours** | They are what makes the in-memory outbox safe to lose. 48 h is all that can matter, since a job stops being deliverable at 24 h |
+
 ---
 
 # PART 3 - PHASES
@@ -203,22 +296,11 @@ numeric cap exists anywhere, and no user can finish onboarding in a state that m
 
 ---
 
-## PHASE 3 - Delivery without caps
+## PHASE 3 - Delivery
 
-Depends on Phase 2 (the dial must exist before the caps come out).
-
-- **3.1** Per-user queue with the fast path, drained at the rate limit (Part 2).
-- **3.2** Honour 429 and `Retry-After`; retry rather than drop.
-- **3.3** 3-minute notification window per user (R4); delete the old burst logic (R5).
-- **3.4** A Telegram rejection must never be recorded as delivered, and must not block the job
-  for 45 days.
-- **3.5** Round-robin the feed's delivery batch across sources, so one source stops filling every
-  batch. Internshala, Unstop and SmartRecruiters have never delivered a single job.
-- **3.6** Give the feed's delivery cap and window environment overrides (the window stays 24h by
-  rule; it should still be readable rather than buried).
-
-**Done when:** a user receives every matching job, paced, with one notification per 3 minutes,
-and nothing is lost on restart.
+**Fully specified in PART 9.** Kept here only to hold its place in the ordering: delivery is
+built before the intensity dial, because the architecture holds regardless of how broad matching
+is -- but its worst case is not knowable until the dial exists (see 9.9).
 
 ---
 
@@ -400,3 +482,365 @@ and now has one. Vector hashes changed, dimension 384 confirmed.
 **Still outstanding from Phase 0:** a contract test pinning both repos to the same model name
 (0.1's last bullet), and 0.2 of the original plan - re-verifying the bot findings against this
 worktree copy rather than the one that was audited.
+
+---
+
+# PART 8 - THE THROTTLE INVENTORY (measured 2026-08-09)
+
+Every timer, cap and gate between "adapter fetched a job" and "bot received it", judged as
+**REAL** (a genuine external or resource limit) or **FAKE** (an artificial wait that buys nothing).
+
+## 8.1 The measurements everything below rests on
+
+**Embedding throughput, bge-small, pinned to ONE core** (matching the 1-OCPU server; the
+unpinned 16-core run was noisier and slower, so these are the numbers to trust):
+
+| threads | batch | jobs/s | ms/job | 901-job burst |
+|---|---|---|---|---|
+| **1** | **16 (current)** | **25.2** | **39.6** | **35.7 s** |
+| 1 | 32 | 22.7 | 44.0 | 39.7 s |
+| 1 | 64 | 17.4 | 57.6 | 51.9 s |
+| 1 | 128 | 18.1 | 55.4 | 49.9 s |
+| 2 | 64 | 42.1 | 23.8 | 21.4 s |
+| 4 | 64 | 69.8 | 14.3 | 12.9 s |
+
+**The current setting is the fastest single-thread configuration tested.** A bigger batch is
+SLOWER on one core. This also confirms the ~23 docs/s in the `embed.py` comment.
+
+**The real burst size** - jobs written per minute:
+
+| Cluster | p50 | p90 | p99 | max | biggest single source-minute |
+|---|---|---|---|---|---|
+| dev | 3 | 73 | 477 | **521** | naukri 521, indeed 477, internshala 450 |
+| PROD | 2 | 24 | 95 | **901** | **smartrecruiters 899**, internshala 187, lever 183 |
+
+So the founder's worst case is real: **one tick can write ~900 jobs.** At 25 jobs/s that is
+**36 seconds of embedding**, not 500 s. The 5 s/job guess is off by about **125x**.
+
+## 8.2 The verdict on every throttle
+
+| # | Throttle | Value | Verdict | Reasoning |
+|---|---|---|---|---|
+| T1 | Source ticks | ats/niche/jobspy 2 min, workday 10 min, wellfound 180 min | **REAL - keep** | Board rate limits + the burstable OCI shape. Documented: 800-per-30-min became a 30-second burst at 60-75% CPU with 52% steal. Same throughput, lower peak |
+| T2 | `offset_seconds` + ±5% jitter | 0/20/40/60/100 s | **REAL - keep** | Without both, ats and niche co-fire forever and rebuild the burst in miniature |
+| T3 | Blocking pool | 5 workers | **REAL - keep** | Measured duty cycle ~150% of one slot. Inline embedding will add to a tick's slot hold - budget for it |
+| T4 | **Embed sweep interval** | **3 min** | **FAKE on the critical path** | Work takes 36 s at the worst burst ever recorded, 0.08 s typical. The tick adds 90 s median / 180 s worst wait for that. **Embed inline in `pipeline.ingest`; demote the sweep to a retry** |
+| T5 | `_ORT_THREADS=1`, `_EMBED_BATCH=16` | 1 / 16 | **REAL - do NOT change** | Measured fastest single-thread config AND the memory decision (852 MB -> 308 MB). `--cpus=1` is a CFS quota, not a core mask, so ORT started 16 arenas. More threads on 1 OCPU buys contention |
+| T6 | Detail-enrich sweep | 4 min, 40/sweep | **REAL but currently DEAD** | **0 `detail_status: pending` rows on BOTH clusters.** It gates nothing today. It is network-bound through the shared LinkedIn phone pacer, so it cannot be shortened without breaking the pacer decision |
+| T7 | `DELIVER_DETAIL_GRACE_MINUTES` | 20 min | **DEAD - but keep the clause** | Same reason: 0 pending rows. Costs nothing. **Must not delay the new inline push for the 100% of rows that never owe a detail** |
+| T8 | **Delivery tick** | **15 min** | **FAKE - remove** | The founder's main target. Pure wait. No external limit justifies it |
+| T9 | `DELIVERY_MAX_PER_RUN` | 200 | **FAKE for new jobs, REAL for the retry sweep** | Saturated at exactly 200/200 on 2026-08-09 03:45. Irrelevant once the push is inline; keep it on the retry path |
+| T10 | `DELIVERY_PACE_SECONDS` | 0.2 s | **REAL-ish - keep on the retry path** | It paces at the bot, which has no rate limiter of its own yet |
+| T11 | `MAX_DELIVER_AGE_HOURS` | 24 h | **REAL - keep** | R3, a hard product rule |
+| T12 | APScheduler misfire grace | sources 1 cadence; **embed/detail/delivery = 1 second (default)** | **REAL BUG - fix (B22)** | A run that cannot be dispatched within 1 second is dropped, not deferred. 5 workers shared |
+| T13 | Proxy per-phone pacer + `PROXY_SITE_HOURLY_CAP` naukri 300 | - | **REAL - keep** | External IP limits. An IP that spent ~2,000 requests was still refused an hour later |
+| T14 | Bot hourly cap 8 / daily caps | 8 / 100000-40-20-10 | **To be removed under R1** | Separate phase; not part of the feed-push work |
+
+## 8.3 Why embedding goes inline but delivery does NOT
+
+Both are "remove the tick", but they are different kinds of work:
+
+- **Embedding is CPU, bounded, local.** 36 s at the worst burst ever recorded, against a 120 s
+  tick. It fits inside the source tick's own thread with no new machinery. The model is already a
+  loaded singleton, so inline costs **no extra memory**.
+- **Delivery is network, unbounded, remote.** 901 jobs x one HTTP POST each (15 s timeout) would
+  hold a blocking-pool slot for minutes and could stall a source tick outright.
+
+So delivery gets a **dedicated long-lived worker thread fed by an in-process hand-off queue**, not
+a scheduled poll:
+
+1. `pipeline.ingest` finishes a batch. It already holds the written documents in `survivors` and
+   currently throws them away, returning only counts.
+2. It embeds them inline, then hands the ids to the delivery queue. **The source tick returns
+   here** - it never waits on the bot.
+3. One delivery worker thread drains that queue continuously and POSTs.
+4. `jobs.delivered = false` in Mongo stays the **durable backstop**. The 15-minute sweep is demoted
+   from "the delivery mechanism" to "a retry for anything the queue lost" - a restart, a failed
+   POST, a job written before this change.
+
+This satisfies the founder's rule directly: once a job has everything it needs, nothing waits.
+A long queue is fine - it drains continuously instead of parking until the next quarter hour.
+
+## 8.4 Ordering constraint that must not be broken
+
+A job must be embedded **before** it is delivered, or the bot scores it with no semantic signal.
+Today nothing enforces this: `deliverable_q` has no embedding condition, so a job written at
+minute 0 and delivered at minute 5 can beat the embed sweep. Inline embedding makes the ordering
+structural rather than a race.
+
+(Note: the 55%-missing-semantic finding N2 is **not** caused by this. Job vectors are 100%
+present on both clusters. The cause is that **25 of 28 active users have no `interest_vector`** -
+see LOG.md.)
+
+## 8.5 What this does NOT fix
+
+**83.7% of PROD jobs and 54.5% of dev jobs were already older than the 24-hour window at the
+moment they were written.** No amount of push speed reaches those. That is a source-freshness
+problem and it belongs to the matching phase.
+
+---
+
+# PART 9 - DELIVERY: THE IMPLEMENTATION PLAN
+
+Settled 2026-08-11. This replaces PHASE 3. Every number below was measured; where it was not, it
+says so.
+
+## 9.0 What is wrong today, in one table
+
+| # | Today | Cost |
+|---|---|---|
+| D1 | Delivery is a **15-minute poll** | up to 15 min of pure wait, and a dropped tick loses the whole window (misfire grace is 1 second) |
+| D2 | **One HTTP POST per job**, 0.2 s apart | 901 jobs = 901 round trips + **3 minutes of pacing sleep** before the first Telegram message |
+| D3 | The bot does **~19 Mongo round trips per job**, synchronously, on the event loop | 901 jobs ~ **17,000 round trips**; audited worst case ~97 s for one alert, unbounded if a connection hangs |
+| D4 | Scoring is a **pure-Python 384-float loop** per (job, user) pair | measured: 27.5 s at 1,000 users, **134 s at 5,000** - and it freezes `/health` with it |
+| D5 | Sends are `asyncio.gather` over every matched user, **no rate limiter** | works only because D3 accidentally serialises it. Fixing D3 removes the accident |
+| D6 | Caps: hourly 8, daily 20 | the real reason users see 15-20 jobs/day. **79 prod user-days sit at exactly 20** |
+| D7 | Batch sorted **oldest-first**, capped at 200 | one source fills the batch; Internshala/Unstop/SmartRecruiters have delivered **0 jobs ever** |
+| D8 | The message chunker can **infinite-loop** | reproduced: freezes the whole process, `/health` included |
+| D9 | A `BadRequest` send is counted as **delivered** | and fingerprinted for 45 days, so it never retries |
+| D10 | Fingerprint TTL **45 days** vs the feed's 21-day new-cycle re-delivery | the bot silently overrides a deliberate feed decision for 24 days |
+
+## 9.1 The shape
+
+```
+FEED                                        BOT
+  pipeline.ingest
+    classify -> dedup -> embed -> write
+         |
+         +--> hand-off queue (in-process)
+                    |
+              sender thread ---- ONE POST, whole batch ---->  /api/v1/job-alerts
+                                 (jobs incl. their vectors)         |
+                                                                    v
+                                                       score the BATCH as a matrix
+                                                                    |
+                                                                    v
+                                                       per-user in-memory outbox (job IDs)
+                                                                    |
+                                                                    v
+                                                       one sender loop, token buckets
+                                                       1/sec per chat + ~28/sec global
+                                                                    |
+                                                                    v
+                                                       Telegram  ->  fingerprint (48 h)
+```
+
+Two durable backstops, both of which already exist: `jobs.delivered=false` on the feed side, and
+the 48-hour fingerprints on the bot side. **No new collection.**
+
+## 9.2 Feed side
+
+**9.2.1 Push at the end of ingest, not on a poll.** `pipeline.ingest` already holds the written
+rows. It hands their ids to an in-process queue and returns. **The source tick never waits on the
+bot** - a POST is network work with a 15 s timeout, and 901 of them would hold a blocking-pool
+worker for minutes.
+
+**9.2.2 One long-lived sender thread** drains that queue continuously. Not a scheduled job: a
+scheduled job re-introduces exactly the wait we are removing.
+
+**9.2.3 One POST per batch**, not per job. New endpoint `/api/v1/job-alerts` (plural). The old
+singular endpoint stays until the bot is deployed, then goes.
+
+**9.2.4 The payload carries the vector.** The bot currently re-fetches every job from Mongo just
+to read its `embedding`. Sending it removes ~901 round trips for free. Add `embedding` (base64
+float32), `source` and `quality_tier` - the three fields the bot re-reads today.
+
+**9.2.5 The 15-minute poll is demoted to a retry sweep.** It picks up only what the push failed to
+deliver: a bot restart, a failed POST, rows written before this change. Same query, same
+`delivered=false` flag. Its misfire grace becomes one full cadence (D1).
+
+**9.2.6 Round-robin the retry batch across sources** (D7). Oldest-first lets one source own the
+window. Interleave by source so a backlog in one cannot starve the rest.
+
+**9.2.7 Batch size.** The push sends whatever the tick produced - no cap. `DELIVERY_MAX_PER_RUN`
+survives on the retry path only, where a cap is genuinely wanted (draining a backlog gently).
+
+## 9.3 Bot side - intake and scoring
+
+**9.3.1 Accept a list.** `POST /api/v1/job-alerts` takes `{jobs: [...]}`. Validate with a real
+schema - `ProcessedJobAlert` exists and is imported but never used, and the untyped `dict` is the
+door D8 comes through. Bound the list length and the body size (S6: 32 MB is currently accepted
+*before* the API key is checked).
+
+**9.3.2 Load subscribers ONCE per batch,** not once per job. One query per distinct category.
+
+**9.3.3 Score the whole batch as a matrix.**
+
+```
+job_vectors (J x 384)  @  user_vectors.T (384 x U)  ->  (J x U) semantic scores
+```
+
+Measured, one verified core, BLAS pinned to 1 thread:
+
+| users | pairs | today | as a matrix | speedup |
+|---|---|---|---|---|
+| 28 | 25,228 | 0.8 s | 0.4 ms | 2,185x |
+| 250 | 225,250 | 6.7 s | 2.0 ms | 3,255x |
+| 1,000 | 901,000 | **27.5 s** | 10.6 ms | 2,588x |
+| 5,000 | 4,505,000 | **134 s** | 55.0 ms | 2,441x |
+
+Experience and location stay per-pair - they are cheap string and range work, not float loops -
+but they run on the candidates that survive the semantic pass, not on every pair.
+
+**CORRECTION, 2026-08-11 (measured after implementing it).** The table above is the ARITHMETIC
+ceiling: a single matrix multiply over pre-stacked matrices versus per-pair Python. What step 2
+actually shipped re-stacks the user matrix on every call, because the bot still receives one job
+per request. Measured end to end, one job against N users, warm decode cache:
+
+| users | shipped | scalar | speedup |
+|---|---|---|---|
+| 25 | 0.07 ms | 0.74 ms | 9.9x |
+| 250 | 0.51 ms | 7.45 ms | 14.6x |
+| 1,000 | 2.61 ms | 30.09 ms | 11.5x |
+
+So a 901-job burst at 1,000 users goes **27 s -> ~2.4 s**, not to milliseconds. The rest of the
+gap closes in step 4-5, when the batch endpoint lets the matrix be stacked once per batch instead
+of once per job. **Do not quote 2,400x as shipped.**
+
+**9.3.4 Cache the user matrix.** Users change rarely. Build once, rebuild on a preference change.
+**14.6 MB at 10,000 users**, measured. The rebuild is O(users) and off the request path.
+
+**9.3.5 Pin BLAS to one thread.** `OMP_NUM_THREADS=1` and friends, set before numpy imports.
+Render gives fractional CPU, and letting OpenBLAS spawn one thread per apparent core thrashes.
+Not theoretical: it corrupted the first run of the table above (1150x at 28 users, 6x at 250,
+which is impossible as a trend).
+
+**9.3.6 Return 200 after ENQUEUE, not after sending,** with a real body: `{accepted, matched,
+enqueued}`. Today all seven distinct outcomes return the same 200 and the same body (B20), which
+is why the feed's `delivered` count is ~9x optimistic (B9).
+
+## 9.4 Bot side - the outbox and the sender
+
+**9.4.1 One outbox per user, holding job IDs only.** Not rendered HTML - measured 38x cheaper
+(0.26 MB vs 10.02 MB for 50 users x 100 pending). **Continuous, not windowed**: the bounded-window
+idea was rejected as over-engineering at this scale.
+
+**9.4.2 One sender loop** for all users, with two token buckets:
+
+| bucket | rate | why |
+|---|---|---|
+| per chat | 1 msg/sec | Telegram's per-chat limit |
+| global | ~28 msg/sec | just inside the ~30/sec limit |
+
+Pace **proactively**. `Retry-After` is the seatbelt, not the steering: a 429 must mean something
+unexpected happened, not be the normal control loop. Equally, do not run far below the limit -
+that is throughput thrown away for nothing.
+
+**9.4.3 A heavy user cannot block a light one.** The limit is per chat, so a user with 300 pending
+drains over ~300 s while a user with 3 pending finishes in ~3 s. Independent by construction.
+
+**9.4.4 Render the message at send time,** from the job id. Keeps the outbox tiny, and a formatter
+change applies to everything still queued.
+
+**9.4.5 Restart recovery.** The outbox is memory and is lost. It is **rebuilt, not restored**:
+fresh jobs (< 24 h) that match the user, minus their 48-hour fingerprints. This is the only reason
+fingerprints still exist - see 9.6.
+
+## 9.5 Caps out, silencing in
+
+**9.5.1 Delete the hourly cap, the daily cap and `ALERT_INTENSITY_DAILY_CAP`** (R1, D6). This is
+what makes the real 15-20 jobs/day number go away. It also deletes B18 (the read-send-write cap
+race) and N14 (the cap check failing open) - they cease to exist rather than being fixed.
+
+**9.5.2 Delete `_BURST_SILENCE_SECONDS`** and its in-memory `_last_send_time` (R5). For the record
+it is **8 seconds, not 5 minutes**, and it resets on every restart.
+
+**9.5.3 The 3-minute silencing window (R4) is a timestamp, not a timer.** `notify_silent_until` on
+the user document: on send, if `now < notify_silent_until` send with `disable_notification=True`,
+otherwise ping and extend the window by 3 minutes. Survives restart for free, and needs no task
+per user - measured, one parked `asyncio.Task` per user is 1,346 bytes and dies on every deploy.
+
+## 9.6 Fingerprints: 45 days -> 48 hours
+
+**Why they survive at all:** they are what makes the in-memory outbox safe to lose. Without them a
+restart either re-sends the last 24 hours to everyone or drops whatever was queued, and R6 forbids
+the second.
+
+**Why 48 hours is the right number:** a fingerprint can only prevent a send that would otherwise
+happen, and a job stops being deliverable at 24 hours (R3). Nothing between 48 hours and 21 days
+needs the bot's protection, because the feed's `seen_jobs` ledger already drops a repeated
+`dedup_key` inside 21 days and the `delivered` flag pushes each job exactly once.
+
+**What it fixes (D10):** past 21 days the feed *deliberately* re-delivers as a new hiring cycle,
+and the 45-day fingerprint silently ate that for another 24 days. Two components disagreed and the
+bot won by accident.
+
+| | 45 days | 48 hours |
+|---|---|---|
+| 1,000 users x 50/day | 389 MB | **18 MB** |
+| 10,000 users x 50/day | 3.9 GB | 181 MB |
+
+Measured at **181 bytes/document** from 5,015 real prod documents. (The dev figure of 1,995
+bytes/doc is 78 documents sitting in minimum-sized extents - ignore it.)
+
+**What it does NOT do, and never did:** the Accenture case - same role, same company, different
+city - has a **different `dedup_key`**, because the key includes location. The fingerprint never
+matched those, and no TTL changes that. Collapsing them is a `dedup_key` decision in the feed,
+deliberately deferred to a later iteration.
+
+## 9.7 The safety fixes delivery depends on
+
+Pushing more messages through a send path containing these would multiply them, so they land in
+the same phase.
+
+- **D8 - the chunker infinite loop.** `rfind("\n", 0, LIMIT)` returns **0** when the remaining
+  text starts with a newline, so it appends `""` forever without consuming input. That is exactly
+  why it only hangs when the long field is *not* the first line. Fix: `if split_idx <= 0:
+  split_idx = TELEGRAM_MAX_MESSAGE_LENGTH`. Reproduced - a 0.1 s heartbeat got 0 ticks in 3 s.
+- **D9 - `BadRequest` counted as delivered.** It is caught and the function returns normally, so
+  the one error meaning "your message is broken" is the one recorded as success. `RetryAfter`,
+  `TimedOut` and `Forbidden` are all handled correctly already.
+- **B27 - `Database` singleton poisoning.** After one failed connect, every later call gets a
+  half-built cached object; the subscriber lookup swallows the `AttributeError` and the service
+  logs "no subscribers" and returns 200 forever, until restart.
+- **B28 - synchronous Mongo on the event loop.** 9.3.2 and 9.3.3 remove most of the round trips;
+  what remains moves off the loop. Set `socketTimeoutMS` - it is currently `None`, which is what
+  makes the worst case unbounded rather than merely slow.
+- **N15 - Discord skipped when Telegram raises.** They share one `try`. Separate them so the new
+  batch path cannot inherit it.
+
+## 9.8 Observability
+
+- `delivery_batch_pushed{jobs}` on the feed; `job_alerts_received{jobs}` on the bot.
+- Histograms: `first_seen -> enqueued`, and `enqueued -> sent`. The second is the one the rate
+  limiter governs. Neither exists today.
+- Gauges: total outbox depth, deepest single user, global token-bucket utilisation.
+- `alerts_sent{status}` becomes trustworthy once D9 is fixed (N16: the failed bucket currently
+  under-counts, because rejects land in the delivered bucket).
+- **A 429 logs at WARNING with the endpoint and `retry_after`.** If it is not rare, the pacing is
+  wrong - that is the feedback loop 9.4.2 depends on.
+
+## 9.9 The one thing this design does not solve
+
+If a user's **sustained** match rate exceeds 1 job/second, their outbox grows without bound and no
+queue design saves it. That is not an engineering problem - it is matching being too broad, and
+**R2's intensity dial is the fix**. Worth stating plainly: the dial is not only a user preference,
+it is the backpressure mechanism for delivery.
+
+So delivery can be built first, and the architecture holds either way - but its worst case is not
+knowable until the dial exists.
+
+## 9.10 Order of work
+
+| # | Step | Independently shippable? |
+|---|---|---|
+| 1 | 9.7 safety fixes (chunker, BadRequest, singleton, timeouts) | **Yes** - ship first, they are bug fixes |
+| 2 | 9.3.3-9.3.5 matrix scoring, cached user matrix, BLAS pinning | **Yes** - pure speedup, identical behaviour |
+| 3 | 9.6 fingerprint TTL 45 d -> 48 h | **Yes** - one config value plus an index change |
+| 4 | 9.2 feed batch push + 9.3.1-9.3.2 bot batch intake | Together, both repos |
+| 5 | 9.4 outbox, sender, token buckets | After 4 |
+| 6 | 9.5 caps out, 3-minute silencing in | After 5 - **uncapping before the sender exists would replace a visible cap with 429s** |
+| 7 | 9.8 observability | Alongside 4-6 |
+
+Steps 1-3 are safe to land immediately and make everything after them measurable.
+
+## 9.11 Done when
+
+- A job written by the pipeline reaches a matching user's phone **in seconds, not the 15-45 minutes
+  it takes today**, with no scheduled wait anywhere in the path.
+- A 901-job burst is scored in **milliseconds, not 27+ seconds**, and never blocks `/health`.
+- A user matching 300 jobs receives **all 300**, paced, with **one notification per 3 minutes**.
+- A user matching 3 jobs receives them in ~3 seconds regardless of what any other user is getting.
+- **No cap anywhere** (R1), and nothing is silently dropped (R6).
+- A bot restart mid-drain loses nothing and duplicates nothing.
+- 429s are rare enough to be an alert rather than a control mechanism.

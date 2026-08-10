@@ -1,4 +1,10 @@
-"""Universal embedding (Phase 2 L0): text build, BinData round-trip, best-effort sweep.
+"""Universal embedding: the text we build, and the BinData round-trip.
+
+The three sweep tests that used to live here went with `embed_pending_jobs` on 2026-08-10.
+Embedding is inline in `pipeline.ingest` and there is no retry sweep; what replaced those tests
+is tests/unit/pipeline/test_embed_inline.py, which covers the same ground on the path that
+actually runs (vector attached before the write, a failure never costing the job, and the
+measured batch/thread settings).
 
 Uses an INJECTED fake embedder (set_embedder) so tests never load the real ONNX model
 or hit the network.
@@ -19,33 +25,6 @@ def fake_embedder():
     embed.set_embedder(None)  # reset lazy singleton
 
 
-class _FakeJobs:
-    def __init__(self, docs):
-        self._docs = {d["_id"]: dict(d) for d in docs}
-        self.updates = []
-
-    def find(self, query, projection=None):
-        want = query.get("embedding_status")
-        out = [d for d in self._docs.values() if d.get("embedding_status") == want]
-        return _FakeCursor(out)
-
-    def update_one(self, flt, update):
-        self.updates.append((flt["_id"], update["$set"]))
-        self._docs[flt["_id"]].update(update["$set"])
-
-
-class _FakeCursor:
-    def __init__(self, docs):
-        self._docs = docs
-    def limit(self, n):
-        return self._docs[:n]
-
-
-class _FakeDB:
-    def __init__(self, docs):
-        self.jobs = _FakeJobs(docs)
-
-
 def test_job_embed_text_joins_clean_fields():
     txt = embed.job_embed_text({"title": "Backend Engineer", "company": "Acme",
                                 "category": "software engineering and development",
@@ -60,34 +39,3 @@ def test_bindata_roundtrip():
     assert isinstance(b, (bytes, bytearray)) or hasattr(b, "as_vector")
     back = embed.from_bindata(b)
     assert [round(x, 3) for x in back] == [0.1, -0.2, 0.3]
-
-
-def test_embed_pending_stores_bindata_and_marks_done():
-    db = _FakeDB([
-        {"_id": "a", "title": "Backend Engineer", "company": "Acme", "embedding_status": "pending"},
-        {"_id": "b", "title": "Data Scientist", "company": "Beta", "embedding_status": "pending"},
-        {"_id": "c", "title": "Done One", "embedding_status": "done"},
-    ])
-    res = embed.embed_pending_jobs(db, batch_limit=64)
-    assert res["embedded"] == 2
-    updated = dict(db.jobs.updates)
-    assert set(updated) == {"a", "b"}                       # only pending ones
-    for _id, setdoc in db.jobs.updates:
-        assert setdoc["embedding_status"] == "done"
-        assert embed.from_bindata(setdoc["embedding"]) is not None
-        assert len(embed.from_bindata(setdoc["embedding"])) == embed.EMBED_DIM
-
-
-def test_embed_pending_empty_is_noop():
-    db = _FakeDB([{"_id": "c", "embedding_status": "done"}])
-    assert embed.embed_pending_jobs(db)["embedded"] == 0
-
-
-def test_embed_pending_is_best_effort_on_embedder_failure():
-    def _boom(texts):
-        raise RuntimeError("model exploded")
-    embed.set_embedder(_boom)
-    db = _FakeDB([{"_id": "a", "title": "X", "embedding_status": "pending"}])
-    res = embed.embed_pending_jobs(db)          # must NOT raise
-    assert res.get("error") is True
-    assert db.jobs.updates == []                # nothing marked done -> retried next sweep

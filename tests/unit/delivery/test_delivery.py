@@ -160,3 +160,48 @@ class TestAJobStillOwedItsDescriptionWaitsBriefly:
         assert q["delivered"] == {"$ne": True}
         assert q["quality_tier"] == {"$ne": "low_signal"}
         assert "published_time" in q
+
+
+# ---------------------------------------------------------------- round-robin across sources
+class TestTheRetrySweepInterleavesSources:
+    """Oldest-first alone let ONE source own every batch. A real run was 200/200 naukri, and
+    Internshala (1,289 jobs), Unstop (522) and SmartRecruiters (143) had delivered exactly zero
+    jobs between them -- not because they were filtered, but because they were never reached."""
+
+    def test_one_sources_backlog_cannot_fill_the_batch(self):
+        from src.delivery.worker import _round_robin_by_source
+        pool = ([{"_id": f"n{i}", "source": "naukri.com"} for i in range(100)]
+                + [{"_id": f"i{i}", "source": "internshala.com"} for i in range(10)]
+                + [{"_id": f"u{i}", "source": "unstop.com"} for i in range(10)])
+        out = _round_robin_by_source(pool, limit=12)
+        sources = {d["source"] for d in out}
+        assert sources == {"naukri.com", "internshala.com", "unstop.com"}
+        assert len(out) == 12
+
+    def test_freshness_order_is_kept_within_a_source(self):
+        """The interleave must not reorder a source's own oldest-first ordering -- a job about
+        to age past the 24h cutoff is still the one to send first."""
+        from src.delivery.worker import _round_robin_by_source
+        pool = [{"_id": f"n{i}", "source": "naukri.com"} for i in range(5)]
+        out = _round_robin_by_source(pool, limit=5)
+        assert [d["_id"] for d in out] == ["n0", "n1", "n2", "n3", "n4"]
+
+    def test_a_single_source_still_fills_the_batch(self):
+        """Interleaving must not COST throughput when there is only one source with work."""
+        from src.delivery.worker import _round_robin_by_source
+        pool = [{"_id": f"n{i}", "source": "naukri.com"} for i in range(50)]
+        assert len(_round_robin_by_source(pool, limit=20)) == 20
+
+    def test_it_never_exceeds_the_limit(self):
+        from src.delivery.worker import _round_robin_by_source
+        pool = [{"_id": f"x{i}", "source": f"s{i % 7}"} for i in range(100)]
+        assert len(_round_robin_by_source(pool, limit=13)) == 13
+
+    def test_an_empty_pool_is_not_an_error(self):
+        from src.delivery.worker import _round_robin_by_source
+        assert _round_robin_by_source([], limit=10) == []
+
+    def test_a_missing_source_does_not_crash_the_interleave(self):
+        from src.delivery.worker import _round_robin_by_source
+        pool = [{"_id": "a"}, {"_id": "b", "source": "x.com"}]
+        assert len(_round_robin_by_source(pool, limit=5)) == 2

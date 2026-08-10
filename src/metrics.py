@@ -148,7 +148,17 @@ pipeline_latency_seconds = Histogram(
 
 # --- Gauges -----------------------------------------------------------------
 source_last_success = Gauge("feed_source_last_success_timestamp_seconds", "Unix ts of last successful run", ["source"])
-embedding_backlog = Gauge("feed_embedding_backlog", "Jobs with embedding_status=pending")
+# Was "jobs waiting for the embedding sweep". There is no sweep since 2026-08-10 -- embedding is
+# inline on the ingest path -- so this is no longer a QUEUE that drains, it is a count of rows
+# that will never have a vector. Any non-zero value is a defect, not work in progress. Set by the
+# capacity check (already a periodic Mongo count) rather than by a sweep, because nothing else
+# walks the collection on a schedule now.
+embedding_backlog = Gauge("feed_embedding_backlog",
+                          "Jobs with NO vector (embedding_status pending|failed). Should be 0.")
+# Rows that failed to embed on the ingest path, counted at the moment it happens. The gauge above
+# is a periodic snapshot and can miss a failure that TTLs away between checks; this cannot.
+embed_failures_total = Counter("feed_embed_failures_total",
+                               "Jobs written with no vector because inline embedding failed")
 # TRUE backlog: a full count of the deliverable set, NOT the size of the batch about to be
 # pushed. It used to be set to len(docs) after a .limit(DELIVERY_MAX_PER_RUN), so it saturated
 # at 200 and a genuine backlog of 5,000 still displayed 200 -- the one number that had to be

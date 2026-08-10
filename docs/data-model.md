@@ -36,8 +36,8 @@ The pipeline is the **single writer** of this collection. Key fields:
 | `experience_required` | str \| None | Normalized band. |
 | `dedup_key` | str | Fuzzy `company + normalized-title + location` key (location included so multi-location roles stay separate). |
 | `quality_tier` | str | Source-trust label: `verified_ats` \| `likely_real`. |
-| `embedding` | bytes \| None | 384-dim MiniLM vector as BSON BinData float32. |
-| `embedding_status` | str | `pending` \| `done` \| `failed` (universal-embedding sweep). |
+| `embedding` | bytes \| None | 384-dim `bge-small-en-v1.5` vector as BSON BinData float32. Written INLINE by the pipeline, before the row is inserted. |
+| `embedding_status` | str | `pending` \| `done` \| `failed`. Normally `done` on insert; `pending` only when inline embedding failed, for the retry sweep. |
 | `status` | str | `pending` → `processing` → `processed` → (`failed`). Drives the pipeline handoff. |
 | `delivered` | bool | `True` once the delivery worker has pushed it (or `True` at write time if the source is ingest-only). |
 | `first_seen` | datetime | Earliest ingest of this role. |
@@ -152,7 +152,7 @@ catalog fingerprint.
   and removes a moving part. Retention was cut 14 → 10 days because repost memory moved to the
   longer-lived `seen_jobs` ledger, so the `jobs` docs don't need to live as long.
 - **Embeddings as BinData, local model.** float32 BinData is ~3× smaller than a raw array, and
-  a local MiniLM (fastembed ONNX int8) keeps the 1 GB ARM box under budget with no vector-DB
+  a local `bge-small-en-v1.5` (fastembed ONNX) keeps the 1 GB ARM box under budget with no vector-DB
   dependency — matching is in-app cosine on the bot side. See [pipeline-and-filtering](./pipeline-and-filtering.md).
 - **`quality_tier` is source-trust only.** The old `verified/likely/low/ghost` scheme and its
   brittle ghost heuristics were retired; the field now carries just `verified_ats` /
