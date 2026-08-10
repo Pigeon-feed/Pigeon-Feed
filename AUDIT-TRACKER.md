@@ -18,35 +18,35 @@ Status key: `OPEN` · `IN PROGRESS` · `FIXED` · `WONTFIX (intended)` · `NEEDS
 
 | # | Status | Symptom | Cause | Evidence |
 |---|---|---|---|---|
-| B1 | OPEN | Only 15-20 jobs a day reach the user | Hard cap of 8 alerts per user per hour; overflow discarded, not queued | **Verified.** cap=8, not overridden. Real days 8,10,3,7,16,15,8 |
-| B2 | OPEN | The "no cap" feed setting is ignored | That control sets a DAILY cap only; the hourly 8 applies regardless | User has `max` saved, still gets 8-16 |
+| B1 | **FIXED 2026-08-11** | Only 15-20 jobs a day reach the user | Hard cap of 8 alerts per user per hour; overflow discarded, not queued | **Verified.** cap=8, not overridden. Real days 8,10,3,7,16,15,8 |
+| B2 | **FIXED 2026-08-11** | The "no cap" feed setting is ignored | That control sets a DAILY cap only; the hourly 8 applies regardless | User has `max` saved, still gets 8-16 |
 | B3 | OPEN | The jobs that arrive are the weakest matches | Delivery sorts oldest-first, so a scarce quota is spent on the oldest | 8 of 8 on 08-09 were "Possible"; batch p90 was 0.86; zero "Strong" |
 | B4 | OPEN | Only Naukri ever arrives | Oldest-first + 200 cap lets one source fill every batch | Batch was 200/200 naukri |
 | B5 | OPEN | Internshala, Unstop, SmartRecruiters have never delivered a single job | Consequence of B4 | 1,289 / 522 / 143 jobs, 0 delivered |
 | B6 | OPEN | No entry-level jobs ever delivered | Consequence of B4/B5 | 0 delivered, 1,710 undelivered |
 | B7 | OPEN | 55% of jobs can never be delivered | Already older than the 24h window at the moment they are written | **Verified.** 2,947/5,358. Cutshort 99.4%, Internshala 85%, LinkedIn 70% |
 | B8 | OPEN | Only 4.5% of all jobs ever collected were delivered | Combined effect | **Verified.** 243 of 5,358; 89% now unreachable |
-| B9 | OPEN | The feed's "delivered" count is ~9x optimistic | Bot returns HTTP 200 as soon as fan-out finishes, regardless of outcome | 217 of 243 (89.3%) produced no delivery event |
+| B9 | **FIXED 2026-08-11** | The feed's "delivered" count is ~9x optimistic | Bot returns HTTP 200 as soon as fan-out finishes, regardless of outcome | 217 of 243 (89.3%) produced no delivery event |
 | B10 | OPEN | Discord shows nothing | Code is fine; every failure is swallowed and logged as "broadcast complete" | 200 real jobs replayed: 0 exceptions, Discord reached 200/200 |
 | B11 | OPEN | Discord likely wired for dev only | Only `DISCORD_BOT_TOKEN_DEV` exists; every other secret has both forms | **Verified: no Discord vars in .env at all** |
-| B12 | OPEN | Whole service can freeze | A field >4095 chars puts the message chunker in an infinite loop on the shared event loop | Reproduced: 59 empty chunks/60 iterations, ~5MB/s growth |
-| B13 | OPEN | A Telegram-rejected message counts as delivered and is blocked 45 days | Send error caught, returns normally | Contradicts stated guardrail |
+| B12 | **FIXED 2026-08-11** | Whole service can freeze | A field >4095 chars puts the message chunker in an infinite loop on the shared event loop | Reproduced: 59 empty chunks/60 iterations, ~5MB/s growth |
+| B13 | **FIXED 2026-08-11** | A Telegram-rejected message counts as delivered and is blocked 45 days | Send error caught, returns normally | Contradicts stated guardrail |
 | B14 | OPEN | One real user: zero alerts in nine months | Saved categories use old names; matching is exact string equality | `software development and engineering` vs `software engineering and development` |
 | B15 | OPEN | `/start` mid-setup erases answers; `/preferences` deactivates an active user | Handler rewrites the record with defaults | Bot literally tells the user to run /start |
 | B16 | OPEN | Setup can complete with zero categories | Stale wizard buttons never expire | User looks complete, receives nothing |
 | B17 | OPEN | Discord posts senior roles labelled "Fresher / Any" | Discord reads a field the Telegram path writes; Telegram early-returns skip it | Docs claim both surfaces "always agree" |
-| B18 | OPEN | Users can exceed the hourly cap | Count read, send, then write - not atomic | Reproduced: cap 8, user got 10 |
+| B18 | **GONE 2026-08-11** | Users can exceed the hourly cap | Count read, send, then write - not atomic | Reproduced: cap 8, user got 10 |
 | B19 | OPEN | Onboarding instant matches bypass every filter | Skips cap, dedup, relevance floor, source bar | Then re-sent minutes later as duplicates |
-| B20 | OPEN | A failing delivery run reports success | Outcome is "error" only if everything failed | 199 failures + 1 success logs `ok` |
+| B20 | **FIXED 2026-08-11** | A failing delivery run reports success | Outcome is "error" only if everything failed | 199 failures + 1 success logs `ok` |
 | B21 | OPEN | Jobs permanently lost when a write fails | ATS/Workday persist the board ETag BEFORE the pipeline writes | Board answers 304 next time |
-| B22 | OPEN | Delivery ticks silently skipped | Every scheduled job except source ticks lacks a misfire grace; default is 1 second | 15 min of delivery lost per drop |
+| B22 | **FIXED 2026-08-11** | Delivery ticks silently skipped | Every scheduled job except source ticks lacks a misfire grace; default is 1 second | 15 min of delivery lost per drop |
 | B23 | OPEN | Turning a deliver flag on later never rescues jobs | `delivered` written once via insert-only and never updated | |
 | B24 | OPEN | A fully blocked source reports healthy | Exception raised only if every target is "broken"; all-blocked counts as 0 broken | Reports healthy with zero jobs |
-| B25 | OPEN | Embedding sweep can stop permanently | One bad document fails the whole batch; next tick refetches the same batch | Latent, backlog currently 0 |
+| B25 | **MOOT 2026-08-10** | Embedding sweep can stop permanently | One bad document fails the whole batch; next tick refetches the same batch | Latent, backlog currently 0 |
 | B26 | OPEN | Duplicate jobs written | Dedup is read-then-write with no unique constraint | 45 duplicate keys present |
-| B27 | OPEN | One DB blip poisons the connection until restart | Singleton cached before the connection is attempted | |
-| B28 | OPEN | Service can hang | No DB timeout; synchronous driver on the shared event loop | Bounded worst case 11.6 min for one alert |
-| B29 | OPEN | A rate-limited alert is lost | No retries anywhere; Telegram rate limiter not wired up | |
+| B27 | **FIXED 2026-08-11** | One DB blip poisons the connection until restart | Singleton cached before the connection is attempted | |
+| B28 | **PARTLY FIXED 2026-08-11** | Service can hang | No DB timeout; synchronous driver on the shared event loop | Bounded worst case 11.6 min for one alert |
+| B29 | **FIXED 2026-08-11** | A rate-limited alert is lost | No retries anywhere; Telegram rate limiter not wired up | |
 
 ---
 
@@ -225,14 +225,14 @@ percentages invert. Any finding quoted as a percentage must now name its cluster
 
 | # | Verdict | Detail re-measured against this copy |
 |---|---|---|
-| B9 | STILL PRESENT | **217 of 243 (89.3%) reproduces exactly**, and is not a TTL artefact (same result from the 45-day fingerprints). Of the 243, 128 legitimately had no eligible subscriber, but **89 were matched and then dropped**. On 2026-08-08 the feed flipped **219 jobs to delivered in two minutes**; the user got 3 that hour, 15 that day |
-| B12 | STILL PRESENT, reproduced | The chunker hangs when the long field is NOT the first line. company / location / salary all hang past 50,000 iterations; title and url are fine. **Proven to block the event loop**: a 0.1s heartbeat got 0 ticks in 3 seconds. The whole process freezes, including /health |
-| B13 | STILL PRESENT, reproduced | Only `BadRequest` is mis-handled - it returns True. `RetryAfter`, `TimedOut` and `Forbidden` all correctly return False. So the ONE error meaning "your message is broken" is the one counted as delivered, fingerprinted for 45 days, and metered as success |
-| B18 | STILL PRESENT in code, NOT observed | Reproduced with the real read-send-write ordering: 5 concurrent alerts at 7/8 end at **12**. Real data max is exactly 8, because only one user has traffic and the feed pushes serially. **Bigger hole beside it:** the cap check fails OPEN on any Mongo error, bypassing cap, daily cap and 45-day dedup |
-| B20 | STILL PRESENT | The broadcaster COMPUTES matched/sent/suppressed and logs them, but the function returns None so they never leave the process. All seven distinct outcomes return the same 200 and the same body |
-| B27 | STILL PRESENT, reproduced | After one failed connect, the second `Database()` returns a **half-built cached object with no collections**. The consequence is worse than a crash: the subscriber lookup catches the AttributeError, returns [], and the service logs "no subscribers" and returns **200** forever until restart |
-| B28 | STILL PRESENT | 19 Mongo round trips per job alert, all synchronous on the shared event loop. **Worst case ~97s, ~194s with retries, and UNBOUNDED if a connection hangs** - `socketTimeoutMS` is None and there is no CSOT timeout |
-| B29 | STILL PRESENT | `AIORateLimiter` has never existed in this repo (`git log -S` returns nothing). `RetryAfter(30)` is logged and dropped; `retry_after` is never read. The broadcaster uses a bare Bot, so PTB's limiter would not apply even if configured |
+| B9 | **FIXED 2026-08-11** | **217 of 243 (89.3%) reproduces exactly**, and is not a TTL artefact (same result from the 45-day fingerprints). Of the 243, 128 legitimately had no eligible subscriber, but **89 were matched and then dropped**. On 2026-08-08 the feed flipped **219 jobs to delivered in two minutes**; the user got 3 that hour, 15 that day |
+| B12 | **FIXED 2026-08-11** | The chunker hangs when the long field is NOT the first line. company / location / salary all hang past 50,000 iterations; title and url are fine. **Proven to block the event loop**: a 0.1s heartbeat got 0 ticks in 3 seconds. The whole process freezes, including /health |
+| B13 | **FIXED 2026-08-11** | Only `BadRequest` is mis-handled - it returns True. `RetryAfter`, `TimedOut` and `Forbidden` all correctly return False. So the ONE error meaning "your message is broken" is the one counted as delivered, fingerprinted for 45 days, and metered as success |
+| B18 | **GONE 2026-08-11** | Reproduced with the real read-send-write ordering: 5 concurrent alerts at 7/8 end at **12**. Real data max is exactly 8, because only one user has traffic and the feed pushes serially. **Bigger hole beside it:** the cap check fails OPEN on any Mongo error, bypassing cap, daily cap and 45-day dedup |
+| B20 | **FIXED 2026-08-11** | The broadcaster COMPUTES matched/sent/suppressed and logs them, but the function returns None so they never leave the process. All seven distinct outcomes return the same 200 and the same body |
+| B27 | **FIXED 2026-08-11** | After one failed connect, the second `Database()` returns a **half-built cached object with no collections**. The consequence is worse than a crash: the subscriber lookup catches the AttributeError, returns [], and the service logs "no subscribers" and returns **200** forever until restart |
+| B28 | **PARTLY FIXED 2026-08-11** | 19 Mongo round trips per job alert, all synchronous on the shared event loop. **Worst case ~97s, ~194s with retries, and UNBOUNDED if a connection hangs** - `socketTimeoutMS` is None and there is no CSOT timeout |
+| B29 | **FIXED 2026-08-11** | `AIORateLimiter` has never existed in this repo (`git log -S` returns nothing). `RetryAfter(30)` is logged and dropped; `retry_after` is never read. The broadcaster uses a bare Bot, so PTB's limiter would not apply even if configured |
 | W14 | STILL PRESENT, all four parts | Double-count proven on a mongomock replay: 3 runs turned 2 impressions into 6. Sleeps 24h BEFORE the first run and has no watermark, so any restart inside a day means it never runs. **8 real clicks, 0 counted.** Events older than 24h are skipped entirely and then TTL'd away |
 
 ### Cap numbers, confirmed
@@ -247,10 +247,10 @@ and several settings use bare `int()` so an empty env value crashes the service 
 
 | # | Severity | Finding |
 |---|---|---|
-| N14 | **Broken behaviour** | The cap/dedup check fails OPEN on any database error, so one Mongo hiccup bypasses the hourly cap, the daily cap and the 45-day dedup for that job |
-| N15 | **Broken behaviour** | Discord is skipped entirely whenever the Telegram path raises - they share one try block, Telegram first. The feed then gets a 500 for a job Telegram may have partly delivered, and retrying is not idempotent on the Discord side |
-| N16 | **Wrong data** | `alerts_sent{status="failed"}` undercounts, because B13 puts rejected messages in the delivered bucket. The failure panel cannot show the most common real failure |
-| N17 | **Broken behaviour** | A failed fingerprint write is swallowed, so the user has the message but nothing records it and the next push sends it again |
+| N14 | **GONE 2026-08-11** | The cap/dedup check fails OPEN on any database error, so one Mongo hiccup bypasses the hourly cap, the daily cap and the 45-day dedup for that job |
+| N15 | **FIXED 2026-08-11** | Discord is skipped entirely whenever the Telegram path raises - they share one try block, Telegram first. The feed then gets a 500 for a job Telegram may have partly delivered, and retrying is not idempotent on the Discord side |
+| N16 | **FIXED 2026-08-11** | `alerts_sent{status="failed"}` undercounts, because B13 puts rejected messages in the delivered bucket. The failure panel cannot show the most common real failure |
+| N17 | **FIXED 2026-08-11** | A failed fingerprint write is swallowed, so the user has the message but nothing records it and the next push sends it again |
 | N18 | **Wrong data** | Click events have no per-user-per-job dedup and no rate limit. Already visible: one job has two clicks 41 seconds apart from the same user |
 | N19 | **Broken behaviour** | The analytics rollup also runs synchronous Mongo on the event loop - roughly 64 blocking round trips today, growing linearly, freezing the service while it runs |
 | N20 | **Broken behaviour** | The intake accepts `dict` with no schema. `ProcessedJobAlert` is imported and never used. This is the door B12 comes through |
