@@ -296,31 +296,35 @@ numeric cap exists anywhere, and no user can finish onboarding in a state that m
 
 ---
 
-## PHASE 3 - Delivery
+## PHASE 3 - Delivery - **DONE 2026-08-11** (specified in PART 9)
 
-**Fully specified in PART 9.** Kept here only to hold its place in the ordering: delivery is
-built before the intensity dial, because the architecture holds regardless of how broad matching
-is -- but its worst case is not knowable until the dial exists (see 9.9).
+Steps 1-6 of 9.10 shipped, plus the restart recovery pass. Grafana panels (part of step 7)
+deliberately deferred. See PART 10 for exactly what landed and what is left.
 
 ---
 
 ## PHASE 4 - Make failures visible
 
-- **4.1** The bot returns real counts instead of a bare 200; the feed records what actually
-  happened rather than assuming success.
-- **4.2** Delivery run outcome must not log "ok" when 199 of 200 failed.
+- ~~**4.1** The bot returns real counts instead of a bare 200~~ **DONE.** `/api/v1/job-alerts`
+  returns `{accepted, matched, enqueued, failed}` and the feed logs the bot's own numbers.
+- **4.2** Delivery run outcome must not log "ok" when 199 of 200 failed. *(retry sweep only)*
 - **4.3** A fully blocked source must not report healthy with zero jobs.
 - **4.4** Fix the analytics rollup: it double-counts, sleeps 24h before its first run, resets on
   restart, and has recorded 0 of 8 real clicks.
+- **4.5** Grafana panels for the new delivery metrics. **Deferred by decision 2026-08-11** -- the
+  metrics exist and are exported; only the dashboards are outstanding.
 
 ---
 
-## PHASE 5 - Crash and hang safety
+## PHASE 5 - Crash and hang safety - **DONE 2026-08-11**
 
-- **5.1** The message chunker infinite loop - one field over 4095 characters freezes the entire
-  service, including the health check.
-- **5.2** Database timeouts; the synchronous driver on the shared event loop.
-- **5.3** The connection singleton poisoned by one failure until restart.
+- ~~**5.1** The message chunker infinite loop~~ **DONE.** Extracted to a pure `split_message`
+  with the `<= 0` boundary fix plus a hard iteration ceiling.
+- ~~**5.2** Database timeouts~~ **PARTLY DONE.** `socketTimeoutMS` / `connectTimeoutMS` set, and
+  the per-job Mongo round trips largely removed by batch intake. **Still open:** the driver is
+  still synchronous on the shared event loop.
+- ~~**5.3** The connection singleton poisoned by one failure~~ **DONE.** Built locally,
+  published last, so a failed connect retries.
 
 ---
 
@@ -844,3 +848,85 @@ Steps 1-3 are safe to land immediately and make everything after them measurable
 - **No cap anywhere** (R1), and nothing is silently dropped (R6).
 - A bot restart mid-drain loses nothing and duplicates nothing.
 - 429s are rare enough to be an alert rather than a control mechanism.
+
+---
+
+# PART 10 - WHAT SHIPPED, AND WHAT IS LEFT (2026-08-11)
+
+## 10.1 Delivery - DONE
+
+| Step (9.10) | Status | What landed |
+|---|---|---|
+| 1. Safety fixes | **DONE** | chunker (`split_message`, `<= 0` + iteration ceiling), `BadRequest` no longer counted as delivered, `Database` singleton publishes last, Mongo socket/connect timeouts |
+| 2. Matrix scoring | **DONE** | `scoring/vector_ops.py`, decode cached on raw bytes, BLAS pinned in `core/blas.py`. **11-15x, not the 2,400x ceiling** - see the correction in 9.3.3 |
+| 3. Fingerprint TTL | **DONE** | 45 days -> 48 hours, index drop-and-recreate verified on dev |
+| 4. Batch push + intake | **DONE** | feed pusher thread + `POST /api/v1/job-alerts`; payload carries the vector, source and quality tier |
+| 5. Outbox + sender | **DONE** | per-user outbox (ids + a small score tuple), one sender loop, token buckets 1/sec per chat and 28/sec global |
+| 6. Caps out, silencing in | **DONE** | hourly 8 and daily 20 deleted (R1); `_BURST_SILENCE_SECONDS` deleted (R5); `notify_silent_until` timestamp (R4) |
+| 7. Observability | **PARTLY** | metrics + structured events shipped; **Grafana panels deferred by decision** |
+| (added) Restart recovery | **DONE** | `recover_outbox` derives the pending set from fresh jobs minus fingerprints |
+
+**Audit rows closed by this work:** B1, B2, B9, B12, B13, B18, B20, B22 (delivery only), B27,
+B28 (partly), B29, N14, N15, N16, N17.
+
+**Verified on dev, end to end:** 30 jobs ingested -> embedded -> pushed as one batch -> vector
+survived (sem 0.866) -> 30 enqueued -> 30 sent, 1 ringing and 29 silent. Restart simulated
+mid-drain: 8 sent, 4 lost from memory, 4 recovered exactly, 12/12 with no duplicates.
+
+## 10.2 What is left, in the order it matters
+
+### A. MATCHING - the biggest open block, and the next phase
+
+The caps are gone, so **the relevance floor and the guards are now the only things controlling
+volume.** That makes these urgent rather than merely wrong.
+
+| # | Finding | Note |
+|---|---|---|
+| **N2** | **25 of 28 active prod users have NO `interest_vector`** | 40% of the score silently dropped for 89% of users. Root cause found: `rebuild_user_vector` is only called from the Confirm tap and the free-text reply, and nothing backfills |
+| **N1** | No location value can cause a rejection | W3's fix made the 0.15 floor unreachable; the minimum is 0.40, which always clears the floor |
+| W1, W2, W4, W6 | Wrong-city jobs delivered; a missing location outranks a wrong city; neighbourhoods score 0.40; a bare state scores 1.0 | 25 of 67 real delivered alerts went to a city the user never chose |
+| N3 | The semantic signal has almost no range | cosine spans 0.15 across the corpus - a near-constant multiplier, not a ranker |
+| N4 | The fresher/junior guard tests only the lower bound | 1,386 of 5,358 jobs pass a freshers-only filter |
+| B14, M1, N5 | Dead category names, `Delhi/NCR` matches 0 jobs, two location buttons are empty by construction | 7 prod users store `Delhi/NCR`; 12 store the typo `Banglore` |
+| W9-W13, W15, W17 | Feed-side experience and category defects | senior roles banded entry, company age read as a requirement, "Graphic Design" filed as UI/UX |
+
+### B. ONBOARDING - R7, rebuilt not patched
+
+B15 (`/start` mid-setup erases answers; **2 of 28 active prod users are in that dead state**),
+B16, B19 (**89 of 165 real instant cards score below the floor**), M4, N6, N7, N8, N9.
+
+R2's intensity dial lives here, and 9.9 is the reason it matters to delivery: the dial is the
+backpressure mechanism. Until it exists, a user whose sustained match rate exceeds 1 job/sec has
+an outbox that grows without bound, and no queue design fixes that.
+
+### C. SECURITY - Phase 7, untouched
+
+S1 (open redirect - `javascript:alert(1)` round-trips), S2 (`pigeon-dev-secret` committed),
+S3 (`Bearer None` authenticates), S5 (Discord markdown injection), S6 (32 MB accepted **before**
+the API key is checked), S7 (job links leak the recipient's Telegram id), N10, N11.
+
+S6 is now partly mitigated on the batch endpoint (`MAX_JOBS_PER_BATCH`), but the body is still
+parsed before auth.
+
+### D. FEED-SIDE CORRECTNESS - Phase 6
+
+B21 (ETag persisted before the write, so a failed write loses those jobs), B23 (`delivered` is
+insert-only), B24, B25 (**now moot** - the embedding sweep is gone), B26, M7, M8.
+
+### E. SMALLER, STILL OPEN
+
+- **B28 remainder** - the Mongo driver is still synchronous on the shared event loop.
+- **4.2** - the retry sweep still logs `ok` when 199 of 200 fail.
+- **4.4** - the analytics rollup double-counts and has recorded 0 of 8 real clicks.
+- **U1** - link length: 246-char median against a 90-char job URL.
+- **Grafana panels** for the delivery metrics (deferred).
+- **Discord** - deferred by decision until everything else is done.
+
+## 10.3 Two things to decide before matching starts
+
+1. **`dedup_key` includes location**, so the same role in two cities is two keys and two
+   deliveries. The founder's Accenture case. Deferred by explicit decision; it is a feed-side
+   decision, not a bot one.
+2. **The relevance floor is now load-bearing.** With no caps, it and the guards are the only
+   volume control until R2's dial exists. Worth measuring what the floor actually admits on prod
+   before tuning anything else.

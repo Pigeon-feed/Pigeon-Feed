@@ -254,3 +254,42 @@ and several settings use bare `int()` so an empty env value crashes the service 
 | N18 | **Wrong data** | Click events have no per-user-per-job dedup and no rate limit. Already visible: one job has two clicks 41 seconds apart from the same user |
 | N19 | **Broken behaviour** | The analytics rollup also runs synchronous Mongo on the event loop - roughly 64 blocking round trips today, growing linearly, freezing the service while it runs |
 | N20 | **Broken behaviour** | The intake accepts `dict` with no schema. `ProcessedJobAlert` is imported and never used. This is the door B12 comes through |
+
+
+---
+
+## I. CLOSED BY THE DELIVERY WORK - 2026-08-11
+
+Both repos, committed. Verified end to end on dev; prod untouched throughout.
+
+| # | Was | Now |
+|---|---|---|
+| B1, B2 | 15-20 jobs/day; the "no cap" setting ignored | **Caps deleted** (R1). 79 real prod user-days sat at exactly 20 |
+| B9, B20 | Feed's delivered count ~9x optimistic; all outcomes returned the same 200 | Batch endpoint returns `{accepted, matched, enqueued, failed}` |
+| B12 | One long field froze the whole process, `/health` included | `rfind` returns **0**, not -1, when the text starts with a newline. Fixed, plus an iteration ceiling |
+| B13 | A Telegram-rejected message counted as delivered and blocked for 45 days | Returns False, so it is never fingerprinted |
+| B18, N14 | Cap race; the cap check failed open past cap + dedup | The caps are gone, so both cease to exist |
+| B22 | Delivery ticks silently skipped (1-second misfire grace) | Grace = one full cadence; delivery is a push anyway now |
+| B27 | One DB blip poisoned the singleton until restart | Built locally, published last |
+| B28 | Unbounded hang; ~19 Mongo round trips per job | Timeouts set; batch intake removes most round trips. **Partly open:** the driver is still synchronous on the event loop |
+| B29 | No rate limiter; `RetryAfter` ignored | Token buckets 1/sec per chat + 28/sec global; a 429 requeues and pauses |
+| N15 | Discord skipped whenever Telegram raised | Separate try blocks |
+| N16 | `alerts_sent{failed}` undercounted | Follows from B13 |
+| N17 | A failed fingerprint write was swallowed | Logged; the send is not recorded as delivered |
+| B7 (partial) | 55% of jobs already too old when written | Unchanged - **push speed cannot fix this.** Source freshness, belongs to matching |
+
+### Also fixed, from the embedding work (2026-08-09/10)
+
+| # | Now |
+|---|---|
+| N2 (job half) | Job vectors are written INLINE before the Mongo write. **The user half is still open** - 25 of 28 active prod users have no `interest_vector` |
+| B25 | Moot: the embedding sweep no longer exists |
+
+### Still open - see PART 10 of IMPLEMENTATION-PLAN.md for the ordering
+
+**Matching** (the next phase, and now the only volume control): N1, N2 user half, N3, N4, W1,
+W2, W4, W6, W9-W13, W15, W17, B14, M1, N5.
+**Onboarding** (R7): B15, B16, B19, M4, N6-N9.
+**Security** (untouched): S1, S2, S3, S5, S6, S7, N10, N11.
+**Feed-side**: B21, B23, B24, B26, M7, M8.
+**Smaller**: B28 remainder, 4.2, W14 (rollup), U1, Grafana panels, Discord (deferred).
