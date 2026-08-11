@@ -930,3 +930,258 @@ insert-only), B24, B25 (**now moot** - the embedding sweep is gone), B26, M7, M8
 2. **The relevance floor is now load-bearing.** With no caps, it and the guards are the only
    volume control until R2's dial exists. Worth measuring what the floor actually admits on prod
    before tuning anything else.
+
+---
+
+# PART 11 - MATCHING: RESEARCH AND IMPLEMENTATION PLAN (2026-08-12)
+
+## 11.1 How matching works today
+
+One job arrives -> everything below happens for that one job -> repeat.
+
+```
+1. RETRIEVE   every subscriber of the job's category            (exact string match)
+2. GATE       source-bar: the job's source tier must be in the user's allowed set
+3. SCORE      weighted GEOMETRIC MEAN of three signals in [0,1]
+                 experience  w=0.35   band adjacency, floor 0.1, missing = 0.6
+                 location    w=0.25   ordered priority, floor 0.15, missing = 0.6
+                 semantic    w=0.40   cosine(user interest_vector, job embedding)
+              a signal with no data is OMITTED and the weights renormalise
+4. FLOOR      drop below MATCH_RELEVANCE_FLOOR = 0.50
+5. LABEL      >=0.75 Strong - >=0.55 Possible - else Stretch
+```
+
+The geometric mean is deliberate: one weak signal dents the score, a true zero collapses it.
+That part is sound and should stay.
+
+**What it does NOT use:** job title text (beyond the whole-document embedding), tech stack,
+salary, company, freshness, `job_type` (written by onboarding, read by nothing), repost history,
+and **every byte of behavioural data we have collected**.
+
+## 11.2 The evidence, measured on prod
+
+**The score does not predict clicks.**
+
+| delivered rank | pushes | clicks | CTR |
+|---|---|---|---|
+| 0.5 | 726 | 0 | 0.00% |
+| 0.6 | 767 | 1 | 0.13% |
+| 0.7 | 1,161 | 7 | **0.60%** |
+| 0.8 | 237 | 0 | 0.00% |
+| 0.9 | 156 | 1 | 0.64% |
+| 1.0 | 656 | 3 | 0.46% |
+
+| label | pushes | clicks | CTR |
+|---|---|---|---|
+| Strong | 1,049 | 4 | **0.38%** |
+| Possible | 1,928 | 8 | **0.41%** |
+| Stretch | 726 | 0 | **0.00%** |
+
+**"Strong" performs no better than "Possible".** The relationship is flat. Whatever the score
+measures, it is not what makes a person click.
+
+**Overall: 3,703 pushes, 16 clicks, CTR 0.43%.** 22 of 27 users have never clicked once. Only two
+users have more than two clicks (7 and 2).
+
+**And the aggregates are empty.** `job_stats` (1,131 docs) and `user_stats` (27 docs) both read
+`clicks: 0`, `ctr: 0.0` -- the rollup never recorded the 16 clicks that do exist (W14). The one
+place a ranker would look for training data currently says nothing ever happened.
+
+**What we do have, and it is genuinely useful:** all 3,703 `pushed` events carry the delivered
+`rank` AND a frozen job snapshot (category, source, experience band, location, title, company).
+That is a real, replayable dataset for offline evaluation -- just not a labelled one.
+
+## 11.3 The 8-9 out of 10 goal, honestly
+
+Current CTR is **0.43%**. The goal is **80-90%**. That is a ~200x gap, and no ranking algorithm
+closes it, because it is not primarily a ranking problem.
+
+For calibration, published benchmarks: general email CTR **1-4%**, automated/triggered flows
+around **5.6%**, and the best-targeted triggered sends "frequently exceeding 10%". A broad job
+feed at 80% CTR does not exist anywhere.
+
+**But the goal is reachable if we change what "10 delivered" means.** 8-9 of 10 is a PRECISION
+target, and precision is bought with volume:
+
+| mode | what it sends | plausible target |
+|---|---|---|
+| Perfect | 3-6 jobs/day, hard-gated on every axis | **8-9 of 10 clicked** |
+| Broader | 15-30/day, soft location, hard experience | 3-5 of 10 |
+| Loose | everything above the floor | 1-2 of 10 |
+
+So R2's dial is not a volume preference bolted on the side -- it IS the precision knob, and the
+founder's target belongs to its top setting. That reframing is the most important thing in this
+plan: **stop trying to make one ranking serve both goals.**
+
+**The one action the data already justifies:** `Stretch` is 726 deliveries and **zero** clicks.
+Raising the floor to 0.55 removes 20% of all volume with no measured click loss at all.
+
+## 11.4 What the industry does, and what actually transfers
+
+LinkedIn and most large recommenders use a **two-stage cascade**: a cheap retrieval stage that
+narrows 50M jobs to ~5,000 in under 100 ms, then an expensive ranking stage over that shortlist,
+with precomputed embeddings served from a vector database.
+
+**Most of that does not transfer, and pretending otherwise would be the mistake.** We have
+**12,770 jobs and 28 users**. The retrieval set for a job is "subscribers of one category" --
+already tiny. An ANN index buys nothing and would push us off the free M0 tier; the existing
+decision to use in-app cosine is correct and stands.
+
+**What does transfer:**
+
+| Idea | Why it fits us |
+|---|---|
+| **Cascade: cheap gate, then expensive rank** | Our version is per-mode hard gates, then scoring. Cheap and explainable |
+| **Hybrid content + behaviour** | Content-based is all we can do today (cold start); behaviour layers on as it accrues |
+| **Cold-start bootstrap from explicit preferences** | Exactly what onboarding is. Standard practice is curated defaults -> clickstream -> simple model -> complexity |
+| **Relevance feedback (Rocchio)** | Move the user's vector toward what they clicked, away from what they rejected. Works from the FIRST example, no training pipeline |
+| **Bayesian facet affinity (Beta counts)** | Per-user preference over company / source / seniority / stack, with a prior. Interpretable, updates online |
+| **Explore/exploit** | Reserve a slice for diverse jobs, or the profile locks onto the first thing clicked |
+
+**What does NOT transfer:** matrix factorisation and collaborative filtering. Both need many
+users interacting with overlapping items. With 28 users and 16 clicks there is no co-occurrence
+structure to factorise. Revisit above roughly 1,000 active users.
+
+## 11.5 The blocker nobody can engineer around: we have 16 labels
+
+A learning-to-rank model needs thousands of labelled examples. We have **16 positives across 5
+users**, and at 0.43% CTR we generate roughly **one label per 230 deliveries** -- about 2 a day.
+A per-user model needs perhaps 30-50 examples per user. That is **six months** of waiting.
+
+**So the first job of this phase is not to build a learner. It is to make labels arrive 100x
+faster.** Two changes do that:
+
+1. **Explicit feedback on every card.** A thumbs-up / thumbs-down pair turns roughly 1-in-230
+   into potentially 1-in-2. That is the difference between six months and a fortnight.
+2. **Structured rejection reasons** -- "wrong city", "too senior", "not my stack", "not this
+   company". Each maps directly onto a score component, so one tap says *which signal was
+   wrong*, which is far more information than a missing click.
+
+This is why the plan builds the feedback loop before the learner.
+
+## 11.6 The design
+
+### Layer 1 - Eligibility (hard, per mode)
+
+Replaces "everything is soft" with a mode-dependent gate, across **all five axes**:
+
+| axis | Perfect | Broader | Loose |
+|---|---|---|---|
+| category | exact | exact | exact + adjacent |
+| location | a chosen city, or remote | chosen city, remote, or hybrid | ranked only, never rejects |
+| experience | bands must overlap | adjacent band allowed | ranked only |
+| platform | ATS only | ATS + native | everything |
+| freshness | < 6 h | < 24 h | < 24 h (R3 caps all three) |
+| score floor | >= 0.75 | >= 0.60 | >= 0.55 |
+
+This is also what fixes **N1** (no location value can currently cause a rejection) without
+touching the scorer: rejection becomes the gate's job and the score goes back to being purely
+about ranking.
+
+### Layer 2 - Score (ranking, 0-100)
+
+Keep the weighted geometric mean -- it is the right shape -- and fix and extend its inputs:
+
+| signal | now | change |
+|---|---|---|
+| experience | 0.35 | keep; fix the lower-bound-only guard (N4) |
+| location | 0.25 | keep for ranking; rejection moves to Layer 1 |
+| semantic | 0.40 | **fix the input**: 25 of 28 users have no vector at all |
+| **title match** | — | NEW. Title-to-role similarity, separate from the whole-document embedding |
+| **stack overlap** | — | NEW. `tech_stack_must_have` against the user's stated stack |
+| **freshness** | — | NEW. A 2-hour-old job should beat a 20-hour-old one |
+| **source trust** | gate only | ALSO a mild ranking term |
+
+**On showing a number instead of a label.** The founder asked for this and it is right, with one
+caveat worth stating: a percentage implies a probability, and today's score demonstrably predicts
+nothing. So ship it as a **0-100 match score presented as a ranking, with its reasons**, and
+calibrate against real clicks once they exist (isotonic regression, score -> observed click
+rate). Until then a number claiming 87% would be a more confident lie than "Possible".
+
+Always show WHY -- "Bangalore ✓ - 2-4 yrs ✓ - Python, Django ✓ - posted 3 h ago". The reasons are
+what make the number trustworthy, and they double as the labels for Layer 4.
+
+### Layer 3 - Badges (only what the data can back)
+
+| badge | backed by | have it? |
+|---|---|---|
+| Direct from company | `source_tier == ats` | **yes** |
+| Posted 3 h ago | `published_time` | **yes** |
+| New to Pigeon | `first_seen` | **yes** |
+| Reposted role | `seen_jobs.repost_count` | **yes**, unused today |
+| Salary disclosed | `salary_range` | **yes** |
+| Match 91 | the score | **yes** |
+| Company reputation | — | **NO source. Do not fake it** |
+| Few applicants | — | **NO source** |
+
+Six real badges. The last two need a data source we do not have, and inventing them would be the
+same class of error as an uncalibrated percentage.
+
+### Layer 4 - Learning (staged, and only as data allows)
+
+**Stage A - collect (now).** Explicit up/down + structured reasons; fix the rollup (W14); log the
+full feature vector with every delivery so decisions are replayable offline.
+
+**Stage B - per-user vector nudge (~10 signals/user).** Rocchio relevance feedback:
+`v_new = a*v_onboarding + b*mean(liked) - c*mean(disliked)`, always retaining the onboarding
+vector so one bad tap cannot capsize a profile. Works from the first example.
+
+**Stage C - per-user facet affinity (~20 signals/user).** Beta-distributed counters over company,
+source, category, seniority and stack tokens, with a prior that decays to the global average when
+a user has no data. Interpretable, online, no training pipeline.
+
+**Stage D - per-user signal weights (~50 signals/user).** Learn that this user cares about
+location 3x more than stack. This is where the structured rejection reasons pay off directly.
+
+**Stage E - a real ranker (~1,000 active users).** Only here do gradient-boosted LTR or
+collaborative filtering start to make sense.
+
+**Exploration, at every stage.** Reserve ~10-15% of each user's slots for deliberately diverse
+jobs. Without it the profile collapses onto whatever they clicked first, we can never discover
+anything else, and the metric would look fine while it happened.
+
+## 11.7 Order of work
+
+| # | Step | Why here | Shippable alone |
+|---|---|---|---|
+| **M1** | **Backfill user vectors** + make `ideal_role` capture reliable | 25 of 28 users are missing 40% of the score. Biggest single quality win; the tool already exists | **Yes** |
+| **M2** | Raise the floor to 0.55 | 726 deliveries, 0 clicks. A free 20% volume cut | **Yes** |
+| **M3** | Fix the rollup (W14) + log the full feature vector per delivery | Nothing downstream is measurable until this works | **Yes** |
+| **M4** | Up/down + structured rejection reasons | The 100x labelling change. All of Layer 4 waits on it | **Yes** |
+| **M5** | Layer 1 eligibility gates + the three modes | Needs the onboarding rebuild for the mode question | With M6 |
+| **M6** | Onboarding rebuild (R7) | Phase 2 of the original plan | With M5 |
+| **M7** | Layer 2: new signals, 0-100 score, reason chips | After M1, or the semantic term is still noise | After M1 |
+| **M8** | Layer 3 badges | Cheap, independent | **Yes** |
+| **M9** | Location correctness (W1, W2, W4, W6, M1) | Partly subsumed by M5's gates; the data fixes are separate | **Yes** |
+| **M10** | Layer 4 Stage B/C | Only once M4 has produced data | Blocked on M4 |
+
+M1-M4 are all independently shippable, and together they are the difference between guessing and
+measuring. **M4 gates everything self-learning**, so it should not slip.
+
+## 11.8 How we will know it worked
+
+Baseline to beat: **CTR 0.43%**, 22 of 27 users with zero clicks, and a score with **no
+measurable relationship to clicking**.
+
+| metric | now | target |
+|---|---|---|
+| Score predicts clicks (CTR high-score vs low) | flat / none | monotonic |
+| Users with any engagement | 5 of 27 | > 20 of 27 |
+| CTR, Perfect mode | n/a | the 8-9 of 10 goal lives here |
+| CTR, overall | 0.43% | 5-10% is already excellent by industry benchmarks |
+| Labels per week | ~14 | > 500 (this is M4's job) |
+
+**Calibration is the honest test of the number.** Once clicks exist, bucket by predicted score
+and check the observed click rate rises with it. If it does not, the score is decoration and the
+label was more honest.
+
+## 11.9 Open questions for the founder
+
+1. **Volume in Perfect mode.** 8-9 of 10 implies sending very few. Is 3-6 jobs a day the right
+   shape, or does it need to be higher even at lower precision?
+2. **Explicit feedback UI.** Up/down on every card is the highest-leverage change in this plan,
+   but it adds two buttons to every message. Acceptable?
+3. **Stack and title.** The scorer has no idea what the user's actual tech stack is -- onboarding
+   never asks. Add an onboarding step, or infer it from the `ideal_role` text?
+4. **Company reputation.** Wanted for badges and for ranking, but we have no source today. Worth
+   a separate data-sourcing task, or drop it for now?
