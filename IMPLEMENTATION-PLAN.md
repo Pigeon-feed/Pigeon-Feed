@@ -935,239 +935,255 @@ insert-only), B24, B25 (**now moot** - the embedding sweep is gone), B26, M7, M8
 
 # PART 11 - MATCHING: RESEARCH AND IMPLEMENTATION PLAN
 
-**v2, 2026-08-12.** v1 was written the same week and was wrong in four ways; the founder
-corrected it. 11.1 records exactly what changed, because the
-corrections change the architecture rather than the wording. The corrections are recorded in 11.1 because they change the architecture, not
-just the wording.
+**v3, 2026-08-12.** v1 and v2 are superseded. v3 replaces the proposed algorithm after deeper
+research: **LinUCB is the wrong tool here and I was wrong to lead with it** (11.3). It also drops
+every dependency on tech stack and salary, and makes reputation a slot the code fills in later.
 
-## 11.0 The product goal, in the founder's terms
+## 11.0 The product goal
 
-A job seeker today opens LinkedIn, then Naukri, then three more. Each one: log in, set filters,
-scroll an endless list, read title / company / experience / tags / skills, decide, move on.
-Half an hour per platform, **two to three hours to cover them all**, repeated daily.
+A job seeker opens LinkedIn, then Naukri, then three more. Log in, set filters, scroll, read
+title / company / experience / tags, decide, repeat. Half an hour per platform, **two to three
+hours to cover them all, every day.**
 
-Pigeon exists to delete that. The user looks at their feed and thinks *"this one fits, I'll
-apply"* — no scrolling, no filtering, no second search. **The feed is the shortlist.**
+Pigeon deletes that. The user looks at the feed and thinks *"this one fits, I'll apply."* No
+scrolling, no second search. **The feed IS the shortlist.**
 
-That is the frame for everything below. It is not "send fewer jobs". It is "send only what they
-want, so there is nothing to scroll past".
+Not "send fewer jobs" — send only what they want, so there is nothing to scroll past.
 
-## 11.1 What v1 got wrong
+## 11.1 The data we actually have
 
-| # | v1 said | Correct |
+Every signal below was measured on prod. Anything not listed here does not exist and must not be
+designed around.
+
+| field | coverage | usable? |
 |---|---|---|
-| 1 | 8-9 of 10 is unreachable; redefine "10 delivered" as a small hand-picked set | **Do not redefine it.** If we only send what the user actually wants, the click rate follows. The lever is FIT, not volume. v1 confused a precision target with a volume cap |
-| 2 | The modes are volume tiers (3-6/day, 15-30/day, everything) | **The modes are PLATFORM + REPUTATION + THRESHOLD tiers.** No job is ever stopped for being the Nth of the day. Perfect = ATS and well-known employers, with role, location and experience all really matching. Broader = every platform, still decent employers. Loose = everything |
-| 3 | Add thumbs up/down to every card | **Rejected, and rightly.** The whole product is about removing friction; adding two buttons to every message adds it back. **The click IS the signal** — if the title, company, experience or location made them open it, something fit. Use that |
-| 4 | We cannot learn until we have population data | **Wrong, and it is the most important correction.** A single active user must benefit from their own behaviour immediately, without waiting for anyone else. The whole plan changes shape because of this |
+| `title` | 100% | **yes** — the strongest single field |
+| `company` | 100%, 3,335 distinct | **yes** |
+| `category` | 100%, 8 values | yes |
+| `experience_required` | ~75% | yes |
+| `location` | 100% | yes |
+| `job_type` | 100% but **9+ spellings of the same thing** | **yes, after canonicalisation** |
+| `source` / tier | 100% | yes |
+| `published_time` / `first_seen` | 100% | yes — freshness |
+| `job_summary` | 100% | yes, as embedding input |
+| `tech_stack_must_have` | **0 of 9,323** | **NO. Do not depend on it** |
+| `salary_range` | **0 of 9,323** | **NO. Do not depend on it** |
+| company reputation | does not exist | **NO — but leave the slot (11.6)** |
 
-**One more thing v1 assumed and this pass disproved:** it proposed a "tech stack overlap" signal
-and a "salary disclosed" badge. Measured on prod: **`tech_stack_must_have` is populated on 0 of
-9,323 jobs, and `salary_range` on 0 of 9,323.** Both features are dead on arrival. See 11.7.
+**`job_type` is real signal, not a default.** Prod: 72.4% full-time, **19.8% internship** (1,841
+jobs), 1.7% contract, 0.2% part-time. But it is stored as `Full-time`, `Full time`, `Full-Time`,
+`FullTime`, `Fulltime`, `Full Time`, `Permanent`, `Employee`, `Full-time Employment` — nine
+spellings of one value. `normalize_job_type` only guarantees a *string*, never a canonical one.
 
-## 11.2 What stays from v1, because it was measured
+And the user side is empty: **29 of 33 prod users have no `job_types` preference at all.**
+Onboarding asks the question (step 2) and nothing reads the answer (M4). So a five-year engineer
+is eligible for 1,841 internships today. Canonicalising this and gating on it is one of the
+cheapest real wins available.
 
-These are facts, not opinions, and they still hold:
+## 11.2 The evidence that the current scorer does not work
 
-- **The current score does not predict clicks.** Strong 0.38%, Possible 0.41% — flat. By rank:
-  0.5 -> 0%, 0.7 -> 0.60%, 1.0 -> 0.46%.
+- **The score does not predict clicks.** Strong 0.38%, Possible 0.41% — flat. By rank: 0.5 -> 0%,
+  0.7 -> 0.60%, 1.0 -> 0.46%.
 - **`Stretch` is 726 deliveries and zero clicks.**
-- **Overall CTR 0.43%**, 22 of 27 users have never clicked.
-- **The rollup is broken**: `job_stats` and `user_stats` both read `clicks: 0` despite 16 real
-  clicks in `delivery_events` (W14).
-- **25 of 28 active users have no `interest_vector`**, so 40% of the score is silently dropped
-  for 89% of users.
+- **CTR 0.43%**; 22 of 27 users have never clicked.
+- **25 of 28 users have no `interest_vector`**, so 40% of the score is silently dropped for 89%
+  of users.
+- **The rollup is broken** — `job_stats` and `user_stats` both read `clicks: 0` (W14).
 
-The founder's diagnosis of *why* is right and matters: it is a **cycle**. Bad matches -> nobody
-engages -> no data -> no better matches. The way out is not to wait for the cycle to break
-itself, it is to build something that works from zero.
+The founder's diagnosis is right: it is a **cycle**. Bad matches -> no engagement -> no data ->
+no better matches. The architecture has to work from zero, for one person, on day one.
 
-## 11.3 The core requirement: one user, learning from themselves
+## 11.3 Why I am withdrawing the LinUCB recommendation
 
-**Requirement.** If exactly one person uses Pigeon, that person's feed must get better from
-their own clicks. No waiting for a population. No shared model to train.
+The founder was right to be unconvinced. Four concrete problems:
 
-This rules out collaborative filtering and matrix factorisation outright — both need many users
-interacting with overlapping items. It points squarely at one family: **contextual bandits**,
-which were designed for exactly this and were first deployed at scale for personalised news
-recommendation, where every user is cold and the catalogue turns over daily. That is our problem
-almost exactly: jobs expire in 24 hours, so every item is nearly new, forever.
+1. **Wrong likelihood.** LinUCB is ridge *regression* on reward with Gaussian noise. A click is
+   Bernoulli. The output is not a probability, so it **cannot be thresholded meaningfully** — and
+   a calibrated per-user threshold is a hard requirement (11.5).
+2. **Memory grows with users.** One model per user: O(users x d²) full, O(users x d) diagonal.
+   The requirement is many users on tight resources.
+3. **It shares nothing.** A brand-new user has only their prior. Everything the system has
+   learned from everyone else is unavailable to them — which is wasteful, and it is not what the
+   founder asked for either. The requirement was "one user must not have to WAIT for others", not
+   "one user must be isolated from others".
+4. **`α` is a tuning knob**, and the founder explicitly wants a system that does not need manual
+   tuning.
 
-### The algorithm: per-user LinUCB with the onboarding profile as its prior
+## 11.4 The architecture: one model, per-user learning inside it
 
-For each user, keep a small linear model over job features, plus an uncertainty estimate.
+**Online Bayesian logistic regression over hashed features, including user-crossed features,
+with Thompson sampling for exploration.**
+
+This is the lineage of Google's FTRL-Proximal ad-CTR system and Microsoft's adPredictor — both
+production CTR systems at a scale far beyond ours, both chosen for exactly the constraints we
+have. The reason it fits us is not the scale; it is the shape.
+
+### The key idea: personalisation through crossed features, not through separate models
 
 ```
-score(user, job) = θ_u · x(job)          the learned preference
-                 + α · uncertainty(x)     the exploration bonus
+features for (user u, job j):
+
+  GLOBAL          category=data_science      seniority=mid      source_tier=ats
+                  job_type=fulltime          freshness=2h       employer_tier=unknown
+                  loc_match=exact            exp_match=overlap  title_sim=0.82
+
+  PER-USER        u:1234 x category=data_science
+  (the crosses)   u:1234 x company=Zerodha
+                  u:1234 x location=bangalore
+                  u:1234 x seniority=mid
+                  u:1234 x source_tier=ats
+                  u:1234 x job_type=fulltime
 ```
 
-- `x(job)` is a feature vector: the existing sub-scores plus facets (source tier, category,
-  seniority band, freshness, company-runs-own-ATS, title-term matches, ...).
-- `θ_u` starts at the **onboarding profile**, not at zero. This is the part that solves cold
-  start: on day one the model reproduces exactly today's rule-based behaviour, and every click
-  moves it. There is no "wait for data" phase, and no cliff when data arrives.
-- The **uncertainty term is the founder's "randomness/jitter"** — but principled. It does not
-  send random jobs; it sends the jobs we are *least sure about*, which is exactly what answers
-  "does this user actually want broader matches than they said?". Certainty is earned per
-  feature, so the feed stops experimenting on dimensions it has already learned.
+One user's clicks update **only their own crossed weights**. So a single active user personalises
+their own feed immediately, from click one, with nobody else involved — the founder's
+requirement, met exactly.
 
-Why this and not the alternatives:
+At the same time the global weights accumulate across everyone, so a **brand-new** user starts
+with everything the system already knows rather than from nothing. Per-user LinUCB cannot do
+that. This is strictly better on the requirement that motivated it.
 
-| Option | Verdict |
+### Why Bayesian rather than plain FTRL
+
+Each weight is a Gaussian `(mean, variance)` instead of a single number. That buys two things we
+need and would otherwise have to bolt on:
+
+- **Exploration for free.** Sample the weights from the posterior and score with the sample
+  (Thompson sampling). Features the model is unsure about vary between samples, so those jobs
+  sometimes win — and get shown, and get learned. **This is the founder's "randomness/jitter",
+  but it explores what we are uncertain about rather than at random**, and it fades automatically
+  as certainty is earned. No `α` to tune, no exploration schedule to maintain.
+- **Honest confidence.** "I am fairly sure about your location preference, not yet about company"
+  is a real quantity, usable in the UI and in the threshold controller.
+
+Plain FTRL-Proximal has better *sparsity*, but no exploration and no uncertainty. For us
+exploration is not optional — without it the model only ever learns about jobs it already
+decided to send.
+
+### Cost, measured against our constraints
+
+| | |
 |---|---|
-| **LinUCB / Thompson sampling (per user)** | **Chosen.** Learns from one user, from the first click. Exploration is built in, not bolted on. Interpretable. Tiny |
-| Rocchio vector nudge | **Also in**, as a complement. Moves the user's embedding toward clicked jobs. Works from example one and improves the semantic feature that feeds the bandit |
-| Beta counters per facet | Subsumed. LinUCB does the same job with feature interactions and proper uncertainty |
-| Collaborative filtering / matrix factorisation | **Out.** Needs a population we do not have and may never need |
-| Two-tower neural retrieval, GBDT ranker | **Out for now.** Needs training infra and thousands of labels. Revisit at ~1,000 active users |
+| Memory | **fixed by the hash space, not by user count.** 2^18 weights x (mean, variance) x 4 bytes = **2 MB**. 2^20 = 8 MB |
+| Score one (user, job) | ~30 non-zero features -> 30 lookups + 30 multiply-adds |
+| A 901-job batch x 1,000 users | 900k pairs, as one sparse matrix multiply. Sub-second |
+| Update | O(non-zero features) per labelled event |
+| Adding the 10,000th user | **zero new memory** — they just start using hash buckets |
 
-### Making click-only learning actually work
+That last row is the whole argument. Per-user models grow with users; a hashed shared model does
+not.
 
-The founder is right that the click is the signal. The hard part is the **negatives**: a job that
-was delivered and not clicked might mean "not interested", or might mean "never opened Telegram".
-Treating both as rejection teaches the model nonsense.
+### What it does NOT do, honestly
 
-**The fix needs no extra UI.** A click on *any* job proves the user was looking at their feed at
-that moment. So:
+- **Hash collisions** conflate unrelated features. At 2^18 buckets with ~50k live features this is
+  rare and the noise is tolerated in production systems far larger than ours. Worth knowing, not
+  worth avoiding.
+- **It is linear.** It cannot learn "remote matters to me *only* for senior roles" unless we add
+  that cross explicitly. Adding a handful of hand-chosen crosses covers most of the value; full
+  interaction learning needs factorisation machines, which is a later step and needs more data.
 
-> Every job delivered in the same session as a click becomes a **confident negative**.
-> Everything else is **unlabelled**, and is simply not trained on.
+## 11.5 Turning clicks into labels — the founder's design, formalised
 
-That converts weak, noisy negatives into reliable ones, and it costs the user nothing. It is the
-single technique that makes "no buttons" viable.
+The founder's proposal is the correct one and it has a well-known name. Joachims et al.'s
+**"Click > Skip Above"**: a clicked item is more relevant than an unclicked item the user
+*passed over to reach it*. Measured accuracy **80.8%-88.0%**, and it stays accurate even when the
+ranking quality is deliberately degraded — which is exactly our situation.
 
-**Second signal, free:** we already issue a per-user tracked link. A click means opened. If the
-same user clicks the same job twice, or returns to it, that is a stronger signal than one tap.
+Applied to a chat feed, where messages arrive in time order:
 
-**What we still cannot see:** whether they applied. Telegram cannot tell us, and the destination
-is someone else's site. Worth knowing, not worth blocking on.
+```
+session = jobs delivered to one user with no gap longer than SESSION_GAP
 
-## 11.4 The threshold: the founder is right, with one correction
+if the session contains >= 1 click:
+      the user was demonstrably present and looking
+      -> unclicked jobs delivered BEFORE a click  = STRONG negatives (they were passed over)
+      -> unclicked jobs delivered AFTER the last click = weak, decaying with distance
+      -> clicked jobs = positives
 
-The founder's position: a hardcoded 0.50 for every user, job and category is wrong, and a
-per-user threshold is better. **Agreed, and the data agrees** — the score is uncalibrated, so
-0.50 means nothing consistent, and a job at 0.49 that this person would have loved is discarded
-for no reason.
+if the session contains NO clicks:
+      we cannot distinguish "rejected" from "phone in a pocket"
+      -> UNLABELLED. Do not train on it at all.
+```
 
-**The correction:** a per-user threshold *on an uncalibrated score* is still arbitrary — it just
-moves the arbitrary number per person. Two changes make it principled:
+This is precisely the founder's "a cluster of all-unclicked means the user was not available".
+Treating that cluster as rejection would teach the model nonsense, and it is the single most
+common way click-only systems poison themselves.
 
-1. **Calibrate the score into a predicted click probability** for that user. Then the threshold
-   is a real quantity: "send it if this person is at least p% likely to open it." Isotonic
-   regression on (score -> observed clicks), per user, falling back to the global curve while a
-   user has little data.
-2. **Let the threshold move itself.** A controller per user: if their recent click rate is below
-   target, raise the bar; if above, lower it — they want more. That makes the threshold a
-   *consequence* of engagement rather than a setting, and it is self-correcting for people whose
-   taste changes.
+**The staleness rule, also the founder's, also right.** A job older than ~48 hours produces no
+negative even if unclicked. By then the user has reasonably skipped it as stale — other people
+have already applied — and their non-click says nothing about fit. This mirrors the 24-hour
+delivery window (R3) and the reality of aggregator behaviour.
 
-The mode sets the **starting point and the floor** of that controller, not a fixed value.
+**Proximity weighting.** An unclicked job delivered two minutes before a click is a much stronger
+negative than one delivered four hours before. Weight the negative by temporal distance to the
+nearest click.
 
-### More levels
+**Everything above needs one new field:** a `session_id` (or just a reliable delivered-at
+timestamp) on each delivery event. We already log `pushed` events with timestamps, so this is
+close to free — and it is why M2 below gates everything.
 
-The founder asked for more than three. Two separate things get more granular:
+## 11.6 Reputation: build the socket, leave the bulb out
 
-- **The score becomes 0-100 continuous**, so ranking has as many levels as it needs. The three
-  labels (Strong/Possible/Stretch) were always a lossy display of a continuous quantity.
-- **Five modes instead of three**, so the platform/reputation dial is not so coarse:
+The founder will populate employer reputation later, with better data. The code should be ready
+and change nothing until then.
 
-| mode | platforms | employer bar | starting threshold |
+- A single lookup `employer_tier(company) -> "known" | "unknown"`, backed by a collection that is
+  **empty today** and returns `"unknown"` for everything.
+- `"unknown"` is a **normal feature value the model learns about**, not a special case. If it
+  turns out unknown-employer jobs get clicked, the model learns that.
+- The mode gates read the tier. With an empty table every mode behaves as though the employer
+  filter is off — today's behaviour exactly.
+- Populating the collection later switches modes 1-2 on with **no code change**.
+
+One thing worth recording so nobody re-derives it: **posting volume is an ANTI-signal for
+reputation.** The top posters on prod are `Endeavoritsolution` (897 jobs), `Jobgether` (184),
+`Finitehrconsulting` (130), `Nexthire` (102) — staffing and consulting shells. My earlier
+instinct that "many postings = established employer" was backwards.
+
+Separately: the feed already owns a recruiter/staffing name blocklist (`_is_blocked`) that is
+used only by the registry probes and **never applied to jobs**. That is free signal sitting
+unused, and it is not a reputation *ranking* — it is a "this is not an employer at all" filter.
+
+## 11.7 The modes
+
+Platform + employer + threshold tiers. **No mode caps volume.** Every job clearing the gates and
+the threshold is sent.
+
+| mode | platforms | employer | job type | threshold start |
+|---|---|---|---|---|
+| **1 Precise** | ATS only | known only | must match | highest |
+| **2 Strict** | ATS only | not a staffing shell | must match | high |
+| **3 Balanced** | ATS + India-native | not a staffing shell | must match | medium |
+| **4 Wide** | all | not a staffing shell | soft | low |
+| **5 Everything** | all | any | soft | lowest |
+
+Until the reputation table is populated, modes 1 and 2 differ only by what the blocklist removes
+— which is honest, and they separate properly the moment data exists.
+
+**The threshold is a starting point, not a fixed value.** Per user, it moves: the model predicts
+`p(click)`, and a controller raises the bar when recent engagement is low and lowers it when the
+user is clicking a lot. The founder's instinct that a hardcoded 0.50 for everyone is wrong is
+correct; the correction is that the threshold should be on a **calibrated probability**, not on a
+raw score, or it is just a different arbitrary number per person.
+
+## 11.8 Order of work
+
+| # | Step | Why | Alone? |
 |---|---|---|---|
-| **1 Precise** | ATS only | well-known employers only | highest |
-| **2 Strict** | ATS only | any real employer (no staffing shells) | high |
-| **3 Balanced** | ATS + India-native | any real employer | medium |
-| **4 Wide** | all platforms | any real employer | low |
-| **5 Everything** | all platforms | no employer filter | lowest |
+| **M1** | Canonicalise `job_type`; gate on it; ask it properly in onboarding | 1,841 internships are eligible for senior engineers today. Cheapest real win | **Yes** |
+| **M2** | Session id + full feature vector on every delivery event; fix the rollup (W14) | **Gates everything.** Without sessions there is no way to tell rejection from absence | **Yes** |
+| **M3** | Backfill `interest_vector`; make `ideal_role` capture reliable | 89% of users are missing 40% of their score | **Yes** |
+| **M4** | Apply the staffing blocklist to jobs; add the empty `employer_tier` lookup | Free signal; makes the reputation socket exist | **Yes** |
+| **M5** | The label builder: sessions -> positives, strong/weak negatives, staleness cutoff | 11.5. Pure offline logic, testable against the 3,703 events we already have | **Yes** |
+| **M6** | The model: hashed features, Bayesian logistic, Thompson sampling | 11.4. Shadow-mode first: score everything, change nothing, compare | After M2, M5 |
+| **M7** | Five modes + per-mode gates | R2 corrected. Needs onboarding for the question | With M8 |
+| **M8** | Onboarding rebuild (R7) | Mode question, job type, the user's own words | With M7 |
+| **M9** | 0-100 score, reason chips, badges | After M3 | After M3 |
+| **M10** | Calibration + the self-adjusting per-user threshold | Needs M6 plus a few weeks of labels | After M6 |
 
-**No mode caps volume.** Every job that clears that mode's gates and threshold is sent. The mode
-changes *what qualifies*, exactly as the founder described.
-
-## 11.5 Reputation: a requirement with no data source
-
-Modes 1-2 need "well-known employers", and we have nothing today. What the data says:
-
-- **3,335 distinct companies** across 9,323 jobs.
-- **1,079 companies arrive via their own ATS** — running your own Greenhouse/Lever/Ashby is a
-  genuine signal that you are a real employer hiring directly.
-- **Posting volume is an ANTI-signal.** The top posters are `Endeavoritsolution` (897 jobs),
-  `Jobgether` (184), `Finitehrconsulting` (130), `Nexthire` (102), `Aarnahrsolutionspvtltd` (95)
-  — staffing and consulting shells, not employers. My instinct that "many postings = established"
-  was backwards, and worth recording so nobody re-derives it.
-- The feed already has a recruiter/staffing name blocklist (`_is_blocked`) used only by the
-  registry probes. **It is not applied to jobs.** Applying it is close to free and immediately
-  improves modes 1-4.
-
-**Proposed reputation score, from data we hold or can get free:**
-
-| signal | source | cost |
-|---|---|---|
-| Runs its own ATS | already have | free |
-| NOT on the staffing/consulting blocklist | already have, unused | free |
-| Domain rank of the company's own site | Tranco top-1M list, downloadable | free |
-| Consistent hiring over time, at sane volume | `seen_jobs` history | free |
-| Curated list of well-known Indian employers | hand-written once, a few hundred names | a few hours |
-
-That is enough for modes 1-2 without buying anything. A paid feed (Crunchbase, Clearbit) would
-add funding stage and headcount — see 11.8.
-
-## 11.6 What the model actually scores
-
-Signals, with honest data coverage:
-
-| signal | status | note |
-|---|---|---|
-| experience | keep, fix N4 | the guard tests only the lower bound |
-| location | keep for ranking | rejection moves to the mode gate (fixes N1) |
-| semantic (cosine) | **fix the input first** | 25 of 28 users have no vector |
-| title-term match | NEW | title vs the user's own words; cheap and high-signal |
-| freshness | NEW | a 2-hour-old job should beat a 20-hour-old one |
-| source tier | gate + mild ranking term | already have |
-| employer reputation | NEW | see 11.5 |
-| ~~tech stack overlap~~ | **DEAD** | `tech_stack_must_have` is empty on 100% of jobs |
-| ~~salary~~ | **DEAD** | `salary_range` is empty on 100% of jobs |
-
-Both dead signals could be revived by extracting them from `job_summary`, which IS populated on
-100% of jobs. That is a separate piece of work with real value — see 11.8.
-
-**Badges** shrink accordingly: direct-from-company, posted-N-hours-ago, new-to-Pigeon,
-reposted-role, match score. **Not** salary-disclosed (no data) and **not** applicant count (no
-source).
-
-## 11.7 Order of work
-
-| # | Step | Why | Shippable alone |
-|---|---|---|---|
-| **M1** | Backfill `interest_vector` for all users; make `ideal_role` capture reliable | 89% of users are missing 40% of their score. The semantic feature is noise until this is done, and the bandit would learn from that noise | **Yes** |
-| **M2** | Fix the rollup (W14); log the full feature vector and a session id with every delivery | Nothing is measurable or trainable without it. The session id is what makes confident negatives possible | **Yes** |
-| **M3** | Apply the staffing blocklist to jobs; build the employer reputation score | Modes 1-2 cannot exist without it, and it improves every mode | **Yes** |
-| **M4** | Extract tech stack + salary from `job_summary` | Revives two dead signals on 100% of jobs | **Yes** |
-| **M5** | Five modes + per-mode gates (category, location, experience, platform, employer, freshness) | R2, corrected. Needs the onboarding rebuild for the question | With M6 |
-| **M6** | Onboarding rebuild (R7) | Asks the mode question and the user's own words | With M5 |
-| **M7** | 0-100 score + reason chips + badges | After M1 | After M1 |
-| **M8** | **Per-user LinUCB** with the onboarding profile as prior; Rocchio vector nudge | The personalisation itself. Needs M2's logging to learn from | After M2 |
-| **M9** | Per-user calibration + the self-adjusting threshold | Needs M8 and a few weeks of clicks | After M8 |
-
-M1-M4 are all independently shippable and none of them need a decision. **M2 is the true
-prerequisite for everything self-learning** — not because of volume, but because without the
-session id we cannot tell a real rejection from a phone in a pocket.
-
-## 11.8 What I would do differently with more resources
-
-The founder asked to be told what is being dropped for cost, so it can be a decision rather than
-an assumption.
-
-| Wanted | Why it is not in the plan | What it would cost |
-|---|---|---|
-| **Full-covariance LinUCB** (d x d per user) | O(d²) per score. At 900 jobs x 1,000 users that is too slow for a fractional Render CPU, so the plan uses the diagonal approximation | A bigger Render instance. Buys modelling of feature *interactions* — "remote matters to me only for senior roles" |
-| **LLM re-ranking of the top ~20 per user** | Per-call API cost | Roughly $0.01/user/day. **Probably the highest quality-per-rupee item on this list** — an LLM reading the actual job description against the user's own words would catch fit that no embedding does, and it can write the "why this job" line honestly |
-| **LLM extraction of stack/salary/seniority** from every description | Per-job cost at ingest | Cheaper than re-ranking (once per job, not per user-job). M4 proposes a regex/local version; an LLM would be markedly better |
-| **Paid company data** (Crunchbase, Clearbit) | Subscription | Funding stage, headcount, industry. Would make modes 1-2 genuinely good rather than merely defensible |
-| **Two-tower neural retrieval / GBDT ranker** | Training infra, and thousands of labels we do not have | Not worth it below ~1,000 active users. Money does not fix the missing labels |
-
-The first two are the ones I would actually push for. The LLM re-rank in particular fits the
-product goal exactly: it is the difference between "these matched your filters" and "this one
-fits you, and here is why".
+**M6 ships in shadow mode first.** Score every delivery with both the old scorer and the new
+model, log both, change nothing the user sees. After a few weeks, compare which one's high scores
+actually got clicked. That is the only honest way to switch, and it costs nothing to run.
 
 ## 11.9 How we will know it worked
 
@@ -1176,23 +1192,31 @@ clicking.
 
 | metric | now | target |
 |---|---|---|
-| Score predicts clicks | flat | monotonic — high score really does click more |
+| Score predicts clicks | flat | monotonic |
+| **A single user's CTR over their own first weeks** | n/a | **rising — this is the core requirement** |
 | Users with any engagement | 5 of 27 | most active users |
-| CTR in Precise mode | n/a | this is where the founder's goal lives |
 | Calibration error | unmeasurable | predicted vs observed within a few points |
-| Per-user improvement over time | none | each user's CTR rises over their first weeks — **this is the real test of 11.3** |
+| Model memory | n/a | flat as users grow |
 
-The last row is the one that matters most. If a single user's feed measurably improves from their
-own clicks alone, the core requirement is met. If it only improves once many users are active, we
-have built the wrong thing.
+The second row is the real test. If one user's feed measurably improves from their own clicks
+alone, we built the right thing. If it only improves once many users are active, we did not.
 
-## 11.10 Open questions
+## 11.10 What I would add with more resources
 
-1. **Employer reputation.** A hand-curated list of well-known Indian employers is a few hours of
-   work and unblocks modes 1-2 immediately. Worth doing, or hold out for a paid data source?
-2. **LLM re-ranking** (11.8). Roughly $0.01/user/day, and the biggest single quality lever
-   available. Worth the running cost?
-3. **The user's own words.** The semantic signal leans on `ideal_role`, which only 1 of 28 users
-   has filled in. Should onboarding make it required rather than an optional afterthought?
-4. **Exploration budget.** The uncertainty term will sometimes send a job the model is unsure
-   about. Is roughly 1 in 10 the right rate, or should it be gentler at first?
+| Wanted | Why not now | Cost |
+|---|---|---|
+| **LLM re-rank of the top ~20 per user** | Per-call cost | ~$0.01/user/day. **Still the biggest quality lever available** — an LLM reading the description against the user's own words catches fit no embedding does, and writes an honest "why this job" line |
+| **LLM extraction of stack / salary / seniority at ingest** | Per-job cost, once | Would revive the two dead fields on 100% of jobs. Heuristics here are brittle, as the founder said |
+| Factorisation machines (learned feature interactions) | Needs more labels | Revisit once M5 is producing thousands of labels a week |
+| Paid company data | Subscription | Would fill 11.6 properly rather than by hand |
+
+## 11.11 Open questions
+
+1. **LLM re-rank** (~$0.01/user/day). Worth the running cost? It is the one item that would most
+   directly deliver "this fits me" rather than "this passed your filters".
+2. **`ideal_role`** — only 1 of 28 users has one, and the semantic feature leans on it. Make it
+   required in onboarding?
+3. **Session gap.** What counts as one sitting — 2 hours? 4? It decides which non-clicks become
+   negatives, so it is worth choosing deliberately rather than defaulting.
+4. **Shadow period.** How long before switching to the new model — two weeks, or until a fixed
+   number of labels?
