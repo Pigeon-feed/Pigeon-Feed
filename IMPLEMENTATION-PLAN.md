@@ -935,7 +935,7 @@ insert-only), B24, B25 (**now moot** - the embedding sweep is gone), B26, M7, M8
 
 # PART 11 - MATCHING: RESEARCH AND IMPLEMENTATION PLAN
 
-**v3, 2026-08-12.** v1 and v2 are superseded. v3 replaces the proposed algorithm after deeper
+**v3, 2026-08-12.** v1 and v2 are superseded. **PART 12 supersedes 11.5 (negatives), 11.8 (the M-step names) and the algorithm decision in 11.4** -- read it alongside this. v3 replaces the proposed algorithm after deeper
 research: **LinUCB is the wrong tool here and I was wrong to lead with it** (11.3). It also drops
 every dependency on tech stack and salary, and makes reputation a slot the code fills in later.
 
@@ -1220,3 +1220,301 @@ alone, we built the right thing. If it only improves once many users are active,
    negatives, so it is worth choosing deliberately rather than defaulting.
 4. **Shadow period.** How long before switching to the new model — two weeks, or until a fixed
    number of labels?
+
+---
+
+# PART 12 - MATCHING: THE DECISION, AND THE PARTS THAT CHANGED (2026-08-12)
+
+Supplements PART 11 v3. Written after the founder pushed back on three things: the algorithm
+choice, the session-based negatives, and the M1-M5 shorthand.
+
+## 12.1 The algorithm decision: you are being asked to choose too early, and that is my fault
+
+The founder's position is: *"I have heard of Thompson sampling, so I am biased toward it, and I
+cannot actually evaluate this. Should I ask someone else?"*
+
+That is the right worry and the honest answer is not "trust me".
+
+**The decision does not need to be made now, and I framed it as though it did.**
+
+Here is the reasoning, and it is checkable without knowing anything about the algorithms:
+
+1. **The model is step 6 of 10.** Steps 1-5 (canonicalise job type, log sessions and features,
+   backfill user vectors, apply the staffing blocklist, build the label pipeline) are required
+   **no matter which model wins**. None of them become wasted work under any choice.
+2. **The evidence says the model is not the bottleneck.** The current scorer has no relationship
+   to clicks — but not because a weighted geometric mean is a bad algorithm. It is because 89% of
+   users have no interest vector, no location value can cause a rejection, and 1,841 internships
+   are eligible for senior engineers. **A great model on these inputs would also fail.**
+3. **Therefore: do not pick a model. Pick an interface.** Keep scoring behind one function, build
+   the pipeline, and run any candidate in **shadow mode** — scoring every delivery alongside the
+   current scorer, changing nothing the user sees. After a few weeks of real clicks, look at which
+   score actually predicted them.
+
+That turns an opinion the founder cannot evaluate into a measurement anybody can read.
+
+### How to tell if I am wrong, without knowing the maths
+
+The shadow comparison is the test, and it is falsifiable:
+
+> Bucket the deliveries by each scorer's predicted score. If the new model's high-score bucket
+> does not click meaningfully more than its low-score bucket, **it does not ship.**
+
+That is the same test the current scorer already fails (Strong 0.38% vs Possible 0.41%). It costs
+nothing to run, and it does not require trusting my judgement or anyone else's.
+
+### Should you ask a third party?
+
+Yes, but not about the model. Any competent person told "we have 16 clicks" will say the same
+thing I just did: choosing a ranker now is premature. **The useful thing to have reviewed is the
+evaluation and label design** — the parts in 12.5 — because that is where a mistake would be
+silent and would poison whatever model comes later.
+
+### If you want a decision anyway
+
+Ranked by risk, not by sophistication:
+
+| Option | Risk | Ceiling |
+|---|---|---|
+| **A. Fix the inputs; keep the current geomean; add the label pipeline** | Lowest | Probably captures most of the near-term win, because the inputs are what is broken |
+| **B. A, then add per-user learning behind the same interface** | Low | High. This is the plan |
+| C. Jump straight to a learned model | Higher — you would be training on the same broken inputs | Same as B, later |
+
+**Do A now. It is not a compromise — it is a prerequisite for B, and it is where the evidence
+points.** Decide between the learners in a month, with data.
+
+## 12.2 `job_type`: every spelling on prod and dev, and the fix
+
+41 distinct values across both clusters for what should be 4. Full list, counts, and the source
+that produces each:
+
+| value | count | from |
+|---|---|---|
+| `Full-time` | 9,688 | most ATS |
+| `Internship` | 3,179 | most ATS |
+| `fulltime` | 1,056 | indeed.com |
+| `Full time` | 177 | zohorecruit, lever |
+| `Contract` | 161 | smartrecruiters, lever, workable |
+| `Full-Time` | 148 | breezy.hr, lever |
+| `FullTime` | 120 | ashbyhq |
+| `Part-time` | 20 | smartrecruiters, lever, workable |
+| `Permanent` | 20 | zohorecruit, lever |
+| `Full Time` | 19 | lever, zappyhire |
+| `Fulltime` | 11 | lever |
+| `Employee` | 9 | lever |
+| `fulltime, internship` | 8 | indeed |
+| `Full Time Employee` | 7 | lever |
+| `Full-time Employment` | 6 | lever |
+| **`Mid-Senior Level`** | 6 | lever — **this is SENIORITY, not employment type** |
+| `parttime, fulltime` | 6 | indeed |
+| `internship` | 6 | indeed |
+| `Intern` | 4 | smartrecruiters |
+| `On-roll` | 4 | lever |
+| `EE Full-Time` | 3 | lever |
+| `Fixed term` | 3 | lever |
+| `Full Time Salaried Employee - FT` | 3 | lever |
+| `Part-Time` | 3 | breezy.hr |
+| **`Full-Time \| Remote`** | 2 | lever — **type AND work mode in one field** |
+| `F - Full Time` | 2 | lever |
+| `Apprentice` | 2 | lever |
+| `Full Time Reg \| F` | 2 | lever |
+| `parttime` | 2 | indeed |
+| `Employee: Full Time` | 1 | lever |
+| **`Hybrid`** | 1 | lever — **this is WORK MODE, not employment type** |
+| `Contingent Worker` | 1 | lever |
+| `Contract Full time` | 1 | lever |
+| **`Mid Level`** | 1 | lever — **seniority again** |
+| `Independent Contractor - C2C` | 1 | lever |
+| `Full-time or Part-time` | 1 | lever |
+| `Regular Full-Time` | 1 | lever |
+| `Employee India` | 1 | lever |
+| `Elevate by TISS (Graduate Recruitment)` | 1 | zohorecruit |
+| `volunteer, internship` | 1 | indeed |
+| `parttime, fulltime, internship` | 1 | indeed |
+| `Other` | 1 | linkedin |
+
+Three things this shows beyond the spelling mess:
+
+- **lever.co passes employer free-text straight through.** Almost every one-off is Lever. That is
+  the source to normalise hardest.
+- **Some values are not employment types at all** — `Mid-Senior Level`, `Mid Level`, `Hybrid`,
+  `Full-Time | Remote`. They belong to seniority and work-mode fields, and today they silently
+  land in `job_type`.
+- **Indeed emits multi-values** (`parttime, fulltime, internship`). The canonical form must be a
+  SET, not a single string, or a job open to both gets forced into one.
+
+**The fix.** `job_type` becomes a canonical set drawn from
+`{full_time, internship, contract, part_time, apprenticeship}`, plus `unknown` when nothing maps.
+`Hybrid` and the seniority values map to `unknown` and are routed to their proper fields (work
+mode is already derivable from the location string). The raw string is kept for display.
+
+**Why this is the first thing to do:** 19.8% of prod jobs are internships, 29 of 33 users have no
+`job_types` preference, and nothing reads the field anyway (M4 in the audit). Today a five-year
+engineer is eligible for **1,841 internships**. It is a one-file change plus an onboarding
+question.
+
+## 12.3 What M1-M5 actually mean
+
+The shorthand was unhelpful. In plain terms, in order:
+
+| # | In one sentence | Why it has to be early |
+|---|---|---|
+| **M1** | **Clean up the job-type field and start using it.** Turn 41 spellings into 4 real values, ask the user which they want, and stop sending internships to senior engineers | Cheapest real quality win. Independent of everything else |
+| **M2** | **Record what happened on every delivery.** Which job, to whom, when, what the score was, what features went into it — and fix the broken rollup | **Nothing downstream can work without it.** You cannot learn from clicks you did not record, and you cannot tell "rejected" from "was asleep" without timestamps |
+| **M3** | **Give every user a profile vector.** 25 of 28 have none, so 40% of their score is silently missing | The semantic signal is noise until this is done. Training on noise teaches noise |
+| **M4** | **Stop treating staffing agencies as employers**, and add the (empty) reputation lookup | Free signal we already own but never apply. Creates the socket for reputation data later |
+| **M5** | **Turn click history into training labels.** Decide which non-clicks mean "no" and which mean "the user was asleep" | This is the part that is easy to get wrong and impossible to notice — see 12.5 |
+
+Then: **M6** the model (shadow mode first), **M7** the five modes, **M8** onboarding rebuild,
+**M9** the visible score and badges, **M10** calibration and the self-adjusting threshold.
+
+## 12.4 Groq for the LLM work: the founder's numbers, checked
+
+Limits per key: **30 RPM, 14,400 RPD, 6,000 TPM, 500,000 TPD** (llama-3.1-8b-instant).
+
+**Re-ranking per user does not fit, and the binding limit is not the one you would expect.**
+
+A re-rank call is roughly 20 jobs plus the user profile in, a short ranking out — call it
+~2,500 tokens.
+
+```
+tokens/day per key   500,000 / 2,500  =  200 requests/day     <- the real cap
+requests/day limit   14,400                                    (never reached)
+tokens/min per key   6,000  / 2,500   =  2.4 requests/min      <- caps you well under 30 RPM
+```
+
+So **~200 re-rank calls per key per day**, not thousands. Three keys = 600/day. That covers 28
+users comfortably today, but at 1,000 users x a few batches each it needs ~25 keys. It does not
+scale with users.
+
+**Extraction at ingest fits, and is the better use anyway.**
+
+```
+~900 jobs/day x ~1,350 tokens (description in, structured JSON out) = ~1.2M tokens/day
+1.2M / 500k per key  =  3 keys
+throughput: 6,000 TPM / 1,350 = ~4.4 jobs/min/key -> 3 keys = ~13/min = ~780/hour
+```
+
+Three keys covers today's volume, and the cost scales with **jobs**, not with users — so it stays
+flat as the user base grows. The 901-job burst would take ~70 minutes to drain across three keys,
+which is fine because extraction is best-effort and off the delivery path (same contract as
+embedding: if it is not ready, the job ships without it and the model treats the field as
+missing).
+
+**Recommendation: use Groq for extraction at ingest, not for per-user re-ranking.** It revives
+`tech_stack` and gives clean seniority and role-family for **every** job and therefore every user,
+within the free limits, permanently. Re-ranking stays on the list for when there is budget.
+
+## 12.5 The negatives, redesigned — the founder's rebuttal was right
+
+The founder rejected time-gap sessions with a concrete counter-example, and it breaks the design
+as written:
+
+> *"From the morning, even if I see jobs I won't apply. At night, when everything is done, I open
+> all the matching ones and apply one by one."*
+
+A 2-4 hour session gap would mark the morning jobs as rejected. They were not — they were
+**reviewed later and chosen**. Time gaps are the wrong unit.
+
+### Fix 1: anchor on click bursts, not on time gaps
+
+```
+review burst  = clicks from one user close together (~1h)
+examined set  = every job delivered to that user BETWEEN the previous burst
+                and the LAST click of this burst
+```
+
+In the morning/night example: jobs arrive 9am-6pm, the burst happens at 11pm, so the examined set
+is the whole day. Jobs clicked = positive. Jobs in that window not clicked = the user saw them
+while choosing and passed. That is a real negative, and it arrives at the right moment.
+
+This is Joachims' **"Click > Skip Above"** applied to a time-ordered feed: an item passed over on
+the way to a click is genuinely less preferred. Measured accuracy 80.8-88.0%, and it holds up even
+when the ranking is bad — which is our case exactly.
+
+### Fix 2: the platform confound — include the confounder as a feature
+
+The founder's second point is the sharper one:
+
+> *"If I see an ATS job and a LinkedIn job, I click the LinkedIn one because it has Easy Apply.
+> The ATS one means a long form and a tailored resume."*
+
+So a non-click on an ATS job may mean "too much effort right now", not "bad fit". Attributing it
+to fit would teach the model to avoid exactly the high-quality direct-from-company jobs the
+product is built around.
+
+**The fix is standard and it is not a hack: put `source_tier` in the model as a feature.** A
+regression attributes the platform effect to the platform coefficient, leaving the other features
+to learn fit *independently of* platform. That is what controlling for a confounder means.
+
+**And one product guard on top of it.** If the model learns "this user clicks LinkedIn more", it
+would start favouring aggregators — fighting the ATS-first intent. So:
+
+> **The MODE decides which platforms are allowed. The MODEL only ranks within them.**
+
+The model never overrides the platform policy; it ranks inside the set the user chose. Clean
+separation of a product decision from a learned one.
+
+### Fix 3: never let negatives bury a job type forever
+
+The founder's third worry — that over-penalising means the user never sees that kind of job again
+— is a real failure mode. Four guards:
+
+1. **Asymmetric weights.** A click is strong evidence; a non-click is weak. Positive 1.0, strong
+   negative ~0.3, weak negative ~0.1. Standard for implicit feedback.
+2. **Uncertainty prevents collapse.** With a Bayesian weight, a handful of negatives widens the
+   posterior rather than driving the weight to minus infinity.
+3. **Exploration guarantees re-exposure.** Anything the model is unsure about periodically gets
+   sampled back in. A feature cannot be permanently buried by a bad week.
+4. **Labels decay.** Evidence from three months ago should not outweigh last week.
+
+### Fix 4: the cases neither of us listed yet
+
+| edge case | what goes wrong | guard |
+|---|---|---|
+| A user who **never clicks anything** | Only negatives; the threshold climbs until they get nothing | Hard floor: never stop sending. Below a minimum engagement, fall back to mode defaults and explore |
+| A user **absent for a week** | A huge unclicked backlog looks like mass rejection | No burst -> no examined set -> **unlabelled**. Nothing is learned. Already handled by design |
+| Jobs delivered **after** the last click of a burst | Probably never seen | Weak negative at most, decaying with distance |
+| A job **nobody** clicks, across all users | Not a personal signal — the job or its title is just unattractive | The global (non-crossed) features capture it, which is exactly what they are for |
+| The user clicks, then **applies elsewhere** | Invisible to us | Accept it. Clicks are the proxy; do not pretend otherwise |
+| **Stale jobs** (>48h) | A non-click means "too late", not "bad fit" | Never generate a negative. The founder's rule, kept |
+
+### The resulting label set
+
+| label | when | weight |
+|---|---|---|
+| Positive | clicked | 1.0 |
+| Strong negative | in the examined set, before the last click of the burst, unclicked | ~0.3 |
+| Weak negative | after the last click, or a day-old cluster where the user was demonstrably active later | ~0.1 |
+| **Unlabelled** | no burst in the period, user inactive, or job older than 48h at delivery | **not trained on** |
+
+**Validate this before building the model.** The rules can be run against the 3,703 delivery
+events and 16 clicks we already have. That will not train anything, but it will show whether the
+examined sets look sane — and it is cheap.
+
+## 12.6 `ideal_role`: the founder's checkbox idea, improved
+
+The founder proposes replacing the free-text "ideal role" with a checkbox list of roles, shown
+after the user picks categories, with the wording making clear it is a preference and not a hard
+filter. **Agreed** — free text has 1-of-28 completion, which is why the semantic signal is dead
+for almost everyone.
+
+**One improvement: generate the list from our own job titles, not from an LLM's imagination.**
+We hold 9,323 real titles. Clustering them per category gives a list where **every option maps to
+jobs that actually exist in the feed**. An invented list will contain roles we never see (the user
+picks them and gets nothing) and miss roles we carry a lot of.
+
+Keep free text as an **optional** extra for people who want to be specific. Best of both:
+high completion from the checkboxes, nuance from the few who type.
+
+## 12.7 Revised open questions
+
+1. **Do you accept the "do A now, decide the model in a month" framing** in 12.1? That is the
+   main thing I want agreement on, because it determines whether the next month is spent building
+   pipeline or arguing about algorithms.
+2. **Groq for extraction at ingest** (3 keys, fits the free tier permanently) rather than for
+   per-user re-ranking (does not scale past ~600 calls/day)? See 12.4.
+3. **Session/burst window** — is ~1 hour the right grouping for "one sitting of clicking"? This
+   only groups CLICKS now, not deliveries, so it is much less sensitive than the old design.
+4. **Role list** — derive from our own job titles (12.6), or would you rather write it by hand for
+   the first version?
