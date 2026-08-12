@@ -19,7 +19,9 @@ Gated by `DELIVERY_ENABLED` (default OFF). Scheduled every 15 minutes.
    +1`), capped at `DELIVERY_MAX_PER_RUN` (200). It materializes before flipping `delivered`
    because iterating a live cursor over the same field it filters on can skip/re-yield docs,
    and the per-job pace sleep would risk a server-side cursor timeout.
-3. **Post each job** once via `BotClient.post_job_alert`. On success, flip `delivered=True` and
+3. **Post each job** once via `BotClient.post_job_alert`. On success, flip `delivered=True`
+   **only for the job ids the bot accepted** (see the response contract below — a job the bot
+   rejected inside a 200 batch keeps `delivered:false` and is re-sent by the next tick) and
    record delivery latency (published→delivered). One wedged post is caught and counted
    `failed` — it never aborts the rest of the batch.
 4. **Pace** `DELIVERY_PACE_SECONDS` (0.2s) between posts.
@@ -58,10 +60,19 @@ Authorization: Bearer {WORKER_API_KEY}
 User-Agent: PigeonFeed-Delivery/1.0
 ```
 
-`job_payload(doc)` sends: `id`, `dedup_key` (the bot uses this for per-user fingerprint dedup),
-`title`, `job_url`, `company`, `category`, `location`, `job_type`, `experience_required`,
-`salary_range`, `job_summary`, `tech_stack_must_have[]`, `tech_stack_good_to_have[]`. A non-200
-or transport error returns `False` (the job stays undelivered and is retried next tick).
+`job_payload(doc)` sends: `id` (md5 of the job URL — the bot's job identity everywhere),
+`dedup_key`, `title`, `job_url`, `company`, `category`, `location`, `job_type`, `job_types` (the
+M1 canonical set, e.g. `["full_time", "internship"]`), `experience_required`, `salary_range`,
+`job_summary`, `tech_stack_must_have[]`, `tech_stack_good_to_have[]`, `source`, `quality_tier`,
+`staffing_shell` (M4 blocklist mark, never drops), `embedding_b64` (M2 phase-2 signal),
+`published_time` (M2 freshness signal). A non-200 or transport error returns `False` (the job
+stays undelivered and is retried next tick).
+
+**Batch response contract.** The bot's `/api/v1/job-alert/batch` answers `200` with
+`{"accepted", "matched", "enqueued", "failed", "failed_ids": [...]}`. Delivery flips
+`delivered=True` only for the ids NOT in `failed_ids` — per-job failures inside a 200 batch are
+re-sent by the retry sweep instead of being lost (the old count-only body marked the whole batch
+delivered and silently dropped the rejected jobs — audit fix 2026-08-12).
 
 `BOT_SERVICE_URL` / `WORKER_API_KEY` have dev and prod variants (`*_DEV` selected under
 `DEVELOPMENT_MODE=1`) — see [configuration](./configuration.md). The bot must share the same key.
@@ -74,9 +85,11 @@ Anti-spam is deliberately **split across the two services**:
 
 - **Feed side (this worker):** pushes each fresh, processed job **once**, paced, within the
   freshness window. It does not know or care about individual users.
-- **Bot side:** owns **per-user matching** (category / experience / location / quality bar),
-  the **hourly cap** and per-user daily budget, and **fingerprint dedup** (via `dedup_key`), so
-  the same role isn't re-sent to a user.
+- **Bot side:** owns **per-user matching** (category / experience / location / quality bar /
+  the M1 one-way job-type gate), the M6 relevance model (per-user taste multipliers, honest
+  labels, logged exploration), and the **per-user delivery exclusion** backed by its `pushed`
+  event ledger — so the same role isn't re-sent to a user (the old fingerprint collection and
+  the hourly/daily caps were removed 2026-08-12).
 
 The feed **paces at the bot**, not per-user, because the bot owns the per-user volume decision.
 

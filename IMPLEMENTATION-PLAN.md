@@ -2075,3 +2075,73 @@ naive-UTC, deterministic ordering, features passthrough). Suite: 472 passed (448
 (label table, runner usage); AGENTS.md map row updated.
 
 Uncommitted. M6 (the model, shadow-mode first; simple model v0 per 13.3 + 14.5) is next.
+
+---
+
+# PART 15 — the M1-M6 deep audit and its 12 fixes (2026-08-13)
+
+**Context.** A `/deep-audit` pass over everything shipped in M1-M6 (plus edge cases with
+missing/changing job data, and the question "does the end user actually get better jobs")
+found 12 verified findings. The headline: **M6 was roughly 40% implemented and completely
+unwired** — the M6 signal functions existed but had zero callers, the taste layer was imported
+but never applied, no config knobs existed, and an in-session "PART 15: M6 shipped"
+announcement was premature (the plan file never actually received it). Everything the audit
+said was missing shipped in THIS pass; PART 15 below is the corrected record.
+
+## The 12 findings, fixed one by one
+
+1. **M6 never shipped** → completed now (design per 13.3 + 14.5, unchanging): the base is a
+   7-signal weighted geomean (exp 0.31 / loc 0.22 / sem 0.35 / job_type, source, employer,
+   freshness 0.03 each, normalized over ACTIVE weights when the semantic signal is missing);
+   the per-user taste layer (common/taste_profile.py: `taste_keys`, `taste_multiplier`,
+   `update_multiplier`, `apply_rows`) multiplies the total; job signals are computed ONCE per
+   job by the broadcaster (`_job_signals`) and passed as `job_signals`; exploration (~2
+   below-floor jobs per user per day, `EXPLORE_PER_DAY`) is logged (`score['explored']` →
+   `features.explored` in the pushed event, `db.count_explored_today`); `tools/apply_labels.py`
+   applies label rows to `telegram_users.taste_profile`; outbox trim carries taste+explored.
+2. **Startup import crash** → `common/taste_profile.py` used a relative import beyond
+   top-level; fixed to absolute; `Optional` import added in soft_scorer; all modules verified
+   importable.
+3. **Taste module would crash on first use** → `Config.TASTE_ALPHA` (0.05) / `TASTE_MULT_MIN`
+   (0.5) / `TASTE_MULT_MAX` (2.0) added (the `.env` MATCH_W_* pin lines were deleted — the
+   frozen 0.31/0.22/0.35 defaults had never applied locally).
+4. **Training-row tool dropped the job snapshot** → pushed projection now includes `job`, rows
+   carry `job`, and `apply_rows` SKIPS job-less rows (pre-M2 events) instead of fabricating the
+   degenerate `job_type|full_time` + `source_tier|native` keys for every row.
+5. **Unknown-age sends never unlabelled** → **NO CHANGE.** Founder: the feed will carry a real
+   publish date for every fetched job, so keep the deliberate burst-labelling for the
+   pre-M2/un-dated tail.
+6. **Recovery lost job_types + published_time** → `get_recoverable_jobs` projection now
+   includes both (the gate re-filters and freshness re-signals on the recovery path).
+7. **Internship gate blind after restart** → `get_active_users` projection includes `job_types`.
+8. **Instant cards (onboarding) were unguarded, untracked, and double-delivering** → FULL
+   ALIGNMENT (founder choice): cards now ride the same guarded, scored path as live alerts —
+   source-bar gate + one-way job-type gate + M6 rank (floor + logged exploration) + honest
+   match label + `/c/` click token + the pushed-event ledger (a card job can never double-
+   deliver from the live feed; a card tap becomes a training signal). Fallback text when
+   nothing passes the guards.
+9. **Discord freshers-channel leak + endpoint coupling** → `preparse_job_experience` now runs
+   before the early returns (the no-subscribers bail no longer leaves exp at 0.0 and lets a
+   senior role into the freshers-only channel); the single `/api/v1/job-alert` endpoint got
+   separate try blocks like the batch handler (Telegram failure → 500, Discord best-effort).
+10. **Feed marked failed-in-batch jobs delivered** → cross-repo contract fix (founder choice):
+    the bot's batch response now returns `failed_ids`; the feed flips `delivered=True` only for
+    accepted ids; rejected jobs stay undelivered and the retry sweep re-sends them. Old bot
+    builds (no `failed_ids`) keep the whole batch accepted. docs/delivery.md contract updated.
+11. **Rollup stalled the event loop + crash-window double count** → (founder choice) the daily
+    rollup runs via `asyncio.to_thread`, and the checkpoint is written FIRST (crash →
+    skipped window = undercount, the safer direction for analytics, vs the old fold-then-mark
+    order's additive double count).
+12. **Half-onboarded users got recovery bursts** → `get_active_users` now requires
+    `preferences_set: True`, matching the live path's activation wall.
+
+**Tests:** bot suite 511 passed (new: test_taste_profile.py, test_exploration.py,
+test_instant_cards.py, TestBaseSignals/TestTasteLayer, snapshot explored/taste, outbox trim,
+recovery exploration pair); feed suite 2049 passed; `graphify update .` run after the feed
+pusher change.
+
+**Docs:** feed docs/delivery.md (payload fields incl. M1/M2/M4 additions, batch response
+contract, anti-spam split rewritten for the pushed-event ledger); bot docs updated throughout
+the M-steps.
+
+M7 (the five modes + per-mode gates) is next — the mode table in 11.7 already defines it.

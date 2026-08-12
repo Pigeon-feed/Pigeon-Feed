@@ -112,11 +112,17 @@ class DeliveryPusher:
             if ok and ids and db is not None:
                 # Flip `delivered` only on a confirmed 200. On any failure the rows stay
                 # False and the retry sweep re-sends them -- the whole reason the sweep
-                # survives.
-                from datetime import datetime, timezone
-                db.jobs.update_many({"_id": {"$in": ids}},
-                                    {"$set": {"delivered": True,
-                                              "delivered_at": datetime.now(timezone.utc)}})
+                # survives. AUDIT #10 (2026-08-12): the bot now returns the ids it failed to
+                # accept (`failed_ids`), so exactly the accepted jobs are marked delivered.
+                # An old bot build omits the field: on a 200 the whole batch is accepted
+                # (the historical behaviour). A rejected job stays undelivered -> retried.
+                failed_ids = (body or {}).get("failed_ids") or []
+                accepted = [j for j in ids if j not in failed_ids]
+                if accepted:
+                    from datetime import datetime, timezone
+                    db.jobs.update_many({"_id": {"$in": accepted}},
+                                        {"$set": {"delivered": True,
+                                                  "delivered_at": datetime.now(timezone.utc)}})
             metrics.jobs_delivered.labels("delivered" if ok else "failed").inc(len(payloads))
             logger.info("Delivery batch pushed", extra={
                 "event": "delivery_batch_pushed", "service": "Delivery",
