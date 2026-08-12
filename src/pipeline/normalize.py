@@ -192,7 +192,76 @@ def normalize_experience(raw_exp, title: str = "") -> str:
 
 
 # ---------------- employment type ----------------
-_JOBTYPE_INTERN_RE = re.compile(r"\bintern(?:ship|s)?\b", re.I)
+_JOBTYPE_INTERN_RE = re.compile(r"\bintern(?:ship|s)*\b", re.I)
+_JOBTYPE_APPRENTICE_RE = re.compile(r"\bapprentice(?:ship|s)*\b", re.I)
+_JOBTYPE_PART_RE = re.compile(r"\bpart\s*-?\s*time\b|\bpt\b", re.I)
+_JOBTYPE_CONTRACT_RE = re.compile(r"\b(?:contract(?:or|ors)?|c2c|contingent|fixed\s*term)\b", re.I)
+_JOBTYPE_FULL_RE = re.compile(r"\bfull\s*-?\s*time\b|\b(?:ft|permanent|employee|on-?roll|reg)\b", re.I)
+
+# Fixed output order, so the same job always stores the same list regardless of the order the
+# source spelled its values in. Read back by the BOT's job-type gate (M1); the vocabulary lives
+# in this file + bot/common/jobtype_utils.py, pinned together by the job-type CONTRACT tests
+# on both sides (tests/unit/pipeline/test_jobtype_contract.py and the bot's mirror).
+CANONICAL_JOB_TYPE_ORDER = ("full_time", "internship", "contract", "part_time", "apprenticeship")
+
+
+def _classify_jobtype_part(part: str):
+    """One token of an employment-type value -> the canonical types it declares.
+
+    A token can declare several ("Contract Full time", "Full-time or Part-time"), and a value
+    can be a comma/pipe list of tokens ("fulltime, internship", "Full-Time | Remote"), so every
+    matching rule fires per token rather than one winning rule. A token that matches nothing
+    (a seniority label, a work mode, "volunteer", "Other") contributes no type; it is only when
+    NO token maps that the whole value reads as "unknown" (see canonical_job_types).
+    """
+    out = []
+    if _JOBTYPE_INTERN_RE.search(part):
+        out.append("internship")
+    if _JOBTYPE_APPRENTICE_RE.search(part):
+        out.append("apprenticeship")
+    if _JOBTYPE_CONTRACT_RE.search(part):
+        out.append("contract")
+    if _JOBTYPE_PART_RE.search(part):
+        out.append("part_time")
+    if _JOBTYPE_FULL_RE.search(part):
+        out.append("full_time")
+    return out
+
+
+def canonical_job_types(raw_type, title: str = "") -> list:
+    """Employment type -> canonical TYPE SET, for the bot's M1 job-type gate.
+
+    `job_type` (the display string) keeps the raw value, which is unreadable for gating: the
+    live corpus spells the same type 41 ways ("Full-time" vs "fulltime" vs "Permanent" vs
+    "Full Time Salaried Employee - FT" ...) and some values are not employment types at all
+    ("Mid-Senior Level" is seniority, "Hybrid" is a work mode). This function maps any spelling
+    to the fixed vocabulary above so the gate can compare like with like.
+
+    Rules (each a deliberate choice, mirrored by the bot):
+      - an "intern" in the WORD-BOUNDED title always wins -> ["internship"], matching the
+        display default in normalize_job_type;
+      - a text value is split on commas/pipes and every token classified (multi-matches kept:
+        "fulltime, internship" -> both);
+      - a token that maps to nothing contributes nothing; if NOTHING maps the value is
+        "unknown" -- the gate must FAIL OPEN on "unknown", never guess;
+      - None / blank / a numeric enum code (Keka etc.) -> ["full_time"], mirroring the display
+        default "Full-time".
+
+    Output is sorted in CANONICAL_JOB_TYPE_ORDER and every member is from that vocabulary.
+    """
+    if title and _JOBTYPE_INTERN_RE.search(title):
+        return ["internship"]
+    s = raw_type if isinstance(raw_type, str) else ""
+    s = s.strip()
+    if not s or s.isdigit():
+        return ["full_time"]
+    found = []
+    for token in re.split(r"[,|/]+", s):
+        for t in _classify_jobtype_part(token.strip().lower()):
+            if t not in found:
+                found.append(t)
+    found.sort(key=lambda t: CANONICAL_JOB_TYPE_ORDER.index(t))
+    return found or ["unknown"]
 
 
 def normalize_job_type(raw_type, title: str = "") -> str:

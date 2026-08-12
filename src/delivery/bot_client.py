@@ -26,6 +26,7 @@ def job_payload(doc: Dict) -> Dict:
         "category": doc.get("category"),
         "location": doc.get("location"),
         "job_type": doc.get("job_type"),
+        "job_types": doc.get("job_types") or [],
         "experience_required": doc.get("experience_required"),
         "salary_range": doc.get("salary_range"),
         "job_summary": doc.get("job_summary"),

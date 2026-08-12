@@ -1518,3 +1518,448 @@ high completion from the checkboxes, nuance from the few who type.
    only groups CLICKS now, not deliveries, so it is much less sensitive than the old design.
 4. **Role list** — derive from our own job titles (12.6), or would you rather write it by hand for
    the first version?
+
+---
+
+# PART 13 - MATCHING: THE WALKTHROUGH, AND THE FINAL PLAN (2026-08-12)
+
+**Status: awaiting the founder's confirmation on the open questions in 13.8.** Written after the
+founder asked for a step-by-step explanation of every M-step, the two LLM jobs (re-ranking vs
+extraction), where the model sits in the existing flow, the location edge cases, and the
+positives/negatives design. Where PART 13 differs from PART 11/12, PART 13 wins.
+
+## 13.0 What the founder decided in the latest message
+
+| Topic | PART 11/12 said | PART 13 says |
+|---|---|---|
+| M3 vector backfill | build a backfill | **DROPPED.** The founder will re-message users through the new onboarding later. Plan as if every user has a vector |
+| Modes | M7, a step after matching | **Part of the onboarding rebuild.** Modes are not a separate phase |
+| Role list | derive from our 9,323 job titles | **Hard-coded, generalized, per-category.** Not AI, not DB-derived. The options must be distinct enough that a combination reveals preference |
+| Model | hashed Bayesian logistic first | **Simple model first.** Keep the rule-based base and add a thin per-user learned layer. The Bayesian model stays, as the candidate to shadow-compare later |
+| LLM budget | re-rank OR extract | **Extraction at ingest.** Uses the free Groq keys. Re-ranking scales with users, so it is deferred |
+| Score display | Strong / Possible / Stretch | **Percentage 0-100.** Labels are gone; reason chips stay |
+| Per-user threshold | a controller later (M10) | kept, after a week of real data |
+
+## 13.1 The M-steps, one by one, in the order we build them
+
+### M1 - clean up job type, and start using it (feed + bot)
+
+Prod has **41 spellings of 4 real values**. `job_type` becomes a canonical **set** drawn from
+`{full_time, internship, contract, part_time, apprenticeship}`, plus `unknown`.
+
+- Feed: `normalize_job_type` maps every spelling. The canonical value is a SET, because Indeed
+  emits multi-values like `fulltime, internship` (a job can be both). The raw string is kept for
+  display. Lever's free-text values (Mid-Senior Level, Hybrid, Full-Time | Remote) are not
+  employment types at all -> they map to `unknown`; seniority and work-mode routing are separate.
+- Bot: the fan-out gates on it. If a user set `job_types`, a job whose canonical set shares
+  nothing with the user's set is excluded. If the user has no preference, nothing changes
+  (behaviour identical to today).
+- Onboarding step 2 (already exists) offers the four real values instead of two.
+
+Why first: 19.8% of prod jobs are internships; a five-year engineer is eligible for 1,841 of
+them today; and nothing reads the field at all.
+
+### M2 - record everything about every delivery, fix the rollup (bot)
+
+Each `pushed` event grows a **feature snapshot** alongside the existing job snapshot: canonical
+`job_type`, source tier, employer tier (`unknown` today), freshness in hours, the score
+components (exp / loc / sem), the mode, and the threshold that was applied. Clicks
+(`apply_clicked`) get the same snapshot. Then W14 (the rollup double-count that has recorded
+0 of 8 real clicks) is fixed.
+
+Why: later steps must be able to answer "why was this job scored this way for this user" from
+the event alone, with no extra joins and no reprocessing - the founder's requirement that the
+data serve **any** future model unchanged.
+
+### M3 - DROPPED (the founder re-messages users through the new onboarding later)
+
+### M4 - apply the staffing blocklist, add the empty employer tier (feed + bot)
+
+The feed's `_is_blocked` staffing-shell blocklist is applied to jobs (mark, not silently
+clean). `employer_tier(company)` -> `"known" | "unknown"` backed by a collection that is EMPTY
+today. `"unknown"` is a normal feature value. Modes 1-2 read the tier, so populating the
+collection later switches them on with no code change.
+
+### M5 - the label builder (bot, offline, testable against the 3,703 events we hold)
+
+Turns delivery events into `(features, label, weight)` rows using the burst rules in 13.4.
+
+### M6 - the model, shadow-mode first (bot)
+
+Score every delivery with the current scorer AND the new model; log both; change nothing the
+user sees. Compare after labels accumulate. The first candidate is the simple model in 13.3.
+
+### M7 + M8 - the onboarding rebuild, modes inside it (bot)
+
+One rebuild: the mode question is a step in the wizard, the role checklist replaces the
+free-text-only ideal role, and the free text stays as an optional extra. See 13.6.
+
+### M9 - the percentage score and reason chips (bot)
+
+0-100 replaces Strong / Possible / Stretch. Honest caveat repeated: until calibration (M10)
+the number is a ranking score scaled to 100, not a real probability.
+
+### M10 - calibration after a week of data; then the per-user threshold controller (bot)
+
+Map score -> p(click) against real clicks, then let the threshold move per user with observed
+engagement. Nothing before M10 hardcodes a universal 0.50.
+
+## 13.2 The two LLM jobs, plainly: extraction vs re-ranking
+
+One model, two different jobs, with different economics:
+
+**Extraction at ingest (chosen).** Every new job the feed ingests is sent to the LLM ONCE at
+ingest time. The LLM reads the description and returns structured fields: canonical job type,
+seniority band, tech-stack keywords, salary if the posting states one. That revives
+`tech_stack` (0 of 9,323 jobs today) for every job, and therefore for every user, permanently.
+Cost: ~900 jobs/day x ~1,350 tokens = ~1.2M tokens/day = **3 free keys**. It scales with JOBS,
+not users, so it stays flat as the user base grows. This is the same Groq pool the feed already
+uses for RSS enrichment.
+
+**Re-ranking (deferred).** For one user, take the day's top ~20 matched jobs, send them plus
+the user profile to the LLM. The LLM reads each description against the user's own words,
+reorders, and writes an honest "this fits you because..." line. That is the strongest quality
+lever available - but it costs one call per user per batch: ~2,500 tokens/call, ~200 calls/day
+per key, so ~25 keys at 1,000 users. It scales with USERS. Not affordable on the free tier;
+kept on the list for when there is budget.
+
+## 13.3 Where the model stands in the flow (it replaces ONE step, not the system)
+
+The bot flow today:
+
+```
+1. feed POSTs the job                      (api/job-alert)
+2. retrieve: users subscribed to category
+3. source-bar gate                         (onboarding answer)
+4. semantic scores: one matrix multiply
+5. calculate_match_score: geomean          <- exp 0.35 / loc 0.25 / sem 0.40
+6. relevance floor: total >= 0.50
+7. sort by score, dedup via fingerprints
+8. outbox -> sender loop -> Telegram
+9. on success: fingerprint + `pushed` event; a link tap -> `apply_clicked` event
+```
+
+**The model replaces step 5 only - the scoring function.** Steps 1-4 and 6-9 stay exactly as
+they are. This is the "pick an interface, not a model" decision from 12.1: one function,
+several implementations behind it. Shadow mode runs two implementations side by side and logs
+both scores; the user sees nothing change.
+
+Learning lives inside step 5: the model keeps, per user, a small set of weights on features the
+user has clicked (and passed over). Every click moves only that user's weights, so one active
+user personalises their own feed from click one.
+
+**The simple model (v0):** keep the geomean as the deterministic base (experience, location,
+semantic + the new features from M1/M2: job_type, source tier, employer tier, freshness).
+On top of it, a per-user taste profile: a table of `(feature, value) -> multiplier`, e.g.
+`("company","Zerodha") -> 1.25`, `("location","hyderabad") -> 1.1`. Update rule on labels:
+click -> nudge matched multipliers up; strong negative -> nudge down by 0.3x; weak -> 0.1x.
+Memory: O(users x features they touched), tiny at any size we can reach. Plus a small,
+logged **exploration** slot (about 1-2 jobs per user per day below the threshold) so a user can
+show they want broader matches - the founder's jitter, principled and recorded.
+
+The hashed Bayesian logistic with Thompson sampling from 11.4 is the SAME interface, done
+properly (shared global weights + user crosses + uncertainty). It is the second candidate for
+the shadow comparison, once labels exist. Nothing about the data or the pipeline changes when
+it is added.
+
+## 13.4 Location edge cases (the Secunderabad example, and what to do)
+
+Today: normalize -> canonical city -> substring containment. "Secunderabad" is not in the
+8-city map, so it stays `secunderabad`; a Hyderabad user scores it **0.4 ("a real other
+city")**, although it is the same metro. The same class of problem hits experience (titles
+written as "3+" vs bands) and job titles.
+
+Answer in two layers, matching the model architecture:
+
+1. **Deterministic layer (M1-adjacent):** expand the alias map: secundrabad/securityabad/
+   gachibowli/hitech city -> hyderabad; powai/andheri/navi mumbai -> mumbai; gurugram ->
+   gurgaon; and so on. City aliases are a handful of curations, not a model problem.
+2. **Learned layer:** each (user, job) pair becomes features like `loc_match=alias`,
+   `exp_match=overlap`, `title_family=backend-python`. The user's weights on those features
+   move with their clicks. So "would this person actually take a gachibowli job" is answered
+   by their own behaviour over time, on top of the map.
+
+The honest limit to repeat: no algorithm knows a user's appetite for a city they never listed
+until it offers one and watches. That is exactly what the small exploration slot in 13.3 is
+for.
+
+## 13.5 The positives and negatives design - full understanding, for confirmation
+
+**Positive.** A clicked job (`apply_clicked`). Weight 1.0. Clicking proves something in the
+title, company, experience or location hooked the user; the click is the whole signal we
+trust, and application (or not) is invisible to us.
+
+**The click burst.** Clicks from one user grouped by closeness in time (default window: ~1
+hour). The burst is the proof that the user was PRESENT and LOOKING at that moment. The
+founder's morning/night example is why we anchor on bursts, not time gaps: jobs arrive 9am-
+6pm, the user clicks them all at 11pm. A time-gap session would wrongly call the morning
+"rejected". A burst does not - it only says "at 11pm this user was actively reviewing".
+
+**The examined set.** For a given burst: every job delivered to that user between the previous
+burst and the LAST click of this burst. While reviewing, the user chose among exactly these
+jobs. Clicked ones = positive; unclicked ones in this window were passed over = genuine
+negatives. This is Joachims' Click > Skip Above (80.8-88.0% accurate, holds even when the
+ranking is bad - our situation).
+
+**The four labels.**
+
+| label | when | weight |
+|---|---|---|
+| Positive | clicked | 1.0 |
+| Strong negative | in the examined set, delivered before the last click of the burst, unclicked | ~0.3 |
+| Weak negative | delivered after the last click of the burst (probably never seen), or a day-old cluster where the user was demonstrably active later | ~0.1 |
+| Unlabelled | no burst in the period at all (all-unclicked = absent, not rejected), or the job was older than ~48h at delivery (stale: others already applied, the non-click says nothing) | not trained on |
+
+**The platform confound (the founder's ATS-vs-LinkedIn point).** A non-click on an ATS job may
+mean "long form, not now", not "bad fit". Fix: `source_tier` is a feature of the model, so the
+regression attributes the platform effect to the platform coefficient and everything else
+learns fit independently. Plus the product guard: **the MODE decides which platforms are
+allowed; the MODEL only ranks within them.**
+
+**Guards against burying a job type forever** (the founder's third worry): asymmetric weights
+(click 1.0 / strong negative 0.3 / weak 0.1), Bayesian uncertainty so a bad week widens
+rather than collapses a weight, exploration re-exposes anything uncertain, and label decay
+(old evidence weighs less).
+
+**Understood edge cases:** a user who never clicks -> only negatives would appear, so a hard
+floor: below minimum engagement the system falls back to mode defaults and explores; a user
+absent a week -> no burst -> unlabelled, nothing learned; jobs delivered after the last click
+-> weak negative at most; a job nobody clicks anywhere -> the global (non-crossed) features
+carry it, which is their job; the user clicks then applies elsewhere -> invisible, accepted,
+clicks are the proxy.
+
+**The burst window question answered:** the window (1 hour default) decides which clicks form
+one sitting. It only groups CLICKS, never deliveries, so it is far less sensitive to time gaps
+than the old session design. Its real effect: with a 1-hour window, two review sittings 90
+minutes apart become two bursts, and deliveries between them fall into the first examined set.
+
+## 13.6 The onboarding rebuild: modes inside it, role checklist, ideal role
+
+Current wizard: categories -> job type -> locations -> experience -> quality bar -> volume ->
+finish. New wizard:
+
+```
+categories -> job type -> locations -> experience -> MODE -> role checklist
+(per selected category) -> optional free text -> finish
+```
+
+The MODE step replaces the quality-bar and volume steps (both are the same axis the mode
+expresses: how broadly to cast). A plain-language card for each mode, the dial idea made
+explicit in the wizard itself:
+
+| mode | platforms | employer | job type | threshold start |
+|---|---|---|---|---|
+| 1 Precise | ATS only | known only | must match | highest |
+| 2 Strict | ATS only | not a staffing shell | must match | high |
+| 3 Balanced | ATS + India-native | not a staffing shell | must match | medium |
+| 4 Wide | all | not a staffing shell | soft | low |
+| 5 Everything | all | any | soft | lowest |
+
+No mode caps volume: every job clearing its gates and its threshold is sent. The thresholds
+start at these values and move per user after M10.
+
+**The role checklist (hard-coded, per category).** A static table `category -> [roles]` with
+the founder's rules: generalized names, but distinct enough that choosing a combination means
+something - "Backend (Python)" and "Backend (Java/Spring)" are different choices; "Backend
+Developer" and "Backend Engineer" are the same choice twice and must not both appear. Multi-
+category users see the checklist per category, one group at a time, in the order they selected
+the categories. Free text stays as an optional final refinement. Selected roles seed the
+user's taste-profile multipliers as a prior (the "profile before first click" that makes the
+single-user requirement work from day one).
+
+## 13.7 The percentage score
+
+0-100 replaces the three labels (M9). The floor semantics stay: whatever the mode's threshold
+means, the card shows the number and the reason chips (exp / loc / sem breakdown already
+exists in `add_match_footer`). Calibration after a week of data turns the number into a
+probability; until then it is an honest ranking score, and the shadow comparison (12.1's
+bucket test) is how we know it ranks correctly before we trust it as a percentage.
+
+## 13.8 Open questions (the only things left before building starts)
+
+1. **The labels in 13.5** - is the understanding exactly right, including the four weights and
+   the burst window (1 hour)?
+2. **Modes replacing quality bar + volume in the wizard** - agree? (Both current steps express
+   "how broad", which is what the mode is.)
+3. **job_type gate** - hard (excluded entirely when the user's set is set and doesn't overlap)
+   or soft (score penalty)? PART 12 said hard; the founder's "must match" column in 11.7 says
+   hard.
+4. **The simple model in 13.3** - geomean base + per-user taste multipliers + ~1-2
+   exploration jobs/day, logged. Agree this ships as v0?
+5. **Start with M1** (job_type canonicalisation + the onboarding step it feeds)?
+
+---
+
+# PART 14 - THE FOUNDER''S CORRECTIONS, ANSWERED; M1 SHIPPED (2026-08-12)
+
+**Status: all 13.8 questions answered, M1 implemented and tested in both repos.** This part
+supersedes the parts of PART 13 it contradicts.
+
+## 14.1 The labels - final values: 1 / 0.3 / 0.1 / 0
+
+The founder proposed a cleaner scale and asked for reasoning if 0.3 is better than 0.2.
+
+**Decision: Positive 1.0, strong negative 0.3, weak negative 0.1, unlabelled 0.**
+
+- A strong negative means "reviewed and passed over" - but the examined-set rule is only
+  80.8-88.0% accurate (Joachims), so it is *probably* right, not *certain*. A heavy weight
+  would overstate a label that is itself probabilistic.
+- 0.3 keeps a 3x margin above the weak negative (0.1), which is the "probably never saw it"
+  class. That margin is worth more than the exact value, because the ordering is the signal.
+- The asymmetry is the point: positives dominate (1.0 vs 0.3), so a job type is never buried
+  by a run of no-clicks. That is the founder''s "don''t stop showing me" requirement encoded
+  in the weights.
+- 0.2 would work too and nothing about the design depends on the difference: the values are
+  a config knob, and M5 validates them against the 3,703 delivery events before the model
+  ships.
+
+## 14.2 The flow, clarified (the PART 13 flow was today''s live code, not the new one)
+
+The founder read the step list in 13.3 as the new design and asked what each piece was.
+Correction: that list is what the bot does TODAY. The M-steps replace parts of it. The four
+doubts, answered:
+
+**Source-bar gate (step 3).** Onboarding step 5 stores `source_bar`. The config maps it to a
+platform tier set (`verified` -> ATS only, `trusted` -> ATS + India-native, `all` -> also
+aggregators). A job''s source maps to a tier; if the job''s tier is not in the user''s set,
+the job never reaches scoring. Plain yes/no pre-filter - not part of scoring, and untouched
+by the model plan.
+
+**Semantic matrix vs calculate_match_score (steps 4-5).** Two different things. The semantic
+matrix is the fast engine for ONE input: it computes semantic similarity for ALL eligible
+users in one matrix multiply (27.5s -> ~11ms at 1,000 users / 901 jobs). `calculate_match_score`
+is the BLENDER: it combines the three signals (experience 0.35 / location 0.25 / semantic
+0.40, weighted geometric mean) into the final score. The model plan replaces only the
+blender. The matrix stays.
+
+**The 0.50 floor (step 6).** That hardcoded floor is exactly the thing the founder
+challenged, and the plan replaces it - but in layers: the mode''s threshold (M7), the
+per-user adaptive threshold after calibration (M10), and exploration slots that BYPASS the
+threshold (the jitter, logged). Only one safety floor remains: the never-clicking user''s
+protector, so a per-user threshold can never climb to infinity and starve someone.
+
+**Sort and dedup (steps 7-9).** Both stay, and they are not the feed''s dedup. The
+per-user delivery exclusion answers "has THIS user already received THIS job". (Note: the
+fingerprint mechanism was deleted 2026-08-12 — the 45-day TTL had already been cut to the
+48h `PER_USER_DEDUP_TTL_HOURS` on 2026-08-11, and it is now gone entirely: both exclusions
+read the `pushed` delivery events, see 14.7.) It
+protects against restart recovery racing live delivery, re-posted jobs, and retry sweeps.
+The sort orders the queue best-first - the sender delivers sequentially, so under volume
+the best match goes out first; instant cards use the same ordering.
+
+## 14.3 LLM work: both jobs deferred, nothing depends on them
+
+**No LLM re-ranking. No Groq extraction at ingest.** The four hardened adapters already
+fetch everything M1-M10 uses: title, company, location, category, experience (via
+heuristics). `tech_stack` (0 of 9,323 jobs) and `salary` stay dead fields - the plan does
+not read them anywhere. Consequence, already honored in 13.6: the onboarding role checklist
+must NOT be stack-named (no Python/Java tags in the options). The checklist uses other,
+distinct, hard-coded options. Groq stays available for when budget exists; nothing in M1-M10
+waits on it.
+
+## 14.4 The job-type gate: hard, and ONE-WAY - supersedes 13.1
+
+PART 13.1 said: "a job whose canonical set shares nothing with the user''s set is excluded."
+That is two-way, and the founder''s rule is not:
+
+> "An intern can get a fresher job, but a fresher or experienced person cannot get an intern."
+
+**Shipped semantics (M1):**
+
+- Student-aimed types `{internship, apprenticeship}` require explicit opt-in: the user''s
+  `job_types` preference must contain the student type, or the job is excluded.
+- Non-student types (`full_time`, `contract`, `part_time`, `unknown`) are NEVER blocked.
+  A user who opted into internship still receives full-time fresher roles. A user with no
+  preference at all keeps today''s behaviour (everything allowed).
+- An unclassifiable job (`unknown`) never blocks - fail-open, same spirit as the
+  missing-data-neutral rule in scoring.
+
+The experience guard gets the same one-way correction (founder''s rule, quoted): a 4-5 year
+person can take 2-3 year roles, and a 2-3 year person can take 4-5 year roles - only the
+initial levels are bottom-locked. Shipped: the 1-2 year bucket no longer floors against
+4+ year roles; the fresher bucket (0-1 years) keeps its floor against 2+ year roles.
+
+## 14.5 The simple model: ships ALONE - no shadow period
+
+The founder asked me to choose between "the simple model shape" and "the existing matching
+logic". Decision: **the simple model, alone. No dual-scorer shadow mode.**
+
+- The existing scorer has zero adaptation mechanism; the simple model IS the existing
+  scorer (the geomean is its deterministic base) plus a thin per-user learning layer on top.
+- Weights start at 1.0 and move slowly. Risk is low: a bad week moves one user''s
+  multipliers, never the system, and multipliers are reversible.
+- The falsifiable bucket test needs no shadow period: it runs on shipped logs (the
+  high-score bucket must click meaningfully more than the low-score bucket, or the model
+  does not ship). Both scores are logged from day one, so the comparison exists anyway.
+
+## 14.6 M1 - shipped, both repos, tests green
+
+Scope locked to what the founder confirmed, plus no onboarding changes (rebuild is M8).
+
+Feed (`uv run pytest -q`: 2045 passed):
+- `src/pipeline/normalize.py` - `canonical_job_types(raw_type, title)`: all 41 prod
+  spellings -> a sorted canonical set from `{full_time, internship, contract, part_time,
+  apprenticeship}` + `unknown`; the display string path is unchanged. Also fixed the
+  pre-existing `internship` plural bug in the title-intern pattern (`(?:ship|s)?` ->
+  `(?:ship|s)*`).
+- `src/database/schemas.py` - `JobSchema.job_types: List[str]`.
+- `src/pipeline/pipeline.py`, `src/pipeline/enrich_detail.py` - both write `job_types`.
+- `src/delivery/bot_client.py` - payload carries `job_types`.
+- `tests/unit/pipeline/test_jobtype_contract.py` - the 41-spelling contract table, mirrored
+  in the bot. `test_normalize.py` extended.
+
+Bot (`./.venv/Scripts/python.exe -m pytest -q`: 412 passed):
+- NEW `common/jobtype_utils.py` - mirror classification, `job_canonical_types(job_data)`
+  (payload list first, display-string fallback for old rows), `job_type_allowed(...)` with
+  the one-way semantics above.
+- `telegram_service/broadcaster.py` - the gate runs in BOTH the live fan-out and
+  `recover_outbox`, before any vector work; `database/db.py` `get_instant_matches` - instant
+  cards get the same gate.
+- `telegram_service/scoring/soft_scorer.py` - the 1-2yr upward guard removed, fresher
+  bottom-lock kept (14.4).
+- New tests: `test_jobtype_contract.py` (41-spelling mirror), `test_jobtype_gate.py`
+  (one-way: non-student never blocked, student opt-in, unknown fail-open, no-preference
+  = today), `test_soft_scorer.py` guard bounds.
+
+One documented deviation from PART 13: `Full-Time | Remote` maps to `{full_time}`, not
+`unknown` - the work-mode half ("Remote") is discarded and the employment-type half is
+kept. `Full-Time | Remote` is the only value with a parseable type present, and keeping
+`full_time` avoids silently downgrading a genuinely full-time job to "unknown".
+
+M2 (delivery event feature snapshots + rollup fix) is next, unchanged in scope.
+
+## 14.7 Per-user dedup (bot): fingerprint store deleted 2026-08-12
+
+Founder: "for dedup the TTL has changed to 48hrs and not 45-days, and anyhow we have seen jobs
+logic at feed side, so dedup here is unnecessary, so removing it is the best choice". Done.
+
+Facts established before the change:
+
+- The fingerprint TTL was ALREADY 48h, not 45 days: PER_USER_DEDUP_TTL_HOURS moved 45d -> 48h
+  on 2026-08-11 (PART 9.6). Docs and AGENTS.md were stale at 45-day. Founder correct.
+- The hourly cap (8) and daily cap (20) had already been deleted on 2026-08-11 (R1). The
+  fingerprint's only remaining consumers were: (1) outbox rebuild (restart recovery), (2) the
+  live send-path exclusion, (3) the record-on-success write. No caps remained.
+- Feed seen_jobs is CORPUS-level: a repeated dedup_key is dropped inside LEDGER_GAP_DAYS
+  (21) and deliberately re-delivered after it (new hiring cycle). It can never answer "has THIS
+  user already received THIS job" - so per-user state still needs SOME record.
+
+What was removed (bot repo): delivered_fingerprints collection + its TTL index + the
+ecord_deliveries / ilter_deliverable_users / ilter_already_delivered /
+get_delivered_keys methods + the PER_USER_DEDUP_TTL_HOURS / PER_USER_HOURLY_CAP config
+knobs + the fingerprint tests + stale doc claims (AGENTS.md, delivery-and-anti-spam.md,
+data-model.md).
+
+What replaced it: the pushed delivery events (already logged on success only, 10-day TTL)
+are now also the delivery ledger - one record, three uses (analytics, ranker, dedup).
+
+- Live send path: ilter_already_pushed(user_ids, job_id, since) - no pushed event for this
+  job in the window, fails open, keyless jobs (no id) skip the exclusion.
+- Outbox rebuild: get_pushed_pairs(since) replaces the fingerprint read; fails CLOSED (an
+  empty set would re-send the last 24h to everyone).
+- roadcaster._after_send now receives the job doc from the sender (fixes a latent hole: the
+  old code re-read the outbox entry, already released for the last user, so job_id was
+  sometimes None in the event).
+
+220 tests added/changed; bot suite: 410 passed. This does not change M2's scope (event feature
+snapshots feed the same ledger).

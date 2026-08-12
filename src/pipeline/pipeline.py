@@ -26,7 +26,8 @@ from src.pipeline.embed import embed_schemas_inline
 from src.pipeline.ghost import hard_reject, dedup_key
 from src.pipeline.quality import quality_tier as compute_quality_tier
 from src.pipeline.normalize import (normalize_location, normalize_experience,
-                                    experience_band, normalize_job_type)
+                                    experience_band, normalize_job_type,
+                                    canonical_job_types)
 
 
 def _job_id(url: str) -> str:
@@ -48,6 +49,7 @@ def to_schema(raw, category: str, *, status: str, expire_at: datetime,
         company=(raw.company or "")[:120],
         location=loc[:120],
         job_type=normalize_job_type(raw.job_type, title),
+        job_types=canonical_job_types(raw.job_type, title),
         job_url=raw.url,
         source_url=raw.source_tag or raw.source,
         source=raw.source,

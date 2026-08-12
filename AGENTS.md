@@ -30,7 +30,8 @@ FEED (OCI, 1GB ARM box)                         BOT (Render)
 - The feed runs on an **OCI 1 GB ARM** box (1 OCPU, 1 GB RAM, **2 GB swap**); the bot runs on **Render**.
 
   The swap is what makes 1 GB workable, and it changes which failure to watch for. With swap the box does not usually OOM-kill; it slows down. On a single core that shows up as ticks taking longer and the scheduler falling behind, not as a crash — so **memory pressure here presents as a latency problem**, and the thing to read is tick duration and queue lag rather than any kill counter.
-- Feed **delivers**; bot **matches, caps, and dedups per user**.
+- Feed **delivers**; bot **matches and delivers per user** (per-user delivery exclusion is
+  backed by the bot's `pushed` event ledger; no caps).
 
 See [docs/architecture.md](./docs/architecture.md) for the full picture.
 

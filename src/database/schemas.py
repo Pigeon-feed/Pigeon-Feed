@@ -39,6 +39,11 @@ class JobSchema(BaseModel):
     job_type: Optional[str] = Field(
         None, description="e.g., Full-time, Contract (AI-enhanced)"
     )
+    job_types: List[str] = Field(
+        default_factory=list,
+        description="Canonical employment-type set for gating, e.g. "
+                    "['full_time', 'internship']; see normalize.canonical_job_types",
+    )
 
     job_url: str = Field(..., description="The direct, clean URL to the job posting")
     source_url: str = Field(
