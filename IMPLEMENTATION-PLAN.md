@@ -1963,3 +1963,33 @@ are now also the delivery ledger - one record, three uses (analytics, ranker, de
 
 220 tests added/changed; bot suite: 410 passed. This does not change M2's scope (event feature
 snapshots feed the same ledger).
+
+### 14.8 M2 SHIPPED 2026-08-12 (recording the deliveries, rollup fixed)
+
+Implemented and green (bot suite 435 passed; feed delivery tests 31 passed). What changed:
+
+- **Feature snapshot on every pushed event** (roadcaster._feature_snapshot): canonical
+  job_types (M1 set), source_tier, employer_tier = `"unknown"` (placeholder until M4),
+  reshness_hours (from the feed's published_time, clamped >= 0, None when missing), the
+  score components total/exp/loc/sem, mode = `"default"` (placeholder until M7), and the
+  	hreshold applied (Config.MATCH_RELEVANCE_FLOOR today). The label builder (M5) needs no
+  joins and no reprocessing.
+- **pply_clicked inherits the snapshot**: the /c/{token} redirect copies job + features from
+  the latest pushed event for that (user, job); absent when the pushed event is TTL-pruned or
+  the job had no id (fail open).
+- **Feed payload now carries published_time** (bot_client.py) so freshness works on the live
+  path, not just recovery.
+- **Outbox queue keeps the full score** (label, total, exp, loc, sem) instead of the trimmed
+  (label, sem, total); the sender's on_sent hook receives the score.
+- **W14 rollup fixed**: ollup_delivery_events is now CHECKPOINTED via ollup_meta
+  ({_id: "rollup", last_ts}); the window query is strict `>` so boundary events are not
+  re-counted; the first run absorbs the whole 10-day TTL window once. The old rollup re-read a
+  fixed 1-day window every daily run and counted every event ~10x (0 of 8 real clicks ever
+  landed in the counters).
+- Tests: tests/unit/test_feature_snapshot.py (new), test_click_endpoint.py (new),
+  test_delivery_events.py (checkpointed-rollup class), test_outbox.py signature updates;
+  docs/click-tracking-and-analytics.md + docs/data-model.md updated. Uncommitted on bot branch
+  fix/matching-and-delivery (feeds published_time change on feed branch fix/feed-quality-audit).
+
+M3 (re-messaging through new onboarding) stays dropped. M4 (staffing blocklist on jobs +
+employer_tier collection) is next.

@@ -34,6 +34,7 @@ def job_payload(doc: Dict) -> Dict:
         "tech_stack_good_to_have": doc.get("tech_stack_good_to_have") or [],
         "source": doc.get("source"),
         "quality_tier": doc.get("quality_tier"),
+        "published_time": doc.get("published_time"),
     }
     vec = doc.get("embedding")
     if vec is not None:
