@@ -1993,3 +1993,35 @@ Implemented and green (bot suite 435 passed; feed delivery tests 31 passed). Wha
 
 M3 (re-messaging through new onboarding) stays dropped. M4 (staffing blocklist on jobs +
 employer_tier collection) is next.
+
+### 14.9 M4 SHIPPED 2026-08-12 - the reputation sockets exist (but are empty)
+
+**Feed (mark, not silently clean).** The staffing-shell blocklist (categorize._is_blocked)
+is now APPLIED to jobs as a mark:
+
+- JobSchema gains `staffing_shell: bool` (false default) - see PART 13 M4.
+- pipeline.to_schema sets it from raw.company: `staffing_shell=_is_blocked(raw.company)`.
+- The job is NOT dropped and NOT cleaned - it ingests and delivers as before; the mark is
+  data, and modes read it later (PART 11.7: mode 2 = "not staffing shell").
+- bot_client.job_payload carries it (`staffing_shell`) so the bot can see it without a
+  Mongo read.
+- The mark is stable: enrichment never rewrites company.
+
+**Bot (empty employer tier).** `common/employer_tier.py`: `employer_key` (casefold key) +
+`employer_tier(company, stored)` -> `known | unknown`; missing company, empty/invalid
+stored value -> `unknown` (never a fabricated known). `Database.get_employer_tier` reads
+the `employer_tiers` collection - EMPTY by design, keyed by normalized company, storing
+`{_id, tier}`; miss/error -> None. `_feature_snapshot` now resolves the M2 placeholder
+through the real lookup (`_after_send` fetches the stored tier per send). 'unknown' is a
+NORMAL feature value, and modes 1-2 read this tier (PART 11.7: mode 1 = employer known), so
+populating the collection later flips them on with no code change.
+
+Tests: feed tests/unit/pipeline/test_staffing_mark.py (new; marked-not-dropped, clean/None
+companies, ingest survival) + test_delivery.py payload assert; bot tests/unit/
+test_employer_tier.py (new; key normalization, stored-tier passthrough, empty-collection
+None, invalid stored -> unknown, fail-toward-None on DB error) + test_feature_snapshot.py
+(stored tier passes through; invalid falls back). Suites: feed 2049 passed, bot 448 passed.
+Docs: data-model.md (new `employer_tiers` section), click-tracking-and-analytics.md.
+Uncommitted on feed branch fix/feed-quality-audit + bot branch fix/matching-and-delivery.
+
+M5 (the label builder, tested against the 3,703 events) is next.

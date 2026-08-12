@@ -105,6 +105,12 @@ class JobSchema(BaseModel):
     quality_tier: Optional[str] = Field(
         None, description="Source-trust label: verified_ats | likely_real"
     )
+    staffing_shell: bool = Field(
+        False,
+        description="Company matches the recruiter/staffing-shell blocklist "
+                    "(categorize._is_blocked). Marked, never silently cleaned: the job "
+                    "still ingests and delivers; modes read the mark later.",
+    )
     embedding: Optional[bytes] = Field(
         None, description="384-dim bge-small vector as BinData float32; written inline pre-insert"
     )

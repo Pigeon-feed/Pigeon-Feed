@@ -19,12 +19,13 @@ def _fake_db(docs):
 def test_job_payload_maps_fields():
     p = job_payload({"_id": "j1", "title": "SE", "job_url": "u", "company": "Acme",
                      "category": "software", "tech_stack_must_have": ["python"],
-                     "published_time": NOW})
+                     "published_time": NOW, "staffing_shell": True})
     assert p["id"] == "j1"
     assert p["title"] == "SE"
     assert p["tech_stack_must_have"] == ["python"]
     assert p["tech_stack_good_to_have"] == []
     assert p["published_time"] == NOW
+    assert p["staffing_shell"] is True
 
 
 def test_delivers_and_marks_delivered(mocker):

@@ -21,7 +21,7 @@ from src import metrics
 from src.config import Config, logger
 from src.database.db import Database
 from src.database.schemas import JobSchema
-from src.pipeline.categorize import classify_category
+from src.pipeline.categorize import classify_category, _is_blocked
 from src.pipeline.embed import embed_schemas_inline
 from src.pipeline.ghost import hard_reject, dedup_key
 from src.pipeline.quality import quality_tier as compute_quality_tier
@@ -66,6 +66,7 @@ def to_schema(raw, category: str, *, status: str, expire_at: datetime,
         expireAt=expire_at,
         dedup_key=dedup_key(title, raw.company, loc),
         quality_tier=quality,
+        staffing_shell=_is_blocked(raw.company),
         first_seen=now,
     )
 
