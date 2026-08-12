@@ -2025,3 +2025,53 @@ Docs: data-model.md (new `employer_tiers` section), click-tracking-and-analytics
 Uncommitted on feed branch fix/feed-quality-audit + bot branch fix/matching-and-delivery.
 
 M5 (the label builder, tested against the 3,703 events) is next.
+---
+
+## 14.10 M5 SHIPPED (2026-08-12): the label builder
+
+**Files (bot branch `fix/matching-and-delivery`):**
+
+- `common/label_builder.py` (new): the pure, clock-free builder. Constants
+  `BURST_GAP_HOURS=1.0`, `STALE_HOURS=48.0`, `STRONG_LOOKBACK_HOURS=24.0`,
+  `WEIGHTS = {positive: 1.0, strong_negative: 0.3, weak_negative: 0.1, unlabelled: 0.0}`
+  (14.1's final scale, incl. the 0.3-vs-0.2 reasoning).
+  `build_labels(push_events, click_events)` → rows `{user_id, job_id, ts, features,
+  label, weight}`, one per pushed event with a timestamp, sorted by (user_id, ts, job_id).
+- `tools/build_training_rows.py` (new, dir created): offline runner — read-only
+  `delivery_events` query (`--days` window), JSONL rows to stdout/`--out`, label-count
+  summary on stderr, exit 2 on connection failure. This is the tool that validates the
+  design against the 3,703 real events before M6 trains.
+
+**Decisions implemented (all faithful to 13.5 + 14.1):**
+
+- Burst = a user's clicks merged while consecutive gaps stay ≤ 1h (transitive: three
+  clicks 40min apart are ONE sitting even when it spans 80 minutes; 90-minute sittings
+  split — exactly the 13.5 example).
+- Examined set = (previous burst's last click, this burst's last click], with the FIRST
+  burst's lower bound INCLUSIVE at the user's first event ts (a push that is the first
+  event IS in front of the user during the burst — Joachims needs it to be a strong
+  negative, not a tail weak).
+- Day-old cluster (13.5's weak-negative source 2): examined-set items older than
+  `STRONG_LOOKBACK_HOURS` (24h) before the burst's last click degrade strong → weak.
+- Staleness: `features.freshness_hours > 48` → unlabelled, never a negative; a CLICKED
+  stale job stays positive (the click is the proof). Missing features (pre-M2 events)
+  = unknown freshness = never stale → burst logic still applies.
+- Tail: deliveries after the final burst's last click = weak negative (probably never
+  seen), bounded above by the staleness rule.
+- Zero-click users: every row unlabelled (weight 0 — "absent, not rejected"), emitted
+  so M6 can keep or drop them explicitly.
+- Timestamps: naive datetimes treated as UTC (same convention as the broadcaster);
+  events with unusable ts are skipped for positioning, but a ts-less CLICK still marks
+  its job positive (interest proven, just not anchorable).
+
+**Tests:** `tests/unit/test_label_builder.py` (24 tests: weights + knob defaults,
+positives incl. click-before-push and stale-clicked, examined-set boundaries incl. the
+first-push and between-bursts cases, burst splitting at exactly 1h vs 1h+1s, chained
+short gaps one burst, staleness + missing-freshness, day-old degradation at 23h vs 30h,
+the tail, never-clicking user all-unlabelled, per-user independence, ts-less clicks,
+naive-UTC, deterministic ordering, features passthrough). Suite: 472 passed (448 + 24).
+
+**Docs:** click-tracking-and-analytics.md gained "The label builder (M5)" section
+(label table, runner usage); AGENTS.md map row updated.
+
+Uncommitted. M6 (the model, shadow-mode first; simple model v0 per 13.3 + 14.5) is next.
