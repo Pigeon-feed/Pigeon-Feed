@@ -8,6 +8,38 @@ FROM python:${PYTHON_VERSION}-slim as base
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 
+# Cap glibc's per-thread malloc arenas.
+#
+# THE PROBLEM THIS SOLVES. The box is VM.Standard.E2.1.Micro: 957 MB of RAM, 2 GB of swap and
+# 2 logical CPUs (1 OCPU, hyperthreaded — confirmed x86_64 from the host). Measured over the
+# 13 days Grafana retains: 1.1-1.5 GB of swap in use, and the machine paging CONTINUOUSLY --
+# 40 pages/second read back from disk and 30 major faults/second, all day. That is why an ATS
+# tick takes 9 s at the median and 56 s at p99 while the CPU sits 97% idle. It is not
+# computing, it is waiting on disk.
+#
+# It is NOT a leak. The feed's resident memory is flat (240-385 MB) and its swap use plateaus
+# and resets on restart. What grows is the ADDRESS SPACE: 1.3 GB after a restart, settling at
+# ~2.1 GB after a few days, of which only ~300 MB stays resident and the rest lives in swap.
+#
+# WHY 2. glibc gives each thread its own malloc arena so threads do not contend on one lock,
+# up to `8 x logical CPUs` = 16 here, each reserving 64 MB -- 1,024 MB of address space, on a
+# 957 MB box. This process is unusually good at filling them: it builds a FRESH ThreadPool
+# every tick (~5,600 thread creations a day for ATS alone), so new threads keep claiming new
+# arenas until all 16 exist, then it stops. That matches both the shape and the size of the
+# growth exactly. Capping at 2 bounds this at 128 MB instead of 1,024 MB.
+#
+# WHAT IT COSTS. ~20 threads share 2 arenas instead of 16, so there is more lock contention
+# inside malloc. That matters for a CPU-bound program allocating hard in parallel; this one is
+# I/O-bound (2.7% CPU, threads parked on sockets), so it should not be measurable.
+#
+# HOW TO CHECK IT WORKED, within a day of deploying:
+#   process_virtual_memory_bytes{job="feed"}   should settle ~1.2-1.4 GB, not ~2.1 GB
+#   node_memory_SwapTotal_bytes - node_memory_SwapFree_bytes   should fall by roughly 1 GB
+#   rate(node_vmstat_pgmajfault[5m])           should drop toward zero from ~30/s
+# If none of those move, the arena theory is wrong and the next suspect is the ONNX runtime's
+# own arenas -- revert by deleting this line.
+ENV MALLOC_ARENA_MAX=2
+
 WORKDIR /app
 
 ARG UID=10001
