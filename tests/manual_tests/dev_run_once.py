@@ -34,19 +34,19 @@ import time
 # crash guard + empty-vs-unreachable health verdicts). The headed-browser ones are still
 # WORK-IN-PROGRESS and need the same treatment -- leave them False until each is finished.
 RUN = {
-    "ats":       False,
+    "ats":       True,    # enabled for E2E test - 50 boards
     "workday":   False,
-    "jobspy":    False,   # queue-backed; see docs/jobspy-adapter-design.md
-    "niche":     True,    # queue-backed; see docs/niche-adapter.md
+    "jobspy":    True,    # enabled for E2E test - few queries (naukri only)
+    "niche":     True,    # enabled for E2E test
     "wellfound": False,   # WIP - headed browser, not finished
 }
-BOARDS_PER_SOURCE   = 25     # registry sources: India boards to force-due (ATS = N per kind)
+BOARDS_PER_SOURCE   = 5      # registry sources: India boards to force-due (ATS = N per kind)
 
 # --- Niche: it is QUEUE-backed, so one tick deliberately drains only a few listing pages.
 # For an end-to-end run we want full coverage in one shot, so the harness loops the tick until
 # the queue is empty. Page discovery GROWS that queue as full slates are found (page 1 of a
 # slug spawns page 2, and so on), so the target count climbs during the run before it settles.
-NICHE_DRAIN_ALL     = True   # loop the tick until nothing is due
+NICHE_DRAIN_ALL     = False  # single tick only for quick E2E delivery test
 NICHE_PER_TICK      = 25     # targets per tick (prod default is 8; bigger just finishes sooner)
 NICHE_DETAIL_TICK   = 25     # Cutshort detail GETs per tick -- without these its jobs stay
                              # unresolved and are never emitted (its listing carries no date)
@@ -58,9 +58,9 @@ NICHE_RESET_CACHE   = True
 # --- JobSpy: also QUEUE-backed, but a full sweep is ~1,000 targets x seconds each, so it is NOT
 # drained. It runs a fixed number of ticks with a bigger budget, which is enough to prove the
 # chain end to end and to sample every site.
-JOBSPY_TICKS        = 3      # ticks to run
-JOBSPY_PER_TICK     = 4      # non-proxied (indeed) targets per tick
-JOBSPY_PROXIED_TICK = 6      # linkedin + naukri targets per tick
+JOBSPY_TICKS        = 2      # ticks to run (keep small for E2E test)
+JOBSPY_PER_TICK     = 3      # non-proxied (indeed) targets per tick
+JOBSPY_PROXIED_TICK = 4      # linkedin + naukri targets per tick
 JOBSPY_HOURS        = 72     # widen the recency filter (prod is 6h) so a dev run finds rows
 # Rows per query is deliberately NOT a knob here: it is per-site (js.RESULTS_PER_QUERY), because
 # depth is free on Indeed while LinkedIn pays a request per page AND a request per job whose
@@ -80,7 +80,7 @@ EMBED               = True   # run the embedding sweep after ingest
 # deliver to the LIVE bot (needs the bot running -- pre-checked). Set DEV_NO_DELIVER=1 to
 # validate the ingest half (fetch -> pipeline -> write -> embed) without starting the bot.
 DELIVER             = os.getenv("DEV_NO_DELIVER", "0") != "1"
-DELIVER_LIMIT       = 10     # cap deliveries so your Telegram gets a handful, not a flood
+DELIVER_LIMIT       = 15     # cap deliveries so your Telegram gets a handful, not a flood
 # The delivery gate for this run, in hours. NOT a "make everything eligible" knob -- it decides
 # WHICH jobs get the DELIVER_LIMIT slots, and getting it wrong silently tests nothing.
 #
@@ -154,6 +154,7 @@ from src.database.db import Database
 from src.registry import boards as registry, db as rdb
 from src.orchestrator import run_source, SOURCES_BY_NAME
 from src.delivery.worker import deliver_pending
+from src.delivery.pusher import get_pusher
 
 REGISTRY_SOURCES = {"ats", "workday"}     # the rest fetch directly (no board registry)
 _TABLE = {"ats": "ats_boards", "workday": "workday_boards"}
@@ -383,6 +384,12 @@ def main():
 
     db = Database()
 
+    # Start the pusher background thread so inline pushes from pipeline.ingest actually reach
+    # the bot. In prod this is started in main.py; the harness must do it explicitly.
+    if DELIVER:
+        get_pusher().start()
+        print("[pusher] delivery push thread started")
+
     # A prior dev failure could have OPENED a source's circuit breaker in dev Mongo; clear it
     # for the selected sources so `run_source` doesn't skip this run as 'in cooldown'.
     db.source_health.update_many(
@@ -406,7 +413,7 @@ def main():
 
     # --- Run each selected source ONCE through the real pipeline ---
     funnel = {"fetched": 0, "candidates": 0, "deduped": 0, "written": 0,
-              "nontech": 0, "scam": 0, "malformed": 0}
+              "nontech": 0, "scam": 0, "malformed": 0, "embedded": 0, "pushed": 0}
     per_category, per_experience = {}, {}
 
     for name in SELECTED:
@@ -438,7 +445,7 @@ def main():
             print(f"[run] {name}: FAILED or skipped ({ms}ms) -- see the source_run_failed log above")
             continue
 
-        agg = {"fetched": 0, "candidates": 0, "deduped": 0, "written": 0}
+        agg = {"fetched": 0, "candidates": 0, "deduped": 0, "written": 0, "embedded": 0, "pushed": 0}
         dd = {"nontech": 0, "scam": 0, "malformed": 0}
         for stats in runs:
             d = stats.get("dropped") or {}
@@ -457,13 +464,35 @@ def main():
         print(f"[run] {name} done ({ms}ms, {len(runs)} tick(s)): fetched={agg['fetched']} "
               f"written={agg['written']} dropped={dd}")
 
-    # --- Embed (so the bot's cosine match has vectors) ---
-    embedded = 0
-    if EMBED:
-        res = embed_pending_jobs(db, batch_limit=256)
-        embedded = res.get("embedded", 0)
-        print(f"\n[embed] embedded {embedded} pending job(s) -> Mongo BinData"
-              + ("  (error -- see log)" if res.get("error") else ""))
+    # --- Flush the inline pusher before the explicit deliver_pending sweep ---
+    # The pusher thread drains asynchronously; give it a moment to finish sending what the
+    # source ticks already queued before the harness's own sweep runs.
+    if DELIVER:
+        pusher = get_pusher()
+        print("[pusher] waiting for inline push queue to drain...")
+        timeout = 30
+        for _ in range(timeout * 2):
+            if pusher.qsize() == 0:
+                break
+            time.sleep(0.5)
+        print(f"[pusher] queue drained (remaining={pusher.qsize()})")
+        pusher.stop(timeout=5)
+
+    # --- Embed note ---
+    # Embedding is now INLINE inside pipeline.ingest (embed_schemas_inline is called before
+    # the Mongo write). The old standalone embed sweep no longer exists. The 'embedded' count
+    # in each source's log line is the authoritative number; nothing to do here.
+    embedded = sum(
+        s.get("embedded", 0) or 0
+        for runs_list in [  # gather across all sources' run lists
+            [r for r in ([] if name not in ("ats","niche","jobspy","workday") else [])]
+            for name in SELECTED
+        ]
+        for s in runs_list
+    )
+    # Simpler: just sum from funnel (already accumulated above)
+    embedded = funnel.get("embedded", 0)
+    print(f"\n[embed] embedding is inline -- jobs embedded during ingest: {embedded}")
 
     # --- Deliver to the live bot ---
     delivered = failed = considered = null_pub = old_pub = 0

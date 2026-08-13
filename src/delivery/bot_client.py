@@ -5,9 +5,17 @@ job_worker.send_job_alert_to_bot). Synchronous (the delivery worker runs on a
 scheduler thread), posts a processed job to the bot's /api/v1/job-alert endpoint.
 """
 import base64
+from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 from src.config import Config, logger
+
+
+def _dt_to_str(v):
+    """Serialize a datetime to ISO 8601. Pass-through for anything else."""
+    if isinstance(v, datetime):
+        return v.isoformat()
+    return v
 
 
 def job_payload(doc: Dict) -> Dict:
@@ -34,7 +42,7 @@ def job_payload(doc: Dict) -> Dict:
         "tech_stack_good_to_have": doc.get("tech_stack_good_to_have") or [],
         "source": doc.get("source"),
         "quality_tier": doc.get("quality_tier"),
-        "published_time": doc.get("published_time"),
+        "published_time": _dt_to_str(doc.get("published_time")),
         "staffing_shell": bool(doc.get("staffing_shell")),
     }
     vec = doc.get("embedding")
