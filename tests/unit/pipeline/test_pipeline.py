@@ -19,8 +19,17 @@ class _FakeDB:
         self.existing = set(existing_keys)
         self.added = None
 
-    def add_jobs(self, schemas):
+    def add_jobs(self, schemas, per_platform=None):
+        """Mirrors the real signature: fills `per_platform` with INSERTS per source.
+
+        The fake inserts everything, so here inserts == survivors. The real one differs
+        (`$setOnInsert` is a no-op for an existing _id), which is the whole reason the caller
+        stopped deriving this from the survivor list."""
         self.added = list(schemas)
+        if per_platform is not None:
+            for sc in self.added:
+                src = str(getattr(sc, "source", "") or "?")
+                per_platform[src] = per_platform.get(src, 0) + 1
         return len(self.added)
 
     def dedup_and_ledger(self, schemas, now=None, gap_days=None):

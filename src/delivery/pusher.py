@@ -109,6 +109,7 @@ class DeliveryPusher:
         with run_context("delivery_push"):
             ok, body = client.post_job_alerts(payloads)
             ids = [p["id"] for p in payloads if p.get("id")]
+            accepted = []
             if ok and ids and db is not None:
                 # Flip `delivered` only on a confirmed 200. On any failure the rows stay
                 # False and the retry sweep re-sends them -- the whole reason the sweep
@@ -116,14 +117,24 @@ class DeliveryPusher:
                 # accept (`failed_ids`), so exactly the accepted jobs are marked delivered.
                 # An old bot build omits the field: on a 200 the whole batch is accepted
                 # (the historical behaviour). A rejected job stays undelivered -> retried.
-                failed_ids = (body or {}).get("failed_ids") or []
+                failed_ids = set((body or {}).get("failed_ids") or [])
                 accepted = [j for j in ids if j not in failed_ids]
                 if accepted:
                     from datetime import datetime, timezone
                     db.jobs.update_many({"_id": {"$in": accepted}},
                                         {"$set": {"delivered": True,
                                                   "delivered_at": datetime.now(timezone.utc)}})
-            metrics.jobs_delivered.labels("delivered" if ok else "failed").inc(len(payloads))
+            # Count what was ACCEPTED, not the batch size. The rows the bot rejected stay
+            # `delivered=false` and are re-sent by the sweep, so counting them as delivered
+            # made the metric disagree with the database it is meant to describe -- the same
+            # kind of optimism as B9, one layer up.
+            # `accepted` is empty when we never got far enough to compute it (no ids in the
+            # batch, or no db handle). In that case a 200 still means the bot took the batch.
+            n_ok = len(accepted) if accepted else (len(payloads) if ok and not ids else 0)
+            if n_ok:
+                metrics.jobs_delivered.labels("delivered").inc(n_ok)
+            if len(payloads) - n_ok:
+                metrics.jobs_delivered.labels("failed").inc(len(payloads) - n_ok)
             logger.info("Delivery batch pushed", extra={
                 "event": "delivery_batch_pushed", "service": "Delivery",
                 "jobs": len(payloads), "outcome": "ok" if ok else "error",

@@ -212,11 +212,28 @@ def refresh_registry_gauges() -> None:
     of durable state, not an event stream, so scraping it faster buys nothing.
 
     Fail-open on purpose: metrics must never take down ingestion.
+
+    Runs UNDER `rdb._lock`. The registry module's contract is explicit -- "a process-wide RLock
+    serializes ALL access (reads too)" -- because it shares one `check_same_thread=False`
+    connection. This function was the one caller that never took it: it runs every 5 minutes on
+    a blocking-pool thread and issued full-table GROUP BY scans that interleaved with the write
+    transactions the ATS, Workday and niche ticks were running on that same connection. The
+    lock is reentrant, so holding it across the whole read is safe and keeps the snapshot
+    internally consistent.
     """
     try:
         from src.registry import db as rdb
     except Exception:
         return
+    try:
+        with rdb._lock:
+            _refresh_registry_gauges_locked(rdb)
+    except Exception:
+        return
+
+
+def _refresh_registry_gauges_locked(rdb) -> None:
+    """The body of refresh_registry_gauges. Caller must hold `rdb._lock`."""
     try:
         conn = rdb.connect()
     except Exception:

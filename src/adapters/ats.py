@@ -63,7 +63,7 @@ class AtsAdapter:
         # `is not None`, not `or`: max_boards=0 means "fetch no boards" but fell through to
         # the full 800 -- the opposite of what the caller asked for.
         limit = (self.max_boards if self.max_boards is not None
-                 else getattr(Config, "ATS_MAX_BOARDS_PER_RUN", 800))
+                 else getattr(Config, "ATS_MAX_BOARDS_PER_RUN", 80))
         due = registry.get_due_boards("ats", limit=limit)
         _log_backlog("ats", registry, limit, len(due), logger)
         if not due:
@@ -160,7 +160,10 @@ class AtsAdapter:
                     "tech_heavy": tech_heavy, "etag_changed": etag_changed,
                     "etag": new_etag}
 
-        workers = getattr(Config, "ATS_FETCH_WORKERS", 32)
+        # Fallback matches Config. It used to read 32 -- the pre-redesign value -- which is
+        # unreachable (Config always defines the attribute) but told every reader the pool was
+        # four times its real width. Same for the 800 above.
+        workers = getattr(Config, "ATS_FETCH_WORKERS", 8)
         with ThreadPoolExecutor(max_workers=workers) as ex:
             # in_current_context: raw executor threads don't inherit contextvars -> keep run_id
             results = list(ex.map(in_current_context(_fetch_board), due))

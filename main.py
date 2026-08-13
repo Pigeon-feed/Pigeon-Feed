@@ -169,6 +169,17 @@ async def run_continuous_enrichment_loop():
             await asyncio.sleep(30)
 
 
+def _grace(*, hours: float = 0.0, minutes: float = 0.0) -> int:
+    """How late a scheduled job may start and still run, as ONE FULL CADENCE.
+
+    APScheduler's default is 1 second, which on a shared pool means "skip whenever anything
+    else is running". A whole cadence says the opposite and is the behaviour every one of these
+    jobs actually wants: start late if you must, never skip. Capped at an hour, because a job
+    that is more than an hour behind should wait for its next slot rather than pile up.
+    """
+    return max(60, min(int(hours * 3600 + minutes * 60), 3600))
+
+
 async def main():
     logger.info("Configuration validation started", extra={"event_category": "initialization"})
     Config.validate()
@@ -201,17 +212,30 @@ async def main():
     # --- RSS discovery (async). Gated by RSS_ENABLED so a structured-only run (e.g. ATS-only)
     # skips the legacy Google-Alerts path. ---
     if Config.RSS_ENABLED:
-        scheduler.add_job(run_job_discoverer, trigger="interval", minutes=20, id="job_discoverer")
+        scheduler.add_job(run_job_discoverer, trigger="interval", minutes=20, id="job_discoverer",
+                          misfire_grace_time=_grace(minutes=20),
+                          coalesce=True, max_instances=1)
 
     # --- Janitor: reset stuck jobs (expiry handled by the Mongo TTL index) ---
+    #
+    # `_grace()` on every blocking-pool job below. APScheduler's default misfire_grace_time is
+    # ONE SECOND: a job that cannot be dispatched within a second of its slot is DISCARDED, not
+    # deferred. The pool has 5 workers shared with 12 jobs, and a source tick really does hold
+    # one for 9-56 s (measured p50/p99 on the server), so anything with the default grace was
+    # being dropped whenever a tick was in flight. B22 fixed exactly this for `delivery_job`
+    # and the fix was never applied to the other five -- including `detail_enrich_job`, the
+    # second-chance experience sweep whose whole value depends on running often.
     scheduler.add_job(run_janitor, trigger="interval", hours=24, id="janitor_job",
-                      executor="blocking_pool")
+                      executor="blocking_pool", misfire_grace_time=_grace(hours=24),
+                      coalesce=True, max_instances=1)
 
     # --- Atlas M0 capacity watch: admin-only alert on the PROJECTED steady state. ---
     if getattr(Config, "CAPACITY_ALERT_ENABLED", True):
-        scheduler.add_job(run_capacity_check, trigger="interval",
-                          hours=getattr(Config, "CAPACITY_CHECK_H", 24),
-                          id="capacity_check", executor="blocking_pool")
+        _cap_h = getattr(Config, "CAPACITY_CHECK_H", 24)
+        scheduler.add_job(run_capacity_check, trigger="interval", hours=_cap_h,
+                          id="capacity_check", executor="blocking_pool",
+                          misfire_grace_time=_grace(hours=_cap_h),
+                          coalesce=True, max_instances=1)
 
     # --- Board registry: bootstrap the local SQLite polling engine from the durable Mongo
     # catalog when empty (fresh box / wiped volume). No-op once populated -- never clobbers
@@ -246,16 +270,20 @@ async def main():
         # Daily: expire cache entries not seen for LISTING_SEEN_TTL_DAYS, so every job is
         # re-parsed at least weekly (picks up edits, bounds the table).
         scheduler.add_job(_prune_seen_listings, trigger="interval", hours=24,
-                          id="listing_seen_prune", executor="blocking_pool")
+                          id="listing_seen_prune", executor="blocking_pool",
+                          misfire_grace_time=_grace(hours=24),
+                          coalesce=True, max_instances=1)
 
     # --- Registry reconcile: keep SQLite in sync with the Mongo catalog on an interval, so a
     # BigQuery refresh (updates Mongo from a laptop) auto-propagates to the running server --
     # adds new boards, retires dropped ones, never touches live polling state. No-op when the
     # catalog fingerprint is unchanged, so it's cheap to run often. ---
     if Config.ATS_INGESTER_ENABLED or Config.WORKDAY_ENABLED:
-        scheduler.add_job(run_registry_reconcile, trigger="interval",
-                          hours=getattr(Config, "REGISTRY_RECONCILE_H", 6),
-                          id="registry_reconcile", executor="blocking_pool")
+        _rec_h = getattr(Config, "REGISTRY_RECONCILE_H", 6)
+        scheduler.add_job(run_registry_reconcile, trigger="interval", hours=_rec_h,
+                          id="registry_reconcile", executor="blocking_pool",
+                          misfire_grace_time=_grace(hours=_rec_h),
+                          coalesce=True, max_instances=1)
 
         # Publish registry state (poll_tier / has_india / last_status counts) to Prometheus.
         # This is the ONLY way to see those numbers: they are computed into local SQLite and
@@ -267,13 +295,16 @@ async def main():
             refresh_registry_gauges()
 
         scheduler.add_job(_registry_gauges, trigger="interval", minutes=5,
-                          id="registry_gauges", executor="blocking_pool")
+                          id="registry_gauges", executor="blocking_pool",
+                          misfire_grace_time=_grace(minutes=5),
+                          coalesce=True, max_instances=1)
 
     # --- Structured sources: one scheduled job per ENABLED adapter, via the orchestrator.
     # Each runs fetch -> pipeline -> processed, fully isolated (a broken source can't
     # affect the others). All gated OFF by default (per-source *_ENABLED flags). ---
     # APScheduler's default misfire_grace_time is ONE SECOND, so a run that can't start within a
-    # second of its slot -- the blocking pool holds only 3 workers -- is dropped, not deferred.
+    # second of its slot -- the blocking pool holds 5 workers shared by 12 jobs -- is dropped, not
+    # deferred.
     # For the queue-backed sources that is harmless: their tick is only a "who is due?" pump and
     # SQLite's next_poll_at is the durable schedule, so due work is simply picked up by the next
     # tick. For a source with no per-item poll state the tick IS the fetch, so a dropped tick
@@ -311,9 +342,11 @@ async def main():
     # Second-chance detail enrichment. Runs OFTEN, because the delivery worker only holds an
     # unplaced job for DELIVER_DETAIL_GRACE_MINUTES before sending it anyway -- this has to win
     # that race most of the time to be worth anything.
-    scheduler.add_job(run_detail_enrich_sweep, trigger="interval",
-                      minutes=float(getattr(Config, "DETAIL_ENRICH_MINUTES", 4)),
+    _enrich_min = float(getattr(Config, "DETAIL_ENRICH_MINUTES", 4))
+    scheduler.add_job(run_detail_enrich_sweep, trigger="interval", minutes=_enrich_min,
                       id="detail_enrich_job", executor="blocking_pool", jitter=15,
+                      misfire_grace_time=_grace(minutes=_enrich_min),
+                      coalesce=True, max_instances=1,
                       start_date=_now + timedelta(seconds=75))
 
     # --- Delivery ---
@@ -372,10 +405,36 @@ async def main():
             await asyncio.Event().wait()             # keep the process alive for the scheduled jobs
     except (KeyboardInterrupt, SystemExit):
         logger.info("Shutdown signal received", extra={"event_category": "shutdown"})
-        scheduler.shutdown()
+        _shutdown(scheduler)
     except Exception:
         logger.exception("Unhandled exception in main", extra={"event_category": "error"})
+        _shutdown(scheduler)
+
+
+def _shutdown(scheduler) -> None:
+    """Stop the scheduler, then give the pusher a moment to finish what it is holding.
+
+    `DeliveryPusher.stop()` existed and was called from nowhere -- I grepped main.py and all of
+    src/delivery and found zero call sites. The thread is a daemon, so the process exited with
+    whatever was queued still in memory. Nothing was LOST (those rows are still
+    `delivered=false` and the sweep re-sends them), but on a redeploy it meant up to a queue's
+    worth of jobs waited a further 15 minutes for no reason. Draining first turns that into a
+    few seconds. Bounded and best-effort: shutdown must never hang.
+    """
+    try:
         scheduler.shutdown()
+    except Exception:
+        logger.exception("Scheduler shutdown failed", extra={"event_category": "shutdown"})
+    try:
+        from src.delivery.pusher import get_pusher
+        pusher = get_pusher()
+        pending = pusher.qsize()
+        pusher.stop(timeout=10.0)
+        logger.info("Delivery pusher stopped", extra={
+            "event": "pusher_stopped", "event_category": "shutdown",
+            "queued_at_shutdown": pending, "left": pusher.qsize()})
+    except Exception:
+        logger.exception("Delivery pusher shutdown failed", extra={"event_category": "shutdown"})
 
 
 if __name__ == "__main__":

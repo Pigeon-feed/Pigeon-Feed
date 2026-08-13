@@ -195,8 +195,16 @@ def normalize_experience(raw_exp, title: str = "") -> str:
 _JOBTYPE_INTERN_RE = re.compile(r"\bintern(?:ship|s)*\b", re.I)
 _JOBTYPE_APPRENTICE_RE = re.compile(r"\bapprentice(?:ship|s)*\b", re.I)
 _JOBTYPE_PART_RE = re.compile(r"\bpart\s*-?\s*time\b|\bpt\b", re.I)
-_JOBTYPE_CONTRACT_RE = re.compile(r"\b(?:contract(?:or|ors)?|c2c|contingent|fixed\s*term)\b", re.I)
-_JOBTYPE_FULL_RE = re.compile(r"\bfull\s*-?\s*time\b|\b(?:ft|permanent|employee|on-?roll|reg)\b", re.I)
+# `contractual` (a real production value on Indian boards) could not match \bcontract\b --
+# the word boundary fails on the "ual" suffix -- and `temporary` had no rule at all. Both
+# fell through to `unknown`, where the bot gate fails open. Mirrored in
+# bot/common/jobtype_utils.py; the contract tests pin both halves.
+_JOBTYPE_CONTRACT_RE = re.compile(
+    r"\b(?:contract(?:ual|or|ors|s)?|c2c|contingent|fixed\s*term|temporary|temp)\b", re.I)
+# `on- roll`, with a space after the hyphen, is a real production spelling that `on-?roll`
+# could not match.
+_JOBTYPE_FULL_RE = re.compile(
+    r"\bfull\s*-?\s*time\b|\b(?:ft|permanent|employee|on\s*-?\s*roll|reg)\b", re.I)
 
 # Fixed output order, so the same job always stores the same list regardless of the order the
 # source spelled its values in. Read back by the BOT's job-type gate (M1); the vocabulary lives

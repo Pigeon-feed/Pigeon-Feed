@@ -5,6 +5,20 @@ Auto-discovered by pytest (tests/conftest.py). Provides:
   - `mock_db`: an in-memory Database backed by mongomock (real query behaviour, no Mongo)
   - `make_job(**overrides)`: factory for a valid JobSchema
 """
+import os
+
+# A unit test must never touch the network. It did: `mongomock.MongoClient.__init__` hands the
+# URI to pymongo's own `parse_uri`, which for a `mongodb+srv://` host does a REAL DNS SRV
+# lookup -- mongomock stubs the client, not the parsing. Measured 2026-08-14: 4.09 s per
+# `Database()`, of which 4.08 s was `select.select` waiting on DNS, on EVERY test using the
+# `mock_db` fixture. The suite could not finish at all offline: pytest's global faulthandler
+# timeout killed the run around 4% with live pymongo DNS threads in the traceback.
+#
+# Point the URI at a plain host before `src.config` is imported. The value is never connected
+# to -- mongomock intercepts the client -- it only has to parse without a lookup.
+os.environ["DEVELOPMENT_MODE"] = "1"
+os.environ["MONGO_URI_DEV"] = "mongodb://localhost:27017/pigeon_feed_test"
+
 import pytest
 import mongomock
 from datetime import datetime, timezone

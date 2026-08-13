@@ -24,8 +24,26 @@ def test_job_payload_maps_fields():
     assert p["title"] == "SE"
     assert p["tech_stack_must_have"] == ["python"]
     assert p["tech_stack_good_to_have"] == []
-    assert p["published_time"] == NOW
+    # The payload is JSON on the wire, so `_dt_to_str` serialises every datetime (commit
+    # 11c7622). This assertion still expected the raw object and had been failing since -- but
+    # the suite could not reach it: every test using `mock_db` blocked on a real DNS lookup and
+    # the run was killed at about 4%. Fixed 2026-08-14, which is what surfaced this.
+    assert p["published_time"] == NOW.isoformat()
     assert p["staffing_shell"] is True
+
+
+def test_a_naive_published_time_still_serialises():
+    """The two delivery paths hand this function datetimes of different kinds: the instant push
+    passes the aware object the adapter built, while the retry sweep passes what pymongo read
+    back, which is NAIVE because the client is not `tz_aware`. Both must produce a string."""
+    naive = datetime(2026, 7, 1)
+    p = job_payload({"_id": "j1", "published_time": naive})
+    assert p["published_time"] == "2026-07-01T00:00:00"
+    assert isinstance(p["published_time"], str)
+
+
+def test_a_missing_published_time_stays_none():
+    assert job_payload({"_id": "j1"})["published_time"] is None
 
 
 def test_delivers_and_marks_delivered(mocker):
