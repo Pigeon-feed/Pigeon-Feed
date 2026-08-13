@@ -2,8 +2,8 @@
 Scam + dedup helpers — shared by the ingest pipeline.
 
   1. hard_reject()  — outright scams (fee/deposit/WhatsApp-only/MLM...). The ONLY hard drop.
-  2. dedup_key()    — fuzzy key (company + normalized title + location) so the same role
-                      cross-posted across boards collapses; different locations stay separate.
+  2. dedup_key()    — company + normalized title, so the same posting cross-posted across
+                      boards collapses. Different titles are different jobs.
 
 Ghost heuristics (age/evergreen/category/staffing/role-mismatch) were removed as unreliable
 (see .plan/specs/2026-07-13-quality-filtering-framework.md §9.5): repost/age-laundering is now
@@ -83,26 +83,30 @@ def hard_reject(text):
 
 # ---------------- 2. fuzzy dedup ----------------
 _REQID_RE  = re.compile(r"[\(\[]?\b(?:req|requisition|job|id|ref|jr|r|posting)[\s#:_\-]*\d{2,}[\)\]]?", re.I)
-# Applied to the TITLE only (dedup_key keys location separately), so it must not contain
-# tokens that are ordinary English words. The two-letter state codes it used to carry
-# -- in|ka|mh|ts|ap|tn|dl|hr|up|wb -- were written for LOCATION matching and never reach a
-# location here, but they did strip real words out of titles and FALSE-MERGE distinct roles:
+# Applied to the TITLE only, so it must not contain tokens that are ordinary English words.
+# The two-letter state codes it used to carry -- in|ka|mh|ts|ap|tn|dl|hr|up|wb -- were written
+# for LOCATION matching and never reach a location here, but they did strip real words out of
+# titles and FALSE-MERGE distinct roles:
 #   "Manager, Supply Chain UP"  ==  "Manager, Supply Chain"
 #   "Scale Up Engineer"         ==  "Scale Engineer"
 #   "Engineer In Test"          ==  "Engineer Test"
 # A false merge means the second posting is dropped as a repost, i.e. silent recall loss.
-# Full city/state NAMES stay -- "Engineer - Bangalore" should still collapse onto "Engineer",
-# because the city is carried by the location component of the key.
+#
+# What it DOES strip is a city appended to the title, because that is how several boards render
+# one multi-city posting: "Central Category Manager - Pune" and "Central Category Manager" are
+# the same job, and "Software Engineer, iOS Core Product - Pune, India" is the same job as the
+# Ahmedabad and Mumbai copies of itself. Measured: 9 of the 109 merges on the live corpus.
 _CITY_RE   = re.compile(
     r"\b(bangalore|bengaluru|hyderabad|pune|mumbai|navi\s*mumbai|new\s*delhi|delhi|gurgaon|gurugram|"
     r"noida|chennai|kolkata|ahmedabad|jaipur|indore|kochi|coimbatore|remote|onsite|on[\s-]*site|"
     r"hybrid|india)\b", re.I)
-# `_SENIOR_RE` and `_YEARS_RE` lived here and were DELETED on 2026-08-14, along with the two
-# lines that applied them. They stripped seniority words and year ranges out of the title
-# before hashing, which is what merged "Senior Java Developer" with "Junior Java Developer" and
-# dropped the junior posting as a repost. Both are now part of the title, and the title is the
-# key. (`normalize.py` and `categorize.py` have their own, differently-shaped `_SENIOR_RE` for
-# banding and classification -- those are unrelated and still in use.)
+
+# `_SENIOR_RE` and `_YEARS_RE` were DELETED on 2026-08-14, not left unused.
+#
+# They stripped seniority and year ranges out of the title before hashing, which merged "Senior
+# Java Developer" with "Junior Java Developer" and dropped the junior posting as a repost. The
+# rule now is simply that different titles are different jobs, so there is nothing to strip --
+# and leaving the compiled patterns sitting here would invite exactly that mistake again.
 
 
 def dedup_key(title, company, location="", experience=None):
