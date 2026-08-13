@@ -97,9 +97,12 @@ _CITY_RE   = re.compile(
     r"\b(bangalore|bengaluru|hyderabad|pune|mumbai|navi\s*mumbai|new\s*delhi|delhi|gurgaon|gurugram|"
     r"noida|chennai|kolkata|ahmedabad|jaipur|indore|kochi|coimbatore|remote|onsite|on[\s-]*site|"
     r"hybrid|india)\b", re.I)
-_SENIOR_RE = re.compile(r"\b(senior|sr|junior|jr|lead|staff|principal|associate|iii|ii|iv|l[1-6]|"
-                        r"i{1,3})\b", re.I)
-_YEARS_RE  = re.compile(r"\b\d+\s*\+?\s*(?:-\s*\d+\s*)?years?\b", re.I)
+# `_SENIOR_RE` and `_YEARS_RE` lived here and were DELETED on 2026-08-14, along with the two
+# lines that applied them. They stripped seniority words and year ranges out of the title
+# before hashing, which is what merged "Senior Java Developer" with "Junior Java Developer" and
+# dropped the junior posting as a repost. Both are now part of the title, and the title is the
+# key. (`normalize.py` and `categorize.py` have their own, differently-shaped `_SENIOR_RE` for
+# banding and classification -- those are unrelated and still in use.)
 
 
 def dedup_key(title, company, location="", experience=None):

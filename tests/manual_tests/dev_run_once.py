@@ -75,7 +75,7 @@ JOBSPY_RESET_CACHE  = True   # durable by design; clear it so each E2E run start
 # Restrict the run to some boards. Three at once is hard to read when only one is being worked
 # on, and Indeed needs no proxy so it can be finished independently of the phones.
 # None = all of them. e.g. ["indeed"]
-JOBSPY_ONLY_SITES   = ["naukri"]
+JOBSPY_ONLY_SITES   = None      # all sites: indeed needs no phone, naukri/linkedin do
 EMBED               = True   # run the embedding sweep after ingest
 # deliver to the LIVE bot (needs the bot running -- pre-checked). Set DEV_NO_DELIVER=1 to
 # validate the ingest half (fetch -> pipeline -> write -> embed) without starting the bot.
