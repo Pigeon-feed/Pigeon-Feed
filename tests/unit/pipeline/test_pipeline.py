@@ -8,7 +8,7 @@ from datetime import datetime, timezone, timedelta
 from src.adapters.base import RawJob
 from src.pipeline import pipeline
 from src.pipeline.ghost import dedup_key
-from src.pipeline.normalize import normalize_location
+from src.pipeline.normalize import normalize_location, normalize_experience
 
 NOW = datetime(2026, 7, 1, tzinfo=timezone.utc)
 
@@ -105,7 +105,10 @@ def test_old_evergreen_job_no_longer_ghost_dropped():
 
 
 def test_dedup_drops_key_already_in_ledger():
-    key = dedup_key("Software Engineer", "Acme", normalize_location("Bengaluru, India"))
+    # Built exactly as `to_schema` builds it, INCLUDING the experience: the band is part of
+    # the key now, so a ledger entry written without it would never match a real row.
+    key = dedup_key("Software Engineer", "Acme", normalize_location("Bengaluru, India"),
+                    experience=normalize_experience(None, "Software Engineer"))
     db = _FakeDB(existing_keys=[key])
     stats = pipeline.ingest([_raw(title="Software Engineer", company="Acme")],
                             source_scoped=False, db=db, now=NOW)

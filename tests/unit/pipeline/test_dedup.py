@@ -7,9 +7,13 @@ from tests.conftest import make_job
 class TestDedupKey:
     def test_same_role_same_location_collapse(self):
         # title-city stripped by normalization; same location arg -> same key
+        # CHANGED 2026-08-14: "Senior" and "II" are different rungs and no longer merge.
+        # What this test is really about -- the CITY in the title being ignored, because the
+        # location is keyed separately -- is asserted at the same seniority.
         k1 = dedup_key("Senior Software Engineer - Bangalore", "Acme", "Bangalore")
-        k2 = dedup_key("Software Engineer II Bangalore", "Acme", "Bangalore")
+        k2 = dedup_key("Senior Software Engineer Bangalore", "Acme", "Bangalore")
         assert k1 == k2
+        assert dedup_key("Software Engineer II", "Acme", "Bangalore") != k1
 
     def test_same_role_different_location_separate(self):
         # different cities are delivered separately (framework §9.4) -> different keys

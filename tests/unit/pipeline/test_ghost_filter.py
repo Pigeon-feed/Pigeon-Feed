@@ -147,8 +147,17 @@ class TestDedupKeyDoesNotEatRealWords:
     def test_remote_still_collapses(self):
         assert dedup_key("Backend Engineer (Remote)", "acme") == dedup_key("Backend Engineer", "acme")
 
-    def test_seniority_and_reqid_still_collapse(self):
-        assert dedup_key("Senior Backend Engineer REQ-1234", "acme") == dedup_key("Backend Engineer", "acme")
+    def test_the_reqid_still_collapses(self):
+        assert dedup_key("Backend Engineer REQ-1234", "acme") == dedup_key("Backend Engineer", "acme")
+
+    def test_seniority_no_longer_collapses(self):
+        """CHANGED 2026-08-14. This used to assert that "Senior Backend Engineer" and
+        "Backend Engineer" were one key -- which also made Senior and JUNIOR one key, so the
+        junior posting was dropped as a repost and never delivered. Seniority is now
+        canonicalized into the key instead of deleted from it, so abbreviations still collapse
+        (senior == sr) while the bands stay apart."""
+        assert dedup_key("Senior Backend Engineer REQ-1234", "acme") != dedup_key("Backend Engineer", "acme")
+        assert dedup_key("Senior Backend Engineer", "acme") == dedup_key("Sr Backend Engineer", "acme")
 
     def test_different_locations_stay_separate(self):
         assert dedup_key("Engineer", "acme", "bangalore") != dedup_key("Engineer", "acme", "hyderabad")

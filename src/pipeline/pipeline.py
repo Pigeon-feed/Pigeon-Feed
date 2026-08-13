@@ -43,6 +43,10 @@ def to_schema(raw, category: str, *, status: str, expire_at: datetime,
     """Build a JobSchema from a RawJob + the pipeline's classify/quality verdicts."""
     title = raw.title.strip()
     loc = normalize_location(raw.location)
+    # Parsed ONCE. It used to be called twice -- for the field and again for the detail_status
+    # decision -- which is wasted work on every row and two call sites that could disagree the
+    # moment the function stops being pure. It now also feeds the dedup key.
+    exp_norm = normalize_experience(raw.experience, title)
     return JobSchema(
         _id=_job_id(raw.url),
         title=title[:200],
@@ -55,16 +59,20 @@ def to_schema(raw, category: str, *, status: str, expire_at: datetime,
         source=raw.source,
         category=category,
         published_time=raw.published,
-        experience_required=normalize_experience(raw.experience, title),
+        experience_required=exp_norm,
         # Only 'owed' when the source says so AND the title could not place it either.
         detail_status=("pending" if getattr(raw, "detail_pending", False)
-                       and not normalize_experience(raw.experience, title) else None),
+                       and not exp_norm else None),
         job_summary=_summary(category, raw.company),
         status=status,
         updated_at=now,
         delivered=delivered,
         expireAt=expire_at,
-        dedup_key=dedup_key(title, raw.company, loc),
+        # The experience band is part of the key: a senior and a junior posting of the same
+        # role at the same company are different jobs, and merging them dropped one of them
+        # silently. Computed once here and reused, so the value in the key is exactly the
+        # value stored on the document.
+        dedup_key=dedup_key(title, raw.company, loc, experience=exp_norm),
         quality_tier=quality,
         staffing_shell=_is_blocked(raw.company),
         first_seen=now,
