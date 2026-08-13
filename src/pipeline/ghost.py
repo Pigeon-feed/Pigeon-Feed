@@ -101,87 +101,64 @@ _SENIOR_RE = re.compile(r"\b(senior|sr|junior|jr|lead|staff|principal|associate|
                         r"i{1,3})\b", re.I)
 _YEARS_RE  = re.compile(r"\b\d+\s*\+?\s*(?:-\s*\d+\s*)?years?\b", re.I)
 
-# Seniority is CANONICALIZED into the key, not deleted from it.
-#
-# It used to be stripped along with the city and the req-id, on the theory that "Senior Java
-# Developer" and "Sr Java Developer" are the same posting written twice -- which is true. But
-# deleting the word also made "Senior Java Developer" and "JUNIOR Java Developer" the same key,
-# so the junior role was dropped as a repost of the senior one. Those are different jobs for
-# different people, and a wrongly-merged pair is silent recall loss: the second posting is never
-# delivered to anyone.
-#
-# Verified on the 6,813 live production jobs: 26.3% of titles carry one of these tokens
-# (senior 739, lead 364, associate 240, sr 133, staff 116, principal 83, junior 76, plus the
-# roman/L levels). Mapping instead of deleting keeps the abbreviation collapse -- senior and sr
-# both become "sr" -- while keeping the bands apart.
-_SENIORITY_CANON = {
-    "senior": "sr", "sr": "sr",
-    "junior": "jr", "jr": "jr",
-    "lead": "lead",
-    "staff": "staff",
-    "principal": "principal",
-    "associate": "assoc",
-    # Numeric ladders. "Engineer II" and "Engineer III" are different rungs, and so are L2 and
-    # L5 -- collapsing them was the same defect in another notation.
-    "i": "lvl1", "ii": "lvl2", "iii": "lvl3", "iv": "lvl4",
-    "l1": "lvl1", "l2": "lvl2", "l3": "lvl3", "l4": "lvl4", "l5": "lvl5", "l6": "lvl6",
-}
 
+def dedup_key(title, company, location="", experience=None):
+    """The SAME job posted on more than one board -> one key. Company + title, and nothing else.
 
-def _seniority_tokens(title: str) -> str:
-    """The canonical seniority band(s) a title names, as a stable sorted string.
+    WHAT THIS ANSWERS, AND WHAT IT DOES NOT
+    ---------------------------------------
+    Exactly one question: "have we already seen this posting somewhere else?" It is not a
+    relevance judgement. Anything in the key that is not needed to answer that question is a
+    way for the same job to get two keys, or for two different jobs to share one.
 
-    Sorted and de-duplicated so word ORDER cannot split a key: "Senior Lead Engineer" and
-    "Lead Senior Engineer" are one role. Empty when the title names no band, which is the
-    73.7% case and keeps those keys exactly as they were.
-    """
-    found = {_SENIORITY_CANON[m.lower()]
-             for m in _SENIOR_RE.findall(title or "")
-             if m.lower() in _SENIORITY_CANON}
-    return ".".join(sorted(found))
+    WHY ONLY TITLE + COMPANY
+    ------------------------
+    They are the only two fields every board reliably carries. Including a field that one board
+    omits SPLITS the same job into two keys, which is the exact failure this exists to prevent:
 
+      * `location` was in the key until 2026-08-14. Measured over the 6,833 live production
+        jobs, removing it collapses 80 further duplicate groups -- including a job whose own
+        title says "Remote" listed separately under Hyderabad, Chandigarh and Bangalore, and the
+        same requisition carried by Indeed at state level ("Maharashtra") and by Naukri at city
+        level ("Mumbai"). Those were reaching users two and three times.
+      * `experience` is present on Greenhouse and absent on LinkedIn for the same requisition,
+        so keying on it guarantees a duplicate whenever a job appears on both.
 
-# Distinct from None, so "the caller did not supply experience" (legacy RSS path) is a
-# different thing from "the caller supplied an unknown experience" (structured path, 18% of
-# rows). Using None for both meant a job whose experience parsed to None keyed differently
-# from one that parsed to "" -- a split on nothing, and 18% of rows is a lot of nothing.
-_NO_EXP = object()
+    WHY SENIORITY IS NO LONGER TOUCHED
+    ----------------------------------
+    The title used to have `senior|junior|lead|staff|II|III|L2...` stripped out before hashing,
+    which merged "Senior Java Developer" with "Junior Java Developer" -- different jobs for
+    different people -- and the junior posting was dropped as a repost and never delivered.
 
+    Keeping the words IS the fix. Different titles are different keys, with no special handling,
+    no canonical map and no ranking of one form over another. "Senior Lead" and "Lead Senior"
+    are two keys and the user receives both; only an EXACT title repeat at the same company is
+    a duplicate.
 
-def dedup_key(title, company, location="", experience=_NO_EXP):
-    """Normalize away city / req-id / year phrasing so the same role across postings maps to one
-    key. Keyed by company + normalized title + location + SENIORITY + EXPERIENCE BAND — so the
-    same role in DIFFERENT cities, or at a different level, stays separate, while cross-posts of
-    the same (company, role, location, level) collapse. The gap-aware collapse + ATS-preference
-    live in db.dedup_and_ledger.
+    WHAT IS STILL NORMALIZED
+    ------------------------
+    Formatting noise and provable board artifacts only -- never meaning:
 
-    A multi-city location is treated as an unordered SET: normalize_location now preserves every
-    city a posting names, and the source's array order is not stable (Unstop returns
-    `jobDetail.locations` in no particular order), so "Bangalore, Mumbai" and "Mumbai, Bangalore"
-    must land on the same key or the same posting would dedup against itself across runs.
+      * case, punctuation and whitespace, so "Module Lead (Java)" == "Module Lead - Java";
+      * requisition ids, which are per-board by definition ("Backend Engineer REQ-1234");
+      * a CITY appended to the title, which is how several boards render a multi-city posting
+        ("Central Category Manager - Pune", "Software Engineer, iOS Core Product - Pune, India").
 
-    `experience` is the NORMALIZED experience string (`JobSchema.experience_required`), banded
-    here to entry/junior/mid/senior/unknown before it enters the key. Banding rather than using
-    the raw string is what makes this safe: "3-5 years" and "3+ years" are the same posting
-    phrased twice and must not split, while a fresher role and a senior role must not merge.
-    Measured on the 6,813 live production jobs, no (company, title, location) group disagreed on
-    its experience value, so adding this splits nothing that is currently merged.
+    Verified against all 6,833 production jobs: 11 keys cover more than one raw title, and NONE
+    of them differ in seniority. Every one is a city suffix or punctuation.
 
-    Omitting `experience` keeps the old shape, which is what the RSS/enrichment path does -- it
-    builds its key before the experience is known.
+    THE TIME COMPONENT is in `db.dedup_and_ledger`, not here: a key seen again within
+    `LEDGER_GAP_DAYS` (21) is a repost and dropped; seen again after that it is a new hiring
+    cycle and delivered as fresh.
+
+    `location` and `experience` are accepted and DELIBERATELY IGNORED. Keeping them in the
+    signature means the call sites still read honestly about what they hold, and makes this a
+    one-line change if the decision is ever revisited.
     """
     t = (title or "").lower()
-    # Seniority is read from the RAW title before the strip, then re-attached below.
-    seniority = _seniority_tokens(title)
-    for rx in (_REQID_RE, _YEARS_RE, _CITY_RE, _SENIOR_RE):
+    for rx in (_REQID_RE, _CITY_RE):
         t = rx.sub(" ", t)
     t = re.sub(r"[^a-z0-9 ]", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
     c = re.sub(r"[^a-z0-9]", "", (company or "").lower())
-    parts = sorted(p.strip() for p in str(location or "").lower().split(",") if p.strip())
-    loc = re.sub(r"[^a-z0-9]", "", "".join(parts))
-    # Imported here, not at module scope: normalize.py imports nothing from ghost.py today, and
-    # a top-level import would create a cycle the moment it does.
-    from src.pipeline.normalize import experience_band
-    band = "" if experience is _NO_EXP else experience_band(experience)
-    return hashlib.md5(f"{c}|{t}|{loc}|{seniority}|{band}".encode("utf-8")).hexdigest()
+    return hashlib.md5(f"{c}|{t}".encode("utf-8")).hexdigest()

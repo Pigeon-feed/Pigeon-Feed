@@ -68,10 +68,10 @@ def to_schema(raw, category: str, *, status: str, expire_at: datetime,
         updated_at=now,
         delivered=delivered,
         expireAt=expire_at,
-        # The experience band is part of the key: a senior and a junior posting of the same
-        # role at the same company are different jobs, and merging them dropped one of them
-        # silently. Computed once here and reused, so the value in the key is exactly the
-        # value stored on the document.
+        # Company + title only. `loc` and `exp_norm` are passed for readability and are
+        # deliberately ignored by the key -- see the reasoning in ghost.dedup_key: a field one
+        # board omits splits the same job into two keys, which is the failure dedup exists to
+        # prevent.
         dedup_key=dedup_key(title, raw.company, loc, experience=exp_norm),
         quality_tier=quality,
         staffing_shell=_is_blocked(raw.company),

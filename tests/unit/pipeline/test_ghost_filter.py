@@ -150,14 +150,19 @@ class TestDedupKeyDoesNotEatRealWords:
     def test_the_reqid_still_collapses(self):
         assert dedup_key("Backend Engineer REQ-1234", "acme") == dedup_key("Backend Engineer", "acme")
 
-    def test_seniority_no_longer_collapses(self):
+    def test_seniority_is_left_alone(self):
         """CHANGED 2026-08-14. This used to assert that "Senior Backend Engineer" and
         "Backend Engineer" were one key -- which also made Senior and JUNIOR one key, so the
-        junior posting was dropped as a repost and never delivered. Seniority is now
-        canonicalized into the key instead of deleted from it, so abbreviations still collapse
-        (senior == sr) while the bands stay apart."""
-        assert dedup_key("Senior Backend Engineer REQ-1234", "acme") != dedup_key("Backend Engineer", "acme")
-        assert dedup_key("Senior Backend Engineer", "acme") == dedup_key("Sr Backend Engineer", "acme")
+        junior posting was dropped as a repost and never delivered.
 
-    def test_different_locations_stay_separate(self):
-        assert dedup_key("Engineer", "acme", "bangalore") != dedup_key("Engineer", "acme", "hyderabad")
+        Seniority is now simply not touched. Different titles are different jobs, full stop:
+        "Senior" and "Sr" are two keys and the user receives both. That is the intended
+        behaviour, not a regression -- an extra delivery is a far smaller harm than a posting
+        nobody ever sees."""
+        assert dedup_key("Senior Backend Engineer", "acme") != dedup_key("Backend Engineer", "acme")
+        assert dedup_key("Senior Backend Engineer", "acme") != dedup_key("Sr Backend Engineer", "acme")
+        assert dedup_key("Senior Backend Engineer", "acme") != dedup_key("Junior Backend Engineer", "acme")
+
+    def test_location_is_not_part_of_the_key(self):
+        """See test_dedup.py: it split one posting far more often than it separated two."""
+        assert dedup_key("Engineer", "acme", "bangalore") == dedup_key("Engineer", "acme", "hyderabad")

@@ -1,118 +1,94 @@
-"""A senior role and a junior role are different jobs and must not share a dedup key.
+"""The dedup key answers one question: is this the SAME job we already saw on another board?
 
-Seniority used to be STRIPPED from the title before hashing, alongside the city and the
-requisition id. The intent was right -- "Senior Java Developer" and "Sr Java Developer" are one
-posting written twice -- but deleting the word also merged "Senior" with "Junior", so the junior
-posting was dropped as a repost of the senior one and never reached anyone. Silent recall loss,
-and the worst kind: the two roles are for completely different people.
+Company + title, and nothing else. Two rules follow from that, and they are the whole design:
 
-26.3% of the 6,813 live production titles carry one of these tokens, so this was not a corner
-case waiting to happen.
+  * different titles are DIFFERENT jobs, so the user receives both. "Senior Java Developer" and
+    "Junior Java Developer" are different jobs for different people; so are "Senior Lead" and
+    "Lead Senior". No canonical map, no ranking of one form over another.
+  * only an EXACT title repeat at the same company is a duplicate.
+
+The title used to have seniority STRIPPED out before hashing, which merged senior with junior
+and dropped the junior posting as a repost -- it never reached anyone. Location and experience
+used to be in the key too, which caused the opposite failure: a board that omits either one
+gives the same job a second key, and the user is sent it twice.
 """
 import pytest
 
 from src.pipeline.ghost import dedup_key
 
-C, L = "Acme Corp", "Bangalore"
+C = "Acme Corp"
 
 
-def k(title, experience=None, company=C, location=L):
+def k(title, company=C, location="", experience=None):
     return dedup_key(title, company, location, experience=experience)
 
 
-# ------------------------------------------------------------------ must SPLIT
+# ------------------------------------------------------------------ different job -> both sent
 @pytest.mark.parametrize("a,b", [
     ("Senior Java Developer", "Junior Java Developer"),
     ("Senior Java Developer", "Java Developer"),
+    ("Senior Java Developer", "Sr Java Developer"),
+    ("Senior Lead Engineer", "Lead Senior Engineer"),
     ("Software Engineer II", "Software Engineer III"),
     ("Associate Software Engineer", "Software Engineer"),
     ("Lead SRE", "Staff SRE"),
-    ("Principal Architect", "Senior Architect"),
     ("Data Engineer L2", "Data Engineer L5"),
-    ("QA Engineer I", "QA Engineer II"),
+    ("Software Engineer (3-5 years)", "Software Engineer (5-8 years)"),
 ])
-def test_different_levels_are_different_jobs(a, b):
-    assert k(a) != k(b), f"{a!r} and {b!r} collapsed into one posting"
+def test_a_different_title_is_a_different_job(a, b):
+    assert k(a) != k(b), f"{a!r} and {b!r} collapsed; one of them would never be delivered"
 
 
-# ------------------------------------------------------------------ must still MERGE
+# ------------------------------------------------------------------ same job -> one key
 @pytest.mark.parametrize("a,b", [
-    ("Senior Java Developer", "Sr Java Developer"),
-    ("Senior Java Developer", "SENIOR JAVA DEVELOPER"),
-    ("Jr Python Developer", "Junior Python Developer"),
-    ("Sr. Backend Engineer", "Senior Backend Engineer"),
-    # word order must not matter, or the same role splits on phrasing
-    ("Senior Lead Engineer", "Lead Senior Engineer"),
-    # the things that were ALWAYS meant to be stripped still are
-    ("Backend Engineer - Bangalore", "Backend Engineer"),
-    ("Backend Engineer (Req 12345)", "Backend Engineer"),
-    ("Software Engineer (3-5 years)", "Software Engineer"),
+    ("Senior Java Developer", "SENIOR JAVA DEVELOPER"),          # case
+    ("Module Lead (Java)", "Module Lead - Java"),                # punctuation
+    ("Backend Engineer  Remote", "Backend Engineer Remote"),     # whitespace
+    ("Backend Engineer REQ-1234", "Backend Engineer"),           # per-board requisition id
+    ("Central Category Manager - Pune", "Central Category Manager"),   # city appended
+    ("Software Engineer, iOS Core Product - Pune, India",
+     "Software Engineer, iOS Core Product - Ahmedabad, India"),
 ])
-def test_the_same_role_written_twice_still_collapses(a, b):
-    assert k(a) == k(b), f"{a!r} and {b!r} split into two postings"
+def test_the_same_posting_written_two_ways_is_one_job(a, b):
+    assert k(a) == k(b), f"{a!r} and {b!r} split; the user would be sent it twice"
 
 
-def test_a_title_with_no_seniority_is_unaffected():
-    """73.7% of real titles. Their keys must not move just because the rule changed."""
-    assert k("Backend Engineer") == k("backend engineer")
+def test_an_exact_repeat_at_the_same_company_is_a_duplicate():
+    assert k("Senior Lead Engineer") == k("Senior Lead Engineer")
 
 
-# ------------------------------------------------------------------ the experience band
-@pytest.mark.parametrize("a,b", [
-    ("0-1 years", "5-8 years"),
-    ("Entry-level", "Senior-level"),
-    ("Fresher", "8+ years"),
-])
-def test_different_experience_bands_are_different_jobs(a, b):
-    assert k("Java Developer", a) != k("Java Developer", b)
+# ------------------------------------------------------------------ what is NOT in the key
+def test_location_is_not_in_the_key():
+    """Measured over 6,833 production jobs: dropping location collapses 80 further duplicate
+    groups, including a job whose own title says Remote listed under three separate cities, and
+    one requisition carried by Indeed at state level and Naukri at city level."""
+    assert k("Backend Engineer", location="Bangalore") == k("Backend Engineer", location="Pune")
+    assert k("Backend Engineer", location="Maharashtra") == k("Backend Engineer", location="Mumbai")
+    assert k("Backend Engineer", location="") == k("Backend Engineer", location="Bangalore")
 
 
-@pytest.mark.parametrize("a,b", [
-    # Banding is what makes this safe: the same posting phrased two ways must not split.
-    ("3-5 years", "3+ years"),
-    ("2-4 years", "2-3 years"),
-    ("5-8 years", "6-9 years"),
-])
-def test_phrasing_noise_in_the_experience_does_not_split(a, b):
-    assert k("Java Developer", a) == k("Java Developer", b)
+def test_experience_is_not_in_the_key():
+    """Greenhouse states it and LinkedIn does not, for the same requisition. Keying on it
+    guarantees a duplicate every time a job appears on both."""
+    assert k("Backend Engineer", experience="0-1 years") == k("Backend Engineer", experience=None)
+    assert k("Backend Engineer", experience="5-8 years") == k("Backend Engineer", experience="")
 
 
-def test_the_known_limit_of_banding_is_a_boundary_straddle():
-    """Honest about what banding does NOT solve. Two phrasings of one posting that fall either
-    side of a band cut point still split -- "6-9 years" is mid, "7-10 years" is senior. The
-    bands are entry/junior/mid/senior at 1/3/6 years, so this needs the two numbers to differ
-    across a cut, which is rarer than the phrasing noise the banding absorbs. Recorded here so
-    the trade-off is visible rather than discovered."""
-    assert k("Java Developer", "6-9 years") != k("Java Developer", "7-10 years")
-
-
-@pytest.mark.parametrize("missing", [None, "", "  ", "Not specified", "N/A"])
-def test_every_spelling_of_unknown_experience_agrees(missing):
-    """18% of production rows have no experience. If a null keyed differently from an empty
-    string, that is a split on nothing -- across a fifth of the corpus."""
-    assert k("Java Developer", missing) == k("Java Developer", None)
-
-
-def test_omitting_experience_entirely_is_a_distinct_legacy_shape():
-    """The RSS/enrichment path builds its key before the experience is known, so it passes
-    nothing. That is deliberately its own shape rather than silently banding to 'unknown'."""
-    assert dedup_key("Java Developer", C, L) != k("Java Developer", None)
-
-
-# ------------------------------------------------------------------ unchanged contracts
-def test_location_still_separates_the_same_role_in_two_cities():
-    assert k("Backend Engineer", location="Bangalore") != k("Backend Engineer", location="Pune")
-
-
-def test_a_multi_city_posting_is_order_independent():
-    assert (k("Backend Engineer", location="Bangalore, Mumbai")
-            == k("Backend Engineer", location="Mumbai, Bangalore"))
-
-
-def test_company_still_separates():
+# ------------------------------------------------------------------ company still separates
+def test_the_same_title_at_two_companies_is_two_jobs():
     assert k("Backend Engineer", company="Acme") != k("Backend Engineer", company="Globex")
 
 
+def test_company_formatting_is_normalized():
+    assert k("Backend Engineer", company="Acme Corp") == k("Backend Engineer", company="acme-corp")
+
+
+# ------------------------------------------------------------------ shape
 def test_the_key_is_a_stable_hash():
-    assert k("Senior Java Developer", "3-5 years") == k("Senior Java Developer", "3-5 years")
+    assert k("Senior Java Developer") == k("Senior Java Developer")
     assert len(k("Senior Java Developer")) == 32
+
+
+def test_a_missing_title_or_company_does_not_raise():
+    assert len(dedup_key(None, None)) == 32
+    assert len(dedup_key("", "")) == 32
