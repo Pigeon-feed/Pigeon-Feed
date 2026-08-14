@@ -23,8 +23,13 @@ env:
   IMAGE: ghcr.io/pigeon-feed/pigeon-feed
 
 jobs:
+  # timeout-minutes on each job is a runaway guard only. Measured durations are test ~40s,
+  # build-push ~55s, deploy ~60s, so every ceiling below is at least 15x the real cost. It exists
+  # because a stuck job otherwise runs for GitHub's 6-hour default; two superseded runs in the
+  # bot repo burned 15 and 43 minutes that way.
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       DEVELOPMENT_MODE: "1"          # skip OCI secret load; tests use mongomock, no real creds
     steps:
@@ -43,6 +48,7 @@ jobs:
   build-push:
     needs: test                       # never build/deploy a red tree
     runs-on: ubuntu-latest
+    timeout-minutes: 30               # ARM emulation is the slow part; ~55s today
     outputs:
       sha: ${{ steps.vars.outputs.sha }}
     steps:
@@ -76,6 +82,7 @@ jobs:
   deploy:
     needs: build-push
     runs-on: ubuntu-latest
+    timeout-minutes: 20               # SSH pull + recreate + healthcheck; ~60s today
     steps:
       - name: Pull + recreate on the OCI server (SSH)
         uses: appleboy/ssh-action@v1

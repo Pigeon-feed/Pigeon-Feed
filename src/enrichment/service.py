@@ -86,7 +86,7 @@ class JobWorkerService:
         self.db = Database()
 
         # Qdrant + sentence-transformers RETIRED (Phase 2): every job is embedded locally
-        # with fastembed into Mongo via the L0 sweep (embed_pending_jobs), so this worker
+        # with fastembed into Mongo inline at the processed-flip, so this worker
         # holds no vector store. (vector_store.py + torch/qdrant deps removed with CI/CD.)
         self.vector_store = None
 
@@ -155,9 +155,30 @@ class JobWorkerService:
                 return "null"
         return str(salary) if salary is not None else "null"
 
+    @staticmethod
+    def _inline_embedding(fields: dict) -> dict:
+        """Vector fields for an RSS row, built from its FINAL text. Never raises.
+
+        Returns `{}` on failure rather than a `pending` marker, so the row keeps whatever
+        status it already had -- there is no sweep to honour a promise of a retry.
+        """
+        from src.pipeline.embed import job_embed_text, embed_texts, to_bindata
+
+        text = job_embed_text(fields)
+        if not text:
+            return {}
+        try:
+            return {"embedding": to_bindata(embed_texts([text])[0]),
+                    "embedding_status": "done"}
+        except Exception:
+            logger.exception("RSS inline embedding failed; row ships with no vector", extra={
+                "event": "embed_inline_failed", "service": "JobWorkerService",
+                "event_category": "vector_storage"})
+            return {"embedding_status": "failed"}
+
     async def _store_job_embedding(self, job_id: str, text: str, metadata: dict) -> bool:
-        """Retired: embeddings are written to Mongo by the L0 universal-embedding sweep
-        (embed_pending_jobs), not here. No-op kept so the base worker's call sites are safe;
+        """Retired: the vector is written by `_inline_embedding`, in the same update that flips
+        the row to `processed`. No-op kept so the base worker's call sites are safe;
         EnrichmentWorker (the one actually run) also overrides this."""
         return False
 
@@ -272,6 +293,22 @@ class JobWorkerService:
                 # Location-aware to match the structured path (framework §9.4).
                 "dedup_key": dedup_key(job.title, company, normalize_location(location)),
             }
+
+            # Embed HERE, in the same write that flips the row to `processed`.
+            #
+            # The RSS path does not go through `pipeline.ingest` (the discoverer calls
+            # `add_jobs` directly), so it does not get the pipeline's inline embedding -- and
+            # since the retry sweep was removed on 2026-08-10, nothing else would ever give
+            # these rows a vector. This is the equivalent hook for this path.
+            #
+            # It has to be at the FLIP, not at discovery: a discovered RSS row has no company,
+            # no location and no summary yet, so a vector built then would describe a mostly
+            # empty document and would be stale the moment extraction filled the fields in.
+            #
+            # Same contract as the structured path: never blocks the write, never raises.
+            update_data.update(self._inline_embedding({
+                "title": job.title, "company": company, "category": job.category,
+                "location": location, "job_summary": job_summary}))
 
             self.db.update_job_details(job_id, update_data)
 

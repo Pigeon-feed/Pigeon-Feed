@@ -2,8 +2,8 @@
 Scam + dedup helpers — shared by the ingest pipeline.
 
   1. hard_reject()  — outright scams (fee/deposit/WhatsApp-only/MLM...). The ONLY hard drop.
-  2. dedup_key()    — fuzzy key (company + normalized title + location) so the same role
-                      cross-posted across boards collapses; different locations stay separate.
+  2. dedup_key()    — company + normalized title, so the same posting cross-posted across
+                      boards collapses. Different titles are different jobs.
 
 Ghost heuristics (age/evergreen/category/staffing/role-mismatch) were removed as unreliable
 (see .plan/specs/2026-07-13-quality-filtering-framework.md §9.5): repost/age-laundering is now
@@ -83,42 +83,89 @@ def hard_reject(text):
 
 # ---------------- 2. fuzzy dedup ----------------
 _REQID_RE  = re.compile(r"[\(\[]?\b(?:req|requisition|job|id|ref|jr|r|posting)[\s#:_\-]*\d{2,}[\)\]]?", re.I)
-# Applied to the TITLE only (dedup_key keys location separately), so it must not contain
-# tokens that are ordinary English words. The two-letter state codes it used to carry
-# -- in|ka|mh|ts|ap|tn|dl|hr|up|wb -- were written for LOCATION matching and never reach a
-# location here, but they did strip real words out of titles and FALSE-MERGE distinct roles:
+# Applied to the TITLE only, so it must not contain tokens that are ordinary English words.
+# The two-letter state codes it used to carry -- in|ka|mh|ts|ap|tn|dl|hr|up|wb -- were written
+# for LOCATION matching and never reach a location here, but they did strip real words out of
+# titles and FALSE-MERGE distinct roles:
 #   "Manager, Supply Chain UP"  ==  "Manager, Supply Chain"
 #   "Scale Up Engineer"         ==  "Scale Engineer"
 #   "Engineer In Test"          ==  "Engineer Test"
 # A false merge means the second posting is dropped as a repost, i.e. silent recall loss.
-# Full city/state NAMES stay -- "Engineer - Bangalore" should still collapse onto "Engineer",
-# because the city is carried by the location component of the key.
+#
+# What it DOES strip is a city appended to the title, because that is how several boards render
+# one multi-city posting: "Central Category Manager - Pune" and "Central Category Manager" are
+# the same job, and "Software Engineer, iOS Core Product - Pune, India" is the same job as the
+# Ahmedabad and Mumbai copies of itself. Measured: 9 of the 109 merges on the live corpus.
 _CITY_RE   = re.compile(
     r"\b(bangalore|bengaluru|hyderabad|pune|mumbai|navi\s*mumbai|new\s*delhi|delhi|gurgaon|gurugram|"
     r"noida|chennai|kolkata|ahmedabad|jaipur|indore|kochi|coimbatore|remote|onsite|on[\s-]*site|"
     r"hybrid|india)\b", re.I)
-_SENIOR_RE = re.compile(r"\b(senior|sr|junior|jr|lead|staff|principal|associate|iii|ii|iv|l[1-6]|"
-                        r"i{1,3})\b", re.I)
-_YEARS_RE  = re.compile(r"\b\d+\s*\+?\s*(?:-\s*\d+\s*)?years?\b", re.I)
+
+# `_SENIOR_RE` and `_YEARS_RE` were DELETED on 2026-08-14, not left unused.
+#
+# They stripped seniority and year ranges out of the title before hashing, which merged "Senior
+# Java Developer" with "Junior Java Developer" and dropped the junior posting as a repost. The
+# rule now is simply that different titles are different jobs, so there is nothing to strip --
+# and leaving the compiled patterns sitting here would invite exactly that mistake again.
 
 
-def dedup_key(title, company, location=""):
-    """Normalize away city / seniority / req-id / years so the same role across postings maps
-    to one key. Keyed by company + normalized title + normalized location — so the same role
-    in DIFFERENT cities stays separate (delivered per location, framework §9.4) while cross-
-    posts of the same (company, role, location) collapse. The gap-aware collapse + ATS-preference
-    live in db.dedup_and_ledger.
+def dedup_key(title, company, location="", experience=None):
+    """The SAME job posted on more than one board -> one key. Company + title, and nothing else.
 
-    A multi-city location is treated as an unordered SET: normalize_location now preserves every
-    city a posting names, and the source's array order is not stable (Unstop returns
-    `jobDetail.locations` in no particular order), so "Bangalore, Mumbai" and "Mumbai, Bangalore"
-    must land on the same key or the same posting would dedup against itself across runs."""
+    WHAT THIS ANSWERS, AND WHAT IT DOES NOT
+    ---------------------------------------
+    Exactly one question: "have we already seen this posting somewhere else?" It is not a
+    relevance judgement. Anything in the key that is not needed to answer that question is a
+    way for the same job to get two keys, or for two different jobs to share one.
+
+    WHY ONLY TITLE + COMPANY
+    ------------------------
+    They are the only two fields every board reliably carries. Including a field that one board
+    omits SPLITS the same job into two keys, which is the exact failure this exists to prevent:
+
+      * `location` was in the key until 2026-08-14. Measured over the 6,833 live production
+        jobs, removing it collapses 80 further duplicate groups -- including a job whose own
+        title says "Remote" listed separately under Hyderabad, Chandigarh and Bangalore, and the
+        same requisition carried by Indeed at state level ("Maharashtra") and by Naukri at city
+        level ("Mumbai"). Those were reaching users two and three times.
+      * `experience` is present on Greenhouse and absent on LinkedIn for the same requisition,
+        so keying on it guarantees a duplicate whenever a job appears on both.
+
+    WHY SENIORITY IS NO LONGER TOUCHED
+    ----------------------------------
+    The title used to have `senior|junior|lead|staff|II|III|L2...` stripped out before hashing,
+    which merged "Senior Java Developer" with "Junior Java Developer" -- different jobs for
+    different people -- and the junior posting was dropped as a repost and never delivered.
+
+    Keeping the words IS the fix. Different titles are different keys, with no special handling,
+    no canonical map and no ranking of one form over another. "Senior Lead" and "Lead Senior"
+    are two keys and the user receives both; only an EXACT title repeat at the same company is
+    a duplicate.
+
+    WHAT IS STILL NORMALIZED
+    ------------------------
+    Formatting noise and provable board artifacts only -- never meaning:
+
+      * case, punctuation and whitespace, so "Module Lead (Java)" == "Module Lead - Java";
+      * requisition ids, which are per-board by definition ("Backend Engineer REQ-1234");
+      * a CITY appended to the title, which is how several boards render a multi-city posting
+        ("Central Category Manager - Pune", "Software Engineer, iOS Core Product - Pune, India").
+
+    Verified against all 6,833 production jobs: 11 keys cover more than one raw title, and NONE
+    of them differ in seniority. Every one is a city suffix or punctuation.
+
+    THE TIME COMPONENT is in `db.dedup_and_ledger`, not here: a key seen again within
+    `LEDGER_GAP_DAYS` (21) is a repost and dropped; seen again after that it is a new hiring
+    cycle and delivered as fresh.
+
+    `location` and `experience` are accepted and DELIBERATELY IGNORED. Keeping them in the
+    signature means the call sites still read honestly about what they hold, and makes this a
+    one-line change if the decision is ever revisited.
+    """
     t = (title or "").lower()
-    for rx in (_REQID_RE, _YEARS_RE, _CITY_RE, _SENIOR_RE):
+    for rx in (_REQID_RE, _CITY_RE):
         t = rx.sub(" ", t)
     t = re.sub(r"[^a-z0-9 ]", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
     c = re.sub(r"[^a-z0-9]", "", (company or "").lower())
-    parts = sorted(p.strip() for p in str(location or "").lower().split(",") if p.strip())
-    loc = re.sub(r"[^a-z0-9]", "", "".join(parts))
-    return hashlib.md5(f"{c}|{t}|{loc}".encode("utf-8")).hexdigest()
+    return hashlib.md5(f"{c}|{t}".encode("utf-8")).hexdigest()

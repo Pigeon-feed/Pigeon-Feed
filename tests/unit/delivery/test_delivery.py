@@ -18,11 +18,32 @@ def _fake_db(docs):
 
 def test_job_payload_maps_fields():
     p = job_payload({"_id": "j1", "title": "SE", "job_url": "u", "company": "Acme",
-                     "category": "software", "tech_stack_must_have": ["python"]})
+                     "category": "software", "tech_stack_must_have": ["python"],
+                     "published_time": NOW, "staffing_shell": True})
     assert p["id"] == "j1"
     assert p["title"] == "SE"
     assert p["tech_stack_must_have"] == ["python"]
     assert p["tech_stack_good_to_have"] == []
+    # The payload is JSON on the wire, so `_dt_to_str` serialises every datetime (commit
+    # 11c7622). This assertion still expected the raw object and had been failing since -- but
+    # the suite could not reach it: every test using `mock_db` blocked on a real DNS lookup and
+    # the run was killed at about 4%. Fixed 2026-08-14, which is what surfaced this.
+    assert p["published_time"] == NOW.isoformat()
+    assert p["staffing_shell"] is True
+
+
+def test_a_naive_published_time_still_serialises():
+    """The two delivery paths hand this function datetimes of different kinds: the instant push
+    passes the aware object the adapter built, while the retry sweep passes what pymongo read
+    back, which is NAIVE because the client is not `tz_aware`. Both must produce a string."""
+    naive = datetime(2026, 7, 1)
+    p = job_payload({"_id": "j1", "published_time": naive})
+    assert p["published_time"] == "2026-07-01T00:00:00"
+    assert isinstance(p["published_time"], str)
+
+
+def test_a_missing_published_time_stays_none():
+    assert job_payload({"_id": "j1"})["published_time"] is None
 
 
 def test_delivers_and_marks_delivered(mocker):
@@ -160,3 +181,48 @@ class TestAJobStillOwedItsDescriptionWaitsBriefly:
         assert q["delivered"] == {"$ne": True}
         assert q["quality_tier"] == {"$ne": "low_signal"}
         assert "published_time" in q
+
+
+# ---------------------------------------------------------------- round-robin across sources
+class TestTheRetrySweepInterleavesSources:
+    """Oldest-first alone let ONE source own every batch. A real run was 200/200 naukri, and
+    Internshala (1,289 jobs), Unstop (522) and SmartRecruiters (143) had delivered exactly zero
+    jobs between them -- not because they were filtered, but because they were never reached."""
+
+    def test_one_sources_backlog_cannot_fill_the_batch(self):
+        from src.delivery.worker import _round_robin_by_source
+        pool = ([{"_id": f"n{i}", "source": "naukri.com"} for i in range(100)]
+                + [{"_id": f"i{i}", "source": "internshala.com"} for i in range(10)]
+                + [{"_id": f"u{i}", "source": "unstop.com"} for i in range(10)])
+        out = _round_robin_by_source(pool, limit=12)
+        sources = {d["source"] for d in out}
+        assert sources == {"naukri.com", "internshala.com", "unstop.com"}
+        assert len(out) == 12
+
+    def test_freshness_order_is_kept_within_a_source(self):
+        """The interleave must not reorder a source's own oldest-first ordering -- a job about
+        to age past the 24h cutoff is still the one to send first."""
+        from src.delivery.worker import _round_robin_by_source
+        pool = [{"_id": f"n{i}", "source": "naukri.com"} for i in range(5)]
+        out = _round_robin_by_source(pool, limit=5)
+        assert [d["_id"] for d in out] == ["n0", "n1", "n2", "n3", "n4"]
+
+    def test_a_single_source_still_fills_the_batch(self):
+        """Interleaving must not COST throughput when there is only one source with work."""
+        from src.delivery.worker import _round_robin_by_source
+        pool = [{"_id": f"n{i}", "source": "naukri.com"} for i in range(50)]
+        assert len(_round_robin_by_source(pool, limit=20)) == 20
+
+    def test_it_never_exceeds_the_limit(self):
+        from src.delivery.worker import _round_robin_by_source
+        pool = [{"_id": f"x{i}", "source": f"s{i % 7}"} for i in range(100)]
+        assert len(_round_robin_by_source(pool, limit=13)) == 13
+
+    def test_an_empty_pool_is_not_an_error(self):
+        from src.delivery.worker import _round_robin_by_source
+        assert _round_robin_by_source([], limit=10) == []
+
+    def test_a_missing_source_does_not_crash_the_interleave(self):
+        from src.delivery.worker import _round_robin_by_source
+        pool = [{"_id": "a"}, {"_id": "b", "source": "x.com"}]
+        assert len(_round_robin_by_source(pool, limit=5)) == 2

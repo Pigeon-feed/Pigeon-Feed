@@ -39,6 +39,11 @@ class JobSchema(BaseModel):
     job_type: Optional[str] = Field(
         None, description="e.g., Full-time, Contract (AI-enhanced)"
     )
+    job_types: List[str] = Field(
+        default_factory=list,
+        description="Canonical employment-type set for gating, e.g. "
+                    "['full_time', 'internship']; see normalize.canonical_job_types",
+    )
 
     job_url: str = Field(..., description="The direct, clean URL to the job posting")
     source_url: str = Field(
@@ -100,8 +105,14 @@ class JobSchema(BaseModel):
     quality_tier: Optional[str] = Field(
         None, description="Source-trust label: verified_ats | likely_real"
     )
+    staffing_shell: bool = Field(
+        False,
+        description="Company matches the recruiter/staffing-shell blocklist "
+                    "(categorize._is_blocked). Marked, never silently cleaned: the job "
+                    "still ingests and delivers; modes read the mark later.",
+    )
     embedding: Optional[bytes] = Field(
-        None, description="384-dim MiniLM vector as BinData float32 (Phase 2 L0)"
+        None, description="384-dim bge-small vector as BinData float32; written inline pre-insert"
     )
     embedding_status: str = Field(
         default="pending", description="pending | done | failed (universal-embedding sweep state)"

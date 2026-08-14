@@ -105,6 +105,98 @@ push (jobs posted the moment they were scraped) and the two divergent bot-client
 feed delivers; the bot owns per-user matching, caps, and dedup. **Why:** freshness is the product
 edge; the bot owns per-user volume. **Status: Active.**
 
+### Embedding is INLINE on the ingest path, and there is NO sweep
+
+**2026-08-09 / 2026-08-10.** `pipeline.ingest` embeds the survivors between the ledger dedup and
+`add_jobs`, so a row reaches Mongo already carrying its vector. **Supersedes** "embedding is
+decoupled from ingest, best-effort, off the write path" — the best-effort *contract* is kept, the
+*decoupling* is not. **Status: Active.**
+
+**Why it moved inline.** Nothing ordered the sweep before delivery: `deliverable_q` never checked
+for a vector, so a job written at minute 0 and delivered at minute 5 reached the bot with none.
+The bot does not fail on a missing vector — it silently drops the semantic signal (40% of the
+match score) and renormalizes the other two, which raises the location weight and makes wrong-city
+jobs score *higher*. Inline makes the ordering structural instead of a race.
+
+**Why the wait was never worth it.** 48.6 jobs/s on one verified core. The largest burst ever
+recorded (901 rows in one minute, prod, 2026-08-02) embeds in ~19 s idle and ~56 s while a source
+tick is also running, against a 3-minute tick; p50 is 2 rows. Verified end-to-end on dev: 25 rows
+ingested, 25 embedded before the write, real unit-norm 384-dim vectors, all distinct.
+
+**Why the retry sweep went too (2026-08-10).** It was kept for one day at 15 minutes, then
+deleted, because it could not do the job it appeared to do. The bot reads the vector when it
+SCORES, which happens once, on the push; `delivered` is then set and the job is never pushed
+again. A vector written after that push arrives after the only moment it could have mattered. The
+sweep repaired the **data** and never the **outcome**, while reading like a safety net.
+
+**What replaced it** is making the failure not happen: `preload()` at startup (an unloadable model
+becomes one loud boot line instead of a quiet per-tick failure), `MAX_EMBED_CHARS` (a
+source-controlled `job_summary` cannot make one row unbounded; the ceiling sits past bge-small's
+own 512-token context so no vector changes), and one in-process retry (~20 ms).
+
+**Embedding is a per-row loop (2026-08-10).** It used to hand the whole tick to the model in one
+call, so a raise on row 500 of 901 discarded the 499 vectors already computed and all 901 shipped
+with none. Every other stage already isolates per row — classify counts a malformed row and
+continues, the write uses `ordered=False` — and embedding was the only one that did not. It is
+free: the model was already doing one text per forward pass, so the only thing shared across rows
+was the failure. Measured on one verified core: one call over the list 46.9 jobs/s vs one call
+per row 47.4 jobs/s (per-row marginally faster; 901 jobs is 19.2 s either way).
+`_MAX_CONSECUTIVE_FAILURES` (3) then stops the loop when the model is *down* rather than one row
+being bad — otherwise per-row isolation would cost 1,802 doomed calls and a held pool worker, and
+a quality problem would become an availability one. A success resets the counter, so scattered
+bad rows never trip it.
+
+**The two rules on failure, which pull opposite ways on purpose.** It must never delay or drop the
+job — the row is written and pushed regardless, because a job scored on experience and location
+alone beats a job that never arrives. And it must never be quiet — the row is marked
+`embedding_status="failed"` (not `pending`: nothing is coming, and a status promising a retry is
+how a silent hole reads as a queue), `feed_embed_failures_total` increments, and an admin alert
+fires. **Honest cost:** such a row never gets a vector, which affects later corpus search and
+click-personalisation, not the delivery that already happened. Observed rate: 0 rows on both
+clusters.
+
+**The RSS path has its own hook.** It bypasses `pipeline.ingest` (the discoverer calls `add_jobs`
+directly), so `JobWorkerService._inline_embedding` embeds it in the same update that flips it to
+`processed` — at the flip, not at discovery, because a freshly discovered row has no company,
+location or summary yet.
+
+### Embedding batch size is 1, not 16 — it is faster AND smaller, and there is no lock
+
+**2026-08-10.** `_EMBED_BATCH` 16 → 1. **Supersedes** the note that called batch size "a memory
+setting, not a speed setting" — half right, and it led to the wrong value.
+
+**A measurement correction worth recording.** The first pass at this used
+`SetProcessAffinityMask` without ctypes argtypes, which silently truncates the 64-bit process
+handle and **fails**, returning 0 with the mask unchanged. Those "one core" numbers were 16-core
+numbers. Re-measured with the mask read back and verified (128 real job texts, 1 ONNX thread, 5
+interleaved reps, min of each; RSS in a fresh process per size):
+
+| batch | jobs/s | peak RSS |
+|---|---|---|
+| **1** | **48.6** | 256 MB |
+| 2 | 48.0 | 255 MB |
+| 4 | 45.5 | 256 MB |
+| 8 | 41.6 | 256 MB |
+| 16 | 36.9 | 276 MB |
+| 32 | 32.1 | 330 MB |
+| 64 | 27.1 | 435 MB |
+
+Monotonic on both axes, so there is nothing to trade off: on one core a bigger batch is slower
+*and* heavier. The earlier fix (default 512 → 16, 852 MB → ~254 MB) moved the right way and
+stopped short. Batching pays off when there are parallel compute units to fill; with one thread
+there are none, and every sequence in a batch is padded to the longest in it (job texts run
+84–263 chars). `batch_size` is still passed explicitly — fastembed's default is 256, the worst
+setting measured.
+
+**No lock.** A mutex was added on 2026-08-09 assuming concurrent inference would grow the arena,
+then removed on 2026-08-10 after measuring it: 3 threads × 300 jobs on one core gave concurrent
+18.6 s / 255 MB vs serialised 18.7 s / 255 MB — identical. It bought nothing while its waiters
+each held one of the 5 shared blocking-pool workers for up to a minute.
+
+**Concurrency is safe, and measured.** ONNX releases the GIL. During a 901-job burst a concurrent
+source tick kept **67% of its solo CPU throughput** with no stall longer than **40 ms** — the
+embed absorbs the contention (19 s → 56 s) and nothing else stalls.
+
 ### `published_time` is real-datetime-or-None
 **Decision:** adapters normalize each source's date to a real datetime or `None` — never `now()`.
 **Why:** a faked date poisons the freshness gate (an old job would look new and get pushed).

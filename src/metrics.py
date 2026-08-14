@@ -148,7 +148,17 @@ pipeline_latency_seconds = Histogram(
 
 # --- Gauges -----------------------------------------------------------------
 source_last_success = Gauge("feed_source_last_success_timestamp_seconds", "Unix ts of last successful run", ["source"])
-embedding_backlog = Gauge("feed_embedding_backlog", "Jobs with embedding_status=pending")
+# Was "jobs waiting for the embedding sweep". There is no sweep since 2026-08-10 -- embedding is
+# inline on the ingest path -- so this is no longer a QUEUE that drains, it is a count of rows
+# that will never have a vector. Any non-zero value is a defect, not work in progress. Set by the
+# capacity check (already a periodic Mongo count) rather than by a sweep, because nothing else
+# walks the collection on a schedule now.
+embedding_backlog = Gauge("feed_embedding_backlog",
+                          "Jobs with NO vector (embedding_status pending|failed). Should be 0.")
+# Rows that failed to embed on the ingest path, counted at the moment it happens. The gauge above
+# is a periodic snapshot and can miss a failure that TTLs away between checks; this cannot.
+embed_failures_total = Counter("feed_embed_failures_total",
+                               "Jobs written with no vector because inline embedding failed")
 # TRUE backlog: a full count of the deliverable set, NOT the size of the batch about to be
 # pushed. It used to be set to len(docs) after a .limit(DELIVERY_MAX_PER_RUN), so it saturated
 # at 200 and a genuine backlog of 5,000 still displayed 200 -- the one number that had to be
@@ -202,11 +212,28 @@ def refresh_registry_gauges() -> None:
     of durable state, not an event stream, so scraping it faster buys nothing.
 
     Fail-open on purpose: metrics must never take down ingestion.
+
+    Runs UNDER `rdb._lock`. The registry module's contract is explicit -- "a process-wide RLock
+    serializes ALL access (reads too)" -- because it shares one `check_same_thread=False`
+    connection. This function was the one caller that never took it: it runs every 5 minutes on
+    a blocking-pool thread and issued full-table GROUP BY scans that interleaved with the write
+    transactions the ATS, Workday and niche ticks were running on that same connection. The
+    lock is reentrant, so holding it across the whole read is safe and keeps the snapshot
+    internally consistent.
     """
     try:
         from src.registry import db as rdb
     except Exception:
         return
+    try:
+        with rdb._lock:
+            _refresh_registry_gauges_locked(rdb)
+    except Exception:
+        return
+
+
+def _refresh_registry_gauges_locked(rdb) -> None:
+    """The body of refresh_registry_gauges. Caller must hold `rdb._lock`."""
     try:
         conn = rdb.connect()
     except Exception:

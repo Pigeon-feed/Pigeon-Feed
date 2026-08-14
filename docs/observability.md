@@ -86,7 +86,9 @@ speed. Dashboards thresholded it in minutes and therefore sat permanently in the
 was wrong. `feed_pipeline_latency_seconds` needs the `delivered_at` timestamp the delivery worker
 now writes.
 
-**Gauges:** `feed_source_last_success_timestamp_seconds{source}`, `feed_embedding_backlog`,
+**Gauges:** `feed_source_last_success_timestamp_seconds{source}`, `feed_embedding_backlog`
+(should sit at **0** since embedding moved inline on 2026-08-09 — a sustained non-zero value now
+means the inline path is failing, not that a sweep is catching up),
 `feed_delivery_queue_depth`.
 
 > `feed_delivery_queue_depth` counts the **whole** deliverable set. It used to be set to the size

@@ -19,11 +19,12 @@ from src.enrichment.service import JobWorkerService
 
 class EnrichmentWorker(JobWorkerService):
     """JobWorkerService, minus the bot push (delivery is decoupled) and minus Qdrant
-    (Phase 2 embeds all jobs locally into Mongo via the L0 sweep)."""
+    (every job is embedded locally into Mongo as BinData)."""
 
-    # Skip the Qdrant/sentence-transformers VectorStore entirely (saves RAM on the 1GB
-    # box); RSS jobs get their Mongo BinData vector from embed_pending_jobs like every
-    # other source.
+    # Skip the Qdrant/sentence-transformers VectorStore entirely (saves RAM on the 1GB box).
+    # An RSS row gets its Mongo BinData vector from JobWorkerService._inline_embedding, in the
+    # same update that flips it to `processed` -- the moment its text is final. There is no
+    # embedding sweep behind that (removed 2026-08-10), so that write is the only chance.
     USE_VECTOR_STORE = False
 
     async def send_job_alert_to_bot(self, alert_payload: Dict[str, Any],
@@ -33,6 +34,7 @@ class EnrichmentWorker(JobWorkerService):
         return None
 
     async def _store_job_embedding(self, job_id: str, text: str, metadata: dict) -> bool:
-        # Qdrant retired: the universal-embedding sweep (embed_pending_jobs) embeds this
-        # job into Mongo as BinData. No-op here so enrichment doesn't touch Qdrant.
+        # Qdrant retired. The vector is written by JobWorkerService._inline_embedding, in the
+        # same update that flips the row to `processed`. No-op here so enrichment never touches
+        # Qdrant; True because there is nothing for the caller to recover from.
         return True

@@ -49,7 +49,7 @@ class WorkdayAdapter:
 
         # `is not None`, not `or`: max_boards=0 means "fetch no boards", not "use the default".
         limit = (self.max_boards if self.max_boards is not None
-                 else getattr(Config, "WORKDAY_MAX_BOARDS_PER_RUN", 800))
+                 else getattr(Config, "WORKDAY_MAX_BOARDS_PER_RUN", 8))
         due = registry.get_due_boards("workday", limit=limit)
         from src.adapters.ats import _log_backlog
         _log_backlog("workday", registry, limit, len(due), logger)
@@ -168,7 +168,8 @@ class WorkdayAdapter:
                     "ok": True, "last_india_seen": newest_pub,
                     "tech_heavy": tech_heavy, "etag_changed": True, "etag": None}
 
-        workers = getattr(Config, "WORKDAY_FETCH_WORKERS", 24)
+        # Fallback matches Config (was 24, the pre-redesign value; unreachable but misleading).
+        workers = getattr(Config, "WORKDAY_FETCH_WORKERS", 4)
         with ThreadPoolExecutor(max_workers=workers) as ex:
             rep_results = list(ex.map(in_current_context(_fetch_board), reps))
 

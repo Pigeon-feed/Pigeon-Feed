@@ -167,7 +167,8 @@ def enrich_pending_details(db, limit=None, http=None, now=None):
 def _apply(db, doc, detail, out):
     """Write back whatever the description yielded, and settle the debt either way."""
     from src.pipeline.experience import extract_experience_from_jd, smartrecruiters_exp
-    from src.pipeline.normalize import normalize_experience, normalize_job_type
+    from src.pipeline.normalize import normalize_experience, normalize_job_type, \
+        canonical_job_types
 
     title = doc.get("title") or ""
     desc = detail.get("description") or ""
@@ -184,6 +185,7 @@ def _apply(db, doc, detail, out):
     emp = (detail.get("employment_type") or "").strip()
     if emp:
         update["job_type"] = normalize_job_type(emp, title)
+        update["job_types"] = canonical_job_types(emp, title)
 
     db.jobs.update_one({"_id": doc["_id"]}, {"$set": update})
     if banded:

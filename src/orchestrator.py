@@ -98,7 +98,7 @@ SOURCES: List[SourceSpec] = [
     # for LinkedIn/Naukri because those share a single mobile phone and are limited by that IP
     # rather than by time. See docs/jobspy-adapter-design.md.
     SourceSpec("jobspy", lambda b: JobSpyAdapter(max_targets=b),
-               _cfg("JOBSPY_TICK_MINUTES", 2.0), _cfg("JOBSPY_MAX_TARGETS_PER_TICK", 5), 60,
+               _cfg("JOBSPY_TICK_MINUTES", 2.0), _cfg("JOBSPY_MAX_TARGETS_PER_TICK", 20), 60,
                "JOBSPY_ENABLED", "JOBSPY_DELIVER"),
     # Naukri used to sit here as its own headed-browser source. It was REMOVED 2026-08-08:
     # `jobapi/v3/search` turned out to gate on a single computable header, so Naukri now runs
@@ -123,7 +123,8 @@ def misfire_grace_seconds(spec: SourceSpec) -> int:
     """How late a source run may start and still run, instead of being dropped.
 
     APScheduler's default is ONE SECOND, so any run that can't be dispatched immediately -- the
-    blocking pool has 3 workers shared with ats/workday/delivery/embed -- is skipped outright.
+    blocking pool has 5 workers shared by 12 jobs (sources, delivery, enrich, gauges,
+    janitor, capacity, prune, reconcile) -- is skipped outright.
     That's harmless for the registry-backed sources (their tick is just a "who is due?" pump;
     `next_poll_at` is the durable schedule, so due boards roll to the next tick) but not for the
     sources with no per-item poll state, where the tick IS the fetch and a dropped tick loses

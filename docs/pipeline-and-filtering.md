@@ -130,11 +130,128 @@ forgotten and its next appearance counts as new. See [data-model](./data-model.m
 
 ## Embedding
 
-[`src/pipeline/embed.py`](../src/pipeline/embed.py) is decoupled from ingest. A scheduled sweep
-(`embed_pending_jobs`, every 3 min) drains `embedding_status="pending"` jobs, computes a
-384-dim MiniLM vector locally (fastembed ONNX int8), and stores it as BSON BinData. It is
-**best-effort and never raises** — an embedding failure leaves the job `pending` to retry and
-never blocks the write that already happened.
+Jobs are embedded **inline, on the ingest path, before the Mongo write**
+([`embed_schemas_inline`](../src/pipeline/embed.py)). `pipeline.ingest` runs it between the
+ledger dedup and `add_jobs`, so a row reaches Mongo already carrying its 384-dim `bge-small`
+vector as BSON BinData.
+
+**There is no sweep.** `embed_pending_jobs` was deleted on 2026-08-10. Inline is the only path.
+
+### Why it moved (2026-08-09)
+
+It used to be the reverse: the row was written `embedding_status="pending"` and a 3-minute sweep
+gave it a vector afterwards. Two problems.
+
+**Nothing ordered the sweep before delivery.** The delivery query never checked for a vector, so
+a job written at minute 0 and delivered at minute 5 could reach the bot with none — and the bot
+does not fail on a missing vector, it silently drops the semantic signal (40% of the match score)
+and renormalizes the other two. Inline embedding makes the ordering structural instead of a race.
+
+**The wait was never justified by the work.** Measured on one verified core: **48.6 jobs/s**. The
+largest burst ever recorded on either cluster (901 rows written in one minute, prod, 2026-08-02)
+embeds in about **19 seconds** idle, or **56 seconds** while a source tick is also running,
+against a 3-minute tick. Typical is p50 = 2 rows.
+
+### Batch size 1, one ONNX thread
+
+Both measured, on one core, 5 interleaved repetitions, min of each:
+
+| batch | jobs/s | peak RSS |
+|---|---|---|
+| **1** | **48.6** | 256 MB |
+| 2 | 48.0 | 255 MB |
+| 4 | 45.5 | 256 MB |
+| 8 | 41.6 | 256 MB |
+| 16 (previous) | 36.9 | 276 MB |
+| 32 | 32.1 | 330 MB |
+| 64 | 27.1 | 435 MB |
+
+Monotonic on both axes, so there is no trade-off here: on one core a bigger batch is **slower and
+heavier**. Batching pays off when there are parallel compute units to fill; with one thread there
+are none, and every sequence in a batch is padded to the longest in it (job texts run 84–263
+chars). ORT's arena never returns pages, so the largest batch ever seen becomes permanent
+resident memory.
+
+`batch_size` is passed explicitly because fastembed's own default is 256 — the slowest and
+heaviest setting measured.
+
+**No lock.** Concurrent embedding was measured against serialised (3 threads x 300 jobs, one
+core): 18.6 s / 255 MB vs 18.7 s / 255 MB — identical, so a mutex would only have made waiters
+hold a shared blocking-pool worker. ONNX releases the GIL, so a source tick running during a
+901-job burst keeps **67% of its solo CPU throughput** with no stall over **40 ms**; the embed
+absorbs the contention, nothing else stalls.
+
+### Why there is no retry sweep
+
+The sweep survived one more day as a 15-minute retry, then went too, because it could not do the
+job it appeared to do.
+
+Follow what a repaired vector is worth. The bot reads the vector out of the shared `jobs`
+collection at the moment it **scores** a job, and that happens once — when the feed pushes it.
+`delivered` is then set and the job is never pushed again. A vector written after that push
+therefore arrives after the only moment it could have changed anything: the user has already
+received, or not received, that job. **The sweep repaired the data and never the outcome**, while
+reading like a safety net.
+
+What replaced it is making the failure not happen:
+
+- **`preload()` at startup** — an unloadable model is the one embedding failure that hits every
+  job at once, so it surfaces as one loud line at boot instead of a quiet failure inside whichever
+  source ticked first, where it reads as "that source is broken".
+- **`MAX_EMBED_CHARS` (2000)** — `job_summary` is source-controlled and unbounded. The ceiling is
+  past bge-small's own 512-token context, so it discards only text the model would have discarded
+  anyway, and it makes the cost of one row bounded.
+- **One in-process retry** — ~20 ms, covers the transient case, needs none of the machinery.
+
+### One row at a time, so one bad row costs one vector
+
+`embed_schemas_inline` embeds **per job**, in a loop, exactly like every other stage of the
+pipeline. Classify runs a per-row `try` that counts a malformed row and carries on; the write
+uses `ordered=False` so one rejected document does not stop the rest. Embedding was the only
+stage without that isolation — it handed the whole tick to the model in one call, so a raise on
+row 500 of 901 discarded the 499 vectors already computed, the retry hit the same row again, and
+**all 901 shipped with no vector**.
+
+This costs nothing, because the model was already doing one text per forward pass
+(`_EMBED_BATCH = 1`). The only thing ever shared across rows was the failure. Measured on one
+verified core, 128 real job texts, 5 reps: one call over the list **46.9 jobs/s**, one call per
+row **47.4 jobs/s** — per-row is marginally *faster*, i.e. identical. A 901-job burst is 19.2 s
+either way.
+
+Each row retries once (~20 ms) for a transient blip. The retry is per row, not around the batch:
+around the batch it re-ran every good row to get back to the bad one.
+
+**`_MAX_CONSECUTIVE_FAILURES` (3) stops the loop when the model itself is down.** Per-row
+isolation is for a *poison row* — one job whose text breaks the tokenizer. Faced with a dead
+model, the same loop would attempt every row twice (1,802 doomed calls for a 901-job tick) while
+holding a blocking-pool worker, turning a quality problem into an availability one. A short run
+of *consecutive* failures is what separates the two: a bad row is surrounded by good ones, a dead
+model fails everything. A single success resets the counter, so a scattered handful of bad rows
+never trips it. The alert says which case it was, because the responses differ — a poison row is
+a data problem to look at later; a dead model means every job ships without a semantic signal
+until someone intervenes.
+
+### Failure is still safe, and now also loud
+
+Two rules, pulling in opposite directions on purpose:
+
+- **A failure must never delay or drop the job.** The row is written and pushed either way. A job
+  scored on experience and location alone is worth far more than a job that never arrives.
+- **A failure must never be quiet.** The row is marked `embedding_status="failed"` — not
+  `pending`, because nothing is coming, and a status that promises a retry is how a silent hole
+  gets read as a queue. `feed_embed_failures_total` increments and an admin alert fires.
+
+The honest cost of having no sweep: such a row keeps no vector for its whole 10-day life, which
+affects later corpus search and click-personalisation — not the delivery that already happened.
+Observed rate: **0 rows on both clusters**.
+
+### The RSS path has its own hook
+
+RSS jobs do not go through `pipeline.ingest` (the discoverer calls `add_jobs` directly), so they
+are embedded in `JobWorkerService._inline_embedding`, inside the same update that flips the row to
+`processed`. It has to be at the flip and not at discovery: a freshly discovered RSS row has no
+company, location or summary yet, so a vector built then would describe a nearly empty document
+and be stale the moment extraction filled the fields in. (`RSS_ENABLED=0` today.)
 
 ---
 

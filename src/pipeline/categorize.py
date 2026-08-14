@@ -281,7 +281,7 @@ def is_india(loc):
 CATEGORY_RULES = [
     ("cybersecurity and infosec", ["security engineer", "infosec", "cybersecurity", "cyber security",
         "penetration", "appsec", "devsecops", "soc analyst", "threat", "vulnerability", "security analyst",
-        "security architect", "iam ", "grc ", "red team", "blue team", "incident response", "malware",
+        "security architect", " iam ", " grc ", "red team", "blue team", "incident response", "malware",
         "cryptograph", "ethical hack", "pentest", "pen test", "security operations",
         # Measured on 4,255 live LinkedIn titles 2026-08-07. The list above is built from
         # engineer/analyst role words, so the security roles titled OFFICER or by tier fell
@@ -315,7 +315,15 @@ CATEGORY_RULES = [
     ("qa and testing", ["qa engineer", "quality assurance", "test engineer", "sdet", "automation test",
         "test automation", "qa automation", " qa ", "tester", "quality engineer", "quality analyst",
         "test analyst", "performance test", "sqa"]),
-    ("ui/ux and product design", ["ux ", "ui ", "ux/ui", "ui/ux", "product design", "ux designer",
+    # " ux " and " ui " carry a space on BOTH sides. With only a trailing space, the keyword was
+    # a plain substring with a boundary on one side, so any word ENDING in those two letters
+    # matched: measured 2026-08-14, every Linux job in the corpus was filed here -- "Linux System
+    # Administrator", "Senior C++ Linux", "Embedded Linux Developer", "QNX / Linux Expert" -- and
+    # so would "React Redux Developer" and anything named Flux. Bucket keywords are matched
+    # before any veto, so nothing downstream could correct it. Both sides cost nothing: `_norm`
+    # turns punctuation into a space and the title is wrapped in spaces, so "UX Designer",
+    # "UI/UX Designer" and "Lead-UX" all still match.
+    ("ui/ux and product design", [" ux ", " ui ", "ux/ui", "ui/ux", "product design", "ux designer",
         "ui designer", "user experience", "interaction design", "visual design", "product designer",
         "ux researcher", "design system"]),
     ("product and project management", ["product manager", "program manager", "project manager",
@@ -327,7 +335,7 @@ CATEGORY_RULES = [
         "scrum"]),
     ("it support and administration", ["it support", "help desk", "helpdesk", "system administrator",
         "sysadmin", "it admin", "desktop support", "technical support engineer", "it technician",
-        "it operations", "it executive", "it engineer", "network admin", "service desk", "noc ",
+        "it operations", "it executive", "it engineer", "network admin", "service desk", " noc ",
         # Indian boards title these "... Executive"/"... Associate" far more often than
         # "... Engineer", so the engineer-only keywords missed them and BROAD_TECH_RE then swept
         # them into software engineering on the strength of the word "technical" alone.
@@ -354,11 +362,11 @@ CATEGORY_RULES = [
         "wordpress developer", "dotnet developer", "angular developer", "node developer",
         "mern stack", "mean stack", "ios developer", "mobile developer", "sdet engineer",
         "backend", "back end", "frontend", "front end", "full stack", "fullstack", "full-stack",
-        "android", "ios ", "mobile engineer", "web developer", "web development", "api engineer",
+        "android", " ios ", "mobile engineer", "web developer", "web development", "api engineer",
         "software architect", "solution architect", "solutions engineer", "developer advocate",
         "application developer", "integration engineer", "automation engineer", "embedded", "firmware",
         "blockchain", "solidity", "web3", "golang", "rust developer", "python developer", "java developer",
-        " .net ", "node.js", "react developer", "salesforce developer", "sap ", "erp ", "game developer",
+        " .net ", "node.js", "react developer", "salesforce developer", " sap ", " erp ", "game developer",
         "unity developer", "member of technical staff", " mts ", "platform developer"]),
 ]
 
@@ -483,8 +491,23 @@ BLOCKLIST_NAME = ["consulting", "consultancy", "staffing", "recruitment", "recru
     # job aggregators / reposters (not real employers -- would duplicate feed + reposts):
     "jobgether", "remoterocketship", "crossover", "turing.com", "wellfound", "jobright"]
 
+# Keyed by job title, in a process that runs for months (measured uptime: 214 days) and sees
+# tens of thousands of distinct titles. Unbounded, this is a slow leak on a 957 MB box that is
+# already swapping. Bounded FIFO instead: the cache exists to collapse the same title repeating
+# within a tick, which a bounded window serves just as well.
 _CAT_CACHE = {}
+_CAT_CACHE_MAX = 5000
 CATEGORIES = [c for c, _ in CATEGORY_RULES]
+
+
+def _cat_cache_put(key, value):
+    """Store a classification, evicting the oldest entries once the cache is full."""
+    if len(_CAT_CACHE) >= _CAT_CACHE_MAX:
+        # dicts preserve insertion order, so the first keys are the oldest. Drop a batch
+        # rather than one at a time so this is amortised, not a cost on every insert.
+        for stale in list(_CAT_CACHE)[:_CAT_CACHE_MAX // 10]:
+            _CAT_CACHE.pop(stale, None)
+    _CAT_CACHE[key] = value
 
 def _norm(text):
     return re.sub(r"[^a-z0-9]", " ", (text or "").lower()).strip()
@@ -531,7 +554,7 @@ def classify_category(title, extra="", source_scoped=False, extra_is_prose=False
     """
     # Normalize the title (punctuation -> space) so "SAP-Developer", "AI/ML Engineer",
     # "ERP/CRM Specialist" match their space/boundary-encoded keywords. `extra` is wrapped in
-    # the same leading/trailing space so boundary-encoded keywords (" qa ", "sap ") can match
+    # the same leading/trailing space so boundary-encoded keywords (" qa ", " sap ") can match
     # at its very start or end too.
     title_norm = " " + " ".join(_norm(title).split()) + " "
     extra_norm = " " + " ".join(_norm(extra).split()) + " "
@@ -575,6 +598,15 @@ def classify_category(title, extra="", source_scoped=False, extra_is_prose=False
     return _llm_category(title, extra)         # 5) truly ambiguous -> optional LLM (else None)
 
 
+# Seconds for ONE classification call. The SDK default is 600 s with 2 retries -- up to 30
+# MINUTES for a single job title, on a blocking-pool thread, inside the pipeline's per-row loop.
+# That is one config flag away from wedging a worker for half an hour. A title classification is
+# worth a few seconds and no more: the call is fail-open, so a timeout simply means the row
+# falls through to `None` exactly as it does today with the flag off.
+_LLM_TIMEOUT_S = 8.0
+_LLM_MAX_RETRIES = 1
+
+
 def _llm_category(title, extra=""):
     """Optional Groq classifier for titles the rules can't place (novel roles / edge
     cases). Gated by CATEGORY_LLM (default OFF to spare Groq quota); cached per title."""
@@ -588,7 +620,8 @@ def _llm_category(title, extra=""):
         from openai import OpenAI
         gk = Config.get_current_groq_key()
         if gk:
-            client = OpenAI(base_url="https://api.groq.com/openai/v1", api_key=gk)
+            client = OpenAI(base_url="https://api.groq.com/openai/v1", api_key=gk,
+                            timeout=_LLM_TIMEOUT_S, max_retries=_LLM_MAX_RETRIES)
             opts = "; ".join(CATEGORIES)
             r = client.chat.completions.create(
                 model="llama-3.1-8b-instant", temperature=0.0, max_tokens=20,
@@ -601,7 +634,7 @@ def _llm_category(title, extra=""):
             result = next((c for c in CATEGORIES if ans and (c in ans or ans in c)), None)
     except Exception:
         result = None
-    _CAT_CACHE[key] = result
+    _cat_cache_put(key, result)
     return result
 
 def guess_experience(title):

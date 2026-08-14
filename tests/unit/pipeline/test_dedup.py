@@ -7,15 +7,25 @@ from tests.conftest import make_job
 class TestDedupKey:
     def test_same_role_same_location_collapse(self):
         # title-city stripped by normalization; same location arg -> same key
+        # CHANGED 2026-08-14: "Senior" and "II" are different rungs and no longer merge.
+        # What this test is really about -- the CITY in the title being ignored, because the
+        # location is keyed separately -- is asserted at the same seniority.
         k1 = dedup_key("Senior Software Engineer - Bangalore", "Acme", "Bangalore")
-        k2 = dedup_key("Software Engineer II Bangalore", "Acme", "Bangalore")
+        k2 = dedup_key("Senior Software Engineer Bangalore", "Acme", "Bangalore")
         assert k1 == k2
+        assert dedup_key("Software Engineer II", "Acme", "Bangalore") != k1
 
-    def test_same_role_different_location_separate(self):
-        # different cities are delivered separately (framework §9.4) -> different keys
+    def test_same_role_different_location_is_ONE_job(self):
+        """CHANGED 2026-08-14. Location left the key entirely.
+
+        It looked like it separated two real postings; measured over 6,833 production jobs it
+        mostly split ONE posting that two boards described differently -- Indeed says
+        "Maharashtra", Naukri says "Mumbai", and the user is sent it twice. Removing it
+        collapses 80 further duplicate groups, including a job whose own title says "Remote"
+        listed separately under Hyderabad, Chandigarh and Bangalore."""
         k1 = dedup_key("Software Engineer", "Acme", "Bangalore")
         k2 = dedup_key("Software Engineer", "Acme", "Hyderabad")
-        assert k1 != k2
+        assert k1 == k2
 
     def test_different_company_differs(self):
         assert dedup_key("Software Engineer", "Acme", "Remote") != \
@@ -25,10 +35,15 @@ class TestDedupKey:
         assert dedup_key("Data Scientist", "Acme", "Remote") != \
                dedup_key("Software Engineer", "Acme", "Remote")
 
-    def test_reqid_and_years_stripped(self):
-        k1 = dedup_key("Backend Engineer (Req #12345)", "Acme", "Remote")
-        k2 = dedup_key("Backend Engineer 3+ years", "Acme", "Remote")
-        assert k1 == k2
+    def test_reqid_is_stripped_but_a_year_range_is_not(self):
+        """A requisition id is a per-board artifact and must go. A year range in the TITLE is
+        part of the title: "Software Engineer (2-4 years)" and "Software Engineer (5-8 years)"
+        are two real postings for two different people, and the rule is that different titles
+        are different jobs. Only 30 of 6,833 production titles carry one."""
+        assert (dedup_key("Backend Engineer (Req #12345)", "Acme")
+                == dedup_key("Backend Engineer", "Acme"))
+        assert (dedup_key("Software Engineer (2-4 years)", "Acme")
+                != dedup_key("Software Engineer (5-8 years)", "Acme"))
 
     def test_location_defaults_empty(self):
         assert dedup_key("SWE", "Acme") == dedup_key("SWE", "Acme", "")

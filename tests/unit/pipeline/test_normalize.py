@@ -1,7 +1,8 @@
 """Uniform location + experience normalization (Phase 2 2a.2)."""
 import pytest
 
-from src.pipeline.normalize import normalize_location, normalize_experience
+from src.pipeline.normalize import (normalize_location, normalize_experience,
+                                    normalize_job_type, canonical_job_types)
 
 
 class TestNormalizeLocation:
@@ -150,3 +151,46 @@ class TestIndeedStateCodes:
 
     def test_the_state_expands_with_the_full_country_name_too(self):
         assert normalize_location("TN, India") == "Tamil Nadu"
+
+
+class TestCanonicalJobTypes:
+    """The canonical TYPE SET (M1 gate input). The display string keeps the raw value; this is
+    the gate's readable form. The full live-corpus table lives in test_jobtype_contract.py."""
+
+    @pytest.mark.parametrize("raw,expected", [
+        ("Full-time", ["full_time"]),
+        ("fulltime", ["full_time"]),
+        ("Permanent", ["full_time"]),
+        ("Internship", ["internship"]),
+        ("Apprentice", ["apprenticeship"]),
+        ("Part-time", ["part_time"]),
+        ("parttime", ["part_time"]),
+        ("Contract", ["contract"]),
+        ("Fixed term", ["contract"]),
+        (None, ["full_time"]),
+        ("", ["full_time"]),
+        ("2", ["full_time"]),                        # Keka-style numeric enum code
+        ("fulltime, internship", ["full_time", "internship"]),
+        ("parttime, fulltime", ["full_time", "part_time"]),
+        ("Contract Full time", ["full_time", "contract"]),
+        ("Full-time or Part-time", ["full_time", "part_time"]),
+        ("Full-Time | Remote", ["full_time"]),       # work-mode half discarded, type kept
+        ("Mid-Senior Level", ["unknown"]),           # seniority label, not a type
+        ("Hybrid", ["unknown"]),                     # work mode, not a type
+        ("volunteer, internship", ["internship"]),   # unclassifiable half dropped, intern kept
+        ("Other", ["unknown"]),
+    ])
+    def test_canonical_mapping(self, raw, expected):
+        assert canonical_job_types(raw, "") == expected
+
+    def test_intern_in_title_always_wins(self):
+        assert canonical_job_types("Full-time", "Software Engineer Intern") == ["internship"]
+        assert canonical_job_types(None, "Data Science Internship") == ["internship"]
+
+    def test_word_boundary_intern(self):
+        """'internal'/'international' must not read as internship (the audit bug family)."""
+        assert canonical_job_types("Full-time", "Internal Tools Engineer") == ["full_time"]
+
+    def test_display_and_canonical_agree_on_the_intern_title(self):
+        assert normalize_job_type("Full-time", "SDE Intern") == "Internship"
+        assert canonical_job_types("Full-time", "SDE Intern") == ["internship"]

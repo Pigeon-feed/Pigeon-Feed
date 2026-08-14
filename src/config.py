@@ -211,6 +211,14 @@ class Config:
     # Only jobs posted within this window are ever pushed. Older jobs are still stored for
     # dedup and corpus, so a deep backfill of months-old jobs cannot spam users.
     MAX_DELIVER_AGE_HOURS = 24
+    # How often the delivery RETRY sweep runs. Delivery itself is a push from `pipeline.ingest`
+    # since 2026-08-11, so this only picks up what the push could not deliver: a bot restart, a
+    # failed POST, a full hand-off queue, rows written before the change.
+    DELIVERY_RETRY_MINUTES = 15
+    # Caps the RETRY sweep only. The push sends whatever the tick produced -- a cap there would
+    # reintroduce the "one source fills every batch" problem (Internshala, Unstop and
+    # SmartRecruiters have delivered zero jobs ever). On the sweep a cap is genuinely wanted:
+    # it drains a backlog gently rather than firing thousands of rows at the bot at once.
     DELIVERY_MAX_PER_RUN = 200
     DELIVERY_PACE_SECONDS = 0.2      # sleep between posts, to pace the bot
 
@@ -433,6 +441,27 @@ class Config:
     # There is no NAUKRI_DETAIL_* setting and there never will be: the search row already
     # carries the description, the experience range and an exact posting timestamp, so this
     # source has no second stage to budget.
+
+    # --- Embedding (src/pipeline/embed.py) ---
+    # THE SINGLE SOURCE OF TRUTH FOR THE MODEL, and it is deliberately here rather than in the
+    # module that uses it.
+    #
+    # Job vectors are written by the feed; the user's `interest_vector` is written by the BOT.
+    # They are compared by cosine similarity, so they must come from the SAME model -- two
+    # models means two different vector spaces and a similarity number that looks perfectly
+    # valid while meaning nothing. That is not hypothetical: the feed moved to bge-small on
+    # 2026-08-09 while the bot was still on MiniLM, and semantic matching (40% of the score)
+    # was silently comparing across spaces until it was caught.
+    #
+    # The bot mirrors these three values in its own config, and a re-embedding tool reads them
+    # from here rather than carrying its own copy. Change the model in ONE place, in BOTH repos,
+    # and re-run the tool -- never inline a model name at a call site.
+    EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
+    EMBEDDING_DIM = 384
+    # BGE is ASYMMETRIC. A job posting is a PASSAGE and is embedded bare. The thing doing the
+    # searching -- a user's profile, a typed query -- carries this prefix. Getting it wrong does
+    # not raise; it returns a valid-looking vector that simply matches worse.
+    EMBEDDING_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 
     # --- Second-chance detail enrichment (src/pipeline/enrich_detail.py) ---
     # LinkedIn publishes the experience only in the job description, one extra request per job.

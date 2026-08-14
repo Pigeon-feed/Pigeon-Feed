@@ -5,6 +5,20 @@ Auto-discovered by pytest (tests/conftest.py). Provides:
   - `mock_db`: an in-memory Database backed by mongomock (real query behaviour, no Mongo)
   - `make_job(**overrides)`: factory for a valid JobSchema
 """
+import os
+
+# A unit test must never touch the network. It did: `mongomock.MongoClient.__init__` hands the
+# URI to pymongo's own `parse_uri`, which for a `mongodb+srv://` host does a REAL DNS SRV
+# lookup -- mongomock stubs the client, not the parsing. Measured 2026-08-14: 4.09 s per
+# `Database()`, of which 4.08 s was `select.select` waiting on DNS, on EVERY test using the
+# `mock_db` fixture. The suite could not finish at all offline: pytest's global faulthandler
+# timeout killed the run around 4% with live pymongo DNS threads in the traceback.
+#
+# Point the URI at a plain host before `src.config` is imported. The value is never connected
+# to -- mongomock intercepts the client -- it only has to parse without a lookup.
+os.environ["DEVELOPMENT_MODE"] = "1"
+os.environ["MONGO_URI_DEV"] = "mongodb://localhost:27017/pigeon_feed_test"
+
 import pytest
 import mongomock
 from datetime import datetime, timezone
@@ -56,6 +70,41 @@ def _no_outbound_alerts(monkeypatch):
         if client is not None and hasattr(client, "_send_request"):
             monkeypatch.setattr(client, "_send_request", _blocked, raising=False)
     return sent
+
+
+@pytest.fixture(autouse=True)
+def _fake_embedder():
+    """No unit test may load the real ONNX model. Autouse, so it cannot be forgotten.
+
+    Embedding moved INLINE into `pipeline.ingest` on 2026-08-09, which means every test that
+    ingests anything now reaches the embedder. Without this the suite downloads a 69 MB model on
+    a cold CI runner and then runs real inference on every ingest test -- slow, and a network
+    dependency in a unit suite.
+
+    The fake is DETERMINISTIC and text-dependent: the same text always gives the same vector, and
+    different texts give different ones. So a test can still assert "this row got a vector" and
+    "these two rows got different vectors", which is all any unit test here needs.
+
+    Tests that must exercise the real wiring install their own double via `set_embedder` (the
+    contract tests do) -- this fixture is function-scoped, so it re-installs itself afterwards
+    and one test's `set_embedder(None)` cannot leak the real model into the next.
+    """
+    import hashlib
+
+    from src.pipeline import embed as _embed
+
+    def fake(texts):
+        out = []
+        for t in texts:
+            h = hashlib.sha256((t or "").encode()).digest()
+            # stretch 32 bytes to EMBED_DIM floats in [-1, 1], deterministic per text
+            raw = (h * ((_embed.EMBED_DIM // len(h)) + 1))[:_embed.EMBED_DIM]
+            out.append([(b - 127.5) / 127.5 for b in raw])
+        return out
+
+    _embed.set_embedder(fake)
+    yield fake
+    _embed.set_embedder(None)
 
 
 @pytest.fixture(autouse=True)

@@ -54,6 +54,49 @@ class Database:
             })
         return cls._instance
 
+    @staticmethod
+    def _ensure_ttl(collection, field, name, seconds):
+        """Create or RECONCILE a TTL index, so changing the retention cannot crash startup.
+
+        `create_index` on an existing NAME with a different `expireAfterSeconds` raises
+        IndexOptionsConflict (85). This runs inside `Database.__new__`, so that would take the
+        whole service down rather than degrade one feature. Reconcile instead:
+
+          * no index yet            -> create it
+          * same expiry             -> no-op (create_index is already idempotent)
+          * different expiry        -> drop, then recreate at the new value
+
+        Also drops the legacy auto-named index (`<field>_1`) so a cluster that predates the
+        explicit names does not end up maintaining two TTLs on the same field.
+        """
+        seconds = int(seconds)
+        legacy = f"{field}_1"
+        try:
+            existing = collection.index_information()
+        except Exception:
+            existing = {}
+        if legacy in existing and legacy != name:
+            try:
+                collection.drop_index(legacy)
+            except Exception:
+                pass          # already gone, or no permission -- costs disk, breaks nothing
+        current = existing.get(name)
+        if current is not None and current.get("expireAfterSeconds") != seconds:
+            try:
+                collection.drop_index(name)
+            except Exception:
+                pass
+        try:
+            collection.create_index([(field, ASCENDING)], name=name,
+                                    expireAfterSeconds=seconds)
+        except Exception:
+            # A TTL we could not reconcile must never stop the service booting. The old index
+            # keeps running with the old retention, which is a documented, visible state --
+            # unlike a container that will not start.
+            logger.exception("Could not reconcile a TTL index", extra={
+                "service": "Database", "operation": "index_creation",
+                "index": name, "expire_after_seconds": seconds})
+
     def _create_indexes(self):
         self.rss_feeds.create_index(
             [("is_active", DESCENDING), ("last_checked_at", ASCENDING)]
@@ -74,20 +117,57 @@ class Database:
         # field and the `expireAt` TTL index land in Stage G / Stage I; this index is
         # prepared here so the delivery worker's poll is covered from day one.
         self.jobs.create_index([("status", ASCENDING), ("delivered", ASCENDING)])
-        # Embedding sweep polls {embedding_status: "pending"} (find + count) every 3 min. A
-        # PARTIAL index on ONLY the pending docs stays tiny (the backlog drains to ~0) and turns
-        # what were full-collection scans into an index seek as the jobs collection grows.
-        self.jobs.create_index([("embedding_status", ASCENDING)],
-                               partialFilterExpression={"embedding_status": "pending"})
-        # Native TTL: delete each job when now > expireAt (retention lives on the doc).
-        # Replaces the clear_expired_jobs janitor cron.
-        self.jobs.create_index([("expireAt", ASCENDING)], expireAfterSeconds=0)
+        # Rows with NO vector. There is no embedding sweep any more (removed 2026-08-10 --
+        # embedding is inline in pipeline.ingest), so this is no longer a queue that drains:
+        # it is the "which rows are broken" lookup, and it should always return nothing.
+        # Covers `failed` as well as `pending`, because a failed row is now the common case of
+        # the two and an index that missed it would send that count to a collection scan.
+        # PARTIAL, so it stays tiny as the jobs collection grows.
+        #
+        # EXPLICITLY NAMED, and this matters. The old index was auto-named `embedding_status_1`
+        # with `partialFilterExpression: {embedding_status: "pending"}`. Mongo refuses to
+        # recreate an existing index NAME with a different filter (IndexKeySpecsConflict, code
+        # 86) -- and because `_create_indexes` runs unguarded inside `Database.__new__`, that
+        # error does not degrade anything, it makes the whole service fail to construct a
+        # Database. Caught for real when this change first ran against the dev cluster.
+        # A new name sidesteps the conflict; the legacy index is then dropped separately so a
+        # failure to drop it costs a little disk and nothing else.
+        self.jobs.create_index(
+            [("embedding_status", ASCENDING)], name="embedding_status_novector",
+            partialFilterExpression={"embedding_status": {"$in": ["pending", "failed"]}})
+        try:
+            self.jobs.drop_index("embedding_status_1")
+        except Exception:
+            pass        # already gone, or a fresh cluster that never had it
+        # The `detail_status: pending` sweep runs every DETAIL_ENRICH_MINUTES (4) -- 360 times a
+        # day -- and had no index at all, so each run was a full collection scan. Partial, so it
+        # indexes only the rows the sweep is looking for.
+        self.jobs.create_index(
+            [("detail_status", ASCENDING)], name="detail_status_pending",
+            partialFilterExpression={"detail_status": "pending"})
+        # The capacity check and the enrichment batch both filter on `added_at`, which was also
+        # a collection scan. Cheap to maintain, and it is the natural ingest-time ordering.
+        self.jobs.create_index([("added_at", DESCENDING)], name="added_at_-1")
+
+        # --- TTL indexes -----------------------------------------------------------------
+        # BOTH are explicitly named, for the same reason the partial index above is.
+        #
+        # Mongo refuses to recreate an existing index NAME with different options
+        # (IndexOptionsConflict, code 85), and `_create_indexes` runs unguarded inside
+        # `Database.__new__` -- so the error does not degrade a feature, it stops the service
+        # constructing a Database at all. These two were still on auto-generated names with the
+        # retention baked into the options, which meant changing `SEEN_TTL_DAYS` from 60 to
+        # anything else would have crashed the next boot. That is a config value someone is
+        # expected to tune; tuning it must not be a deploy incident.
+        #
+        # `_ensure_ttl` reconciles instead of asserting: same value -> no-op, different value ->
+        # drop and recreate.
+        self._ensure_ttl(self.jobs, "expireAt", "expireAt_ttl", 0)
         # seen_jobs ledger: gap-aware repost memory that OUTLIVES the shorter jobs TTL. TTL on
         # last_seen (refreshed each ingest) -> a key not seen for SEEN_TTL_DAYS is forgotten, so
         # its next appearance counts as new.
-        self.seen_jobs.create_index(
-            [("last_seen", ASCENDING)],
-            expireAfterSeconds=getattr(Config, "SEEN_TTL_DAYS", 60) * 86400)
+        self._ensure_ttl(self.seen_jobs, "last_seen", "last_seen_ttl",
+                         getattr(Config, "SEEN_TTL_DAYS", 60) * 86400)
         logger.debug("Database indexes created", extra={
             "service": "Database",
             "operation": "index_creation",
@@ -170,8 +250,16 @@ class Database:
         )
 
     # ------------------------------------------------------------------ Jobs
-    def add_jobs(self, jobs: List[JobSchema]) -> int:
-        """Bulk insert new jobs if they don't already exist (based on job_url)."""
+    def add_jobs(self, jobs: List[JobSchema], per_platform: Optional[dict] = None) -> int:
+        """Bulk insert new jobs if they don't already exist (based on job_url).
+
+        `per_platform`, when given, is filled in with the count of rows ACTUALLY INSERTED per
+        source. The caller used to derive that breakdown from the survivor list instead, which
+        over-counts: `$setOnInsert` is a no-op for an `_id` already present, so a survivor is
+        not necessarily a write. Measured on one real ATS run: 278 survivors, 216 inserts --
+        the "jobs written" panel read 29% high. `upserted_ids` is keyed by the operation's
+        index within its batch, which is what lets us attribute the difference.
+        """
         if not jobs:
             return 0
 
@@ -181,6 +269,7 @@ class Database:
         for i in range(0, len(jobs), BATCH_SIZE):
             batch = jobs[i:i+BATCH_SIZE]
             operations = []
+            op_source = []          # parallel to `operations`: which source each op came from
             for job in batch:
                 job_dict = self._dump_model(job)
                 if job_dict.get("_id"):
@@ -191,10 +280,21 @@ class Database:
                             upsert=True
                         )
                     )
+                    op_source.append(str(job_dict.get("source") or "?"))
 
             if operations:
                 result = self.jobs.bulk_write(operations, ordered=False)
                 total_inserted += result.upserted_count
+                if per_platform is not None:
+                    try:
+                        for idx in (result.upserted_ids or {}):
+                            src = op_source[int(idx)]
+                            per_platform[src] = per_platform.get(src, 0) + 1
+                    except Exception:
+                        # Attribution is observability. Never let it fail a write that
+                        # already succeeded.
+                        logger.warning("Could not attribute inserts per platform", extra={
+                            "service": "Database", "operation": "add_jobs"})
 
         return total_inserted
 

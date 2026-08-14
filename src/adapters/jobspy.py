@@ -66,11 +66,11 @@ class JobSpyAdapter:
                  hours_old: Optional[int] = None, results_per_query: Optional[int] = None,
                  proxy_concurrency: Optional[int] = None):
         self.max_targets = int(max_targets if max_targets is not None
-                               else _cfg("JOBSPY_MAX_TARGETS_PER_TICK", 5))
+                               else _cfg("JOBSPY_MAX_TARGETS_PER_TICK", 20))
         self.proxied_per_tick = int(proxied_per_tick if proxied_per_tick is not None
-                                    else _cfg("JOBSPY_PROXIED_PER_TICK", 3))
+                                    else _cfg("JOBSPY_PROXIED_PER_TICK", 34))
         self.proxy_concurrency = int(proxy_concurrency if proxy_concurrency is not None
-                                     else _cfg("JOBSPY_PROXY_CONCURRENCY", 1))
+                                     else _cfg("JOBSPY_PROXY_CONCURRENCY", 2))
         self.hours_old = hours_old
         self.results_per_query = results_per_query
         self._pending_seen = []

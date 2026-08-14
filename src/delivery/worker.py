@@ -16,6 +16,32 @@ from src import metrics
 from src.delivery.bot_client import BotClient, job_payload
 
 
+# How many candidates to read before interleaving. Reading exactly `max_deliver` would defeat
+# the point: if the oldest 200 rows are all one source, there is nothing to interleave with.
+# 5x is enough to reach several sources without turning the sweep into a full scan.
+_OVERSAMPLE = 5
+
+
+def _round_robin_by_source(docs, limit: int):
+    """Take one job from each source in turn, preserving each source's own oldest-first order."""
+    if not docs:
+        return []
+    by_source = {}
+    for d in docs:
+        by_source.setdefault(str(d.get("source") or "?"), []).append(d)
+    out, sources = [], list(by_source)
+    i = 0
+    while len(out) < limit and any(by_source.values()):
+        bucket = by_source[sources[i % len(sources)]]
+        if bucket:
+            out.append(bucket.pop(0))
+        i += 1
+        # every bucket empty -> nothing left to take
+        if i > len(sources) * (limit + 1):
+            break
+    return out[:limit]
+
+
 def deliver_pending(db=None, client=None, max_deliver: Optional[int] = None,
                     pace_seconds: Optional[float] = None, max_age_hours: Optional[float] = None,
                     now: Optional[datetime] = None) -> Dict:
@@ -51,7 +77,16 @@ def deliver_pending(db=None, client=None, max_deliver: Optional[int] = None,
                      "$or": [{"detail_status": {"$ne": "pending"}},
                              {"first_seen": {"$lte": grace}},
                              {"first_seen": {"$exists": False}}]}
-    docs = list(db.jobs.find(deliverable_q).sort("published_time", 1).limit(max_deliver))
+    # Oversample, then INTERLEAVE BY SOURCE.
+    #
+    # Oldest-first alone let a single source own every batch: one real run was 200/200 Naukri,
+    # and Internshala (1,289 jobs), Unstop (522) and SmartRecruiters (143) had delivered exactly
+    # zero jobs between them. Freshness ordering is still respected WITHIN each source, so a job
+    # about to age past the cutoff is still preferred -- what changes is that one source's
+    # backlog can no longer starve every other source's fresh rows.
+    pool = list(db.jobs.find(deliverable_q).sort("published_time", 1)
+                .limit(max_deliver * _OVERSAMPLE))
+    docs = _round_robin_by_source(pool, max_deliver)
     # Count the WHOLE deliverable set, not this batch. Setting the gauge to len(docs) made it
     # saturate at max_deliver (200), so the one number that had to be uncapped -- "is the
     # pusher falling behind?" -- could never report a backlog. Best-effort: a count failure
