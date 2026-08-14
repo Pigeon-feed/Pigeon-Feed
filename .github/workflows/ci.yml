@@ -1,14 +1,29 @@
 name: CI
 
 on:
+  # `push: ["**"]` plus `pull_request` ran the SAME commit twice once a PR was open -- 22 of the
+  # 40 pushed commits in August were tested twice for no added signal. Push now covers only the
+  # long-lived branches; every other branch is covered by its PR, including draft PRs. Use
+  # workflow_dispatch to run a branch that has no PR yet.
+  # `production` is deliberately NOT here: deploy.yml runs the same suite as its own `test` job
+  # and gates build+deploy on it (`needs: test`), so CI would only duplicate that work on the
+  # one push where the runner is actually busy building and pushing the ARM image.
   push:
-    branches: ["**"]          # CI on every branch — development happens continuously
+    branches: [main]
   pull_request:
   workflow_dispatch:
+
+# A new commit makes the run for the previous one worthless. Cancel it rather than paying for a
+# result nobody will read. Deploy is a separate workflow and a separate concurrency group, so
+# this never cancels a release.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15       # the whole job takes ~50s; this is a runaway guard, not a target
     env:
       DEVELOPMENT_MODE: "1"          # skip OCI secret load; tests use mongomock, no real creds
     steps:
