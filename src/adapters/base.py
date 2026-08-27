@@ -29,6 +29,16 @@ class RawJob:
     source: str = ""        # job domain, e.g. "greenhouse.io", "naukri.com"
     source_tag: str = ""    # provenance, e.g. "ats:greenhouse", "jobspy:indeed:India"
     extra: str = ""         # extra text (description/dept) to strengthen classification
+    # WHERE `experience` came from, so a stored number can be traced back to its evidence:
+    #   "jd"          read out of the job description text
+    #   "structured"  a numeric range the board publishes (Naukri's minimum/maximumExperience)
+    #   "board_label" a coarse seniority tier (LinkedIn/SmartRecruiters "Associate", "Director")
+    #   None          the adapter had nothing; the pipeline may fall back to the TITLE, and
+    #                 to_schema records that as "title"
+    # Added 2026-08-27: 16% of the live corpus carried a number inferred from one word in the
+    # title, and re-fetching those descriptions showed the guess agreeing 0 times out of 72.
+    # Without this field there is no way to tell such a row from one the JD actually stated.
+    experience_source: Optional[str] = None
     # True when this row NEEDED its job description to place the experience and could not
     # get it -- a slow or benched proxy, a refused detail request. Without this the row is
     # written with an unknown experience, the scorer reads unknown as MATCH-ALL, and it is

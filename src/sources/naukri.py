@@ -362,6 +362,9 @@ def _row(raw, location, now=None):
         "source_refreshed_at": None,
         "job_type": "Full-time",     # Internship is decided, word-bounded, by the pipeline
         "experience": _experience(raw),
+        # Naukri publishes `experienceText` / `minimumExperience` as structured fields, so this
+        # is the board's own number, not something read out of prose.
+        "experience_source": ("structured" if _experience(raw) else None),
         "extra": _clean(raw.get("jobDescription"))[:400],
         "skills": (raw.get("tagsAndSkills") or "").strip(),
         "salary": ph.get("salary"),

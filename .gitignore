@@ -21,3 +21,8 @@ graphify-out/
 
 # Soak run artifacts (tests/soak/monitor.py) - results, not source
 soak_*.csv
+
+.pytest_cache/
+# local scratch: audit scripts + production data dumps. Never commit -- the dumps hold
+# real job titles, company names and delivery events read out of the prod cluster.
+temp_files/

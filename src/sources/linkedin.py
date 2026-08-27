@@ -323,7 +323,9 @@ def _apply_detail(row, detail):
         # Read experience from the WHOLE description before truncating. The Indeed measurement
         # applies here for the same reason: only 7.7% of the gap sat in the first 400 chars,
         # because the requirement lives in a Qualifications section far down the page.
-        row["experience"] = extract_experience_from_jd(desc) or row.get("experience")
+        from_jd = extract_experience_from_jd(desc)
+        if from_jd:
+            row["experience"], row["experience_source"] = from_jd, "jd"
         row["extra"] = desc[:400]
     sen = (detail.get("seniority") or "").strip()
     if not row.get("experience") and sen:
@@ -334,7 +336,9 @@ def _apply_detail(row, detail):
         # subscriber as its own experience band. Measured in dev Mongo: 5 jobs banded
         # "Associate". `_SR_EXP_MAP` returns None for the tiers that say nothing useful.
         from src.pipeline.experience import smartrecruiters_exp
-        row["experience"] = smartrecruiters_exp(sen)
+        mapped = smartrecruiters_exp(sen)
+        if mapped:
+            row["experience"], row["experience_source"] = mapped, "board_label"
     emp = (detail.get("employment_type") or "").strip()
     if emp:
         row["job_type"] = emp
@@ -513,21 +517,40 @@ def _fetch(filter_new, http, want, hours, budget, term, location, now):
     return rows, meta
 
 
+# Only an explicit YEARS figure in the title places the experience. A seniority WORD does not.
+_TITLE_YEARS_RE = re.compile(r"(\d{1,2})\s*\+?\s*(?:-\s*\d{1,2})?\s*(?:years?|yrs?)", re.I)
+
+
 def needs_detail(title):
     """True when the TITLE alone cannot place this job's experience level.
 
     This is the whole cost-control rule for this source, and it is a quality decision before it
-    is a cost one. `guess_experience` returns None for a title with no seniority word, and the
-    bot's scorer treats an unknown experience as MATCH-ALL -- so that job is sent to freshers and
-    to seniors alike. The reader opens it, reads to the requirements, finds it is out of their
-    league, and comes back. A handful of those and the feed stops being worth opening.
+    is a cost one. A row that goes out with no experience is read by the bot's scorer as
+    MATCH-ALL, so it is sent to freshers and to ten-year engineers alike.
 
-    So "Senior Backend Engineer", "Software Engineer Intern" and "Java Developer - 5 years" cost
-    us nothing: the title is already decisive and the pipeline infers the band from it. A bare
-    "Software Engineer" is the one we pay a request for.
+    **A seniority word used to count as decisive, and it is not.** The rule was "skip the
+    request when `guess_experience(title)` returns anything", so "Senior Backend Engineer" and
+    "Junior Software Engineer" never had their description read at all -- the band was inferred
+    from the word. Measured 2026-08-27 by re-fetching the public description of 72 such live
+    jobs:
+
+        titles guessed "Senior-level"  36 sampled, the JD agreed  0 times
+        titles guessed "Entry-level"   36 sampled, the JD agreed  0 times
+
+    The JD stated a real figure on 26 of the 36 senior ones, and it ranged from "2+ years" to
+    "10+ years" -- "Senior Software Engineer" asking 3+, "Cloud Engineer, Senior Associate"
+    asking 2-4. The feed was asserting 5-100 years for all of them, which is how a job that
+    wants three years never reaches anyone with three years. On the entry side the JD asked 3-4
+    years for a "Junior Software Engineer" and 4+ for a "Jr. Program Manager", while the feed
+    asserted 0-1.
+
+    So only a real NUMBER in the title is decisive ("Java Developer - 5 years", 1.8% of rows).
+    Everything else is worth the request. Cost, measured on the same 10 days: the detail
+    population goes from 67% to 98% of rows, about +351 requests a day against a per-IP wall
+    measured at ~1,200/hour -- and `_enrich` spends the budget worst-first, so if the phone
+    cannot cover it, the rows that lose out are the ones a title guess can at least approximate.
     """
-    from src.pipeline.categorize import guess_experience
-    return guess_experience(title or "") is None
+    return not _TITLE_YEARS_RE.search(title or "")
 
 
 def _enrich(rows, budget, http, meta):
@@ -538,6 +561,13 @@ def _enrich(rows, budget, http, meta):
     """
     need = [r for r in rows if r.get("id") and needs_detail(r.get("title"))]
     meta["detail_skipped"] = len(rows) - len(need)
+    # Worst-first. `budget` is a cap, and since a seniority word no longer counts as decisive
+    # the queue can now exceed it. A row whose title says NOTHING about experience goes out
+    # match-all if it is not enriched, which is the worst outcome available; a row whose title
+    # at least carries a seniority word degrades to an approximation. So spend the requests on
+    # the silent titles first. Stable within each group, so a target's own order is preserved.
+    from src.pipeline.categorize import guess_experience
+    need.sort(key=lambda r: guess_experience(r.get("title") or "") is not None)
     # Owed by default, cleared on success. Deriving it afterwards from a success COUNT would be
     # wrong the moment a request fails mid-loop: the successes are not the first N of the list.
     for row in need:

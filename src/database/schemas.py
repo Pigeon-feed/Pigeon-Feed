@@ -66,6 +66,14 @@ class JobSchema(BaseModel):
     experience_required: Optional[str] = Field(
         None, description="e.g., '2+ years', 'Entry-level' (from AI)"
     )
+    experience_source: Optional[str] = Field(
+        None,
+        description=("Where experience_required came from: jd | structured | board_label | "
+                     "title | None. 'title' means it was INFERRED from a seniority word and "
+                     "no description was read -- measured 2026-08-27, that inference agreed "
+                     "with the real JD 0 times out of 72. Written so the value can be traced, "
+                     "and so a later reader (or the bot) can weigh it differently."),
+    )
     salary_range: Optional[str] = Field(
         None, description="e.g., '$120k - $140k', 'Up to ₹20 LPA' (from AI)"
     )

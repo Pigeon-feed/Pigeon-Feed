@@ -199,6 +199,13 @@ class Config:
     # Groq fallback for titles the category rules cannot place. OFF to spare shared quota.
     CATEGORY_LLM = _flag("CATEGORY_LLM")
 
+    # When a job's TITLE says nothing technical, require its job-description PROSE to NAME a
+    # technology before the job is kept. OFF by default and shadow-counted first: `extra` is
+    # only the first 400 chars of the description, so the honest drop rate has to be observed
+    # in `pipeline_ingest_complete` (`prose_only_keeps` vs `prose_only_no_tech_name`) before
+    # this is flipped. Applies to prose sources only (Indeed / LinkedIn / Naukri).
+    CATEGORY_PROSE_STRICT = _flag("CATEGORY_PROSE_STRICT")
+
     # Atlas storage projection alert (admin-only).
     CAPACITY_ALERT_ENABLED = _flag("CAPACITY_ALERT_ENABLED", "1")
 
