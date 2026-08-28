@@ -32,6 +32,62 @@ _CITY_CANON = {
     "vizag": "Visakhapatnam", "visakhapatnam": "Visakhapatnam",
     "pune": "Pune", "noida": "Noida", "ahmedabad": "Ahmedabad", "coimbatore": "Coimbatore",
     "jaipur": "Jaipur", "indore": "Indore", "chandigarh": "Chandigarh", "nagpur": "Nagpur",
+
+    # ---- Added 2026-08-27 ---------------------------------------------------------------
+    # Two different jobs, kept deliberately separate.
+    #
+    # (a) A LOCALITY is not a city. "Nanakramguda" and "Gachibowli" ARE Hyderabad, "Whitefield"
+    #     IS Bangalore, "Hinjewadi" IS Pune. Naming the metro is truthful and it is the only
+    #     form the reader (and the bot's location map) can match. Measured on the live corpus,
+    #     13.4% of stored jobs -- 5,273, of which 4,674 were delivered -- sat in a location
+    #     that matched none of the nine onboarding options and therefore scored the same 0.4
+    #     default for every user, whatever city they had chosen.
+    "gachibowli": "Hyderabad", "nanakramguda": "Hyderabad", "madhapur": "Hyderabad",
+    "kondapur": "Hyderabad", "kukatpally": "Hyderabad", "hitec city": "Hyderabad",
+    "hitech city": "Hyderabad", "cyberabad": "Hyderabad", "financial district": "Hyderabad",
+    "kokapet": "Hyderabad", "manikonda": "Hyderabad", "begumpet": "Hyderabad",
+    "banjara hills": "Hyderabad", "jubilee hills": "Hyderabad", "ameerpet": "Hyderabad",
+    "whitefield": "Bangalore", "electronic city": "Bangalore", "marathahalli": "Bangalore",
+    "bellandur": "Bangalore", "koramangala": "Bangalore", "hsr layout": "Bangalore",
+    "sarjapur": "Bangalore", "hebbal": "Bangalore", "indiranagar": "Bangalore",
+    "jp nagar": "Bangalore", "jayanagar": "Bangalore", "yelahanka": "Bangalore",
+    "devanahalli": "Bangalore", "bommasandra": "Bangalore", "manyata": "Bangalore",
+    "hinjewadi": "Pune", "hinjawadi": "Pune", "kharadi": "Pune", "magarpatta": "Pune",
+    "hadapsar": "Pune", "wakad": "Pune", "baner": "Pune", "viman nagar": "Pune",
+    "kalyani nagar": "Pune", "pimpri": "Pune", "chinchwad": "Pune", "aundh": "Pune",
+    "andheri": "Mumbai", "goregaon": "Mumbai", "powai": "Mumbai", "bandra kurla": "Mumbai",
+    "lower parel": "Mumbai", "malad": "Mumbai", "vikhroli": "Mumbai", "airoli": "Mumbai",
+    "vashi": "Mumbai", "belapur": "Mumbai", "mahape": "Mumbai", "turbhe": "Mumbai",
+    "gurugram": "Gurgaon", "udyog vihar": "Gurgaon", "cyber hub": "Gurgaon",
+    "dlf cyber city": "Gurgaon", "golf course road": "Gurgaon", "sohna road": "Gurgaon",
+    "greater noida": "Noida", "gautam budh nagar": "Noida", "gautam buddha nagar": "Noida",
+    "omr": "Chennai", "sholinganallur": "Chennai", "perungudi": "Chennai",
+    "thoraipakkam": "Chennai", "siruseri": "Chennai", "taramani": "Chennai",
+    "porur": "Chennai", "guindy": "Chennai", "velachery": "Chennai", "ambattur": "Chennai",
+    "sriperumbudur": "Chennai", "oragadam": "Chennai", "tidel park": "Chennai",
+    "salt lake": "Kolkata", "rajarhat": "Kolkata", "sector v": "Kolkata",
+    "technopark": "Thiruvananthapuram", "infopark": "Kochi", "cybercity kochi": "Kochi",
+    #
+    # (b) A real CITY that is not a suburb of anything keeps its own name -- it is simply
+    #     spelled canonically here so the same place is one value. Mapping Ahmedabad or Kochi
+    #     onto a metro would be false: they are 500+ km from one, and the honest fix for them
+    #     is an onboarding option, not a synonym. Volumes in the 10-day corpus are in brackets.
+    "vizag": "Visakhapatnam", "visakhapatnam": "Visakhapatnam",
+    "trivandrum": "Thiruvananthapuram", "thiruvananthapuram": "Thiruvananthapuram",  # 108
+    "cochin": "Kochi", "kochi": "Kochi", "ernakulam": "Kochi",                       # 346
+    "calicut": "Kozhikode", "kozhikode": "Kozhikode",
+    "mohali": "Mohali", "zirakpur": "Mohali", "panchkula": "Chandigarh",             # 230
+    "surat": "Surat", "vadodara": "Vadodara", "baroda": "Vadodara",                  # 94 / 91
+    "rajkot": "Rajkot", "gandhinagar": "Gandhinagar",                                # 41
+    "lucknow": "Lucknow", "kanpur": "Kanpur", "bhopal": "Bhopal", "patna": "Patna",
+    "bhubaneswar": "Bhubaneswar", "guwahati": "Guwahati", "raipur": "Raipur",
+    "dehradun": "Dehradun", "ludhiana": "Ludhiana", "nashik": "Nashik", "nasik": "Nashik",
+    "mysuru": "Mysore", "mysore": "Mysore", "mangaluru": "Mangalore",
+    "mangalore": "Mangalore", "hubballi": "Hubli", "hubli": "Hubli",
+    "vijayawada": "Vijayawada", "tirupati": "Tirupati", "madurai": "Madurai",
+    "salem": "Salem", "trichy": "Tiruchirappalli",
+    "tiruchirappalli": "Tiruchirappalli", "udaipur": "Udaipur", "jodhpur": "Jodhpur",
+    "kota": "Kota", "ranchi": "Ranchi", "jamshedpur": "Jamshedpur", "hosur": "Hosur",
 }
 
 # How many cities a multi-city posting keeps. Unstop lists up to 8; past a handful the display

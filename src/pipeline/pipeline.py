@@ -21,7 +21,7 @@ from src import metrics
 from src.config import Config, logger
 from src.database.db import Database
 from src.database.schemas import JobSchema, _RETENTION_DAYS
-from src.pipeline.categorize import classify_category, _is_blocked
+from src.pipeline.categorize import classify_category, _is_blocked, take_prose_counters
 from src.pipeline.embed import embed_schemas_inline
 from src.pipeline.ghost import hard_reject, dedup_key
 from src.pipeline.quality import quality_tier as compute_quality_tier
@@ -47,6 +47,13 @@ def to_schema(raw, category: str, *, status: str, expire_at: datetime,
     # decision -- which is wasted work on every row and two call sites that could disagree the
     # moment the function stops being pure. It now also feeds the dedup key.
     exp_norm = normalize_experience(raw.experience, title)
+    # Where the surviving number came from. The adapter says what IT had; if the adapter had
+    # nothing and `normalize_experience` still produced a value, that value can only have come
+    # from `guess_experience(title)` -- the weakest evidence there is, and the one the audit
+    # showed disagreeing with the real description every single time it could be checked.
+    exp_source = getattr(raw, "experience_source", None)
+    if exp_norm and not exp_source:
+        exp_source = "jd" if (raw.experience or "").strip() else "title"
     return JobSchema(
         _id=_job_id(raw.url),
         title=title[:200],
@@ -60,9 +67,14 @@ def to_schema(raw, category: str, *, status: str, expire_at: datetime,
         category=category,
         published_time=raw.published,
         experience_required=exp_norm,
-        # Only 'owed' when the source says so AND the title could not place it either.
+        experience_source=exp_source,
+        # Owed when the source says a description is still outstanding AND what we have is not
+        # grounded in one. It used to require `not exp_norm`, so a row whose experience was
+        # INFERRED FROM ITS TITLE counted as settled and the repair sweep never revisited it --
+        # which is exactly the population the audit found to be wrong. A title guess is now a
+        # placeholder, not an answer.
         detail_status=("pending" if getattr(raw, "detail_pending", False)
-                       and not exp_norm else None),
+                       and exp_source in (None, "title") else None),
         job_summary=_summary(category, raw.company),
         status=status,
         updated_at=now,
@@ -153,6 +165,13 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
         schemas.append(schema)
 
     metrics.pipeline_stage_seconds.labels("classify").observe(time.perf_counter() - _t_classify)
+
+    # Shadow numbers for CATEGORY_PROSE_STRICT (off by default). `prose_only_keeps` counts rows
+    # whose TITLE said nothing technical, so the ONLY thing that kept them was their job
+    # description; `prose_only_no_tech_name` is the subset whose description does not name any
+    # technology either -- i.e. exactly what the switch would drop. Reset per run, so these are
+    # this run's numbers and they add up across runs.
+    prose_only_keeps, prose_only_no_tech_name = take_prose_counters()
 
     candidates = len(schemas)
     # gap-aware ledger dedup: collapse within-batch (prefer ATS), drop a key seen RECENTLY
@@ -268,6 +287,8 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
         # Rows handed to the delivery pusher: fresh, and from a source allowed to deliver.
         # Distinct from `written`, which includes ingest-only sources and rows already too old.
         "pushed": len(pushable),
+        "prose_only_keeps": prose_only_keeps,
+        "prose_only_no_tech_name": prose_only_no_tech_name,
     }
     logger.info("Pipeline ingest complete", extra={
         "event": "pipeline_ingest_complete", "service": "Pipeline",
@@ -283,6 +304,8 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
         "per_experience": per_experience, "status": status,
         "embedded": emb["embedded"], "embed_failed": emb["failed"],
         "pushed": len(pushable),
+        "prose_only_keeps": prose_only_keeps,
+        "prose_only_no_tech_name": prose_only_no_tech_name,
     })
 
     # Hand the fresh, deliverable rows straight to the pusher. THIS is what removes the

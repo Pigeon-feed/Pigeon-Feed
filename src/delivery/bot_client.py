@@ -36,6 +36,13 @@ def job_payload(doc: Dict) -> Dict:
         "job_type": doc.get("job_type"),
         "job_types": doc.get("job_types") or [],
         "experience_required": doc.get("experience_required"),
+        # HOW that number was obtained: 'jd' | 'structured' | 'board_label' | 'title' | None.
+        # The bot gates delivery on experience, and the gate is only allowed to drop a job
+        # when the requirement is grounded -- a JD sentence or a board's structured field.
+        # A seniority dropdown or a title guess is one weak signal, and without this the bot
+        # cannot tell the two apart and would either drop jobs a user could apply to, or
+        # trust every guess.
+        "experience_source": doc.get("experience_source"),
         "salary_range": doc.get("salary_range"),
         "job_summary": doc.get("job_summary"),
         "tech_stack_must_have": doc.get("tech_stack_must_have") or [],

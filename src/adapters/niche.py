@@ -212,17 +212,27 @@ class NicheAdapter:
         if not url or not title:
             return None
         tag = r.get("src", src)
+        # See the same guard in adapters/jobspy.py: the India-native tier is exempt from the
+        # positive `is_india` gate, so it needs the negative one.
+        from src.pipeline.categorize import is_foreign
+        loc = r.get("location") or "India"
+        if is_foreign(loc):
+            metrics.errors_total.labels("NicheAdapter", "foreign_location").inc()
+            return None
         return RawJob(
             title=title,
             url=url,
             company=(r.get("company") or "").strip(),
-            location=r.get("location") or "India",
+            location=loc,
             # A fetcher may KNOW the employment type from context the title does not carry --
             # everything under Internshala's /internships/ tree is an internship even when the
             # title reads "Android App Development".
             job_type=r.get("job_type") or "Full-time",
             published=_pub(r.get("published")),
             experience=r.get("exp"),
+            # A niche board states the requirement on the card itself (Internshala's chip,
+            # Unstop's field), so a value here is the board's own structured claim.
+            experience_source=("structured" if r.get("exp") else None),
             source=SRC_DOMAIN.get(tag, tag),
             source_tag=f"niche:{tag}",
             extra=(r.get("extra") or "")[:400],

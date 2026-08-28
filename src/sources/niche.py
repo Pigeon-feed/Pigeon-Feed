@@ -380,8 +380,25 @@ INTERNSHALA_INTERNSHIP_CATS = [
     "game-development-internship", "ui-ux-design-internship",
 ]
 
+# The card's posted-date phrase. This regex only decides whether there is a date to hand to
+# `parse_relative_date`, which is the actual parser and which returns None on anything it
+# cannot read -- so a wide net here costs nothing and a narrow one costs jobs.
+#
+# **"Just now" was missing, and it was the worst possible omission.** Measured 2026-08-27
+# against two live listing pages: 96 of 100 cards parsed, and every single miss was a card
+# reading "Just now". Internshala's internship listing is recency-ordered, so the feed meets a
+# new posting at the top of page 1 within minutes of it appearing -- while it still says
+# exactly that. The row was therefore written with `published_time = None`, the delivery query
+# filters `published_time: {"$gte": cutoff}` and Mongo `$gte` skips nulls, so the job was
+# invisible to delivery for its whole life. And it never recovered: by the time the card reads
+# "1 day ago" its URL is in the seen-cache and is never parsed again.
+#
+# In the 10-day corpus that is **710 of 808 Internshala rows with no date and 0 delivered** --
+# the freshest jobs from the most fresher-focused source in the tier.
 _IS_DATE_RE = re.compile(
-    r"(today|just posted|few hours ago|\d+\s*(?:day|week|hour|month)s?\s+ago)", re.I)
+    r"(just\s*now|just\s+posted|moments?\s+ago|today|yesterday|"
+    r"(?:an?|few|a\s+few)\s+(?:seconds?|minutes?|mins?|hours?|days?|weeks?|months?)\s+ago|"
+    r"\d+\s*(?:second|minute|min|hour|hr|day|week|month)s?\s+ago)", re.I)
 _IS_NO_EXP_RE = re.compile(r"\bno experience\b", re.I)
 
 

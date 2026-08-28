@@ -537,6 +537,7 @@ def _row_to_dict(r, site, location):
     # Indeed's API carries a real place and a real timestamp; jobspy drops both. Prefer them when
     # the capture is working, and fall back to jobspy's coarse values otherwise -- see
     # src/sources/indeed_raw.py.
+    jd_exp = extract_experience_from_jd(desc) if desc else None
     raw = indeed_raw.get(r.get("id")) if site == "indeed" else None
     loc = (raw or {}).get("location") or _clean(r.get("location")) or "India"
     published = (raw or {}).get("published") or r.get("date_posted")
@@ -567,7 +568,8 @@ def _row_to_dict(r, site, location):
         # sources. Measured coverage: title alone 35.8%, title + full JD 60.5%. Doing this
         # after truncation would have found only 7.7% of the gap -- the requirement almost
         # always sits in a "Qualifications" section far past the 400th character.
-        "experience": extract_experience_from_jd(desc) if desc else None,
+        "experience": jd_exp,
+        "experience_source": "jd" if jd_exp else None,
         # The whole JD used to go through the classifier and the scam regex for every row.
         # Truncated like the niche tier: the first 400 characters carry the signal.
         "extra": desc[:400],

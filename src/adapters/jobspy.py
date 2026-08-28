@@ -478,16 +478,29 @@ class JobSpyAdapter:
         if not url or not title:
             return None
         site = r.get("src", "")
+        # The India-native tier gets no `is_india` gate, on purpose: for these boards a bare
+        # "Remote" means India-remote and re-filtering would discard real jobs. `is_foreign` is
+        # the other half of that pair -- it only fires on a location that NAMES a country or
+        # capital outside India and carries no India marker, so it cannot drop an India job.
+        # Measured 2026-08-27: ~60 live rows advertised work in Germany, Oman, Dubai, Malaysia,
+        # Qatar, Saudi Arabia, Canada, Singapore, Nigeria, Uganda, Japan and Australia, and 189
+        # of the 224 non-India rows in the corpus were delivered to users.
+        from src.pipeline.categorize import is_foreign
+        loc = r.get("location") or "India"
+        if is_foreign(loc):
+            metrics.errors_total.labels("JobSpyAdapter", "foreign_location").inc()
+            return None
         return RawJob(
             title=title, url=url,
             company=(r.get("company") or "").strip(),
-            location=r.get("location") or "India",
+            location=loc,
             job_type=r.get("job_type") or "Full-time",
             published=_pub(r.get("published")),
             # Read from the FULL description at fetch time, before it was truncated. Indeed
             # publishes no structured experience field, so without this 64% of its jobs would
             # reach the scorer with nothing at all. See _row_to_dict.
             experience=r.get("experience"),
+            experience_source=r.get("experience_source"),
             source=SITE_SOURCE.get(site, site),
             source_tag=r.get("source_tag") or f"jobspy:{site}",
             extra=(r.get("extra") or "")[:400],
