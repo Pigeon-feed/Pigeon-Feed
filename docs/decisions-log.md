@@ -174,6 +174,26 @@ it, which is strictly better than the Workday prober's hand-written site-name sw
 per host because three sites on one tenant returned byte-identical requisitions: the site is
 branding, not scope. **Status: Active.**
 
+### A dateless source can suppress a deliverable one (2026-09-04)
+**Finding, not yet a decision.** `dedup_key` is company+title, deliberately cross-board, and the
+`seen_jobs` ledger drops any key seen within `LEDGER_GAP_DAYS` (21). Measured: a dateless
+Trakstar/HireBridge row ingested on day 1 claims the ledger key, and the SAME job arriving from
+LinkedIn on day 2 **with** a posting date is dropped as a repost and never delivered. So a
+platform that publishes no date is not merely "corpus-only" — where another source also carries
+the job, it is net-negative. **Consequence:** the `tk` and `hb` catalogs stay unseeded until this
+is decided. Options: leave them off; stop dateless rows from claiming a ledger key; or accept the
+loss on evidence that the overlap is small (unmeasured). **Status: Open.**
+
+### Taleo is reachable — the documented request body was the problem (2026-09-04)
+**Correction.** Taleo was recorded as a session-bound POST API with a version-varying schema,
+because the documented body returns `400 An Error Occurred in TEE`. A MINIMAL body
+(`{"pageNo": 1}`) returns 200 with a real `requisitionList`, and the endpoint is not
+fingerprint-gated — six profiles get identical responses. The payload carries a real posting
+date, `totalCount` pagination and stable job ids, which makes it a better candidate than either
+dateless platform already built. Not built yet: `column` is a positionally-indexed array whose
+order is career-section configuration (the SuccessFactors/iCIMS trap), and zone discovery is a
+CDX problem like ORC's. **Status: Open — viable.**
+
 ### HireBridge was not blocked — one TLS profile was (2026-09-04)
 **Correction to the entry below.** HireBridge was recorded as IP-blocked because every request
 returned a "Blocked" page, including from curl_cffi. Only ONE impersonation profile had been

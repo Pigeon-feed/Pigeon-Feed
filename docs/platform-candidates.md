@@ -36,6 +36,18 @@ darwinbox, exotel, icertis and toppr, across 9 live tenants audited), the postin
 benefit. It is declared in `ATS_DATELESS` so the 100% `no_date` deliverability reading has an
 explanation on the dashboard instead of looking like a defect.
 
+> **A dateless row can SUPPRESS a deliverable one.** Measured 2026-09-04: `dedup_key` is
+> company+title by design, so it matches the same posting across boards. If the dateless copy is
+> ingested first it claims the `seen_jobs` ledger entry, and the same job arriving from a source
+> that DOES carry a date — LinkedIn, Naukri, Indeed — is dropped as a repost for
+> `LEDGER_GAP_DAYS` (21) and never delivered. So a dateless platform is not merely
+> "corpus-only"; on a job that another source also carries, it is net-negative.
+>
+> This applies to both dateless platforms (`tk`, `hb`). It is why their catalogs should stay
+> unseeded until the trade is decided deliberately. The options, none of them taken yet: leave
+> them off; exclude dateless rows from claiming a ledger key; or accept the loss because the
+> overlap with the aggregator tier is small (unmeasured).
+
 **If a date is ever found, this becomes a first-class source with no other work.** Places already
 checked and ruled out: the openings list, the job page, JSON-LD (absent), a relative "N days ago"
 string (absent), `sitemap.xml` (`<lastmod>` is a fixed `2017-03-07` on every job — not a posting
@@ -73,33 +85,43 @@ postings (Mumbai, "Remote - India", Vadodara) out of 60.
 
 ## Not built
 
-### Taleo — two products, neither reachable without session work
+### Taleo — reachable after all, and it has dates (re-checked 2026-09-04)
 
-**Status: deprioritised on evidence.** Oracle is migrating this fleet to Oracle Recruiting
-Cloud, which is now built — so the highest-value response to "we should add Taleo" is to run
-ORC discovery and pick the tenants up on the other side of their migration.
+**Status: viable, not yet built.** This page previously said Taleo's job list was a
+session-bound POST API whose "payload schema varies by version". **That was wrong**, in the same
+way the HireBridge entry was wrong, and it is the second write-off that a re-check overturned.
 
-Taleo is two incompatible products behind one name:
+What actually happens on a live zone (`cu.taleo.net`):
 
-- **Taleo Enterprise** — `{zone}.taleo.net/careersection/...`. The zone is an assigned code, not
-  a company name: every company-name host tried (`ibmglobal`, `chevron`, `wipro`, `tcs`, `dxc`,
-  `infosys`, `cargill`, `cbre`, `cummins`, `mtb`, `kbr`, `pnc`, `ryder`, `exl`) was **NXDOMAIN**.
-  A real zone was eventually found (`cu.taleo.net`). Its job list is rendered client-side: the
-  server-rendered `jobsearch.ftl` contains no job rows at all. The list comes from
-  `POST /careersection/rest/jobboard/searchjobs?lang=en&portal={code}`. The portal code IS
-  extractable from the career-section HTML (`101430233` on that zone), but the documented request
-  body returned `400 An Error Occurred in TEE` — the payload schema varies by Taleo version and
-  the endpoint appears to want session state from the career section.
-- **Taleo Business Edition** — `{pod}.tbe.taleo.net/{pod}NN/ats/careers/v2/searchResults?org=X&cws=N`.
-  Hosts resolve and answer 200, but the page is a ~10 KB shell with no job rows.
+- The REST endpoint is **not** fingerprint-gated. `chrome124`, `chrome120`, `chrome110`,
+  `firefox133`, `safari17_0` and `edge101` all get the identical response — so unlike
+  HireBridge, no profile choice matters here.
+- The **documented request body** — the one in circulation, with `fieldData`,
+  `filterSelectionParam` and `advancedSearchFiltersSelectionParam` — is what returns
+  `400 An Error Occurred in TEE`. Believing the 400 meant "session state required" is where the
+  original conclusion went wrong.
+- A **minimal body works**: `POST /careersection/rest/jobboard/searchjobs?lang=en&portal=<code>`
+  with `{"pageNo": 1}` returns 200 and a real `requisitionList`.
 
-So the cost is not one fetcher: it is reverse-engineering a session-bound POST API (a
-Naukri-class project), and *then* a discovery problem where the identity is an unguessable
-3-part coordinate — zone, career-section number, portal code — that no crawl enumerates.
+And what it returns is good — better than the two dateless platforms already built:
 
-**To pick this up:** start from `cu.taleo.net`, capture the browser's own `searchjobs` POST
-(body + headers + cookies) from devtools, and work backwards from a request that actually
-returns rows. Do not start from the published body schemas; the one in circulation 400s.
+| field | value |
+|---|---|
+| `column` | `[title, locations, "Sep 4, 2026"]` — **a real posting date** |
+| `pagingData` | `{currentPageNo, pageSize: 25, totalCount: 705}` — clean pagination |
+| `jobId` / `contestNo` | stable per-job ids for a deterministic URL |
+| `locationsColumns` | structured locations |
+
+**Two things to settle before building it.**
+
+1. **`column` is an ARRAY whose order is the career section's configured column list.** Reading
+   index 2 as "the date" is exactly the theme-dependent assumption that cost a bug on
+   SuccessFactors, iCIMS and HireBridge. Verify against several zones, and prefer
+   `locationsColumns` and any labelled field over positional access.
+2. **Discovery is the real cost.** A Taleo Enterprise zone is an opaque assigned code
+   (`cu`, not `colorado`), and the portal code has to be scraped out of the career-section HTML
+   per zone. Every company-name host tried was NXDOMAIN. This is a CDX/mention-harvest problem
+   like ORC's, not a slug sweep.
 
 ### micro1 — not a job board, nothing public to fetch
 
