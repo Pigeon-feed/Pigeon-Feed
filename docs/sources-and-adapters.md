@@ -79,7 +79,7 @@ silently ship the whole world.
 
 ## Adding a platform: which shape does it need?
 
-**Almost never a new adapter.** Thirteen platforms share one. An adapter exists per
+**Almost never a new adapter.** Fourteen platforms share one. An adapter exists per
 **scheduling + identity shape**, not per vendor, so the only question a new platform asks is:
 *what addresses one unit of work, and what schedules it?*
 
@@ -131,7 +131,7 @@ bootstrap/reconcile calls in `main.py`; and the kind in `metrics._refresh_regist
 
 | Adapter | `name` | Transport | `source_scoped` | India gate |
 |---|---|---|---|---|
-| ATS (13 platforms: 6 global + 4 India-native + iCIMS/Trakstar/SuccessFactors) | `ats` | urllib JSON/HTML APIs, plus curl_cffi for iCIMS | False | yes (job-level) |
+| ATS (14 platforms: 6 global + 4 India-native + iCIMS/Trakstar/SuccessFactors/HireBridge) | `ats` | urllib JSON/HTML APIs, plus curl_cffi for iCIMS and HireBridge | False | yes (job-level) |
 | Workday | `workday` | curl_cffi JSON (`wday/cxs`) | False | yes (job-level) |
 | Oracle Recruiting Cloud | `oracle` | urllib JSON (`hcmRestApi`) | False | yes (job-level) |
 | JobSpy (Indeed/Naukri) | `jobspy` | `jobspy` library (DataFrame) | False | no (India-native) |
@@ -148,8 +148,8 @@ separate discoverer — see [architecture](./architecture.md#the-rss--enrichment
 
 Covers Greenhouse (`gh`), Lever (`lv`), Ashby (`as`), SmartRecruiters (`sr`), Workable (`wk`),
 Breezy (`bz`) — the 6 global — plus the 4 India-native ATS Keka (`ke`), Zoho Recruit (`zr`),
-greytHR (`gt`), Zappyhire (`zp`), plus iCIMS (`ic`), Trakstar Hire (`tk`) and SuccessFactors
-(`sf`) added 2026-08-29 (their own section below). Boards come from the SQLite registry
+greytHR (`gt`), Zappyhire (`zp`), plus iCIMS (`ic`), Trakstar Hire (`tk`), SuccessFactors
+(`sf`) and HireBridge (`hb`) (their own section below). Boards come from the SQLite registry
 (`get_due_boards("ats", limit=ATS_MAX_BOARDS_PER_RUN)`); the `code:slug` board id selects the
 fetcher. Fetch is a `ThreadPoolExecutor(ATS_FETCH_WORKERS=32)`, one board per thread, wrapped in
 `in_current_context` so raw pool threads keep the `run_id`; results are written back to the
@@ -189,7 +189,7 @@ registry in **one batched transaction**.
   return `""` when no per-job id exists; the adapter skips falsy URLs, so the cost is one
   posting instead of one board.
 
-### iCIMS (`ic`), Trakstar Hire (`tk`), SuccessFactors (`sf`) — added 2026-08-29
+### iCIMS (`ic`), Trakstar (`tk`), SuccessFactors (`sf`), HireBridge (`hb`)
 
 Three slug-shaped platforms that joined the ATS fetcher set. They share one property that
 shapes all three: **none of them puts a posting date on its listing.**
@@ -328,6 +328,36 @@ Trakstar — and logs `status=no_dates` so that is distinguishable from a parser
 **Depth is deliberately shallow** (`ATS_SF_MAX_PAGES=6`, not the shared 30-page cap). The listing
 is recency-ordered, so depth buys backfill rather than freshness while costing a paced detail GET
 per row — the mirror image of the niche listings, which are unsorted and must be swept whole.
+
+**HireBridge.** A board is a numeric company id (`cid`), which is still one string, so it is a
+fetcher rather than an adapter. One request returns the whole board — the largest tenant checked
+served all 850 openings in a single 620KB response — so there is no pagination to get wrong.
+
+> **The fingerprint runs OPPOSITE to iCIMS, and that cost a wrong call.** `chrome124` — the one
+> profile iCIMS *requires* — is the single profile HireBridge refuses, answering a 12KB "Blocked
+> — Sorry for the inconvenience" page. `chrome120`, `firefox133`, `safari17_0` and `edge101` all
+> get the real 48KB page from the same IP in the same second. HireBridge was written off as
+> IP-blocked for a week on the strength of `chrome124` alone. `CFFI_PROFILE` holds the mapping
+> and sessions are cached per profile, so the two platforms cannot end up sharing one. **Check
+> several fingerprints before calling a host blocked.**
+>
+> **The location is a GROUP HEADER, not a field.** The page emits `<span class="groupbyname…">
+> City</span>` and then the jobs for that city, so a parser reading each `<li>` in isolation gets
+> a title and no location at all — and an empty location fails `is_india`, dropping the board
+> silently. That is the iCIMS bug in a new place. The header's class differs by tenant
+> (`groupbyname` vs `groupbyname-simple`), so the prefix is matched, never the exact class.
+>
+> **An unknown `cid` answers 200**, with a "Hirebridge ATS Error" page — so status alone would
+> record a phantom board as alive-but-empty forever. Both the fetcher and the prober predicate
+> require a real job-detail link.
+>
+> **Hrefs are HTML-escaped** (`&amp;jid=611118`), so the separator before `jid` is `;`, not `&`.
+> Reading parameters without unescaping returned zero jobs from a full board.
+
+Like Trakstar it publishes **no posting date on any surface** — the listing and the job page were
+both checked for ISO, US-style, month-name and relative dates, for date `<meta>` tags and for
+JSON-LD. Its rows are `published=None`, corpus-only, and `hb` is declared in `ATS_DATELESS`.
+India presence is real but modest: one live tenant carried 14 India postings out of 60.
 
 ### Oracle ([`adapters/oracle.py`](../src/adapters/oracle.py) + [`sources/oracle.py`](../src/sources/oracle.py))
 

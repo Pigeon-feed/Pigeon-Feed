@@ -14,7 +14,7 @@ platform here without a fetcher in src/sources/ats.py would fill the catalog wit
 feed cannot read.
     gh greenhouse | lv lever | as ashby | sr smartrecruiters | wk workable | bz breezy
     ke keka | zr zoho | gt greythr | zp zappyhire | ic icims | tk trakstar | sf successfactors
-    wd workday
+    hb hirebridge | wd workday
 ORACLE (Oracle Recruiting Cloud) is deliberately absent: its identity is a (host, siteNumber)
 pair rather than a slug, so it does not fit this tool's slug-probe shape. Use
 `src.sources.oracle.probe()`, which fails closed the same way every predicate here does.
@@ -69,6 +69,8 @@ BOARD_URL = {
     # SuccessFactors career sites live on the CUSTOMER's own domain, so the "slug" IS the host
     # and there is nothing to interpolate it into.
     "sf": "https://{slug}",
+    # HireBridge boards are addressed by a NUMERIC company id, not a name-derived slug.
+    "hb": "https://recruit.hirebridge.com/v3/jobs/list.aspx?cid={slug}",
 }
 ATS_CODES = list(BOARD_URL) + ["wd"]
 
@@ -116,11 +118,12 @@ async def _text(sess, url, method="GET", json_body=None, timeout=25):
         return 0, ""
 
 
-async def _cffi_text(url, timeout=25):
+async def _cffi_text(url, timeout=25, profile="chrome124"):
     """(status, text) through a Chrome-impersonating client, off the event loop.
 
-    Only iCIMS needs this: its edge blocks on the TLS/HTTP2 fingerprint rather than on a
-    header, so aiohttp cannot reach it at all. curl_cffi is sync, hence the thread.
+    Two platforms need this, and they need DIFFERENT profiles: iCIMS blocks on the TLS/HTTP2
+    fingerprint and is cleared by `chrome124`, while HireBridge refuses precisely `chrome124`
+    and answers every other profile. curl_cffi is sync, hence the thread.
     """
     def _go():
         try:
@@ -132,7 +135,7 @@ async def _cffi_text(url, timeout=25):
                   "Run `uv sync --frozen` and retry.", file=sys.stderr)
             raise SystemExit(2)
         try:
-            r = creq.Session(impersonate="chrome124").get(url, timeout=timeout)
+            r = creq.Session(impersonate=profile).get(url, timeout=timeout)
             return r.status_code, r.text
         except Exception:
             return 0, ""
@@ -229,6 +232,15 @@ async def check(sess, code, slug):
         # as `wk` and `sr` above: a board we cannot prove is a board we do not insert.
         s, t = await _text(sess, f"https://{slug}.hire.trakstar.com/")
         return s == 200 and "js-careers-page-job-list-item" in t, s
+    if code == "hb":
+        # curl_cffi, and NOT the chrome124 iCIMS needs -- that is the one profile HireBridge
+        # refuses (a "Blocked" page). An unknown cid answers 200 with a "Hirebridge ATS Error"
+        # page, so status alone would insert a phantom board; the job-detail link is the proof.
+        s, t = await _cffi_text(f"https://recruit.hirebridge.com/v3/jobs/list.aspx?cid={slug}",
+                                profile="chrome120")
+        if s != 200 or re.search(r"(?i)hirebridge\s+ats\s+error", t[:4000]):
+            return False, s
+        return "JobDetails.aspx" in t, s
     if code == "sf":
         # `slug` is the full career-site host. The tile fragment is the platform's own markup
         # (`job-tile job-id-<n>`), NOT the tenant's theme, so it is the one thing every CSB

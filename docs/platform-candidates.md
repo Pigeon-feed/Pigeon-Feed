@@ -23,6 +23,7 @@ before treating one as permanent.
 | **SuccessFactors** | `sf` (ATS fetcher) | no → detail | 49 jobs live, 100% dated, 84% with an experience band. |
 | **iCIMS** | `ic` (ATS fetcher) | no → detail | Needs curl_cffi `chrome124`. Detail JSON-LD gives date + JD + location. |
 | **Trakstar Hire** (RecruiterBox) | `tk` (ATS fetcher) | **never** | Best India density; corpus-only, never delivered. See below. |
+| **HireBridge** | `hb` (ATS fetcher) | **never** | Numeric `cid` slug. Corpus-only. Needs a curl_cffi profile that is NOT `chrome124`. |
 
 Details for each in [sources-and-adapters](./sources-and-adapters.md#per-platform-handling).
 
@@ -42,36 +43,35 @@ date, and using it would be a fake-date bug), and the legacy public API
 (`api.recruiterbox.com` → 401, `app.recruiterbox.com/widget/{client_id}/openings/` → 400
 "client id should be an integer", and no client id is exposed in the careers page).
 
+### The one that was wrongly written off: HireBridge
+
+**This page said HireBridge was IP-blocked. That was wrong**, and the way it was wrong is the
+lesson worth keeping.
+
+On 2026-08-29 every request to the candidate path returned a "Blocked — Sorry for the
+inconvenience" page: from plain curl, from curl with full browser headers, forced to HTTP/1.1,
+and from curl_cffi. The conclusion recorded here was "IP reputation or geo, not a TLS
+fingerprint", on the reasoning that Chrome impersonation had not helped.
+
+Only ONE impersonation profile had been tried: `chrome124` — because that is the profile iCIMS
+*requires*, so it was the obvious thing to reach for. It is also the single profile HireBridge
+refuses. Re-tested 2026-09-04 from the same machine and the same IP: `chrome124` gets the 12KB
+block page, while `chrome120`, `firefox133`, `safari17_0` and `edge101` all get the real 48KB
+careers page, in the same second.
+
+**Check several fingerprints before calling a host blocked.** One profile failing says nothing
+about the others, and here it cost a platform being written off for a week.
+
+The platform itself is now built (`hb`): a numeric `cid` addresses one board, so it is
+slug-shaped and joins the shared ATS adapter. Like Trakstar it publishes **no posting date on
+any surface** — the listing and the job page were both checked for ISO, US-style, month-name and
+relative dates, for date `<meta>` tags and for JSON-LD — so its rows are corpus-only and it is
+declared in `ATS_DATELESS`. India presence is real but modest: one live tenant carried 14 India
+postings (Mumbai, "Remote - India", Vadodara) out of 60.
+
 ---
 
 ## Not built
-
-### HireBridge — blocked at the edge, payload never seen
-
-**Status: blocked, not rejected.** The platform is small and US-centric, so it is low priority
-regardless, but the blocker is mechanical rather than a judgement.
-
-Boards are addressed by a numeric `cid`: `recruit.hirebridge.com/v3/jobs/list.aspx?cid=7844`.
-Every request to that path — from plain curl, from curl with a full browser header set, forced
-to HTTP/1.1, and from **curl_cffi with `impersonate="chrome124"`** — returned an identical
-3.3 KB page reading:
-
-> Blocked — Sorry for the inconvenience.
-
-Identical for every `cid` tried, including ones that appear in search results as live career
-centres. `recruit.hirebridge.com/` itself (the recruiter login) serves normally, so the host is
-up and the block is scoped to the candidate-facing path. Chrome impersonation not helping is the
-signal that matters: this is IP reputation or geo, not a TLS fingerprint.
-
-**No fetcher was written.** Writing a parser for a payload nobody has seen would violate the
-hardening checklist's first rule — read the raw payload, do not guess at it — and would seed the
-catalog with boards that cannot be read.
-
-**To pick this up:** route one request through `src/sources/proxy_pool.py` (the same pool
-LinkedIn and Naukri use) and capture a real `list.aspx` body. If it parses, the platform is
-slug-shaped (`cid` is the slug) and the rest is the cheap checklist. Discovery is the harder
-half — a numeric `cid` cannot be enumerated from a crawl the way a company slug can, so
-candidates would have to come from mention-harvesting `hirebridge.com/...cid=` URLs.
 
 ### Taleo — two products, neither reachable without session work
 

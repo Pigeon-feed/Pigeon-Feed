@@ -40,29 +40,41 @@ _CTX = ssl.create_default_context()
 _local = threading.local()
 
 
-def _cffi_session():
-    """One curl_cffi Chrome-impersonating session PER THREAD.
+# Which browser each fingerprint-gated platform must be impersonated as. THE VALUES ARE
+# MEASURED, NOT PREFERENCES, and the two platforms here disagree -- so this cannot collapse
+# into one shared default:
+#   icims       chrome124 clears its wall; chrome110 does not.
+#   hirebridge  chrome124 is the ONE profile it refuses (a 12KB "Blocked - Sorry for the
+#               inconvenience" page); chrome120, firefox133, safari17_0 and edge101 all get
+#               the real 48KB careers page from the same IP, same second.
+# That second one cost a wrong conclusion once already: HireBridge was written off as
+# IP-blocked on 2026-08-29 because chrome124 -- the profile iCIMS needs -- was the only one
+# tried. Re-check with several profiles before calling a host blocked.
+CFFI_PROFILE = {"icims": "chrome124", "hirebridge": "chrome120"}
 
-    iCIMS refuses urllib outright -- every header combination tried returned 405, including the
-    exact UA that curl_cffi gets a 200 with -- so the block is on the TLS/HTTP2 fingerprint, not
-    on a header. `impersonate="chrome124"` clears it; `chrome110` does not, so the version is
-    load-bearing and must not be "simplified".
+
+def _cffi_session(profile="chrome124"):
+    """One curl_cffi impersonating session PER THREAD, PER PROFILE.
 
     Thread-local because curl_cffi sessions are NOT thread-safe and the ATS adapter fetches one
     board per pool thread (sharing one session across a pool was the original Workday bug).
+    Keyed by profile too, so the two platforms above cannot end up sharing a session built for
+    the wrong fingerprint.
     """
-    s = getattr(_local, "cffi", None)
+    cache = getattr(_local, "cffi", None)
+    if cache is None:
+        cache = _local.cffi = {}
+    s = cache.get(profile)
     if s is None:
         from curl_cffi import requests as creq
-        s = creq.Session(impersonate="chrome124")
-        _local.cffi = s
+        s = cache[profile] = creq.Session(impersonate=profile)
     return s
 
 
 _cffi_missing_logged = False
 
 
-def _cffi_text(url, timeout=25):
+def _cffi_text(url, timeout=25, profile="chrome124"):
     """GET through the impersonating session. Returns body text, or None on any failure --
     the same contract as `_get_text`, so the None-is-a-health-verdict rule still holds.
 
@@ -76,7 +88,7 @@ def _cffi_text(url, timeout=25):
     """
     global _cffi_missing_logged
     try:
-        r = _cffi_session().get(url, timeout=timeout)
+        r = _cffi_session(profile).get(url, timeout=timeout)
         return r.text if r.status_code == 200 else None
     except ImportError:
         if not _cffi_missing_logged:
@@ -911,6 +923,105 @@ def fetch_trakstar(slug, etag=None):
     return _slug_to_name(slug), jobs, None
 
 
+# HireBridge. Jobs are grouped under a LOCATION header, and the header's class differs by
+# tenant (`groupbyname` on one, `groupbyname-simple` on another) -- so match the prefix, never
+# the exact class.
+_HB_GROUP = re.compile(r'class="groupbyname[^"]*"[^>]*>(.*?)</span>', re.S)
+_HB_JOB = re.compile(r'<a[^>]+href="([^"]*JobDetails\.aspx[^"]*)"[^>]*>(.*?)</a>', re.S | re.I)
+_HB_JID = re.compile(r'[?&]jid=(\d+)', re.I)
+_HB_TITLE = re.compile(r'<title>\s*(.*?)\s*</title>', re.S | re.I)
+# The tenant does not exist / is not published. HireBridge answers 200 for these.
+_HB_DEAD = re.compile(r'(?i)hirebridge\s+ats\s+error')
+
+
+def fetch_hirebridge(slug, etag=None):
+    """HireBridge career centre. `slug` is the numeric company id (`cid`).
+
+    Slug-shaped despite the id being a number, so it lives here rather than earning an adapter
+    of its own -- one string addresses one board.
+
+    TRANSPORT: curl_cffi on `chrome120`, and the profile matters in the OPPOSITE direction to
+    iCIMS. `chrome124` -- the one profile iCIMS requires -- is the single profile HireBridge
+    refuses, answering a 12KB "Blocked - Sorry for the inconvenience" page; chrome120,
+    firefox133, safari17_0 and edge101 all get the real 48KB page from the same IP in the same
+    second. This platform was written off as IP-blocked on 2026-08-29 on the strength of
+    chrome124 alone. See CFFI_PROFILE.
+
+    LOCATION IS A GROUP HEADER, NOT A FIELD. The page emits `<span class="groupbyname...">City
+    </span>` and then the jobs for that city, so a parser that reads each `<li>` in isolation
+    gets a title and NO location at all -- and an empty location fails `is_india`, which drops
+    the whole board silently (exactly the iCIMS bug). The class differs by tenant
+    (`groupbyname` vs `groupbyname-simple`), so the prefix is matched, not the exact class.
+
+    NO POSTING DATE EXISTS, on either surface. Checked the listing and a job page for ISO,
+    US-style, month-name and relative dates, for date `<meta>` tags, for JSON-LD (none present)
+    and for any "posted on"/"date posted" label: nothing, anywhere. So every row is
+    `published=None` -- corpus-only, never delivered -- and the code is declared in
+    ATS_DATELESS. No detail GET either: a row that can never be delivered has not earned one.
+
+    NO PAGINATION. One request returns the whole board; the largest tenant checked served all
+    850 openings in a single 620KB response.
+    """
+    base = "https://recruit.hirebridge.com"
+    html = _cffi_text(f"{base}/v3/jobs/list.aspx?cid={slug}", timeout=30,
+                      profile=CFFI_PROFILE["hirebridge"])
+    if html is None:
+        return None
+    if _HB_DEAD.search(html[:4000]):
+        return None                  # unknown/unpublished cid -> a health verdict, not "empty"
+
+    m = _HB_TITLE.search(html)
+    company = _hb_company(_strip_tags(m.group(1)) if m else "") or f"cid {slug}"
+
+    # Walk the page in document order: a group header sets the location for every job that
+    # follows it, until the next header. Jobs before any header keep an empty location -- the
+    # adapter drops those, which is the safe failure.
+    jobs, seen = [], set()
+    for chunk_loc, chunk in _hb_chunks(html):
+        for href, label in _HB_JOB.findall(chunk):
+            # The page writes its hrefs HTML-escaped (`&amp;jid=611118`), so the separator in
+            # front of `jid` is `;`, not `&`. Unescape before reading parameters out of it.
+            jid = _HB_JID.search(href.replace("&amp;", "&"))
+            if not jid or jid.group(1) in seen:
+                continue
+            title = _strip_tags(label)
+            if not title:
+                continue
+            seen.add(jid.group(1))
+            jobs.append({
+                "title": title,
+                "location": chunk_loc,
+                # Canonical and DETERMINISTIC: cid+jid alone renders the same page (verified),
+                # while the page's own links carry `locvalue`/`bid` navigation noise that would
+                # change the md5 the job _id is built from.
+                "url": f"{base}/v3/Jobs/JobDetails.aspx?cid={slug}&jid={jid.group(1)}",
+                "job_type": None,
+                "published": None,   # the platform publishes none -- see the docstring
+                "experience": None,
+            })
+    return company, jobs, None
+
+
+def _hb_chunks(html):
+    """[(location, html_between_this_header_and_the_next)] in document order."""
+    out, pos, loc = [], 0, ""
+    for m in _HB_GROUP.finditer(html):
+        if m.start() > pos:
+            out.append((loc, html[pos:m.start()]))
+        loc = _strip_tags(m.group(1))
+        pos = m.end()
+    out.append((loc, html[pos:]))
+    return out
+
+
+_HB_SUFFIX = re.compile(r"(?i)\s*(career\s*center|careers?|job\s*board|open\s*positions)\s*$")
+
+
+def _hb_company(page_title):
+    """"Numerator Career Center" -> "Numerator". Every tenant's title carries the suffix."""
+    return _HB_SUFFIX.sub("", (page_title or "").strip()).strip(" -|\u2013")
+
+
 _SF_TILE = re.compile(
     r'<li class="job-tile job-id-(\d+)[^"]*"[^>]*data-url="([^"]+)"(.*?)(?=<li class="job-tile|\Z)',
     re.S)
@@ -1119,18 +1230,20 @@ def _sf_detail(url):
 
 FETCHERS = {"gh": fetch_greenhouse, "lv": fetch_lever, "as": fetch_ashby, "sr": fetch_smartrecruiters,
             "wk": fetch_workable, "bz": fetch_breezy, "ke": fetch_keka, "zr": fetch_zoho, "gt": fetch_greythr,
-            "zp": fetch_zappyhire, "ic": fetch_icims, "tk": fetch_trakstar, "sf": fetch_successfactors}
+            "zp": fetch_zappyhire, "ic": fetch_icims, "tk": fetch_trakstar, "sf": fetch_successfactors,
+            "hb": fetch_hirebridge}
 ATS_NAME = {"gh": "greenhouse", "lv": "lever", "as": "ashby", "sr": "smartrecruiters", "wk": "workable",
             "bz": "breezy", "ke": "keka", "zr": "zoho", "gt": "greythr", "zp": "zappyhire",
-            "ic": "icims", "tk": "trakstar", "sf": "successfactors"}
+            "ic": "icims", "tk": "trakstar", "sf": "successfactors", "hb": "hirebridge"}
 ATS_SOURCE = {"gh": "greenhouse.io", "lv": "lever.co", "as": "ashbyhq.com", "sr": "smartrecruiters.com",
               "wk": "workable.com", "bz": "breezy.hr", "ke": "keka.com", "zr": "zohorecruit.com",
               "gt": "greythr.com", "zp": "zappyhire.com", "ic": "icims.com",
-              "tk": "hire.trakstar.com", "sf": "successfactors.com"}
+              "tk": "hire.trakstar.com", "sf": "successfactors.com",
+              "hb": "hirebridge.com"}
 # Platforms whose postings arrive with NO posting date at all, so every row lands
 # published=None -> corpus-only, never delivered. Kept here (not buried in a fetcher) because
 # it is the first thing to check when a board shows 100% `no_date` deliverability.
-ATS_DATELESS = frozenset({"tk"})
+ATS_DATELESS = frozenset({"tk", "hb"})
 
 
 # ------------------------- helpers -------------------------

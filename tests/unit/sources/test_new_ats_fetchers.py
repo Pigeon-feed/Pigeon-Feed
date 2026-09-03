@@ -31,7 +31,8 @@ def stub_net(monkeypatch):
                     return payload(url) if callable(payload) else payload
             return None
 
-        monkeypatch.setattr(ats, "_cffi_text", lambda url, timeout=25: _pick(url))
+        monkeypatch.setattr(ats, "_cffi_text",
+                            lambda url, timeout=25, profile="chrome124": _pick(url))
         monkeypatch.setattr(ats, "_get_text_ua", lambda url, timeout=20, ua=None: _pick(url))
         # The two-step fetchers sleep between detail GETs; nothing here needs real time.
         monkeypatch.setattr(ats.time, "sleep", lambda *_a, **_k: None)
@@ -305,6 +306,128 @@ class TestTrakstar:
         assert res is not None and res[1] == []
 
 
+# --------------------------------------------------------------- HireBridge
+def _hb_page(groups, title="Acme Career Center"):
+    """groups: [(location_html_class, location, [(jid, job_title)])]"""
+    out = [f"<html><head><title>\n\t{title}\n</title></head><body>"]
+    for cls, loc, jobs in groups:
+        out.append(f'<span class="{cls}">{loc}</span>')
+        for jid, jt in jobs:
+            out.append('<ul class="jobs"><li><span class="job">'
+                       f'<a id="x_hyper" href="/v3/Jobs/JobDetails.aspx?cid=7844&amp;jid={jid}'
+                       f'&amp;locvalue=1225&amp;bid=8">{jt}</a></span>'
+                       '<span class="department"> Sales </span></li></ul>')
+    out.append("</body></html>")
+    return "".join(out)
+
+
+class TestHireBridge:
+    def _stub(self, stub_net, body):
+        return stub_net({"list.aspx": body})
+
+    def test_location_comes_from_the_group_header(self, stub_net):
+        """The page emits a location header then the jobs under it. A parser that reads each
+        <li> in isolation gets a title and NO location — and an empty location fails the India
+        gate, dropping the whole board silently. That is the iCIMS bug, in a new place."""
+        self._stub(stub_net, _hb_page([
+            ("groupbyname-simple", "Mumbai", [(1, "Backend Engineer")]),
+            ("groupbyname-simple", "Austin, TX", [(2, "Sales Lead")])]))
+        _n, jobs, _e = ats.fetch_hirebridge("7844")
+        by_title = {j["title"]: j["location"] for j in jobs}
+        assert by_title["Backend Engineer"] == "Mumbai"
+        assert by_title["Sales Lead"] == "Austin, TX"
+
+    def test_both_tenant_header_classes_are_matched(self, stub_net):
+        """One live tenant uses `groupbyname-simple`, another `groupbyname`. Matching the exact
+        class would silently lose every location on one of them."""
+        self._stub(stub_net, _hb_page([
+            ("groupbyname", "Pune, India", [(1, "QA Engineer")]),
+            ("groupbyname-simple", "Bengaluru", [(2, "Data Engineer")])]))
+        _n, jobs, _e = ats.fetch_hirebridge("7844")
+        assert {j["location"] for j in jobs} == {"Pune, India", "Bengaluru"}
+
+    def test_escaped_hrefs_still_yield_the_job_id(self, stub_net):
+        """The page writes `&amp;jid=611118`, so the separator before `jid` is `;` not `&`.
+        Reading parameters without unescaping returned zero jobs from a full board."""
+        self._stub(stub_net, _hb_page([("groupbyname", "Mumbai", [(611118, "Engineer")])]))
+        _n, jobs, _e = ats.fetch_hirebridge("7844")
+        assert len(jobs) == 1
+        assert jobs[0]["url"].endswith("JobDetails.aspx?cid=7844&jid=611118")
+
+    def test_url_is_canonical_and_job_unique(self, stub_net):
+        """job _id is md5(url). The page's own links carry locvalue/bid navigation noise that
+        would change the hash; cid+jid alone renders the same page."""
+        self._stub(stub_net, _hb_page([("groupbyname", "Mumbai",
+                                        [(1, "Engineer"), (2, "Developer")])]))
+        _n, jobs, _e = ats.fetch_hirebridge("7844")
+        assert len({j["url"] for j in jobs}) == 2
+        assert all("locvalue" not in j["url"] and "bid=" not in j["url"] for j in jobs)
+
+    def test_a_job_is_not_counted_twice(self, stub_net):
+        page = _hb_page([("groupbyname", "Mumbai", [(1, "Engineer")]),
+                         ("groupbyname", "Mumbai", [(1, "Engineer")])])
+        self._stub(stub_net, page)
+        _n, jobs, _e = ats.fetch_hirebridge("7844")
+        assert len(jobs) == 1
+
+    def test_date_is_none_because_the_platform_publishes_none(self, stub_net):
+        """Checked both surfaces for ISO, US-style, month-name and relative dates, date meta
+        tags and JSON-LD: nothing anywhere. Pinned so nobody "fixes" it with now()."""
+        self._stub(stub_net, _hb_page([("groupbyname", "Mumbai", [(1, "Engineer")])]))
+        _n, jobs, _e = ats.fetch_hirebridge("7844")
+        assert jobs[0]["published"] is None
+
+    def test_unknown_cid_is_a_health_failure_not_an_empty_board(self, stub_net):
+        """HireBridge answers 200 with an "ATS Error" page for a cid that does not exist, so
+        the status alone would record a phantom board as alive-but-empty forever."""
+        self._stub(stub_net, "<html><head><title>Hirebridge ATS Error</title></head></html>")
+        assert ats.fetch_hirebridge("6000") is None
+
+    def test_unreachable_board_is_a_health_failure(self, stub_net):
+        stub_net({})
+        assert ats.fetch_hirebridge("7844") is None
+
+    def test_live_tenant_with_no_openings_is_alive(self, stub_net):
+        self._stub(stub_net, _hb_page([], title="Acme Career Center"))
+        res = ats.fetch_hirebridge("7844")
+        assert res is not None and res[1] == []
+
+    def test_company_name_drops_the_career_center_suffix(self):
+        assert ats._hb_company("Numerator Career Center") == "Numerator"
+        assert ats._hb_company("Menard, Inc Career Center") == "Menard, Inc"
+        assert ats._hb_company("Acme Careers") == "Acme"
+
+
+class TestCffiProfiles:
+    def test_the_two_platforms_do_not_share_a_profile(self):
+        """Measured, not preference: chrome124 is the ONE profile HireBridge refuses, and the
+        one iCIMS requires. Collapsing these into a shared default breaks one of them."""
+        assert ats.CFFI_PROFILE["icims"] == "chrome124"
+        assert ats.CFFI_PROFILE["hirebridge"] != "chrome124"
+
+    def test_sessions_are_cached_per_profile(self, monkeypatch):
+        made = []
+
+        class _FakeReq:
+            @staticmethod
+            def Session(impersonate=None):
+                made.append(impersonate)
+                return object()
+
+        import sys, types
+        mod = types.ModuleType("curl_cffi")
+        mod.requests = _FakeReq
+        monkeypatch.setitem(sys.modules, "curl_cffi", mod)
+        monkeypatch.setattr(ats._local, "cffi", None, raising=False)
+
+        a1 = ats._cffi_session("chrome124")
+        a2 = ats._cffi_session("chrome124")
+        b1 = ats._cffi_session("chrome120")
+        assert a1 is a2, "same profile reuses one session"
+        assert b1 is not a1, "a different profile gets its own"
+        assert made == ["chrome124", "chrome120"]
+
+
 # --------------------------------------------------------------- SuccessFactors
 def _sf_tiles(ids, title="Platform Engineer"):
     """A tile as CSB renders it: the <li> carries id + url, the anchor inside carries the title.
@@ -436,7 +559,7 @@ class TestRegistration:
         assert set(ats.FETCHERS) == set(ats.ATS_NAME) == set(ats.ATS_SOURCE)
 
     def test_new_codes_are_registered(self):
-        for code in ("ic", "tk", "sf"):
+        for code in ("ic", "tk", "sf", "hb"):
             assert code in ats.FETCHERS
 
     def test_dateless_platforms_are_declared(self):

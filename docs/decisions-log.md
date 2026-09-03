@@ -174,10 +174,21 @@ it, which is strictly better than the Workday prober's hand-written site-name sw
 per host because three sites on one tenant returned byte-identical requisitions: the site is
 branding, not scope. **Status: Active.**
 
+### HireBridge was not blocked — one TLS profile was (2026-09-04)
+**Correction to the entry below.** HireBridge was recorded as IP-blocked because every request
+returned a "Blocked" page, including from curl_cffi. Only ONE impersonation profile had been
+tried: `chrome124`, because that is what iCIMS requires — and it is the single profile HireBridge
+refuses. `chrome120`, `firefox133`, `safari17_0` and `edge101` all get the real page from the
+same IP in the same second. **Check several fingerprints before calling a host blocked.**
+`CFFI_PROFILE` now maps platform to profile and sessions are cached per profile, so the two
+platforms cannot share one. HireBridge is built as `hb`: numeric `cid` slug, no pagination, no
+posting date anywhere (so `ATS_DATELESS`), location parsed from a group header whose class
+differs by tenant. **Status: Active.**
+
 ### HireBridge, Taleo and micro1 investigated and NOT built
-**Decision:** no fetcher for any of the three. HireBridge answers "Blocked" on the candidate path
-from every client tried including Chrome impersonation, so the payload has never been seen and
-writing a parser for it would be guessing. Taleo's job list is a session-bound POST API behind an
+**Decision:** no fetcher for any of the three. *(HireBridge was later found to be reachable and
+IS built — see the correction above; the reasoning below stood only while the payload was
+genuinely unseen.)* Taleo's job list is a session-bound POST API behind an
 unguessable 3-part identity, and Oracle is migrating that fleet to ORC — which is now built, so
 the migration path is the answer. micro1 is a gated marketplace with no public listing surface at
 all. **Why record a non-decision:** without it the same week of probing gets repeated. **Status:
