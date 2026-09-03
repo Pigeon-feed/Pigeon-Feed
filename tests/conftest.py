@@ -27,6 +27,51 @@ from src.database.db import Database
 from src.database.schemas import JobSchema
 
 
+def _teach_mongomock_the_sort_kwarg():
+    """Let mongomock accept the `sort` keyword pymongo now sends on every bulk update.
+
+    pymongo 4.10 added a `sort` parameter to `UpdateOne`, and `UpdateOne._add_to_bulk` passes
+    it UNCONDITIONALLY -- `sort=self._sort`, None or not -- to the bulk builder. mongomock's
+    `BulkOperationBuilder.add_update()` signature still stops at `hint`, so every
+    `bulk_write([UpdateOne(...)])` against a mongomock collection raises:
+
+        TypeError: add_update() got an unexpected keyword argument 'sort'
+
+    Both versions are the ones uv.lock pins (pymongo 4.17.0, mongomock 4.3.0), and 4.3.0 is
+    the newest mongomock there is -- so this cannot be fixed by bumping. It is a gap in the
+    test double, not a defect in either library and not in our code: `db.add_jobs` never passes
+    `sort` itself.
+
+    Fixed HERE rather than the two alternatives, both of which are worse:
+      * Pinning pymongo below 4.10 would downgrade a PRODUCTION dependency to satisfy a test
+        double.
+      * Changing `add_jobs` to avoid `UpdateOne` would distort real code around a stub.
+
+    Drop this shim once mongomock ships the parameter; the `hasattr` guard below makes it a
+    no-op the moment it does, so it cannot silently mask a future signature change.
+    """
+    from mongomock.collection import BulkOperationBuilder
+    import inspect
+
+    if "sort" in inspect.signature(BulkOperationBuilder.add_update).parameters:
+        return                       # mongomock caught up -- nothing to patch
+
+    original = BulkOperationBuilder.add_update
+
+    def add_update(self, *args, **kwargs):
+        # Drop ONLY `sort`, and only when it carries no instruction. A real sort would change
+        # which document an upsert matches, so silently discarding one would make the stub lie
+        # about behaviour the test is asserting on.
+        if kwargs.get("sort") is None:
+            kwargs.pop("sort", None)
+        return original(self, *args, **kwargs)
+
+    BulkOperationBuilder.add_update = add_update
+
+
+_teach_mongomock_the_sort_kwarg()
+
+
 @pytest.fixture(autouse=True)
 def _no_outbound_alerts(monkeypatch):
     """No test may send a real alert. Autouse, so it cannot be forgotten.

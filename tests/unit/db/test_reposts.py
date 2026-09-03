@@ -6,7 +6,18 @@ longer gap is a new hiring cycle -> re-delivered as fresh (framework §9.5).
 from datetime import datetime, timezone, timedelta
 from tests.conftest import make_job
 
-NOW = datetime(2026, 7, 1, tzinfo=timezone.utc)
+# ANCHORED TO REAL TIME, NOT A LITERAL DATE -- this was `datetime(2026, 7, 1)` and it became a
+# time bomb. `seen_jobs` carries a TTL index on `last_seen` of SEEN_TTL_DAYS (60), mongomock
+# enforces it, and every one of these tests writes a ledger row stamped NOW. So the suite
+# passed until real time drifted 60 days past the literal, at which point the row these tests
+# write is already expired when they read it back: the ledger looks empty, no repost is ever
+# detected, and three tests fail with a plain assertion error that says nothing about dates.
+#
+# Measured: green on 2026-08-29 (59 days past the literal), red on 2026-09-03 (64 days).
+#
+# The tests reason about RELATIVE offsets (+5d, +21d, +30d), so the anchor only ever needed to
+# be recent. Keep it that way -- any literal date here re-arms the bomb.
+NOW = datetime.now(timezone.utc).replace(microsecond=0)
 
 
 def _job(dedup_key, source="greenhouse.io"):
