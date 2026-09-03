@@ -17,6 +17,10 @@ _ATS_TOKENS = (
     "greenhouse", "lever.co", "ashby", "workable", "smartrecruiters", "keka",
     "zohorecruit", "greythr", "breezy", "freshteam", "oracle", "icims", "avature",
     "workday", "myworkdayjobs", "zappyhire",
+    # Added 2026-08-29 with the fetchers for these platforms. "oracle" and "icims" were
+    # already here, anticipating them; the domains they actually arrive under are
+    # oraclecloud.com and icims.com, both of which the existing tokens match as substrings.
+    "trakstar", "recruiterbox", "successfactors",
 )
 # Aggregators / job boards: real jobs, but NOT verified-from-company. Checked first so e.g.
 # an Indeed repost of a Lever job (source=indeed.com) isn't mislabelled verified.

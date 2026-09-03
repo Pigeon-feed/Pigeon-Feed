@@ -21,7 +21,7 @@ only a probe proves it EXISTS.
 
 WHAT IS DELIBERATELY NOT HERE
   * BigQuery / HTTP Archive -- only worth running for WORKDAY (see --workday below and the notes
-    in .plan/ATS_PLATFORM_REFERENCE.md). For the other ten platforms it is structurally weak.
+    in .plan/ATS_PLATFORM_REFERENCE.md). For the slug-shaped platforms it is structurally weak.
   * Tranco / Wikidata / CC web-graph -- measured yield per hour is now poor; the tools exist
     (tools/company_candidates.py) if you want them.
   * Google dorking -- ~300 results per query, hostile to automation. Dropped.

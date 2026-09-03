@@ -35,7 +35,8 @@ OUT_DIR = os.path.dirname(os.path.abspath(__file__))
 # descriptions so one dashboard doesn't read "gh" while its neighbour reads "greenhouse.io"
 # with nothing connecting them.
 ATS_CODE_KEY = ("gh=greenhouse · lv=lever · as=ashby · sr=smartrecruiters · wk=workable · "
-                "bz=breezy · ke=keka · zr=zoho · gt=greythr · zp=zappyhire")
+                "bz=breezy · ke=keka · zr=zoho · gt=greythr · zp=zappyhire · "
+                "ic=icims · tk=trakstar · sf=successfactors")
 
 # The vocabulary note that has to appear wherever boards and listing targets share a panel.
 POLLING_UNIT_NOTE = (

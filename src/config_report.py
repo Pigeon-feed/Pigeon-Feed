@@ -34,6 +34,7 @@ from src.config import Config, VAULT_KEYS
 SOURCE_SWITCHES: Tuple[Tuple[str, str], ...] = (
     ("ATS_INGESTER_ENABLED", "ATS_DELIVER"),
     ("WORKDAY_ENABLED", "WORKDAY_DELIVER"),
+    ("ORACLE_ENABLED", "ORACLE_DELIVER"),
     ("NICHE_ENABLED", "NICHE_DELIVER"),
     # JOBSPY covers Indeed, LinkedIn AND Naukri. Naukri lost its own pair 2026-08-08 when it
     # moved off the headed browser and into this tier.

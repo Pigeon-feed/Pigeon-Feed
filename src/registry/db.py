@@ -16,6 +16,7 @@ from src.config import Config, logger
 
 ATS_TABLE = "ats_boards"
 WORKDAY_TABLE = "workday_boards"
+ORACLE_TABLE = "oracle_boards"
 
 _conn = None
 _lock = threading.RLock()   # reentrant: connect() re-enters under callers that hold it
@@ -70,6 +71,31 @@ CREATE TABLE IF NOT EXISTS workday_boards (
   source        TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_wd_due ON workday_boards (is_active, next_poll_at);
+"""
+
+_ORACLE_DDL = """
+CREATE TABLE IF NOT EXISTS oracle_boards (
+  id            TEXT PRIMARY KEY,
+  host          TEXT NOT NULL,
+  site          TEXT NOT NULL,
+  company_name  TEXT,
+  total_count   INTEGER DEFAULT 0,
+  india_count   INTEGER DEFAULT 0,
+  has_india     INTEGER DEFAULT 0,
+  is_blocked    INTEGER DEFAULT 0,
+  is_active     INTEGER DEFAULT 1,
+  last_india_seen      INTEGER,
+  last_checked_at      INTEGER,
+  last_status          TEXT,
+  consecutive_failures INTEGER DEFAULT 0,
+  probation_checks     INTEGER DEFAULT 0,
+  poll_tier     TEXT DEFAULT 'new',
+  etag          TEXT DEFAULT NULL,
+  next_poll_at  INTEGER NOT NULL DEFAULT 0,
+  added_at      INTEGER,
+  source        TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_orc_due ON oracle_boards (is_active, next_poll_at);
 """
 
 # Small key/value store for registry housekeeping (e.g. the last-reconciled catalog
@@ -200,7 +226,7 @@ def connect():
 def bootstrap_schema(conn=None):
     """Create the tables + indexes (idempotent) and migrate existing tables."""
     conn = conn or connect()
-    conn.executescript(_ATS_DDL + _WORKDAY_DDL + _META_DDL
+    conn.executescript(_ATS_DDL + _WORKDAY_DDL + _ORACLE_DDL + _META_DDL
                        + _LISTING_TARGETS_DDL + _SEEN_LISTINGS_DDL)
     for table in (ATS_TABLE, WORKDAY_TABLE):
         try:

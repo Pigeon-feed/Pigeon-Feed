@@ -73,7 +73,7 @@ orchestrator fires exactly one admin alert. `is_source_in_cooldown` gates the ne
 `_id` = feed URL, plus `search_query`, `platform`, `category`, `is_active`. Populated by the
 `tools/` RSS helpers (see [board-discovery](./board-discovery.md)); read by the RSS discoverer.
 
-### `ats_boards` / `workday_boards` — the durable board catalog
+### `ats_boards` / `workday_boards` / `oracle_boards` — the durable board catalog
 
 **Mongo is the durable catalog; SQLite is the live engine.** These collections are the
 system of record for board *identity* and the `has_india` signal — they survive a box wipe.
@@ -131,10 +131,22 @@ Polling state (shared with `workday_boards`): `total_count`, `india_count`, `has
 Identity: `id` (PK), `host`, `tenant`, `site`, `company_name`. Same shared polling columns.
 Index: `ix_wd_due (is_active, next_poll_at)`.
 
+### `oracle_boards`
+
+Identity: `id` (PK), `host`, `site`, `company_name`. Same shared polling columns.
+Index: `ix_orc_due (is_active, next_poll_at)`.
+
+Oracle Recruiting Cloud gets its own table for the same reason Workday does: a board is a
+**(pod host, career-site number)** pair, and an identity that does not fit `ats_boards`' single
+`slug` column has to say so rather than smuggle a compound key through it. Note there is no
+`tenant` — ORC's pod host already carries the customer, so the pair is shorter than Workday's
+triple. Added 2026-08-29; see
+[sources-and-adapters](./sources-and-adapters.md#oracle-adaptersoraclepy--sourcesoraclepy).
+
 ### `registry_meta`
 
-`(key, value)` — e.g. `ats_catalog_fp` / `workday_catalog_fp`, the last-reconciled Mongo
-catalog fingerprint.
+`(key, value)` — e.g. `ats_catalog_fp` / `workday_catalog_fp` / `oracle_catalog_fp`, the
+last-reconciled Mongo catalog fingerprint.
 
 ---
 

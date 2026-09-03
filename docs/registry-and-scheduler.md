@@ -13,7 +13,7 @@ logic).
 
 ## The two-store model
 
-| | Mongo catalog (`ats_boards` / `workday_boards`) | SQLite engine (`data/registry.db`) |
+| | Mongo catalog (`ats_boards` / `workday_boards` / `oracle_boards`) | SQLite engine (`data/registry.db`) |
 |---|---|---|
 | Role | Durable **identity** + `has_india` signal | Hot **poll state** (`next_poll_at`, tier, failures, etag) |
 | Survives box wipe? | Yes | No (re-bootstraps from catalog) |

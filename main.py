@@ -58,12 +58,15 @@ def run_registry_reconcile():
     Cheap fingerprint-gated inside -> a near-free no-op when the catalog is unchanged."""
     from src.sources.ats import _boards_col
     from src.sources.workday import _wd_col
+    from src.sources.oracle import _oc_col
     with run_context("registry_reconcile"):
         try:
             if Config.ATS_INGESTER_ENABLED:
                 registry.reconcile_from_mongo("ats", _boards_col())
             if Config.WORKDAY_ENABLED:
                 registry.reconcile_from_mongo("workday", _wd_col())
+            if Config.ORACLE_ENABLED:
+                registry.reconcile_from_mongo("oracle", _oc_col())
         except Exception:
             logger.exception("Registry reconcile failed",
                              extra={"event": "reconcile_failed", "service": "Registry"})
@@ -242,10 +245,13 @@ async def main():
     # live polling state. Only for the registry-backed sources that are enabled. ---
     from src.sources.ats import _boards_col
     from src.sources.workday import _wd_col
+    from src.sources.oracle import _oc_col
     if Config.ATS_INGESTER_ENABLED:
         registry.bootstrap_from_mongo("ats", _boards_col())
     if Config.WORKDAY_ENABLED:
         registry.bootstrap_from_mongo("workday", _wd_col())
+    if Config.ORACLE_ENABLED:
+        registry.bootstrap_from_mongo("oracle", _oc_col())
 
     # --- Listing queue: seed the niche work units (one per listing page / skill slug). Runs on
     # every boot because it is INSERT OR IGNORE -- it picks up slugs added since the last

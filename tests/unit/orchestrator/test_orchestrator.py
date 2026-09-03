@@ -65,11 +65,29 @@ def test_enabled_sources_respects_config(mocker):
     assert [s.name for s in enabled_sources()] == ["niche"]
 
 
-def test_registry_has_all_five_sources():
+def test_registry_has_every_source():
     # "naukri" was removed 2026-08-08: it stopped being a headed-browser source of its own and
     # moved inside the JobSpy tier, which already serves it alongside Indeed and LinkedIn.
+    # "oracle" was added 2026-08-29 -- Oracle Recruiting Cloud is a (host, site) board, which
+    # is the Workday shape, so it is its own registry kind rather than an ATS fetcher.
     assert {s.name for s in orchestrator.SOURCES} == {
-        "ats", "jobspy", "niche", "workday", "wellfound"}
+        "ats", "jobspy", "niche", "workday", "oracle", "wellfound"}
+
+
+def test_every_source_is_off_by_default():
+    """Guardrail #1. A new source that ships enabled is a real incident, not a style nit --
+    a fresh boot must fetch and deliver nothing until a flag is deliberately flipped."""
+    from src.config import Config
+    for spec in orchestrator.SOURCES:
+        assert getattr(Config, spec.enabled_flag) is False, spec.enabled_flag
+        assert getattr(Config, spec.deliver_flag) is False, spec.deliver_flag
+
+
+def test_source_tick_offsets_are_unique():
+    """`offset_seconds` exists so two sources never fire on the same second. A duplicate
+    silently recreates the synchronised burst the small-tick redesign removed."""
+    offsets = [s.offset_seconds for s in orchestrator.SOURCES]
+    assert len(set(offsets)) == len(offsets), offsets
 
 
 def test_run_all_runs_only_enabled(mocker):

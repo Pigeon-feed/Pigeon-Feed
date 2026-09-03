@@ -85,6 +85,26 @@ PLATFORMS = {
            "board_url": "https://apply.workable.com/{slug}"},
     "zp": {"mode": "path", "hosts": ["recruitcareers.zappyhire.com"],
            "board_url": "https://recruitcareers.zappyhire.com/{slug}"},
+    # --- added 2026-08-29 ---
+    # iCIMS is subdomain-per-tenant, and the subdomain is usually prefixed
+    # (`careers-acme`, `jobs-acme`), which the _INFRA filter below leaves alone because it
+    # only drops BARE infra labels.
+    "ic": {"mode": "host", "base": "icims.com",
+           "board_url": "https://{slug}.icims.com/jobs/search"},
+    # Trakstar Hire. BOTH hosts matter: `recruiterbox.com` is the older name and is what a
+    # crawl from before the rename holds, while the 301 target is the canonical host today.
+    # Same tenant slug on both, so they collapse to one board id.
+    # `base` lists the SUFFIXES a slug sits in front of; `domains` lists the REGISTERED
+    # domains to query CC with, which is a different thing whenever the board host has an
+    # extra label. `acme.hire.trakstar.com` has registered domain `trakstar.com`, so querying
+    # for "hire.trakstar.com" would match nothing at all.
+    "tk": {"mode": "host", "base": ["recruiterbox.com", "hire.trakstar.com"],
+           "domains": ["recruiterbox.com", "trakstar.com"],
+           "board_url": "https://{slug}.hire.trakstar.com"},
+    # NOTE: SuccessFactors is deliberately ABSENT. A CSB career site is hosted on the
+    # CUSTOMER's own domain (jobs.sap.com), so there is no vendor host to enumerate tenants
+    # from -- nothing to slice a slug out of. SF candidates come from probing company domains
+    # (tools/company_candidates.py) with the `sf` predicate in ats_prober.py instead.
 }
 _INFRA = {
     "www", "app", "apps", "api", "apis", "admin", "portal", "my", "account", "accounts",
@@ -110,9 +130,27 @@ _BAD_SUFFIX = (".xml", ".json", ".txt", ".ico", ".png", ".jpg", ".css", ".js")
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}$")
 
 
+def _query_domains(cfg):
+    """Registered domains to hand DuckDB. Defaults to the bases; see the `tk` entry for why
+    they are not always the same list."""
+    d = cfg.get("domains")
+    if not d:
+        return _bases(cfg)
+    return [d] if isinstance(d, str) else list(d)
+
+
+def _bases(cfg):
+    """`base` may be ONE domain or several. Trakstar Hire is the reason: the same tenant slug
+    is served from `{slug}.recruiterbox.com` (pre-rename, which is what an older crawl holds)
+    and `{slug}.hire.trakstar.com` (today). They must map to ONE code -- a second dict key
+    would mint an `ats` code with no fetcher behind it, i.e. phantom boards."""
+    b = cfg["base"]
+    return [b] if isinstance(b, str) else list(b)
+
+
 def extract_slug(host, cfg):
-    base = cfg["base"]
-    if not host.endswith("." + base):
+    base = next((b for b in _bases(cfg) if host.endswith("." + b)), None)
+    if base is None:
         return None
     prefix = host[: -(len(base) + 1)]
     backend = cfg.get("backend")
@@ -300,7 +338,7 @@ def discover_all(codes, files, con, batch=10):
             print(f"[cc] path-mode: {len(failed)} batches FAILED -- rerun to fill")
 
     if host_codes:
-        dom_to_code = {PLATFORMS[c]["base"]: c for c in host_codes}
+        dom_to_code = {b: c for c in host_codes for b in _query_domains(PLATFORMS[c])}
         doms = sorted(dom_to_code)
         sql = ("SELECT DISTINCT url_host_registered_domain AS dom, url_host_name AS host "
                "FROM read_parquet(?) WHERE url_host_registered_domain IN ({})"

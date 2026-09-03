@@ -9,9 +9,11 @@ page in [`docs/`](./docs/). Ground everything in the actual source — the `.pla
 ## What the feed is
 
 A **jobs-ingestion pipeline**. It fetches job postings from company ATS platforms (Greenhouse,
-Lever, Ashby, SmartRecruiters, Workable, Breezy, plus India-native Keka/Zoho/greytHR/Zappyhire),
-**Workday**, and RSS/Google-Alerts feeds; **filters them to India-relevant tech jobs**; and hands
-the survivors to the **bot**, which does per-user matching and Telegram delivery.
+Lever, Ashby, SmartRecruiters, Workable, Breezy, iCIMS, Trakstar Hire, SuccessFactors, plus
+India-native Keka/Zoho/greytHR/Zappyhire), the two enterprise board kinds **Workday** and
+**Oracle Recruiting Cloud**, and RSS/Google-Alerts feeds; **filters them to India-relevant tech
+jobs**; and hands the survivors to the **bot**, which does per-user matching and Telegram
+delivery.
 
 **Goal:** be the reliable, fresh, India-tech supply side — maximize *recall* of real jobs into a
 shared corpus, and deliver the fresh ones instantly. Precision (who sees what) is the bot's job.
@@ -90,7 +92,8 @@ These are load-bearing invariants. Violating one is a real incident, not a style
 | Page | What it covers |
 |---|---|
 | [architecture.md](./docs/architecture.md) | The 4-stage flow, scheduler, per-source isolation + circuit breaker, `run_context`/`run_id`, the RSS/enrichment path, two-service placement. |
-| [sources-and-adapters.md](./docs/sources-and-adapters.md) | The fetch-only `SourceAdapter` contract, `RawJob`, per-platform handling (ATS/Workday/JobSpy/Naukri/Niche/Wellfound), ETag/304, N+1 avoidance, the India gate, why tiered structured ingestion (not a browser/VLM agent). |
+| [sources-and-adapters.md](./docs/sources-and-adapters.md) | The fetch-only `SourceAdapter` contract, `RawJob`, **the rule for what a new platform costs** (fetcher vs. board kind vs. listing target) and the checklist for each, per-platform handling (ATS/Workday/Oracle/JobSpy/Naukri/Niche/Wellfound), ETag/304, N+1 avoidance, the India gate, why tiered structured ingestion (not a browser/VLM agent). |
+| [platform-candidates.md](./docs/platform-candidates.md) | **Read before proposing a new platform.** What was investigated and what came of it — including the ones NOT built (HireBridge blocked at the edge, Taleo's session-bound POST API, micro1 having no public surface at all) with the evidence, so the same probing is not repeated. |
 | [pipeline-and-filtering.md](./docs/pipeline-and-filtering.md) | The single-writer gauntlet (normalize→classify→scam→dedup→write), scam-only hard drop, recall-corpus/precision-delivery, categorization, the gap-aware ledger. |
 | [registry-and-scheduler.md](./docs/registry-and-scheduler.md) | The two-store model (Mongo catalog vs local SQLite), the Hybrid Priority Scheduler, `next_poll_at`, failure backoff, dormant self-prune, bootstrap + fingerprint-gated reconcile. |
 | [niche-adapter.md](./docs/niche-adapter.md) | The Unstop/Cutshort/Internshala tier: the SQLite listing queue + seen-URL cache, why an unsorted listing pins every page at the freshness tier while a recency-ordered one may decay, page discovery, the Cutshort two-step and its soft-404 trap, and per-job `extra` instead of batch `source_scoped`. |

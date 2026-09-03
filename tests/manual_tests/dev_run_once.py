@@ -36,6 +36,7 @@ import time
 RUN = {
     "ats":       True,    # enabled for E2E test - 50 boards
     "workday":   False,
+    "oracle":    False,   # Oracle Recruiting Cloud -- flip on once its catalog is seeded
     "jobspy":    True,    # enabled for E2E test - few queries (naukri only)
     "niche":     True,    # enabled for E2E test
     "wellfound": False,   # WIP - headed browser, not finished
@@ -96,7 +97,10 @@ DEV_FRESHNESS_HOURS = 6
 RESET_DELIVERED     = True   # re-mark fresh processed jobs undelivered so re-runs re-deliver
 # ATS: force N boards for EACH of these platform kinds, so every fetcher is exercised --
 # incl. Keka ('ke'), the source behind the job_type=2 bug. Set to None to force N TOTAL.
-ATS_KINDS = ["gh", "lv", "wk", "as", "sr", "bz", "zr", "ke", "gt", "zp"]
+# N boards are forced due PER KIND, so every fetcher gets exercised in one run -- otherwise a
+# single `LIMIT n` would happily return n Greenhouse boards and prove nothing about the rest.
+ATS_KINDS = ["gh", "lv", "wk", "as", "sr", "bz", "zr", "ke", "gt", "zp",
+             "ic", "tk", "sf"]          # ic/tk/sf added 2026-08-29
 # ================================================================================
 
 # --- CLI override: dev_run_once.py <sources csv> <boards> (both optional) ---
@@ -156,8 +160,8 @@ from src.orchestrator import run_source, SOURCES_BY_NAME
 from src.delivery.worker import deliver_pending
 from src.delivery.pusher import get_pusher
 
-REGISTRY_SOURCES = {"ats", "workday"}     # the rest fetch directly (no board registry)
-_TABLE = {"ats": "ats_boards", "workday": "workday_boards"}
+REGISTRY_SOURCES = {"ats", "workday", "oracle"}   # the rest fetch directly (no board registry)
+_TABLE = {"ats": "ats_boards", "workday": "workday_boards", "oracle": "oracle_boards"}
 
 
 def _bot_alive(url, timeout=5):
@@ -194,8 +198,9 @@ def _force_due_registry(name, n, kinds=None):
     bypassing the 3-24h backoff so this run fetches them immediately. Returns forced count."""
     from src.sources.ats import _boards_col
     from src.sources.workday import _wd_col
+    from src.sources.oracle import _oc_col
     table = _TABLE[name]
-    col = _boards_col() if name == "ats" else _wd_col()
+    col = {"ats": _boards_col, "workday": _wd_col, "oracle": _oc_col}[name]()
     new = registry.bootstrap_from_mongo(name, col)
     conn = rdb.connect()
     india = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE has_india=1").fetchone()[0]

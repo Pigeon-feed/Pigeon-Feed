@@ -13,12 +13,14 @@ ghost-filtering / dedup / write live in the pipeline.
 """
 import re
 import ssl
+import threading
 import json
 import time
 import random
 import hashlib
 import urllib.request
 import urllib.error
+import urllib.parse
 from datetime import datetime, timezone
 
 from src.config import logger
@@ -26,7 +28,76 @@ from src.database.db import Database
 from src.pipeline.experience import extract_experience_from_jd, smartrecruiters_exp
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
+# The four-part version the real browser sends. `UA` above is MALFORMED -- Chrome never emits a
+# bare "Chrome/124" -- and at least one vendor parses it: iCIMS answers `405 Human Verification`
+# to "Chrome/124" and 200 to "Chrome/124.0.0.0", same IP, same second, nothing else changed.
+# The ten legacy fetchers keep `UA` because they are working and a shared-UA change would touch
+# every board at once; new fetchers use this one. Worth unifying deliberately, not as a
+# side effect (see docs/sources-and-adapters.md).
+UA_FULL = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+           "Chrome/124.0.0.0 Safari/537.36")
 _CTX = ssl.create_default_context()
+_local = threading.local()
+
+
+def _cffi_session():
+    """One curl_cffi Chrome-impersonating session PER THREAD.
+
+    iCIMS refuses urllib outright -- every header combination tried returned 405, including the
+    exact UA that curl_cffi gets a 200 with -- so the block is on the TLS/HTTP2 fingerprint, not
+    on a header. `impersonate="chrome124"` clears it; `chrome110` does not, so the version is
+    load-bearing and must not be "simplified".
+
+    Thread-local because curl_cffi sessions are NOT thread-safe and the ATS adapter fetches one
+    board per pool thread (sharing one session across a pool was the original Workday bug).
+    """
+    s = getattr(_local, "cffi", None)
+    if s is None:
+        from curl_cffi import requests as creq
+        s = creq.Session(impersonate="chrome124")
+        _local.cffi = s
+    return s
+
+
+_cffi_missing_logged = False
+
+
+def _cffi_text(url, timeout=25):
+    """GET through the impersonating session. Returns body text, or None on any failure --
+    the same contract as `_get_text`, so the None-is-a-health-verdict rule still holds.
+
+    ONE failure is called out separately: curl_cffi not being importable. Folded into the
+    generic None it is indistinguishable from "this board is dead", and the consequence is
+    silent and permanent -- every iCIMS board returns None, collects a consecutive failure per
+    poll, and is DEACTIVATED on the 8th, so a missing wheel quietly retires a whole platform
+    from the catalog. It is logged once, loudly, with its own status so it can be alerted on
+    and can never be read as a board verdict. (The rule from the hardening checklist: tell a
+    block from a dead dependency from a quiet day.)
+    """
+    global _cffi_missing_logged
+    try:
+        r = _cffi_session().get(url, timeout=timeout)
+        return r.text if r.status_code == 200 else None
+    except ImportError:
+        if not _cffi_missing_logged:
+            _cffi_missing_logged = True
+            logger.error("curl_cffi is not importable — every board on a curl_cffi platform "
+                         "(iCIMS) will read as a FETCH FAILURE, not as an empty board",
+                         extra={"service": "AtsSource", "operation": "cffi_session",
+                                "event_category": "source", "status": "dependency_missing"})
+        return None
+    except Exception:
+        return None
+
+
+def _get_text_ua(url, timeout=20, ua=None):
+    """`_get_text` with a caller-chosen User-Agent (see UA_FULL)."""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": ua or UA_FULL})
+        with urllib.request.urlopen(req, timeout=timeout, context=_CTX) as r:
+            return r.read().decode("utf-8", "replace") if r.status == 200 else None
+    except Exception:
+        return None
 
 
 # ------------------------- low-level HTTP -------------------------
@@ -523,14 +594,508 @@ def fetch_zappyhire(slug, etag=None):
         return None
     return _slug_to_name(slug), jobs, None
 
+# ------------------------- iCIMS / Trakstar / SuccessFactors -------------------------
+# Added 2026-08-29. All three are per-company boards addressed by a single slug, so they are
+# FETCHERS here rather than adapters of their own -- see docs/sources-and-adapters.md for the
+# rule that decides which a platform needs.
+
+_ICIMS_CARD = re.compile(r'<li class="iCIMS_JobCardItem">(.*?)</li>', re.S)
+_ICIMS_ANCHOR = re.compile(r'<a\s+href="([^"]+)"[^>]*class="iCIMS_Anchor"[^>]*>.*?<h3[^>]*>\s*(.*?)\s*</h3>', re.S)
+# Location, keyed on the ACCESSIBILITY LABEL rather than on layout.
+#
+# iCIMS renders the location wherever the tenant's theme puts it -- one live tenant uses a
+# header column (`col-xs-6 header left`), another buries it in `additionalFields` as a
+# `iCIMS_JobHeaderTag` behind a map-marker glyph. A layout-keyed regex found the first and
+# returned "" for the second, and an empty location fails `is_india`, so that tenant's every
+# posting was dropped as non-India: a silent total loss, on a board that looked healthy.
+#
+# What IS constant is the screen-reader label iCIMS emits for the field ("Location" or
+# "Job Locations") -- it is accessibility markup, not theme configuration. Match that, then
+# take the next span that carries text, whatever wrapper the theme put in between.
+_ICIMS_LOC = re.compile(
+    r'field-label"[^>]*>\s*(?:Job\s+)?Locations?\s*</span>.*?<span[^>]*>\s*([^<]+?)\s*</span>',
+    re.S | re.I)
+_LD_JSON = re.compile(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', re.S)
+
+
+def _strip_tags(s):
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", s or "")).strip()
+
+
+# iCIMS writes locations as hyphen-delimited codes -- "US-OH-Dayton", "APJ-IN-TG-Hyderabad",
+# "MY-Kuala Lumpur-Kuala Lumpur", "APJ-IN-Remote" -- optionally prefixed with a super-region.
+_ICIMS_REGIONS = frozenset({"apj", "apac", "emea", "amer", "amers", "latam", "na", "anz", "eu"})
+# iCIMS writes these into address fields it has no value for. They are not places.
+_ICIMS_PLACEHOLDERS = frozenset({"UNAVAILABLE", "N/A", "NA", "NONE", "-", "TBD"})
+# Subdomain decoration that is not the company: careers-quest -> Quest.
+_ICIMS_AFFIXES = ("careers-", "career-", "jobs-", "job-", "-careers", "-career", "-jobs")
+
+
+def _icims_location(raw):
+    """Make an iCIMS location string one that `is_india` can judge correctly.
+
+    The problem this solves is "APJ-IN-Remote": a genuine India remote role that the shared
+    gate rejects, because the only India token in it is the bare country code `IN` -- and
+    `is_india` deliberately does NOT match bare two-letter codes. It must not start: "US-IN-
+    Indianapolis" is Indiana, and accepting `IN` anywhere would drop the whole state of
+    Indiana into India. That is the airport-code bug family, and relaxing the gate is
+    forbidden.
+
+    POSITION is what disambiguates, and position is knowledge about iCIMS's format -- so it
+    belongs here, in the fetcher, not in the shared gate. The country code is the FIRST
+    segment, unless the first segment is a super-region, in which case it is the second.
+    `US-IN-Indianapolis` therefore reads country=US (Indiana never consulted), while
+    `APJ-IN-Remote` reads country=IN.
+
+    When the country resolves to India, ", India" is appended so the unmodified gate sees a
+    real country name. Everything else is passed through untouched.
+    """
+    v = str(raw or "").strip()
+    if not v:
+        return ""
+    parts = [p.strip() for p in v.split("-") if p.strip()]
+    if not parts:
+        return v
+    if len(parts) > 1 and parts[0].lower() in _ICIMS_REGIONS:
+        parts = parts[1:]
+    if parts and parts[0].upper() == "IN":
+        return f"{v}, India"
+    return v
+
+
+def fetch_icims(slug, etag=None):
+    """iCIMS career site. slug is the SUBDOMAIN LABEL, e.g. "careers-intrepidsolutions".
+
+    TWO-STEP, and it has to be: the listing card carries title + location + url and NO DATE
+    (the card's optional field set is tenant-configured; the one live tenant checked exposes
+    ID and Category only, and its sort menu offers no date column at all). The posting date
+    lives on the job page as a JSON-LD `JobPosting` -- `datePosted`, plus the full description
+    and a structured `jobLocation`. So the listing is what the India+tech gate runs on, and a
+    detail GET is spent ONLY on the survivors -- the SmartRecruiters N+1 rule, for the same
+    reason.
+
+    TRANSPORT: curl_cffi, not urllib. iCIMS answers urllib 405 "Human Verification" on every
+    header combination tried, including the exact UA that curl_cffi gets a 200 with, so the
+    block is on the TLS/HTTP2 fingerprint. `chrome124` clears it and `chrome110` does not.
+    A posting whose detail GET is skipped (over budget) keeps published=None -- stored, never
+    delivered -- which is the honest outcome, never a now() guess.
+    """
+    from src.config import Config
+    from src.pipeline.categorize import is_india, classify_category
+    base = f"https://{slug}.icims.com"
+    max_pages = max(1, getattr(Config, "ATS_MAX_PAGES_PER_BOARD", 30))
+    detail_budget = max(0, getattr(Config, "ATS_ICIMS_MAX_DETAIL_FETCHES", 40))
+    # Server-side location scope. iCIMS boards are overwhelmingly US, so without this a big
+    # board spends its whole page budget on rows the India gate will reject -- and any India
+    # roles sitting past the cap are never seen at all. Verified live: one tenant went 20 rows
+    # -> 3, all of them Indian. "" fetches unscoped.
+    scope = (getattr(Config, "ATS_ICIMS_LOCATION", "India") or "").strip()
+    scope_q = f"&searchLocation={urllib.parse.quote(scope)}" if scope else ""
+
+    rows, seen_urls, reached, truncated = [], set(), False, False
+    for page in range(max_pages):
+        html = _cffi_text(f"{base}/jobs/search?ss=1&in_iframe=1&pr={page}{scope_q}")
+        if page == 0:
+            if html is None:
+                return None          # page 1 unreachable -> a real health failure
+            reached = True           # the site answered; zero cards just means zero openings
+        if not html:
+            break
+        cards = _ICIMS_CARD.findall(html)
+        if not cards:
+            break
+        new_on_page = 0
+        for c in cards:
+            m = _ICIMS_ANCHOR.search(c)
+            if not m:
+                continue
+            url = m.group(1).strip()
+            if not url or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            new_on_page += 1
+            loc_m = _ICIMS_LOC.search(c)
+            rows.append({"title": _strip_tags(m.group(2)), "url": url,
+                         "location": _icims_location(
+                             _strip_tags(loc_m.group(1)) if loc_m else "")})
+        if new_on_page == 0:
+            break                    # the site ignored `pr` and replayed a page
+        if page == max_pages - 1:
+            truncated = True
+    if not reached:
+        return None
+    if scope and not rows:
+        # Cannot tell "no India roles here" from "the location filter did not work on this
+        # tenant" -- both are zero rows. Say which question is open, so a board that should
+        # have India roles and shows none points at the scope rather than at nothing.
+        logger.info("icims board returned nothing under the location scope",
+                    extra={"service": "AtsSource", "operation": "fetch_icims",
+                           "event_category": "source", "status": "scoped_empty",
+                           "board_slug": slug[:80], "scope": scope})
+    if truncated:
+        logger.warning("icims board hit the page cap — postings beyond it were not fetched",
+                       extra={"service": "AtsSource", "operation": "fetch_icims",
+                              "event_category": "source", "status": "truncated",
+                              "board_slug": slug[:80], "fetched": len(rows),
+                              "max_pages": max_pages})
+
+    jobs, spent, skipped = [], 0, 0
+    for r in rows:
+        pub, exp, jd_loc = None, None, ""
+        # Same rule as SmartRecruiters: buy the detail only for a posting that would survive
+        # the pipeline anyway. Non-India and non-tech rows are the overwhelming majority of a
+        # global board, and a GET for each of them is the N+1 blowup plus an IP throttle.
+        if detail_budget > 0 and is_india(r["location"]) and classify_category(r["title"]) is not None:
+            if spent >= detail_budget:
+                skipped += 1
+            else:
+                spent += 1
+                d = _icims_detail(r["url"])
+                if d:
+                    pub, exp, jd_loc = d
+                time.sleep(random.uniform(0.2, 0.6))   # one posting at a time, same host
+        jobs.append({"title": r["title"], "location": jd_loc or r["location"],
+                     "url": r["url"], "job_type": None,
+                     "published": pub, "experience": exp})
+    if skipped:
+        # Silence here would look identical to "iCIMS has no dates": the rows still ship, they
+        # just ship undeliverable. Say so, so the budget can be raised against real evidence.
+        logger.warning("icims detail budget exhausted — those postings carry no date",
+                       extra={"service": "AtsSource", "operation": "fetch_icims",
+                              "event_category": "source", "status": "budget_exhausted",
+                              "board_slug": slug[:80], "skipped": skipped,
+                              "budget": detail_budget})
+    return _slug_to_name(_icims_company(slug)), jobs, None
+
+
+def _icims_company(slug):
+    """careers-quest -> quest. The subdomain almost always carries a `careers-`/`jobs-` affix,
+    which otherwise ends up in the company name on every board ("Careers Quest")."""
+    v = str(slug or "").strip().lower()
+    for a in _ICIMS_AFFIXES:
+        if a.startswith("-") and v.endswith(a):
+            return v[: -len(a)] or v
+        if not a.startswith("-") and v.startswith(a):
+            return v[len(a):] or v
+    return v
+
+
+def _icims_detail(url):
+    """(published, experience, location) from a job page's JSON-LD, or None.
+
+    Returns None (not a tuple of Nones) when the page could not be read, so the caller can
+    tell "no detail" from "detail said there is no date"."""
+    html = _cffi_text(url if "in_iframe" in url else url + ("&" if "?" in url else "?") + "in_iframe=1")
+    if not html:
+        return None
+    for block in _LD_JSON.findall(html):
+        try:
+            d = json.loads(block.strip())
+        except Exception:
+            continue
+        if not isinstance(d, dict) or d.get("@type") != "JobPosting":
+            continue
+        loc = ""
+        jl = d.get("jobLocation")
+        jl = jl[0] if isinstance(jl, list) and jl else jl
+        if isinstance(jl, dict):
+            a = jl.get("address") or {}
+            if isinstance(a, dict):
+                # Two things this has to survive, both seen on one live posting whose address
+                # read "Remote / UNAVAILABLE / IN":
+                #   * PLACEHOLDERS. iCIMS fills absent address parts with the literal string
+                #     "UNAVAILABLE", which is not a place.
+                #   * A BARE COUNTRY CODE. `addressCountry` is "IN", and `is_india` does not
+                #     match bare two-letter codes (nor should it -- see _icims_location).
+                # Left unhandled, the detail's location was WORSE than the listing's for the
+                # gate, so buying the date cost the job: the row was dated and then dropped as
+                # non-India.
+                parts = []
+                for key in ("addressLocality", "addressRegion", "addressCountry"):
+                    v = str(a.get(key) or "").strip()
+                    if not v or v.upper() in _ICIMS_PLACEHOLDERS:
+                        continue
+                    if key == "addressCountry" and v.upper() in ("IN", "IND"):
+                        v = "India"
+                    parts.append(v)
+                loc = ", ".join(parts)
+        return (_epoch_or_iso(d.get("datePosted")),
+                extract_experience_from_jd(d.get("description") or ""),
+                loc)
+    return None
+
+
+_TK_CARD = re.compile(r'<div class="[^"]*js-careers-page-job-list-item[^"]*"[^>]*data-href="([^"]+)"(.*?)(?=<div class="[^"]*js-careers-page-job-list-item|\Z)', re.S)
+_TK_TITLE = re.compile(r'class="[^"]*js-job-list-opening-name[^"]*"[^>]*title="([^"]*)"')
+_TK_LOC = re.compile(r'class="[^"]*js-job-list-opening-loc[^"]*"[^>]*title="([^"]*)"')
+
+
+def fetch_trakstar(slug, etag=None):
+    """Trakstar Hire, formerly RecruiterBox. `{slug}.recruiterbox.com` 301s to
+    `{slug}.hire.trakstar.com`; we request the canonical host directly.
+
+    NO POSTING DATE EXISTS. Checked every public surface on a live tenant: the openings list,
+    the job page, JSON-LD (none present), a "N days ago" string (none), and `sitemap.xml`,
+    whose `<lastmod>` is a fixed 2017-03-07 on every job and is therefore NOT a posting date --
+    using it would be the fake-date bug the freshness gate exists to prevent. The old public
+    API (`api.recruiterbox.com`, `app.recruiterbox.com/widget/{client_id}/openings/`) answers
+    401/400 without credentials.
+
+    So every row here is `published=None`: written to the corpus, never delivered. That is a
+    DELIBERATE, documented state, not an oversight -- the value is recall (these are live,
+    apply-able reqs at India tech companies: chargebee, browserstack, capillary, mindtickle,
+    zeta and darwinbox are all on this platform) and dedup coverage against the same job
+    reposted by an aggregator. Do not "fix" it by stamping now().
+
+    No detail GET for the same reason: a row that can never be delivered does not earn one.
+    """
+    html = _get_text_ua(f"https://{slug}.hire.trakstar.com/", timeout=25)
+    if html is None:
+        return None
+    jobs, seen = [], set()
+    for href, body in _TK_CARD.findall(html):
+        href = href.strip()
+        if not href or href in seen:
+            continue
+        seen.add(href)
+        t = _TK_TITLE.search(body)
+        title = _strip_tags(t.group(1)) if t else ""
+        if not title:
+            continue
+        l = _TK_LOC.search(body)
+        jobs.append({"title": title,
+                     "location": _strip_tags(l.group(1)) if l else "",
+                     "url": f"https://{slug}.hire.trakstar.com{href}",
+                     "job_type": None,
+                     "published": None,      # the platform publishes none -- see the docstring
+                     "experience": None})
+    return _slug_to_name(slug), jobs, None
+
+
+# One tile: id + url from the <li>, then the title from the anchor INSIDE it. Both the <li>
+# attributes and the `jobTitle-link` anchor are Career Site Builder's own markup, present
+# identically on every tenant checked -- unlike the tile's optional columns, which are theme
+# configuration and must never be parsed.
+_SF_TILE = re.compile(
+    r'<li class="job-tile job-id-(\d+)[^"]*"[^>]*data-url="([^"]+)"(.*?)(?=<li class="job-tile|\Z)',
+    re.S)
+_SF_TILE_TITLE = re.compile(r'<a[^>]*class="[^"]*jobTitle-link[^"]*"[^>]*>\s*(.*?)\s*</a>', re.S)
+# SuccessFactors publishes its microdata in BOTH shapes, and which one a field uses is not
+# guessable: `datePosted`, `addressLocality` and `hiringOrganization` are `content="..."`
+# attributes, while `title` and `description` are the ELEMENT'S TEXT. Reading only the
+# attribute form returned an empty title for every posting, and the fetcher then dropped the
+# whole board as title-less -- a live site that looked simply empty.
+_SF_PROP = r'itemprop="{}"[^>]*content="([^"]*)"'
+_SF_PROP_TEXT = r'itemprop="{}"[^>]*>(.*?)</span>'
+
+
+def fetch_successfactors(slug, etag=None):
+    """SAP SuccessFactors career site (Career Site Builder). slug is the SITE HOST, e.g.
+    "jobs.sap.com" -- SF sites live on the customer's own domain, so there is no vendor host to
+    interpolate a tenant into.
+
+    SERVER-SIDE INDIA SCOPE. `locationsearch=India` is a real location facet, not a substring
+    match -- verified two ways: `locationsearch=Indiana` returns 0 rows on a site whose India
+    feed is full, and on a second tenant the unscoped feed returns Urbandale/Enkhuizen/Luling
+    while the scoped one returns only Bangalore.
+
+    RECENCY-ORDERED, so a bounded walk is safe: `sortColumn=referencedate&sortDirection=desc`
+    puts new postings on page 1.
+
+    WHAT COMES FROM WHERE, and why it is split this way. Measured across two live tenants
+    2026-09-03, CSB tenants differ enormously in what they publish:
+
+      * The LISTING is universal. The `<li class="job-tile job-id-N" data-url="...">` element
+        and the `jobTitle-link` anchor inside it are CSB's own markup and carry id, url and
+        TITLE on every tenant. Everything else in the tile is theme configuration -- the
+        columns a customer chose to show -- and parsing it is parsing someone's CSS.
+      * The JOB PAGE is not universal. SAP publishes a full microdata set (`datePosted`,
+        `title`, address, `hiringOrganization`); Bayer publishes `description` and `industry`
+        and nothing else -- no date anywhere on the page, in any format.
+
+    So title+url come from the listing (free, always there) and the detail GET is BEST-EFFORT
+    enrichment for date/location/experience. A tenant that publishes no date yields rows with
+    `published=None` -- corpus-only, never delivered, exactly like Trakstar -- rather than
+    yielding nothing at all, which is what reading the title from the detail page produced.
+
+    PAGE SIZE IS PER-TENANT: SAP renders 25 tiles a page, Bayer 10. `startrow` is a real ROW
+    offset, so the size is learned from page 1 rather than assumed; a hardcoded 25 stopped the
+    walk after Bayer's first 10 postings, silently -- the SmartRecruiters truncation bug again.
+    """
+    from src.config import Config
+    # NOT the shared 30-page cap. This listing is RECENCY-ORDERED, so new postings are on page
+    # 1 and depth buys backfill, not freshness -- while costing a detail GET per row. A shallow
+    # walk is the right shape here (the same reasoning the niche adapter applies in reverse:
+    # its listings are unsorted, so every page must be swept).
+    max_pages = max(1, getattr(Config, "ATS_SF_MAX_PAGES", 6))
+    detail_budget = max(0, getattr(Config, "ATS_SF_MAX_DETAIL_FETCHES", 60))
+    base = f"https://{slug}"
+    scope = (getattr(Config, "ATS_SF_LOCATION", "India") or "").strip()
+    loc_q = f"&locationsearch={urllib.parse.quote(scope)}" if scope else ""
+
+    rows, seen_ids, reached, truncated = [], set(), False, False
+    page_size = None
+    startrow = 0
+    for page in range(max_pages):
+        html = _get_text_ua(f"{base}/tile-search-results/?q={loc_q}"
+                            f"&sortColumn=referencedate&sortDirection=desc"
+                            f"&startrow={startrow}", timeout=25)
+        if page == 0:
+            if html is None:
+                return None          # page 1 unreachable -> a real health verdict
+            reached = True           # the site answered; zero tiles just means zero openings
+        if not html:
+            break
+        tiles = _SF_TILE.findall(html)
+        if not tiles:
+            break
+        if page_size is None:
+            page_size = len(tiles)   # this tenant's own rendering, not an assumption
+        new_on_page = 0
+        for jid, data_url, body in tiles:
+            if jid in seen_ids:
+                continue             # the site ignored `startrow` and replayed -> stop below
+            seen_ids.add(jid)
+            new_on_page += 1
+            m = _SF_TILE_TITLE.search(body)
+            rows.append({"id": jid,
+                         "title": _strip_tags(m.group(1)) if m else "",
+                         "url": urllib.parse.urljoin(base, data_url.replace("&amp;", "&"))})
+        # Terminate on OBSERVABLE facts only: a replayed page, a page shorter than this
+        # tenant's own first page (the last page), or the cap.
+        if new_on_page == 0 or len(tiles) < page_size:
+            break
+        startrow += page_size
+        if page == max_pages - 1:
+            truncated = True
+    if not reached:
+        return None
+    if truncated:
+        logger.warning("successfactors site hit the page cap — postings beyond it were not fetched",
+                       extra={"service": "AtsSource", "operation": "fetch_successfactors",
+                              "event_category": "source", "status": "truncated",
+                              "board_slug": slug[:80], "fetched": len(rows),
+                              "max_pages": max_pages})
+
+    company, jobs, spent, dated = "", [], 0, 0
+    for r in rows:
+        if not r["title"]:
+            continue                 # no title -> the adapter would drop it anyway
+        pub = exp = None
+        loc = ""
+        if spent < detail_budget:
+            spent += 1
+            d = _sf_detail(r["url"])
+            time.sleep(random.uniform(0.2, 0.6))   # one posting at a time, same host
+            if d:
+                title, loc, pub, exp, org = d
+                company = company or org
+                if pub:
+                    dated += 1
+        jobs.append({"title": r["title"], "location": loc or scope or "India",
+                     "url": r["url"], "job_type": None,
+                     "published": pub, "experience": exp})
+    if jobs and spent and dated == 0:
+        # A tenant that publishes no date ANYWHERE ingests fine and is never delivered. Without
+        # this line that is indistinguishable from a parser regression, and both look like
+        # silence. Say which it is.
+        logger.warning("successfactors tenant publishes no posting date — its jobs are "
+                       "corpus-only and will never be delivered",
+                       extra={"service": "AtsSource", "operation": "fetch_successfactors",
+                              "event_category": "source", "status": "no_dates",
+                              "board_slug": slug[:80], "jobs": len(jobs),
+                              "details_fetched": spent})
+    if len(rows) > spent:
+        logger.warning("successfactors detail budget exhausted — those postings carry no date",
+                       extra={"service": "AtsSource", "operation": "fetch_successfactors",
+                              "event_category": "source", "status": "budget_exhausted",
+                              "board_slug": slug[:80], "skipped": len(rows) - spent,
+                              "budget": detail_budget})
+    return company or _slug_to_name(_host_label(slug)), jobs, None
+
+
+def _host_label(host):
+    """The company-ish label of a career-site host: jobs.bayer.com -> "bayer".
+
+    Taking the FIRST label gives "Jobs" for every `jobs.<company>.com` site, which is most of
+    them -- so the fallback company name was identical (and wrong) across tenants. Company is
+    normally read from the page's `hiringOrganization`; this only runs when the tenant does not
+    publish one.
+    """
+    parts = [p for p in str(host or "").strip().lower().split(".") if p]
+    if len(parts) <= 1:
+        return host or ""
+    if len(parts) == 2:
+        return parts[0]                 # bayer.com -> bayer
+    # Multi-part public suffixes shift the registrable label one further left, or "co.uk"
+    # yields "Co". Same hint list as tools/ats_prober.py::slug_variants.
+    if ".".join(parts[-2:]) in _PUBLIC_SUFFIXES and len(parts) >= 3:
+        return parts[-3]
+    return parts[-2]                    # jobs.bayer.com -> bayer
+
+
+# Kept in step with tools/ats_prober.py::_PUBLIC_SUFFIX_HINT.
+_PUBLIC_SUFFIXES = frozenset({"co.uk", "com.au", "co.in", "co.jp", "com.br", "co.za", "com.sg"})
+
+_SF_DATE = re.compile(r"^([A-Z][a-z]{2}) ([A-Z][a-z]{2}) (\d{1,2}) (\d{2}:\d{2}:\d{2}) UTC (\d{4})$")
+
+
+def _sf_date(v):
+    """SuccessFactors stamps `datePosted` as "Fri Aug 28 02:00:00 UTC 2026" -- Java's
+    Date.toString(), which `datetime.fromisoformat` cannot read, so `_epoch_or_iso` returns
+    None for it. Parse it explicitly rather than letting every SF job lose its date (the
+    Ashby `publishedAt` failure mode: ingested fine, never deliverable)."""
+    m = _SF_DATE.match(str(v or "").strip())
+    if not m:
+        return _epoch_or_iso(v)          # tolerate a site that emits ISO instead
+    try:
+        return datetime.strptime(f"{m.group(2)} {m.group(3)} {m.group(5)} {m.group(4)}",
+                                 "%b %d %Y %H:%M:%S").replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def _sf_detail(url):
+    """(title, location, published, experience, company) from a SF job page, or None."""
+    html = _get_text_ua(url, timeout=25)
+    if not html:
+        return None
+    def prop(name):
+        """The `content` attribute if the site used one, else the element's own text."""
+        m = re.search(_SF_PROP.format(name), html)
+        if m:
+            return m.group(1).strip()
+        m = re.search(_SF_PROP_TEXT.format(name), html, re.S)
+        return _strip_tags(m.group(1)) if m else ""
+    loc = ", ".join(x for x in [prop("addressLocality"), prop("addressRegion"),
+                                prop("addressCountry")] if x)
+    # The description is a <span itemprop="description"> containing the JD HTML. Slice from
+    # there to the next career-site property (or a bounded cap) rather than running the
+    # experience regex over the whole page, where a nav or footer number could match.
+    jd = ""
+    i = html.find('itemprop="description"')
+    if i != -1:
+        j = html.find('data-careersite-propertyid="', i + 30)
+        jd = html[i:j if j != -1 else i + 40000]
+    return (prop("title"), loc, _sf_date(prop("datePosted")),
+            extract_experience_from_jd(jd), prop("hiringOrganization"))
+
+
+
 FETCHERS = {"gh": fetch_greenhouse, "lv": fetch_lever, "as": fetch_ashby, "sr": fetch_smartrecruiters,
             "wk": fetch_workable, "bz": fetch_breezy, "ke": fetch_keka, "zr": fetch_zoho, "gt": fetch_greythr,
-            "zp": fetch_zappyhire}
+            "zp": fetch_zappyhire, "ic": fetch_icims, "tk": fetch_trakstar, "sf": fetch_successfactors}
 ATS_NAME = {"gh": "greenhouse", "lv": "lever", "as": "ashby", "sr": "smartrecruiters", "wk": "workable",
-            "bz": "breezy", "ke": "keka", "zr": "zoho", "gt": "greythr", "zp": "zappyhire"}
+            "bz": "breezy", "ke": "keka", "zr": "zoho", "gt": "greythr", "zp": "zappyhire",
+            "ic": "icims", "tk": "trakstar", "sf": "successfactors"}
 ATS_SOURCE = {"gh": "greenhouse.io", "lv": "lever.co", "as": "ashbyhq.com", "sr": "smartrecruiters.com",
               "wk": "workable.com", "bz": "breezy.hr", "ke": "keka.com", "zr": "zohorecruit.com",
-              "gt": "greythr.com", "zp": "zappyhire.com"}
+              "gt": "greythr.com", "zp": "zappyhire.com", "ic": "icims.com",
+              "tk": "hire.trakstar.com", "sf": "successfactors.com"}
+# Platforms whose postings arrive with NO posting date at all, so every row lands
+# published=None -> corpus-only, never delivered. Kept here (not buried in a fetcher) because
+# it is the first thing to check when a board shows 100% `no_date` deliverability.
+ATS_DATELESS = frozenset({"tk"})
 
 
 # ------------------------- helpers -------------------------

@@ -239,9 +239,11 @@ def _refresh_registry_gauges_locked(rdb) -> None:
     except Exception:
         return
     now = int(time.time())
-    # workday_boards has no `ats` column -- its platform is implicitly "workday".
+    # workday_boards and oracle_boards have no `ats` column -- their platform is implicitly
+    # the kind, so a literal is substituted for the column.
     for kind, table, ats_col in (("ats", rdb.ATS_TABLE, "ats"),
-                                 ("workday", rdb.WORKDAY_TABLE, "'workday'")):
+                                 ("workday", rdb.WORKDAY_TABLE, "'workday'"),
+                                 ("oracle", rdb.ORACLE_TABLE, "'oracle'")):
         try:
             for ats, tier, n in conn.execute(
                     f"SELECT COALESCE({ats_col},'?'), COALESCE(poll_tier,'unknown'), COUNT(*) "

@@ -60,6 +60,7 @@ jobs as deliverable). **Both default OFF.** A source can run ingest-only (`*_ENA
 |---|---|---|---|
 | ATS (Greenhouse/Lever/Ashby/SmartRecruiters/Workable/Breezy/…) | `ATS_INGESTER_ENABLED` | `ATS_DELIVER` | Registry-backed; 2-min tick draining a bounded batch. |
 | Workday | `WORKDAY_ENABLED` | `WORKDAY_DELIVER` | Registry-backed; 10-min tick. |
+| Oracle Recruiting Cloud | `ORACLE_ENABLED` | `ORACLE_DELIVER` | Registry-backed; 10-min tick. Its own kind because a board is a (host, site) pair, not a slug. Added 2026-08-29. |
 | Niche (Unstop/Cutshort/Internshala) | `NICHE_ENABLED` | `NICHE_DELIVER` | Queue-backed; 2-min tick. See [niche-adapter](./niche-adapter.md). |
 | JobSpy (Indeed/LinkedIn/Naukri) | `JOBSPY_ENABLED` | `JOBSPY_DELIVER` | One switch, three sites. **LinkedIn and Naukri both use our own clients**, not the library — see [linkedin-adapter](./linkedin-adapter.md) and [sources-and-adapters](./sources-and-adapters.md). Only Indeed still calls jobspy. A proxy is required for LinkedIn/Naukri unless `JOBSPY_ALLOW_DIRECT=1`. |
 | Wellfound (headed browser) | `WELLFOUND_ENABLED` | `WELLFOUND_DELIVER` | DataDome; needs xvfb. Intended for the second server. |
@@ -220,6 +221,7 @@ once, which is what produced the periodic CPU spikes.
 |---|---|---|
 | `ATS_TICK_MINUTES` / `ATS_MAX_BOARDS_PER_RUN` / `ATS_FETCH_WORKERS` | `2.0` / `80` / `8` | 57,600 board-fetches against ~37,900 boards |
 | `WORKDAY_TICK_MINUTES` / `WORKDAY_MAX_BOARDS_PER_RUN` / `WORKDAY_FETCH_WORKERS` | `10.0` / `8` / `4` | 1,152 against ~76 boards |
+| `ORACLE_TICK_MINUTES` / `ORACLE_MAX_BOARDS_PER_RUN` / `ORACLE_FETCH_WORKERS` | `10.0` / `8` / `4` | 1,152 board-fetches. Sized like Workday: the same small population of large enterprises. 200 rows per request means a board is usually ONE request. |
 | `NICHE_TICK_MINUTES` / `NICHE_MAX_TARGETS_PER_TICK` | `2.0` / `8` | 5,760 listing pages |
 | `NICHE_CUTSHORT_DETAIL_PER_TICK` | `3` | Cutshort's date lives on each job's own page. |
 | `JOBSPY_TICK_MINUTES` | `60.0` | Not queue-backed yet, so still whole-run. |
@@ -255,6 +257,13 @@ once, which is what produced the periodic CPU spikes.
 | `ATS_MAX_PAGES_PER_BOARD` | `30` | Several ATS APIs cap a response, so without an offset loop a big board is silently truncated. |
 | `ATS_SR_COUNTRY` | `"in"` | SmartRecruiters server-side India scope: pages ~670 instead of ~5,700 on a big board. |
 | `ATS_SR_MAX_DETAIL_FETCHES` | `40` | Caps the SmartRecruiters per-posting JD fetch (an N+1). |
+| `ATS_ICIMS_MAX_DETAIL_FETCHES` | `40` | iCIMS keeps the POSTING DATE on the job page, so unlike SmartRecruiters' budget this one decides whether a row is deliverable at all. Over-budget rows are kept with `published=None` and the fetcher logs `budget_exhausted`. |
+| `ATS_SF_MAX_PAGES` | `6` | SuccessFactors listing depth — deliberately **not** the shared 30-page cap. Its listing is recency-ordered, so depth buys backfill not freshness, and each row costs a paced detail GET. Page size is per-tenant (SAP 25, Bayer 10) and is learned from page 1, never assumed. |
+| `ATS_SF_MAX_DETAIL_FETCHES` | `60` | Same story for SuccessFactors, and sized higher because its listing is India-scoped server-side so almost every row is worth the GET. |
+| `ATS_SF_LOCATION` | `"India"` | SuccessFactors server-side location facet. Verified to be a real facet, not a substring match — `locationsearch=Indiana` returns 0 rows on a site whose India feed is full. `""` fetches unscoped. |
+| `ORACLE_PAGES_PER_BOARD` | `3` | 200 rows a page, so 600 postings — well past the India-scoped total of every tenant measured (largest: 181). |
+| `ORACLE_SCOPE_LOCATION` | `"India"` | The location **name** each ORC tenant is asked to scope to. The facet **id is per-tenant**, so it is resolved from that tenant's own facet tree and cached per process — never hardcoded. (It was, briefly: Oracle's id returned 0 rows on 7 of 8 live tenants, and a 0-row board reads as healthy-but-empty, so the platform would have gone dormant silently.) A tenant with no matching facet falls back to an unscoped fetch filtered by `is_india` — more requests, same jobs. `""` disables scoping. **Do not substitute `keyword=India`** — that is full-text and returns Singapore and Nashville. |
+| `ORACLE_MAX_DETAIL_FETCHES` | `40` | Caps the per-requisition detail GET. Oracle's listing already carries the date, so this is a quality budget, not a deliverability one. |
 | `JOBSPY_HOURS_OLD` | `48` | JobSpy's own recency filter. |
 | `NICHE_UNSTOP_MAX_PAGES` | `40` | Page-discovery rails. Not coverage settings — the tier policy keeps deep pages cheap; these only stop discovery growing without bound. |
 | `NICHE_INTERNSHALA_MAX_PAGES` | `100` | |

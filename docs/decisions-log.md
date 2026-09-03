@@ -88,6 +88,85 @@ rejected. **Status: Active.**
 
 ---
 
+## Platform expansion (2026-08-29)
+
+### An adapter is per identity+scheduling SHAPE, not per vendor
+**Decision:** a new platform is a **fetcher** inside the ATS adapter when one unit of work is
+addressed by a single slug; it gets its **own registry kind** only when the identity is a
+multi-part coordinate; and it becomes a `listing_targets` row when the unit is a listing page
+rather than a company board. **Why:** thirteen platforms now share one adapter and one switch,
+so the marginal platform costs a function and six registrations instead of a subsystem. The
+seam that makes this work is the `{code}:{slug}` board id — the moment a platform cannot fit
+its identity in that one string, sharing the table means smuggling a compound key through a
+`slug` column, and the honest cost is a new kind. **Status: Active.** See
+[sources-and-adapters](./sources-and-adapters.md#adding-a-platform-which-shape-does-it-need).
+
+### Oracle Recruiting Cloud is its own kind, not an ATS fetcher
+**Decision:** ORC gets `oracle_boards`, `OracleAdapter` and `ORACLE_ENABLED`/`ORACLE_DELIVER`,
+mirroring Workday. **Why:** a board is a (pod host, career-site number) pair. **What it buys:**
+the listing carries a real `PostedDate` on every row (180/180 measured), pages 200 at a time
+with a reliable `TotalJobsCount`, and accepts a **server-side India facet** that took one tenant
+from 2,237 postings to 167 — the SmartRecruiters `country=in` win again. `keyword=India` is NOT
+that filter; it is full-text and returns Singapore and Nashville. **Status: Active.**
+
+### The ORC location facet id is resolved per tenant, never hardcoded
+**Decision (correcting the entry above, 2026-09-03):** `resolve_location_id()` reads each
+tenant's India facet id from its own `locationsFacet` and caches it per process; a tenant with
+no matching node falls back to an unscoped fetch filtered client-side. **Why:** the id shipped
+as a single constant on the evidence of ONE tenant. Measured across 8 live tenants, that id
+returns 0 rows on the other 7 — they do not share Oracle's geography keys. **The failure mode
+is why this matters:** a wrong id does not error, it returns an empty board, which is recorded
+as `ok, india_count=0` — a clean health record — so every ORC tenant but one would have ticked
+through probation and parked on the 7-day dormant cadence with nothing in the logs. Caught
+before the platform was ever enabled, by testing a second tenant. **Status: Active.**
+
+### iCIMS, SuccessFactors and Trakstar Hire join the ATS fetcher set
+**Decision:** three slug-shaped platforms added as fetchers (`ic`, `sf`, `tk`). None publishes a
+date on its listing: iCIMS and SF keep it on the job page (two-step, budgeted, spent only on
+rows that already pass India+tech), and Trakstar publishes none at all. **Status: Active.**
+
+### Trakstar Hire ships knowingly undeliverable rather than faking a date
+**Decision:** every Trakstar row is written with `published=None` — corpus-only, never delivered
+— and the platform is declared in `ATS_DATELESS`. **Why:** no public surface carries a posting
+date, and the one date-shaped field that exists (`sitemap.xml`'s `<lastmod>`) is a fixed
+`2017-03-07` on every job. Stamping `now()` or trusting that lastmod would poison the freshness
+gate, which is guardrail #4. The recall is still worth having: these are live reqs at India tech
+companies (chargebee, browserstack, capillary, mindtickle, zeta, darwinbox) the feed otherwise
+misses entirely. **Status: Active.** Revisit the moment a real date is found.
+
+### SuccessFactors reads the title from the LISTING, not the job page (2026-09-03)
+**Decision:** title and url come from the CSB tile (`jobTitle-link`, universal markup); the
+detail GET is best-effort enrichment for date/location/experience, and a tenant that publishes
+no date yields `published=None` rows plus a `no_dates` log line rather than nothing. Page size
+is learned from page 1 rather than assumed, and SF gets its own shallow page cap because its
+listing is recency-ordered. **Why:** tested on a second tenant. SAP publishes full microdata and
+25 tiles a page; Bayer publishes `description` only — no date anywhere — and 10 tiles a page.
+Reading the title from the detail page dropped every Bayer row as title-less (a live site looked
+empty), and a hardcoded page size of 25 truncated it after 10 postings. Both failures were
+silent. **Status: Active.** Corrects the original entry above.
+
+### iCIMS parses the accessibility label, not the layout (2026-09-03)
+**Decision:** the listing location is matched on iCIMS's screen-reader `field-label`, not on a
+layout class; `_icims_location()` resolves the country positionally so `APJ-IN-Remote` is India
+and `US-IN-Indianapolis` is not; placeholder address parts (`UNAVAILABLE`) and bare country
+codes are normalised before a detail location replaces a listing one; and the board is scoped
+server-side with `searchLocation`. **Why:** a third tenant rendered its location in a different
+place, which returned `""`, which fails `is_india` — dropping every posting on a healthy-looking
+board. And on the one tenant with real India roles, the detail address was worse than the
+listing's, so buying the date cost the job. **Status: Active.** The gate itself was NOT relaxed:
+accepting a bare `IN` would swallow Indiana, which is the airport-code bug family.
+
+### HireBridge, Taleo and micro1 investigated and NOT built
+**Decision:** no fetcher for any of the three. HireBridge answers "Blocked" on the candidate path
+from every client tried including Chrome impersonation, so the payload has never been seen and
+writing a parser for it would be guessing. Taleo's job list is a session-bound POST API behind an
+unguessable 3-part identity, and Oracle is migrating that fleet to ORC — which is now built, so
+the migration path is the answer. micro1 is a gated marketplace with no public listing surface at
+all. **Why record a non-decision:** without it the same week of probing gets repeated. **Status:
+Active.** Full evidence in [platform-candidates](./platform-candidates.md).
+
+---
+
 ## Delivery & architecture
 
 ### Single writer / single pusher

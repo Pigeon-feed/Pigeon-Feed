@@ -47,6 +47,9 @@ PATTERNS = {
     "zr": re.compile(r"([A-Za-z0-9][A-Za-z0-9-]{1,62})\.zohorecruit\.com", re.I),
     "gt": re.compile(r"([A-Za-z0-9][A-Za-z0-9-]{1,62})\.greythr\.com", re.I),
     "zp": re.compile(r"recruitcareers\.zappyhire\.com/([A-Za-z0-9][A-Za-z0-9._-]{1,62})", re.I),
+    "ic": re.compile(r"([A-Za-z0-9][A-Za-z0-9-]{1,62})\.icims\.com", re.I),
+    # Both names for the same tenant slug -- people paste whichever era they copied from.
+    "tk": re.compile(r"([A-Za-z0-9][A-Za-z0-9-]{1,62})\.(?:recruiterbox\.com|hire\.trakstar\.com)", re.I),
 }
 # search terms per platform -- the host string people actually paste
 TERMS = {
@@ -55,6 +58,7 @@ TERMS = {
     "sr": ["jobs.smartrecruiters.com", "careers.smartrecruiters.com"],
     "wk": ["apply.workable.com"], "bz": ["breezy.hr"], "ke": ["keka.com"],
     "zr": ["zohorecruit.com"], "gt": ["greythr.com"], "zp": ["recruitcareers.zappyhire.com"],
+    "ic": ["icims.com"], "tk": ["recruiterbox.com", "hire.trakstar.com"],
 }
 # route segments and platform infra that are never a tenant
 _INFRA = {

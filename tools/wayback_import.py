@@ -75,6 +75,10 @@ PLATFORMS = {
     "ke": {"mode": "domain", "domain": "keka.com"},
     "zr": {"mode": "domain", "domain": "zohorecruit.com"},
     "gt": {"mode": "domain", "domain": "greythr.com"},
+    # Added 2026-08-29. Both are subdomain-per-tenant; SuccessFactors is absent for the reason
+    # given in tools/cc_duckdb_import.py (customer-hosted sites, no vendor host to enumerate).
+    "ic": {"mode": "domain", "domain": "icims.com"},
+    "tk": {"mode": "domain", "domain": ["recruiterbox.com", "hire.trakstar.com"]},
 }
 
 # shared with tools/cc_duckdb_import.py -- route segments and infra subdomains are not tenants
@@ -133,6 +137,14 @@ def num_pages(target, mode):
     return int(txt) if txt.isdigit() else 0
 
 
+def _domains(cfg):
+    """`domain` may be ONE or several -- see tools/cc_duckdb_import.py::_bases. Trakstar Hire
+    is served under both `recruiterbox.com` and `hire.trakstar.com` for the same tenant slug,
+    and both have to fold into the ONE code that has a fetcher."""
+    d = cfg["domain"]
+    return [d] if isinstance(d, str) else list(d)
+
+
 def extract(code, text, query_mode=False):
     cfg, out = PLATFORMS[code], set()
     if query_mode:
@@ -148,7 +160,8 @@ def extract(code, text, query_mode=False):
     if cfg["mode"] == "path":
         pats = [re.compile(rf"^https?://{re.escape(h)}/([^/?#\s]+)", re.I) for h in cfg["hosts"]]
     else:
-        pats = [re.compile(rf"^https?://([a-z0-9][a-z0-9-]{{1,62}})\.{re.escape(cfg['domain'])}", re.I)]
+        pats = [re.compile(rf"^https?://([a-z0-9][a-z0-9-]{{1,62}})\.{re.escape(d)}", re.I)
+                for d in _domains(cfg)]
     for line in text.splitlines():
         line = line.strip()
         if not line:
@@ -192,7 +205,7 @@ class Store:
 
 def harvest(code, store, max_pages=0, delay=1.0, verbose=True):
     cfg = PLATFORMS[code]
-    targets = cfg["hosts"] if cfg["mode"] == "path" else [cfg["domain"]]
+    targets = cfg["hosts"] if cfg["mode"] == "path" else _domains(cfg)
     if code in QUERY_SLUG:
         targets = targets + [QUERY_SLUG[code][0]]
     for target in targets:

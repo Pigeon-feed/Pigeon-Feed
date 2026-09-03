@@ -177,6 +177,9 @@ class Config:
     WORKDAY_ENABLED = _flag("WORKDAY_ENABLED")
     WORKDAY_DELIVER = _flag("WORKDAY_DELIVER")
 
+    ORACLE_ENABLED = _flag("ORACLE_ENABLED")
+    ORACLE_DELIVER = _flag("ORACLE_DELIVER")
+
     NICHE_ENABLED = _flag("NICHE_ENABLED")
     NICHE_DELIVER = _flag("NICHE_DELIVER")
 
@@ -246,6 +249,13 @@ class Config:
     WORKDAY_TICK_MINUTES = 10.0
     WORKDAY_MAX_BOARDS_PER_RUN = 8
     WORKDAY_FETCH_WORKERS = 4
+
+    # Oracle Recruiting Cloud. Sized like Workday, not like ATS: the same small population of
+    # large enterprises, and the same "small tick, bounded batch" rule. 200 rows/request means
+    # one board is usually one request, so the batch can stay small without truncating anyone.
+    ORACLE_TICK_MINUTES = 10.0
+    ORACLE_MAX_BOARDS_PER_RUN = 8
+    ORACLE_FETCH_WORKERS = 4
 
     # niche: ~370 listing pages tiered between 1h and 24h works out to ~4,000 requests/day.
     NICHE_TICK_MINUTES = 2.0
@@ -367,6 +377,37 @@ class Config:
     # Caps the SmartRecruiters per-posting JD fetch (an N+1, each sleeping 0.2-0.6s).
     # Postings past the budget keep their structured experienceLevel, just no JD fallback.
     ATS_SR_MAX_DETAIL_FETCHES = 40
+    # iCIMS and SuccessFactors both keep the POSTING DATE on the job page, not on the listing,
+    # so their detail GET is not an experience nicety like SmartRecruiters' -- it is the only
+    # thing standing between a row and `published=None` (stored, never delivered). Sized larger
+    # than the SR budget for that reason, and the fetchers log `budget_exhausted` when it bites,
+    # so raising it is a decision made against evidence rather than a guess.
+    ATS_ICIMS_MAX_DETAIL_FETCHES = 40
+    # iCIMS server-side location scope. Its boards are overwhelmingly US, so unscoped a big
+    # board burns its page budget on rows the India gate rejects, and India roles past the cap
+    # are never seen. "" fetches unscoped and filters client-side.
+    ATS_ICIMS_LOCATION = "India"
+    ATS_SF_MAX_DETAIL_FETCHES = 60
+    # SuccessFactors listing depth. Deliberately NOT ATS_MAX_PAGES_PER_BOARD: this listing is
+    # recency-ordered, so depth is backfill rather than freshness, and every row costs a paced
+    # detail GET. 6 pages is 150 rows on a 25/page tenant, 60 on a 10/page one.
+    ATS_SF_MAX_PAGES = 6
+    # SuccessFactors server-side location facet. Verified to be a real facet, not a substring
+    # match ("Indiana" returns 0 rows on a site whose "India" feed is full), so this is safe.
+    # "" fetches the site unscoped and lets is_india() filter it.
+    ATS_SF_LOCATION = "India"
+    # Oracle: pages of 200 per board per tick. 3 covers 600 postings, which is well past the
+    # India-scoped total of every tenant measured so far (the largest was 181).
+    ORACLE_PAGES_PER_BOARD = 3
+    # WHICH location to ask each ORC tenant to scope to -- a NAME, resolved per tenant against
+    # that tenant's own facet tree, because Oracle's geography ids are per-tenant. This was
+    # briefly a hardcoded id (300000000106947, Oracle's own): measured across 8 live tenants
+    # it returned zero rows on 7 of them, and a zero-row board looks healthy-but-empty, so the
+    # platform would have gone dormant in silence. "" disables scoping and filters client-side.
+    ORACLE_SCOPE_LOCATION = "India"
+    # Caps the per-requisition detail GET that buys EXPERIENCE (the date already comes on the
+    # listing row, so this is a quality budget, not a deliverability one).
+    ORACLE_MAX_DETAIL_FETCHES = 40
 
     # JobSpy's own recency filter, in hours. Sized to the pace tier with a safety factor: a small
     # window returns few rows, which means fewer pages, which is both faster to detect AND less

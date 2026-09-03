@@ -20,6 +20,7 @@ from src.pipeline import pipeline
 from src.adapters.ats import AtsAdapter
 from src.adapters.jobspy import JobSpyAdapter
 from src.adapters.niche import NicheAdapter
+from src.adapters.oracle import OracleAdapter
 from src.adapters.workday import WorkdayAdapter
 from src.adapters.wellfound import WellfoundAdapter
 
@@ -94,6 +95,11 @@ SOURCES: List[SourceSpec] = [
     SourceSpec("workday", lambda b: WorkdayAdapter(max_boards=b),
                _cfg("WORKDAY_TICK_MINUTES", 10.0), _cfg("WORKDAY_MAX_BOARDS_PER_RUN", 8), 40,
                "WORKDAY_ENABLED", "WORKDAY_DELIVER"),
+    # Oracle Recruiting Cloud. Same population and cadence logic as Workday -- a small set of
+    # large enterprises -- and a separate offset so their ticks never land together.
+    SourceSpec("oracle", lambda b: OracleAdapter(max_boards=b),
+               _cfg("ORACLE_TICK_MINUTES", 10.0), _cfg("ORACLE_MAX_BOARDS_PER_RUN", 8), 80,
+               "ORACLE_ENABLED", "ORACLE_DELIVER"),
     # Queue-backed. `batch` is the NON-proxied budget; the adapter carries a second, smaller one
     # for LinkedIn/Naukri because those share a single mobile phone and are limited by that IP
     # rather than by time. See docs/jobspy-adapter-design.md.

@@ -11,10 +11,12 @@ from src.registry import db as rdb
 from src.registry.tiering import (apply_result, compute_tier, jitter,
                                   spread_offset, tier_interval_seconds)
 
-_TABLES = {"ats": rdb.ATS_TABLE, "workday": rdb.WORKDAY_TABLE}
+_TABLES = {"ats": rdb.ATS_TABLE, "workday": rdb.WORKDAY_TABLE, "oracle": rdb.ORACLE_TABLE}
 # identity columns per kind (everything else is shared polling state)
 _IDENTITY = {"ats": ("ats", "slug", "company_name", "board_url"),
-             "workday": ("host", "tenant", "site", "company_name")}
+             "workday": ("host", "tenant", "site", "company_name"),
+             # Oracle Recruiting Cloud: a board is (pod host, career-site number).
+             "oracle": ("host", "site", "company_name")}
 # shared polling/state columns (present on both tables)
 _POLL_COLS = ("total_count", "india_count", "has_india", "is_blocked", "is_active",
               "last_india_seen", "last_checked_at", "last_status",
@@ -171,6 +173,8 @@ def _mongo_to_row(kind, d, now):
     }
     if kind == "ats":
         row.update(ats=d.get("ats"), slug=d.get("slug"), board_url=d.get("board_url"))
+    elif kind == "oracle":
+        row.update(host=d.get("host"), site=d.get("site"))
     else:
         row.update(host=d.get("host"), tenant=d.get("tenant"), site=d.get("site"))
     return row

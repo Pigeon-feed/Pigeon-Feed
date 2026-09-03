@@ -9,11 +9,17 @@ Common Crawl can only report boards it happened to crawl. Two large classes are 
     serves it fine: the embed token and the standalone slug are the SAME string.
 So we invert the problem: generate candidate slugs, then ask each ATS directly.
 
-SCOPE -- exactly the 11 platforms with working adapters. Nothing else is probed; adding a
+SCOPE -- exactly the platforms with working adapters. Nothing else is probed; adding a
 platform here without a fetcher in src/sources/ats.py would fill the catalog with boards the
 feed cannot read.
     gh greenhouse | lv lever | as ashby | sr smartrecruiters | wk workable | bz breezy
-    ke keka | zr zoho | gt greythr | zp zappyhire | wd workday
+    ke keka | zr zoho | gt greythr | zp zappyhire | ic icims | tk trakstar | sf successfactors
+    wd workday
+ORACLE (Oracle Recruiting Cloud) is deliberately absent: its identity is a (host, siteNumber)
+pair rather than a slug, so it does not fit this tool's slug-probe shape. Use
+`src.sources.oracle.probe()`, which fails closed the same way every predicate here does.
+SUCCESSFACTORS is a special case in the other direction -- its "slug" IS the career-site host,
+because SF sites live on the customer's own domain.
 
 VALIDATION IS THE WHOLE BALLGAME
 A status-code-only validator poisons the catalog. Measured 2026-07-28:
@@ -58,6 +64,11 @@ BOARD_URL = {
     "zr": "https://{slug}.zohorecruit.com/jobs/Careers",
     "gt": "https://{slug}.greythr.com/hire/jobs",
     "zp": "https://recruitcareers.zappyhire.com/{slug}",
+    "ic": "https://{slug}.icims.com/jobs/search",
+    "tk": "https://{slug}.hire.trakstar.com",
+    # SuccessFactors career sites live on the CUSTOMER's own domain, so the "slug" IS the host
+    # and there is nothing to interpolate it into.
+    "sf": "https://{slug}",
 }
 ATS_CODES = list(BOARD_URL) + ["wd"]
 
@@ -103,6 +114,29 @@ async def _text(sess, url, method="GET", json_body=None, timeout=25):
             return r.status, await r.text(errors="replace")
     except Exception:
         return 0, ""
+
+
+async def _cffi_text(url, timeout=25):
+    """(status, text) through a Chrome-impersonating client, off the event loop.
+
+    Only iCIMS needs this: its edge blocks on the TLS/HTTP2 fingerprint rather than on a
+    header, so aiohttp cannot reach it at all. curl_cffi is sync, hence the thread.
+    """
+    def _go():
+        try:
+            from curl_cffi import requests as creq
+        except ImportError:
+            # Do NOT let this look like "no board found". Without the shout, a missing wheel
+            # reports a clean `ic: 0 hits` run and the platform is quietly never seeded.
+            print("[prober] FATAL: curl_cffi is not installed — iCIMS cannot be probed. "
+                  "Run `uv sync --frozen` and retry.", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            r = creq.Session(impersonate="chrome124").get(url, timeout=timeout)
+            return r.status_code, r.text
+        except Exception:
+            return 0, ""
+    return await asyncio.to_thread(_go)
 
 
 async def check(sess, code, slug):
@@ -178,6 +212,29 @@ async def check(sess, code, slug):
         s, _ = await _text(sess, f"https://{slug}.zappyhire-multitenant-be-prod.zappyhire.com"
                                  f"/api/jobs/jobsearch/?page=1&page_size=1")
         return s == 200, s
+    if code == "ic":
+        # iCIMS REFUSES aiohttp/urllib outright -- 405 "Human Verification" on every header
+        # combination tried, including the exact UA curl_cffi gets a 200 with -- so this one
+        # predicate goes through the impersonating client. A dead tenant answers 404
+        # ("gone: careers-x.icims.com"), so the status alone is nearly enough; the card marker
+        # is required anyway, because a tenant that answers but renders no job table is not a
+        # board we can read.
+        s, t = await _cffi_text(f"https://{slug}.icims.com/jobs/search?ss=1&in_iframe=1")
+        return s == 200 and "iCIMS_JobCardItem" in t, s
+    if code == "tk":
+        # `{slug}.recruiterbox.com` 301s here. A non-tenant 404s, but a CANCELLED tenant
+        # answers 200 with the Recruiterbox marketing shell (it links `recruiterbox.com/
+        # inactive-ats`), so status is not enough. Requiring a rendered opening also rejects a
+        # live tenant that happens to have zero openings today -- the same deliberate trade-off
+        # as `wk` and `sr` above: a board we cannot prove is a board we do not insert.
+        s, t = await _text(sess, f"https://{slug}.hire.trakstar.com/")
+        return s == 200 and "js-careers-page-job-list-item" in t, s
+    if code == "sf":
+        # `slug` is the full career-site host. The tile fragment is the platform's own markup
+        # (`job-tile job-id-<n>`), NOT the tenant's theme, so it is the one thing every CSB
+        # site emits identically.
+        s, t = await _text(sess, f"https://{slug}/tile-search-results/?q=&startrow=0")
+        return s == 200 and "job-tile job-id-" in t, s
     raise ValueError(code)
 
 
@@ -233,7 +290,7 @@ _PUBLIC_SUFFIX_HINT = ("co.uk", "com.au", "co.in", "co.jp", "com.br", "co.za", "
 
 def slug_variants(raw):
     """domain or name -> plausible ATS slugs. Conservative on purpose: every extra variant
-    multiplies request volume across 11 platforms."""
+    multiplies request volume across every probed platform."""
     s = (raw or "").strip().lower()
     if not s:
         return []

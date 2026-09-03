@@ -44,7 +44,7 @@ The orchestrator ([`src/orchestrator.py`](../src/orchestrator.py)) holds the `SO
 
 ## The India gate (global adapters only)
 
-The two **global** adapters — ATS and Workday — apply `is_india(loc)` (from
+The three **global** adapters — ATS, Workday and Oracle — apply `is_india(loc)` (from
 [`categorize.py`](../src/pipeline/categorize.py)) **at job level inside `_fetch_board`**, along
 with `classify_category(title)`:
 
@@ -62,6 +62,68 @@ neighborhoods/tech-parks, and global-remote patterns.
 > were **removed** from the city regex: as `\b`-bounded tokens they false-matched foreign
 > strings ("Del Mar, CA", "Del Rio, TX", "AMD", "Boulogne-sur-Mer"). ATS location fields use
 > full city names, so the recall cost is ~nil and the gate stays precise. Do not re-add them.
+>
+> The same family is why iCIMS is safe to read. Its location format is `CC-Region-City`, so an
+> India row reads `IN-Karnataka-Bengaluru` — but so does `US-IN-Indianapolis`, where `IN` is
+> Indiana. The gate rejects the second and accepts the first, because it matches on city and
+> state NAMES, never on the two-letter code. Verified explicitly when iCIMS was added.
+
+**Server-side India scoping.** Three platforms let the API do the geo filter before it sends
+rows, which is strictly better than fetching the world and discarding it: SmartRecruiters
+(`ATS_SR_COUNTRY=in`), SuccessFactors (`ATS_SF_LOCATION=India`) and Oracle
+(`ORACLE_SCOPE_LOCATION`). In every case the client-side `is_india` gate **still runs** — the
+server scope is an optimisation, not a guarantee, and a tenant with the facet disabled must not
+silently ship the whole world.
+
+---
+
+## Adding a platform: which shape does it need?
+
+**Almost never a new adapter.** Thirteen platforms share one. An adapter exists per
+**scheduling + identity shape**, not per vendor, so the only question a new platform asks is:
+*what addresses one unit of work, and what schedules it?*
+
+| What addresses one unit of work | Where it goes | What you write |
+|---|---|---|
+| ONE slug on a known URL template (`{slug}.vendor.com`, `vendor.com/{slug}`) | a **fetcher** in [`sources/ats.py`](../src/sources/ats.py) | `fetch_x(slug, etag=None)` + three map entries |
+| A multi-part tenant coordinate (host + tenant + site, host + site number) | its **own registry kind** | a table, an adapter, a `SOURCES` entry, two flags |
+| A global listing you page through, not a per-company board | a row in `listing_targets` | a fetcher + seed specs; no schema change |
+
+### The slug-shaped checklist (the cheap path)
+
+1. `fetch_x(slug, etag=None) -> (company, [rows], etag) | None` in `src/sources/ats.py`.
+   Returning **`None` is a health verdict, not "no jobs"** — it drives the failure backoff and
+   deactivates the board on the 8th consecutive one. An alive board with nothing open returns
+   `(name, [], etag)`.
+2. Register the code in **`FETCHERS`, `ATS_NAME` and `ATS_SOURCE`** — all three. A code in one
+   map and not another labels every metric `?`, which is invisible until someone reads a
+   dashboard. (`ATS_DATELESS` too, if the platform publishes no posting date.)
+3. Dates through `_epoch_or_iso` (or a format-specific parser); **never `now()`**.
+4. URLs through `_uniq_url` — job `_id` is `md5(url)`, so a board-unique fallback collapses a
+   whole company to one posting.
+5. Paginate, bounded by `ATS_MAX_PAGES_PER_BOARD`, and log `status=truncated` when the cap is
+   what stopped you.
+6. Discovery: a `BOARD_URL` template and a **fail-closed** liveness predicate in
+   [`tools/ats_prober.py`](../tools/ats_prober.py), plus host patterns in `cc_duckdb_import.py`,
+   `wayback_import.py` and `mention_harvest.py`. Pin the predicate against known-real AND
+   known-fake slugs before shipping it — a phantom board burns a poll slot forever.
+7. `_ATS_TOKENS` in [`pipeline/quality.py`](../src/pipeline/quality.py) and `ATS_CODE_KEY` in
+   `grafana/_dashboard_lib.py`.
+8. Tests in `tests/unit/sources/` covering URL collapse, truncation, the empty-vs-dead verdict,
+   and the date.
+
+Nothing in `orchestrator.py`, `config.py`, `config_report.py` or the registry schema. **A new
+ATS platform needs no switch of its own**: it is enabled by having boards in the catalog, which
+is why the code can ship inert and be turned on by running discovery for it.
+
+### The board-kind checklist (Workday / Oracle shape)
+
+Everything above, plus: a DDL block and `ORACLE_TABLE`-style constant in
+[`registry/db.py`](../src/registry/db.py); `_TABLES` / `_IDENTITY` / `_mongo_to_row` entries in
+[`registry/boards.py`](../src/registry/boards.py); an adapter in `src/adapters/`; a `SourceSpec`
+in `orchestrator.py` with a **unique `offset_seconds`**; `*_ENABLED` / `*_DELIVER` in
+`config.py` **and** `config_report.py` (a test fails if you forget the second); the
+bootstrap/reconcile calls in `main.py`; and the kind in `metrics._refresh_registry_gauges_locked`.
 
 ---
 
@@ -69,15 +131,16 @@ neighborhoods/tech-parks, and global-remote patterns.
 
 | Adapter | `name` | Transport | `source_scoped` | India gate |
 |---|---|---|---|---|
-| ATS (6 global + 4 India-native ATS) | `ats` | urllib JSON APIs | False | yes (job-level) |
+| ATS (13 platforms: 6 global + 4 India-native + iCIMS/Trakstar/SuccessFactors) | `ats` | urllib JSON/HTML APIs, plus curl_cffi for iCIMS | False | yes (job-level) |
 | Workday | `workday` | curl_cffi JSON (`wday/cxs`) | False | yes (job-level) |
+| Oracle Recruiting Cloud | `oracle` | urllib JSON (`hcmRestApi`) | False | yes (job-level) |
 | JobSpy (Indeed/Naukri) | `jobspy` | `jobspy` library (DataFrame) | False | no (India-native) |
 | LinkedIn | `jobspy` (same queue) | **our own guest-API client** | False | no (India-native) |
 | Naukri | `naukri` | headed stealth browser | True | no |
 | Niche (Unstop/Cutshort/Internshala) | `niche` | curl_cffi JSON/HTML | False (per-job `extra`) | no |
 | Wellfound | `wellfound` | headed stealth browser | True | no |
 
-All six declare `needs_enrichment = False` — they run the **structured full gauntlet**. (The
+All of them declare `needs_enrichment = False` — they run the **structured full gauntlet**. (The
 RSS path, which uses `needs_enrichment=True` and lands `pending` for the enrichment worker, is a
 separate discoverer — see [architecture](./architecture.md#the-rss--enrichment-path).)
 
@@ -85,7 +148,8 @@ separate discoverer — see [architecture](./architecture.md#the-rss--enrichment
 
 Covers Greenhouse (`gh`), Lever (`lv`), Ashby (`as`), SmartRecruiters (`sr`), Workable (`wk`),
 Breezy (`bz`) — the 6 global — plus the 4 India-native ATS Keka (`ke`), Zoho Recruit (`zr`),
-greytHR (`gt`), Zappyhire (`zp`). Boards come from the SQLite registry
+greytHR (`gt`), Zappyhire (`zp`), plus iCIMS (`ic`), Trakstar Hire (`tk`) and SuccessFactors
+(`sf`) added 2026-08-29 (their own section below). Boards come from the SQLite registry
 (`get_due_boards("ats", limit=ATS_MAX_BOARDS_PER_RUN)`); the `code:slug` board id selects the
 fetcher. Fetch is a `ThreadPoolExecutor(ATS_FETCH_WORKERS=32)`, one board per thread, wrapped in
 `in_current_context` so raw pool threads keep the `run_id`; results are written back to the
@@ -124,6 +188,198 @@ registry in **one batched transaction**.
   one, `$setOnInsert` no-ops the rest, and the whole company collapses to a single job. Fetchers
   return `""` when no per-job id exists; the adapter skips falsy URLs, so the cost is one
   posting instead of one board.
+
+### iCIMS (`ic`), Trakstar Hire (`tk`), SuccessFactors (`sf`) — added 2026-08-29
+
+Three slug-shaped platforms that joined the ATS fetcher set. They share one property that
+shapes all three: **none of them puts a posting date on its listing.**
+
+**iCIMS.** Two-step. The listing card (`iCIMS_JobCardItem`) carries title, location and a stable
+`/jobs/{id}/{slug}/job` URL and no date — the card's optional fields are tenant-configured, and
+one live tenant exposes ID and Category only, with no date column even in its sort menu. The job
+page carries a full JSON-LD `JobPosting`: `datePosted`, a structured `jobLocation`, and the
+description. So a detail GET is spent **only** on rows that already pass India + tech
+(`ATS_ICIMS_MAX_DETAIL_FETCHES`), the SmartRecruiters N+1 rule for the same reason.
+
+**Server-side India scope** (`ATS_ICIMS_LOCATION`, via `searchLocation`). iCIMS boards are
+overwhelmingly US, so unscoped a large board burns its whole page budget on rows the gate will
+reject — and any India roles past the cap are never seen at all. Verified live: one tenant went
+20 rows → 3, all Indian. When the scoped listing comes back empty the fetcher logs
+`status=scoped_empty`, because "no India roles here" and "the filter did not work on this
+tenant" are otherwise the same zero.
+
+> **Transport: curl_cffi, not urllib.** iCIMS answers urllib and aiohttp `405 Human Verification`
+> on every header combination tried, including the exact User-Agent that curl_cffi gets a 200
+> with. The block is on the TLS/HTTP2 fingerprint. `impersonate="chrome124"` clears it and
+> `chrome110` does not, so the version is load-bearing. Sessions are thread-local, because
+> curl_cffi sessions are not thread-safe and the ATS adapter fetches one board per pool thread.
+> A missing `curl_cffi` is called out with its own `status=dependency_missing` rather than
+> folded into a board verdict — otherwise a missing wheel deactivates the whole platform.
+>
+> Separately, iCIMS *also* parses the UA string: it rejects the repo's `Chrome/124` — which is
+> malformed, Chrome never emits a bare major version — and accepts `Chrome/124.0.0.0`. Hence
+> `UA_FULL`.
+
+Three parsing traps, all found by testing a **third** tenant (2026-09-03):
+
+> **(1) The location is wherever the theme puts it.** One tenant uses a header column
+> (`col-xs-6 header left`), another buries it in `additionalFields` as an `iCIMS_JobHeaderTag`
+> behind a map-marker glyph. A layout-keyed regex found the first and returned `""` for the
+> second — and an empty location fails `is_india`, so that board's every posting was dropped as
+> non-India while the board itself looked perfectly healthy. What IS constant is the
+> screen-reader label iCIMS emits for the field (`sr-only field-label` → "Location" / "Job
+> Locations"): accessibility markup, not theme configuration. Match that, then take the next
+> span carrying text.
+>
+> **(2) `APJ-IN-Remote` is a real India job the gate rejects.** iCIMS locations are
+> hyphen-delimited codes, and the only India token there is the bare country code `IN`, which
+> `is_india` does not match — and must not, because `US-IN-Indianapolis` is Indiana. POSITION
+> disambiguates them, and position is knowledge about iCIMS's format, so `_icims_location()`
+> resolves it in the fetcher: the country is the first segment, unless the first is a
+> super-region (`APJ`/`EMEA`/…), in which case it is the second. India resolves → ", India" is
+> appended so the **unmodified** gate sees a real country name. Do not relax `is_india` instead.
+>
+> **(3) The detail address can be WORSE than the listing's.** One live posting's JSON-LD read
+> `Remote` / `UNAVAILABLE` / `IN` — iCIMS fills absent address parts with the literal string
+> `UNAVAILABLE`, and `addressCountry` is a bare code. Joined naively that is
+> "Remote, UNAVAILABLE, IN", which fails the gate — so buying the date **cost the job**: the row
+> was dated and then dropped as non-India. Placeholders are discarded and the country code
+> expanded before the detail location replaces the listing's.
+
+**Trakstar Hire** (formerly RecruiterBox; `{slug}.recruiterbox.com` 301s to
+`{slug}.hire.trakstar.com`). Server-rendered HTML, a stable `/jobs/{code}/` URL, and a fully
+structured city/state/country. India density is the best of the three — chargebee, browserstack,
+capillary, mindtickle, zeta and darwinbox are all on it.
+
+> **It publishes NO posting date, anywhere.** Checked every public surface: the openings list,
+> the job page, JSON-LD (none present), a relative "N days ago" string (none), and
+> `sitemap.xml`, whose `<lastmod>` is a fixed `2017-03-07` on every job and is therefore **not**
+> a posting date — using it would be exactly the fake-date bug the freshness gate exists to
+> prevent. The old public API (`api.recruiterbox.com`, `app.recruiterbox.com/widget/{id}/
+> openings/`) answers 401/400 without credentials.
+>
+> So every Trakstar row is `published=None`: **written to the corpus, never delivered.** That is
+> a deliberate, documented state — the value is recall and dedup coverage against the same job
+> reposted by an aggregator — and it is declared in `ATS_DATELESS` so a 100% `no_date`
+> deliverability reading has an explanation rather than looking like a bug. No detail GET is
+> spent either: a row that can never be delivered has not earned one. **Do not "fix" this by
+> stamping `now()`.**
+
+**SuccessFactors** (SAP Career Site Builder). The slug is the **site host** (`jobs.sap.com`),
+because SF sites live on the customer's own domain — there is no vendor host to interpolate a
+tenant into, which is also why SF is absent from the Common Crawl and Wayback importers and has
+to come from probing company domains instead.
+
+**Server-side India scope.** `locationsearch=India` is a real location facet, verified two ways:
+`locationsearch=Indiana` returns 0 rows on a site whose India feed is full, and on a second
+tenant the unscoped feed returns Urbandale / Enkhuizen / Luling while the scoped one returns
+only Bangalore.
+
+**Tenants differ enormously in what they publish, and that shapes the whole fetcher.** Measured
+across two live tenants on 2026-09-03:
+
+| | listing tile | job page |
+|---|---|---|
+| **Universal (CSB's own markup)** | `<li class="job-tile job-id-N" data-url="…">` and the `jobTitle-link` anchor — id, url, **title** | — |
+| **SAP** | 25 tiles/page | full microdata: `datePosted`, `title`, address, `hiringOrganization` |
+| **Bayer** | 10 tiles/page | `description` and `industry` only — **no date anywhere, in any format** |
+
+So **title and url come from the listing** (free, present on every tenant) and the detail GET is
+**best-effort enrichment** for date, location and experience. A tenant that publishes no date
+yields rows with `published=None` — corpus-only, never delivered, the same honest state as
+Trakstar — and logs `status=no_dates` so that is distinguishable from a parser regression.
+
+> Three traps, each of which cost a silent total failure while this was being built.
+>
+> **(1) Reading the title from the DETAIL page.** It works on SAP and yields nothing on Bayer,
+> whose page has no `itemprop="title"` — so every row was dropped as title-less and a live site
+> with real jobs looked simply empty. The title is on the tile; take it from there.
+>
+> **(2) A hardcoded page size.** `startrow` is a real ROW offset and the page size is
+> per-tenant (SAP 25, Bayer 10). Assuming 25 and stopping on a "short" page cut Bayer off after
+> its first 10 postings, with no error — the SmartRecruiters truncation bug again. The size is
+> now learned from page 1, and the walk terminates on observable facts only: a replayed page, a
+> page shorter than this tenant's own first page, or the cap.
+>
+> **(3) `datePosted` is Java's `Date.toString()`** — `Fri Aug 28 02:00:00 UTC 2026` — which
+> `datetime.fromisoformat` cannot read, so `_epoch_or_iso` returns `None` for it. `_sf_date`
+> parses it explicitly. Without that every SF job is ingested and never deliverable: the Ashby
+> `publishedAt` failure mode exactly.
+>
+> The microdata also arrives in BOTH shapes and which one a field uses is not guessable —
+> `datePosted` is a `content="…"` attribute, `hiringOrganization` and `description` are element
+> TEXT — so `prop()` tries both.
+>
+> The site's own `sitemap.xml` is a Google-jobs RSS feed of every posting, which looks like a
+> shortcut. It is not: it carries `g:expiration_date` and **no posted date**.
+
+**Depth is deliberately shallow** (`ATS_SF_MAX_PAGES=6`, not the shared 30-page cap). The listing
+is recency-ordered, so depth buys backfill rather than freshness while costing a paced detail GET
+per row — the mirror image of the niche listings, which are unsorted and must be swept whole.
+
+### Oracle ([`adapters/oracle.py`](../src/adapters/oracle.py) + [`sources/oracle.py`](../src/sources/oracle.py))
+
+Oracle Recruiting Cloud (ORC) via the public `hcmRestApi/.../recruitingCEJobRequisitions` JSON
+API. No auth, no POST, no browser.
+
+**Why it is a kind of its own and not an ATS fetcher.** Every fetcher in `sources/ats.py` is
+addressed by ONE string, because those platforms interpolate a single tenant slug into a fixed
+host. ORC does not: a board is a **(host, siteNumber)** pair — `eeho.fa.us2.oraclecloud.com` +
+`CX_1` — where the host encodes the customer's pod and region and the site number selects one of
+several career sites one customer may publish. That is the Workday shape, so it gets the Workday
+treatment: its own table, its own adapter, its own switches.
+
+Measured against a live tenant, 2026-08-29:
+
+- **200 rows per request**, `offset` pages cleanly (page 2's ids disjoint from page 1's), and
+  `TotalJobsCount` comes back on every page so the loop terminates on the API's own count.
+- **`PostedDate` is a real date on every row** — 180 of 180 on a full India-scoped fetch. No
+  second request is needed for the date, which is what makes ORC cheaper than iCIMS and SF.
+- `sortBy=POSTING_DATES_DESC` works, so a bounded walk sees the newest postings first.
+- `selectedLocationsFacet=<id>` is a **server-side geo filter**: 2,237 → 167 postings on the
+  tenant it was developed against.
+
+> **THE FACET ID IS PER-TENANT — never hardcode it.** This shipped briefly as one constant, on
+> the evidence of a single tenant plus Oracle's own careers UI using the same value. Measured
+> across 8 live tenants on 2026-09-03, that id returns `TotalJobsCount: 0` on the other 7 —
+> they are all reachable and healthy, they simply do not share Oracle's geography keys
+> (JPMC `…289360`, EXL `…467203`, Marriott `…295773`, NMIMS `…317048`).
+>
+> The failure mode is what makes this worth a warning rather than a footnote: a wrong id does
+> not error, it returns an **empty board**, which the adapter records as `ok=True,
+> india_count=0`. The board keeps a clean health record, ticks through probation, and is parked
+> on the 7-day dormant cadence. The platform goes quiet everywhere except the tenant it was
+> developed against, and nothing anywhere says so.
+>
+> So `resolve_location_id()` reads the id from each tenant's own `locationsFacet` (one request,
+> cached per process), matching the facet **name** exactly — never as a substring, because the
+> tree carries "India" next to "Indiana, United States". A tenant with no matching node falls
+> back to an unscoped fetch filtered by `is_india`: more requests, identical jobs, never a
+> silent zero.
+>
+> **Do not use `keyword=India` as the geo filter.** It is a full-text search over the whole
+> requisition; on the tenant above it returned postings in Singapore and in Nashville, Tennessee.
+> The location facet is the filter; the keyword is not.
+>
+> **`expand=requisitionList` is required.** Without it the response is still 200 with a
+> valid-looking `items` array that simply has no rows key in it — so every board reads as empty,
+> or a reader that assumes the key raises and records a healthy board as a failed fetch.
+>
+> **The detail call is a different resource.** Experience comes from
+> `recruitingCEJobRequisitionDetails` with a **quoted** id (`finder=ById;Id="340500",siteNumber=CX_1`).
+> `recruitingCEJobRequisitions` with a detail finder answers 400, which reads like "this tenant
+> has no detail API". The listing's own short teaser is tried first and for free, so the GET is
+> skipped whenever it already states a number, and the boilerplate `CorporateDescriptionStr` /
+> `OrganizationDescriptionStr` blocks are deliberately excluded — they are the identical "about
+> the company" text on every req, and feeding them to the experience parser makes it fire on a
+> company fact instead of a requirement.
+
+**Known gap: experience.** Oracle states seniority as a career-level code
+(`ExternalQualificationsStr: "Career Level - IC4"`), not as years, so the JD parser correctly
+returns `None` for most reqs — 1 of 5 in a live sample. Mapping `IC1..IC6`/`M1..M5` to bands
+would raise coverage, but a wrong band is worse than none (the 2026-08-27 audit found
+title-inferred experience agreeing with the JD **0 times out of 72**), so nothing is invented
+here. If it is added later it belongs behind `experience_source="board_label"`.
 
 ### Workday ([`adapters/workday.py`](../src/adapters/workday.py) + [`sources/workday.py`](../src/sources/workday.py))
 
