@@ -398,6 +398,114 @@ class TestHireBridge:
         assert ats._hb_company("Acme Careers") == "Acme"
 
 
+# --------------------------------------------------------------- Taleo
+def _tl_body(rows, total=None, page=1):
+    return {"requisitionList": rows,
+            "pagingData": {"currentPageNo": page, "pageSize": 25,
+                           "totalCount": total if total is not None else len(rows)}}
+
+
+def _tl_row(jid, title="Backend Engineer", locs='["Bengaluru"]', date="Sep 4, 2026",
+            linked=0, loccols=(1,), extra=None):
+    col = [title, locs, date]
+    if extra:
+        col = extra
+    return {"jobId": str(jid), "contestNo": "1", "column": col,
+            "linkedColumn": linked, "locationsColumns": list(loccols)}
+
+
+@pytest.fixture
+def stub_taleo(monkeypatch):
+    """Stub the career-section resolve and the jobs POST."""
+    def make(pages, company="Acme Career Section", cs="2", portal="101430233"):
+        monkeypatch.setattr(ats, "_tl_resolve", lambda z, timeout=25: (cs, portal, company))
+        calls = []
+
+        def _post(zone, prt, page, timeout=25):
+            calls.append(page)
+            return pages(page) if callable(pages) else pages.get(page)
+
+        monkeypatch.setattr(ats, "_tl_post", _post)
+        return calls
+    return make
+
+
+class TestTaleo:
+    def test_reads_title_location_and_date(self, stub_taleo):
+        stub_taleo({1: _tl_body([_tl_row(494946)])})
+        name, jobs, _ = ats.fetch_taleo("cu")
+        assert name == "Acme"
+        assert jobs[0]["title"] == "Backend Engineer"
+        assert jobs[0]["location"] == "Bengaluru"
+        assert jobs[0]["published"] == datetime(2026, 9, 4, tzinfo=timezone.utc)
+        assert jobs[0]["url"].endswith("/careersection/2/jobdetail.ftl?job=494946")
+
+    def test_columns_are_read_by_name_not_position(self, stub_taleo):
+        """`column` is the career section's CONFIGURED column list, so its order is someone's
+        configuration. Taleo names the title and location indices; only one zone was reachable
+        to develop against, and a positional guess from one tenant is what cost a bug on
+        SuccessFactors, iCIMS and HireBridge."""
+        row = _tl_row(1, linked=2, loccols=(0,),
+                      extra=['["Pune"]', "Sep 4, 2026", "Data Engineer"])
+        stub_taleo({1: _tl_body([row])})
+        _n, jobs, _e = ats.fetch_taleo("cu")
+        assert jobs[0]["title"] == "Data Engineer"
+        assert jobs[0]["location"] == "Pune"
+        assert jobs[0]["published"] == datetime(2026, 9, 4, tzinfo=timezone.utc)
+
+    def test_the_date_is_found_not_indexed(self, stub_taleo):
+        """Taleo does not name the date column, so it is located by parsing — a section that
+        adds a column before it must not shift the date out from under the reader."""
+        row = _tl_row(1, linked=0, loccols=(1,),
+                      extra=["Engineer", '["Mumbai"]', "Full Time", "Sep 4, 2026"])
+        stub_taleo({1: _tl_body([row])})
+        _n, jobs, _e = ats.fetch_taleo("cu")
+        assert jobs[0]["published"] == datetime(2026, 9, 4, tzinfo=timezone.utc)
+
+    def test_a_dateless_section_yields_none_never_now(self, stub_taleo):
+        row = _tl_row(1, linked=0, loccols=(1,), extra=["Engineer", '["Mumbai"]', "Full Time"])
+        stub_taleo({1: _tl_body([row])})
+        _n, jobs, _e = ats.fetch_taleo("cu")
+        assert jobs[0]["published"] is None
+
+    def test_multiple_location_columns_are_joined(self, stub_taleo):
+        row = _tl_row(1, loccols=(1,), extra=["Eng", '["Pune","Mumbai"]', "Sep 4, 2026"])
+        stub_taleo({1: _tl_body([row])})
+        _n, jobs, _e = ats.fetch_taleo("cu")
+        assert jobs[0]["location"] == "Pune, Mumbai"
+
+    def test_pages_until_the_declared_total(self, stub_taleo):
+        pages = {1: _tl_body([_tl_row(i) for i in range(25)], total=30, page=1),
+                 2: _tl_body([_tl_row(100 + i) for i in range(5)], total=30, page=2)}
+        calls = stub_taleo(pages)
+        _n, jobs, _e = ats.fetch_taleo("cu")
+        assert len(jobs) == 30
+        assert calls == [1, 2]
+
+    def test_a_replayed_page_stops_the_walk(self, stub_taleo):
+        calls = stub_taleo(lambda page: _tl_body([_tl_row(1)], total=999, page=page))
+        _n, jobs, _e = ats.fetch_taleo("cu")
+        assert len(jobs) == 1
+        assert calls == [1, 2]
+
+    def test_unresolvable_zone_is_a_health_failure(self, monkeypatch):
+        monkeypatch.setattr(ats, "_tl_resolve", lambda z, timeout=25: (None, None, ""))
+        assert ats.fetch_taleo("zzz") is None
+
+    def test_unreachable_first_page_is_a_health_failure(self, stub_taleo):
+        stub_taleo({})
+        assert ats.fetch_taleo("cu") is None
+
+    def test_a_zone_with_no_postings_is_alive(self, stub_taleo):
+        stub_taleo({1: _tl_body([], total=0)})
+        res = ats.fetch_taleo("cu")
+        assert res is not None and res[1] == []
+
+    def test_company_suffix_is_stripped(self):
+        assert ats._tl_company("University of Colorado Career Section") == "University of Colorado"
+        assert ats._tl_company("Acme - Careers") == "Acme"
+
+
 class TestCffiProfiles:
     def test_the_two_platforms_do_not_share_a_profile(self):
         """Measured, not preference: chrome124 is the ONE profile HireBridge refuses, and the
@@ -559,7 +667,7 @@ class TestRegistration:
         assert set(ats.FETCHERS) == set(ats.ATS_NAME) == set(ats.ATS_SOURCE)
 
     def test_new_codes_are_registered(self):
-        for code in ("ic", "tk", "sf", "hb"):
+        for code in ("ic", "tk", "sf", "hb", "tl"):
             assert code in ats.FETCHERS
 
     def test_dateless_platforms_are_declared(self):

@@ -14,7 +14,7 @@ platform here without a fetcher in src/sources/ats.py would fill the catalog wit
 feed cannot read.
     gh greenhouse | lv lever | as ashby | sr smartrecruiters | wk workable | bz breezy
     ke keka | zr zoho | gt greythr | zp zappyhire | ic icims | tk trakstar | sf successfactors
-    hb hirebridge | wd workday
+    hb hirebridge | tl taleo | wd workday
 ORACLE (Oracle Recruiting Cloud) is deliberately absent: its identity is a (host, siteNumber)
 pair rather than a slug, so it does not fit this tool's slug-probe shape. Use
 `src.sources.oracle.probe()`, which fails closed the same way every predicate here does.
@@ -49,6 +49,10 @@ import sys
 import time
 from datetime import datetime, timezone
 
+# The `tl` predicate reuses the fetcher's own career-section resolver, so the repo root has to
+# be importable. Every other predicate here is self-contained HTTP.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 KEKA_GUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 UA = "Mozilla/5.0 (compatible; pigeon-discovery/1.0; +job-board-catalog)"
 
@@ -71,6 +75,9 @@ BOARD_URL = {
     "sf": "https://{slug}",
     # HireBridge boards are addressed by a NUMERIC company id, not a name-derived slug.
     "hb": "https://recruit.hirebridge.com/v3/jobs/list.aspx?cid={slug}",
+    # Taleo Enterprise: the slug is the ZONE; the career-section number and portal code are
+    # derived from it at fetch time (see src/sources/ats.py::_tl_resolve).
+    "tl": "https://{slug}.taleo.net/careersection/",
 }
 ATS_CODES = list(BOARD_URL) + ["wd"]
 
@@ -241,6 +248,19 @@ async def check(sess, code, slug):
         if s != 200 or re.search(r"(?i)hirebridge\s+ats\s+error", t[:4000]):
             return False, s
         return "JobDetails.aspx" in t, s
+    if code == "tl":
+        # A zone publishes several career sections, of which usually one is real -- the rest
+        # answer 200 with a ~1.5KB empty shell. Proof of a board is a section that yields the
+        # `portal` code the jobs API requires; status alone would insert every dead zone.
+        def _go():
+            from src.sources.ats import _tl_resolve
+            try:
+                cs, portal, _name = _tl_resolve(slug)
+                return bool(portal)
+            except Exception:
+                return False
+        ok = await asyncio.to_thread(_go)
+        return ok, 200 if ok else 0
     if code == "sf":
         # `slug` is the full career-site host. The tile fragment is the platform's own markup
         # (`job-tile job-id-<n>`), NOT the tenant's theme, so it is the one thing every CSB

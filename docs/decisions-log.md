@@ -174,6 +174,17 @@ it, which is strictly better than the Workday prober's hand-written site-name sw
 per host because three sites on one tenant returned byte-identical requisitions: the site is
 branding, not scope. **Status: Active.**
 
+### Taleo built: zone slug, columns read by name (2026-09-04)
+**Decision:** `slug` is the ZONE; the career-section number and `portal` code are derived from
+it and cached, so Taleo stays slug-shaped rather than earning its own kind. Row columns are read
+by the indices Taleo NAMES (`linkedColumn`, `locationsColumns`), and the date -- the one column
+it does not name -- is FOUND by parsing rather than indexed. **Why:** `column` is the career
+section's configured column list, so its order is someone's configuration; only one zone was
+reachable to develop against, and a positional guess from one tenant is what cost a bug on
+SuccessFactors, iCIMS and HireBridge. Taleo publishes a real posting date (200/200 measured), so
+unlike Trakstar and HireBridge its jobs are deliverable. **Open:** zone discovery -- codes are
+opaque and assigned, so zones must come from a crawl like ORC's hosts. **Status: Active.**
+
 ### A dateless source can suppress a deliverable one (2026-09-04)
 **Finding, not yet a decision.** `dedup_key` is company+title, deliberately cross-board, and the
 `seen_jobs` ledger drops any key seen within `LEDGER_GAP_DAYS` (21). Measured: a dateless
@@ -192,7 +203,7 @@ fingerprint-gated — six profiles get identical responses. The payload carries 
 date, `totalCount` pagination and stable job ids, which makes it a better candidate than either
 dateless platform already built. Not built yet: `column` is a positionally-indexed array whose
 order is career-section configuration (the SuccessFactors/iCIMS trap), and zone discovery is a
-CDX problem like ORC's. **Status: Open — viable.**
+CDX problem like ORC's. **Status: Active — built as `tl`.**
 
 ### HireBridge was not blocked — one TLS profile was (2026-09-04)
 **Correction to the entry below.** HireBridge was recorded as IP-blocked because every request

@@ -50,7 +50,9 @@ _local = threading.local()
 # That second one cost a wrong conclusion once already: HireBridge was written off as
 # IP-blocked on 2026-08-29 because chrome124 -- the profile iCIMS needs -- was the only one
 # tried. Re-check with several profiles before calling a host blocked.
-CFFI_PROFILE = {"icims": "chrome124", "hirebridge": "chrome120"}
+#   taleo       not fingerprint-gated at all -- six profiles return identical responses --
+#               but it shares this transport, so it is named here rather than defaulting.
+CFFI_PROFILE = {"icims": "chrome124", "hirebridge": "chrome120", "taleo": "chrome120"}
 
 
 def _cffi_session(profile="chrome124"):
@@ -923,6 +925,186 @@ def fetch_trakstar(slug, etag=None):
     return _slug_to_name(slug), jobs, None
 
 
+# ------------------------------- Taleo -------------------------------
+_TL_PORTAL = re.compile(r'portal["\'=: ]+(\d{6,})')
+_TL_DATE = re.compile(r"^[A-Z][a-z]{2} \d{1,2}, \d{4}$")
+_TL_SECTIONS = ("2", "1", "3", "4", "5", "6")   # observed: the real one is usually 2
+_tl_portal_cache = {}
+_tl_portal_lock = threading.Lock()
+
+
+def _tl_resolve(zone, timeout=25):
+    """(career_section, portal_code, company) for a Taleo zone, or (None, None, "").
+
+    The jobs API needs a `portal` code that only appears in the career section's HTML, and a
+    zone publishes several sections of which usually ONE is real -- the others answer 200 with
+    a ~1.5KB empty shell. So the sections are swept until one yields a portal code, and the
+    answer is cached per process (it is a property of the zone, not of a run).
+    """
+    with _tl_portal_lock:
+        if zone in _tl_portal_cache:
+            return _tl_portal_cache[zone]
+
+    found = (None, None, "")
+    for cs in _TL_SECTIONS:
+        html = _cffi_text(f"https://{zone}.taleo.net/careersection/{cs}/jobsearch.ftl?lang=en",
+                          timeout=timeout, profile=CFFI_PROFILE["taleo"])
+        if not html or len(html) < 5000:
+            continue                    # an empty career-section shell
+        m = _TL_PORTAL.search(html)
+        if not m:
+            continue
+        t = _HB_TITLE.search(html)
+        found = (cs, m.group(1), _strip_tags(t.group(1)) if t else "")
+        break
+
+    with _tl_portal_lock:
+        # Only a real answer is cached; a transport failure must be retried next tick rather
+        # than pinning the zone to "unresolvable" for the life of the process.
+        if found[1]:
+            _tl_portal_cache[zone] = found
+    return found
+
+
+def _tl_post(zone, portal, page, timeout=25):
+    """One page of the job board. Returns the parsed body or None."""
+    url = (f"https://{zone}.taleo.net/careersection/rest/jobboard/searchjobs"
+           f"?lang=en&portal={portal}")
+    try:
+        r = _cffi_session(CFFI_PROFILE["taleo"]).post(
+            url, json={"pageNo": page}, timeout=timeout,
+            headers={"Content-Type": "application/json", "tz": "GMT+05:30"})
+        if r.status_code != 200:
+            return None
+        return r.json()
+    except Exception:
+        return None
+
+
+def _tl_row(row, zone, cs):
+    """One requisition -> a job dict, reading the columns BY NAME rather than by position."""
+    cols = row.get("column")
+    if not isinstance(cols, list) or not cols:
+        return None
+    jid = str(row.get("jobId") or "").strip()
+    if not jid:
+        return None
+
+    ti = row.get("linkedColumn")
+    ti = ti if isinstance(ti, int) and 0 <= ti < len(cols) else 0
+    title = _strip_tags(str(cols[ti] or ""))
+    if not title:
+        return None
+
+    # Locations arrive as a JSON-encoded list inside the column ("[\"Aurora\"]").
+    locs = []
+    for i in (row.get("locationsColumns") or []):
+        if not isinstance(i, int) or not 0 <= i < len(cols):
+            continue
+        raw = cols[i]
+        try:
+            v = json.loads(raw) if isinstance(raw, str) and raw.startswith("[") else raw
+        except Exception:
+            v = raw
+        locs.extend(v if isinstance(v, list) else [v])
+    location = ", ".join(_strip_tags(str(x)) for x in locs if x)
+
+    # The DATE column is the one Taleo does not name. Rather than assume an index -- the
+    # column list is career-section CONFIGURATION, which is exactly the assumption that cost a
+    # bug on SuccessFactors, iCIMS and HireBridge -- find the column that parses as a date.
+    published = None
+    used = {ti} | {i for i in (row.get("locationsColumns") or []) if isinstance(i, int)}
+    for i, c in enumerate(cols):
+        if i in used or not isinstance(c, str):
+            continue
+        if _TL_DATE.match(c.strip()):
+            try:
+                published = datetime.strptime(c.strip(), "%b %d, %Y").replace(tzinfo=timezone.utc)
+                break
+            except Exception:
+                pass
+    return {"title": title, "location": location,
+            "url": f"https://{zone}.taleo.net/careersection/{cs}/jobdetail.ftl?job={jid}",
+            "job_type": None, "published": published, "experience": None}
+
+
+def fetch_taleo(slug, etag=None):
+    """Oracle Taleo Enterprise career section. `slug` is the ZONE (`cu` for cu.taleo.net).
+
+    Slug-shaped: the zone is one string, and the two other coordinates a request needs -- the
+    career-section number and the portal code -- are DERIVED from it and cached, so nothing
+    compound is smuggled through the slug column.
+
+    THE 400 THAT WAS MISREAD. This platform was written off as a session-bound API with a
+    version-varying schema, because `POST /careersection/rest/jobboard/searchjobs` answers
+    `400 An Error Occurred in TEE`. It is neither. The DOCUMENTED body -- the one in
+    circulation, carrying `fieldData` / `filterSelectionParam` /
+    `advancedSearchFiltersSelectionParam` -- is what it rejects. A minimal `{"pageNo": N}`
+    returns 200 with a full `requisitionList`, from a cold session, on every TLS profile tried.
+
+    COLUMNS ARE READ BY NAME, NOT BY POSITION. A row's `column` is a bare array whose contents
+    are the career section's configured column list, so indexing it is indexing someone's
+    configuration. Taleo names two of them -- `linkedColumn` is the title's index and
+    `locationsColumns` the locations' -- and those are used. The date is the one column Taleo
+    does not name, so it is FOUND by parsing rather than assumed to be last: only one zone was
+    reachable to develop against, and a positional guess from a single tenant is precisely what
+    cost a bug on SuccessFactors, iCIMS and HireBridge.
+
+    Unlike Trakstar and HireBridge this platform DOES publish a real posting date, so its jobs
+    are deliverable.
+    """
+    from src.config import Config
+    cs, portal, company = _tl_resolve(slug)
+    if not portal:
+        return None                     # no readable career section -> a health verdict
+
+    max_pages = max(1, getattr(Config, "ATS_TALEO_MAX_PAGES", 8))
+    jobs, seen, total = [], set(), None
+    for page in range(1, max_pages + 1):
+        d = _tl_post(slug, portal, page)
+        if d is None:
+            if page == 1:
+                return None             # page 1 unreachable -> unhealthy, not empty
+            break
+        rows = d.get("requisitionList")
+        if not isinstance(rows, list) or not rows:
+            break
+        if total is None:
+            paging = d.get("pagingData") or {}
+            total = paging.get("totalCount") if isinstance(paging, dict) else None
+        new_on_page = 0
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            jid = str(row.get("jobId") or "")
+            if not jid or jid in seen:
+                continue                # a board that ignores pageNo would replay page 1
+            seen.add(jid)
+            j = _tl_row(row, slug, cs)
+            if j:
+                jobs.append(j)
+                new_on_page += 1
+        if new_on_page == 0:
+            break
+        if total and len(seen) >= total:
+            break
+    if total and len(seen) < total:
+        logger.warning("taleo zone hit the page cap — postings beyond it were not fetched",
+                       extra={"service": "AtsSource", "operation": "fetch_taleo",
+                              "event_category": "source", "status": "truncated",
+                              "board_slug": slug[:80], "fetched": len(seen),
+                              "available": total, "max_pages": max_pages})
+    return _tl_company(company) or _slug_to_name(slug), jobs, None
+
+
+_TL_SUFFIX = re.compile(r"(?i)\s*[-|]?\s*(career\s*section|careers?|job\s*search|"
+                        r"search\s+jobs?|job\s*board)\s*$")
+
+
+def _tl_company(page_title):
+    return _TL_SUFFIX.sub("", (page_title or "").strip()).strip(" -|\u2013")
+
+
 # HireBridge. Jobs are grouped under a LOCATION header, and the header's class differs by
 # tenant (`groupbyname` on one, `groupbyname-simple` on another) -- so match the prefix, never
 # the exact class.
@@ -1231,15 +1413,15 @@ def _sf_detail(url):
 FETCHERS = {"gh": fetch_greenhouse, "lv": fetch_lever, "as": fetch_ashby, "sr": fetch_smartrecruiters,
             "wk": fetch_workable, "bz": fetch_breezy, "ke": fetch_keka, "zr": fetch_zoho, "gt": fetch_greythr,
             "zp": fetch_zappyhire, "ic": fetch_icims, "tk": fetch_trakstar, "sf": fetch_successfactors,
-            "hb": fetch_hirebridge}
+            "hb": fetch_hirebridge, "tl": fetch_taleo}
 ATS_NAME = {"gh": "greenhouse", "lv": "lever", "as": "ashby", "sr": "smartrecruiters", "wk": "workable",
             "bz": "breezy", "ke": "keka", "zr": "zoho", "gt": "greythr", "zp": "zappyhire",
-            "ic": "icims", "tk": "trakstar", "sf": "successfactors", "hb": "hirebridge"}
+            "ic": "icims", "tk": "trakstar", "sf": "successfactors", "hb": "hirebridge", "tl": "taleo"}
 ATS_SOURCE = {"gh": "greenhouse.io", "lv": "lever.co", "as": "ashbyhq.com", "sr": "smartrecruiters.com",
               "wk": "workable.com", "bz": "breezy.hr", "ke": "keka.com", "zr": "zohorecruit.com",
               "gt": "greythr.com", "zp": "zappyhire.com", "ic": "icims.com",
               "tk": "hire.trakstar.com", "sf": "successfactors.com",
-              "hb": "hirebridge.com"}
+              "hb": "hirebridge.com", "tl": "taleo.net"}
 # Platforms whose postings arrive with NO posting date at all, so every row lands
 # published=None -> corpus-only, never delivered. Kept here (not buried in a fetcher) because
 # it is the first thing to check when a board shows 100% `no_date` deliverability.

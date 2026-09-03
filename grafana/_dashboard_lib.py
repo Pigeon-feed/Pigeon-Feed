@@ -36,7 +36,7 @@ OUT_DIR = os.path.dirname(os.path.abspath(__file__))
 # with nothing connecting them.
 ATS_CODE_KEY = ("gh=greenhouse · lv=lever · as=ashby · sr=smartrecruiters · wk=workable · "
                 "bz=breezy · ke=keka · zr=zoho · gt=greythr · zp=zappyhire · "
-                "ic=icims · tk=trakstar · sf=successfactors · hb=hirebridge")
+                "ic=icims · tk=trakstar · sf=successfactors · hb=hirebridge · tl=taleo")
 
 # The vocabulary note that has to appear wherever boards and listing targets share a panel.
 POLLING_UNIT_NOTE = (

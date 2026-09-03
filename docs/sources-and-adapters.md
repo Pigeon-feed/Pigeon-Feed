@@ -79,7 +79,7 @@ silently ship the whole world.
 
 ## Adding a platform: which shape does it need?
 
-**Almost never a new adapter.** Fourteen platforms share one. An adapter exists per
+**Almost never a new adapter.** Fifteen platforms share one. An adapter exists per
 **scheduling + identity shape**, not per vendor, so the only question a new platform asks is:
 *what addresses one unit of work, and what schedules it?*
 
@@ -131,7 +131,7 @@ bootstrap/reconcile calls in `main.py`; and the kind in `metrics._refresh_regist
 
 | Adapter | `name` | Transport | `source_scoped` | India gate |
 |---|---|---|---|---|
-| ATS (14 platforms: 6 global + 4 India-native + iCIMS/Trakstar/SuccessFactors/HireBridge) | `ats` | urllib JSON/HTML APIs, plus curl_cffi for iCIMS and HireBridge | False | yes (job-level) |
+| ATS (15 platforms: 6 global + 4 India-native + iCIMS/Trakstar/SuccessFactors/HireBridge/Taleo) | `ats` | urllib JSON/HTML APIs, plus curl_cffi for iCIMS/HireBridge/Taleo | False | yes (job-level) |
 | Workday | `workday` | curl_cffi JSON (`wday/cxs`) | False | yes (job-level) |
 | Oracle Recruiting Cloud | `oracle` | urllib JSON (`hcmRestApi`) | False | yes (job-level) |
 | JobSpy (Indeed/Naukri) | `jobspy` | `jobspy` library (DataFrame) | False | no (India-native) |
@@ -149,7 +149,7 @@ separate discoverer — see [architecture](./architecture.md#the-rss--enrichment
 Covers Greenhouse (`gh`), Lever (`lv`), Ashby (`as`), SmartRecruiters (`sr`), Workable (`wk`),
 Breezy (`bz`) — the 6 global — plus the 4 India-native ATS Keka (`ke`), Zoho Recruit (`zr`),
 greytHR (`gt`), Zappyhire (`zp`), plus iCIMS (`ic`), Trakstar Hire (`tk`), SuccessFactors
-(`sf`) and HireBridge (`hb`) (their own section below). Boards come from the SQLite registry
+(`sf`), HireBridge (`hb`) and Taleo (`tl`) (their own section below). Boards come from the SQLite registry
 (`get_due_boards("ats", limit=ATS_MAX_BOARDS_PER_RUN)`); the `code:slug` board id selects the
 fetcher. Fetch is a `ThreadPoolExecutor(ATS_FETCH_WORKERS=32)`, one board per thread, wrapped in
 `in_current_context` so raw pool threads keep the `run_id`; results are written back to the
@@ -189,7 +189,7 @@ registry in **one batched transaction**.
   return `""` when no per-job id exists; the adapter skips falsy URLs, so the cost is one
   posting instead of one board.
 
-### iCIMS (`ic`), Trakstar (`tk`), SuccessFactors (`sf`), HireBridge (`hb`)
+### iCIMS (`ic`), Trakstar (`tk`), SuccessFactors (`sf`), HireBridge (`hb`), Taleo (`tl`)
 
 Three slug-shaped platforms that joined the ATS fetcher set. They share one property that
 shapes all three: **none of them puts a posting date on its listing.**
@@ -358,6 +358,39 @@ Like Trakstar it publishes **no posting date on any surface** — the listing an
 both checked for ISO, US-style, month-name and relative dates, for date `<meta>` tags and for
 JSON-LD. Its rows are `published=None`, corpus-only, and `hb` is declared in `ATS_DATELESS`.
 India presence is real but modest: one live tenant carried 14 India postings out of 60.
+
+**Taleo** (Oracle Taleo Enterprise). `slug` is the **zone** (`cu` for `cu.taleo.net`). Still
+slug-shaped: the two other coordinates a request needs — the career-section number and the
+`portal` code — are DERIVED from the zone and cached, so nothing compound goes through the slug
+column.
+
+Unlike Trakstar and HireBridge, **Taleo publishes a real posting date**, so its jobs are
+deliverable. Measured on a live zone: 200 rows, 200 dated, 200 located.
+
+> **The 400 that was misread.** This platform was written off as a session-bound API with a
+> version-varying schema, because `POST /careersection/rest/jobboard/searchjobs` answers
+> `400 An Error Occurred in TEE`. It is neither. The **documented** body — the one in
+> circulation, carrying `fieldData` / `filterSelectionParam` /
+> `advancedSearchFiltersSelectionParam` — is what it rejects. A minimal `{"pageNo": N}` returns
+> 200 with a full `requisitionList`, from a cold session, on every TLS profile tried. Six
+> profiles return identical responses, so unlike HireBridge no profile choice matters here.
+>
+> **Columns are read by NAME, not position.** A row's `column` is a bare array whose contents
+> are the career section's configured column list — indexing it is indexing someone's
+> configuration, which is the assumption that cost a bug on SuccessFactors, iCIMS and
+> HireBridge. Taleo names two of them: `linkedColumn` is the title's index and
+> `locationsColumns` the locations'. The date is the one column Taleo does **not** name, so it
+> is FOUND by parsing each remaining column rather than assumed to be last. Only one zone was
+> reachable to develop against, and a positional guess from a single tenant is exactly the
+> mistake to avoid.
+>
+> **A zone publishes several career sections and usually only one is real** — the rest answer
+> 200 with a ~1.5KB empty shell. `_tl_resolve` sweeps them for the one that yields a portal
+> code, caches the answer per process, and returns a health verdict when none does.
+
+**Discovery is the open half.** A zone code is opaque and assigned (`cu`, not `colorado`), and
+every company-name host tried was NXDOMAIN, so zones have to come from a crawl the way ORC's
+hosts do. The prober predicate exists (`tl`) and fails closed; a candidate source does not.
 
 ### Oracle ([`adapters/oracle.py`](../src/adapters/oracle.py) + [`sources/oracle.py`](../src/sources/oracle.py))
 

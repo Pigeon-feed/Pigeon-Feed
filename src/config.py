@@ -391,6 +391,9 @@ class Config:
     # complete while silently dropping the rest -- one live tenant carried 43. The undocumented
     # `limit`/`p` params both work; ask for a big page and let the walk page on from there.
     ATS_TRAKSTAR_PAGE_SIZE = 100
+    # Taleo pages 25 at a time and reports a totalCount, so the walk stops on the count rather
+    # than the cap in the normal case; 8 pages is 200 postings of headroom per tick.
+    ATS_TALEO_MAX_PAGES = 8
     ATS_SF_MAX_DETAIL_FETCHES = 60
     # SuccessFactors listing depth. Deliberately NOT ATS_MAX_PAGES_PER_BOARD: this listing is
     # recency-ordered, so depth is backfill rather than freshness, and every row costs a paced

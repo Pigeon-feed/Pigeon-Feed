@@ -100,7 +100,7 @@ RESET_DELIVERED     = True   # re-mark fresh processed jobs undelivered so re-ru
 # N boards are forced due PER KIND, so every fetcher gets exercised in one run -- otherwise a
 # single `LIMIT n` would happily return n Greenhouse boards and prove nothing about the rest.
 ATS_KINDS = ["gh", "lv", "wk", "as", "sr", "bz", "zr", "ke", "gt", "zp",
-             "ic", "tk", "sf"]          # ic/tk/sf added 2026-08-29
+             "ic", "tk", "sf", "hb", "tl"]   # added 2026-08/09
 # ================================================================================
 
 # --- CLI override: dev_run_once.py <sources csv> <boards> (both optional) ---

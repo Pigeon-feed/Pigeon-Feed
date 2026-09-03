@@ -24,6 +24,7 @@ before treating one as permanent.
 | **iCIMS** | `ic` (ATS fetcher) | no → detail | Needs curl_cffi `chrome124`. Detail JSON-LD gives date + JD + location. |
 | **Trakstar Hire** (RecruiterBox) | `tk` (ATS fetcher) | **never** | Best India density; corpus-only, never delivered. See below. |
 | **HireBridge** | `hb` (ATS fetcher) | **never** | Numeric `cid` slug. Corpus-only. Needs a curl_cffi profile that is NOT `chrome124`. |
+| **Taleo** | `tl` (ATS fetcher) | **yes**, 200/200 | Zone slug; section + portal derived. Columns read by name. Discovery still open. |
 
 Details for each in [sources-and-adapters](./sources-and-adapters.md#per-platform-handling).
 
@@ -55,39 +56,9 @@ date, and using it would be a fake-date bug), and the legacy public API
 (`api.recruiterbox.com` → 401, `app.recruiterbox.com/widget/{client_id}/openings/` → 400
 "client id should be an integer", and no client id is exposed in the careers page).
 
-### The one that was wrongly written off: HireBridge
+### The other one wrongly written off: Taleo
 
-**This page said HireBridge was IP-blocked. That was wrong**, and the way it was wrong is the
-lesson worth keeping.
-
-On 2026-08-29 every request to the candidate path returned a "Blocked — Sorry for the
-inconvenience" page: from plain curl, from curl with full browser headers, forced to HTTP/1.1,
-and from curl_cffi. The conclusion recorded here was "IP reputation or geo, not a TLS
-fingerprint", on the reasoning that Chrome impersonation had not helped.
-
-Only ONE impersonation profile had been tried: `chrome124` — because that is the profile iCIMS
-*requires*, so it was the obvious thing to reach for. It is also the single profile HireBridge
-refuses. Re-tested 2026-09-04 from the same machine and the same IP: `chrome124` gets the 12KB
-block page, while `chrome120`, `firefox133`, `safari17_0` and `edge101` all get the real 48KB
-careers page, in the same second.
-
-**Check several fingerprints before calling a host blocked.** One profile failing says nothing
-about the others, and here it cost a platform being written off for a week.
-
-The platform itself is now built (`hb`): a numeric `cid` addresses one board, so it is
-slug-shaped and joins the shared ATS adapter. Like Trakstar it publishes **no posting date on
-any surface** — the listing and the job page were both checked for ISO, US-style, month-name and
-relative dates, for date `<meta>` tags and for JSON-LD — so its rows are corpus-only and it is
-declared in `ATS_DATELESS`. India presence is real but modest: one live tenant carried 14 India
-postings (Mumbai, "Remote - India", Vadodara) out of 60.
-
----
-
-## Not built
-
-### Taleo — reachable after all, and it has dates (re-checked 2026-09-04)
-
-**Status: viable, not yet built.** This page previously said Taleo's job list was a
+**Now built as `tl`.** This page previously said Taleo's job list was a
 session-bound POST API whose "payload schema varies by version". **That was wrong**, in the same
 way the HireBridge entry was wrong, and it is the second write-off that a re-check overturned.
 
@@ -122,6 +93,36 @@ And what it returns is good — better than the two dateless platforms already b
    (`cu`, not `colorado`), and the portal code has to be scraped out of the career-section HTML
    per zone. Every company-name host tried was NXDOMAIN. This is a CDX/mention-harvest problem
    like ORC's, not a slug sweep.
+
+### The one that was wrongly written off: HireBridge
+
+**This page said HireBridge was IP-blocked. That was wrong**, and the way it was wrong is the
+lesson worth keeping.
+
+On 2026-08-29 every request to the candidate path returned a "Blocked — Sorry for the
+inconvenience" page: from plain curl, from curl with full browser headers, forced to HTTP/1.1,
+and from curl_cffi. The conclusion recorded here was "IP reputation or geo, not a TLS
+fingerprint", on the reasoning that Chrome impersonation had not helped.
+
+Only ONE impersonation profile had been tried: `chrome124` — because that is the profile iCIMS
+*requires*, so it was the obvious thing to reach for. It is also the single profile HireBridge
+refuses. Re-tested 2026-09-04 from the same machine and the same IP: `chrome124` gets the 12KB
+block page, while `chrome120`, `firefox133`, `safari17_0` and `edge101` all get the real 48KB
+careers page, in the same second.
+
+**Check several fingerprints before calling a host blocked.** One profile failing says nothing
+about the others, and here it cost a platform being written off for a week.
+
+The platform itself is now built (`hb`): a numeric `cid` addresses one board, so it is
+slug-shaped and joins the shared ATS adapter. Like Trakstar it publishes **no posting date on
+any surface** — the listing and the job page were both checked for ISO, US-style, month-name and
+relative dates, for date `<meta>` tags and for JSON-LD — so its rows are corpus-only and it is
+declared in `ATS_DATELESS`. India presence is real but modest: one live tenant carried 14 India
+postings (Mumbai, "Remote - India", Vadodara) out of 60.
+
+---
+
+## Not built
 
 ### micro1 — not a job board, nothing public to fetch
 

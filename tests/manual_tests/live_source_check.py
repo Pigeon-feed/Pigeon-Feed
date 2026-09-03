@@ -48,6 +48,7 @@ SAMPLES = {
            "careers-teleperformance"],
     "hb": ["7844",                    # 60 jobs, 14 India, dateless -> expect NO-DATE
            "5535"],                   # 849 jobs, all US -> expect NO-INDIA
+    "tl": ["cu"],                     # University of Colorado; dated -> expect OK (US, no India)
     "oracle": ["eeho.fa.us2.oraclecloud.com/CX_1",
                "jpmc.fa.oraclecloud.com/CX_1001"],
 }
