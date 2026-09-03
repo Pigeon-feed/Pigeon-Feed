@@ -249,7 +249,19 @@ Three parsing traps, all found by testing a **third** tenant (2026-09-03):
 **Trakstar Hire** (formerly RecruiterBox; `{slug}.recruiterbox.com` 301s to
 `{slug}.hire.trakstar.com`). Server-rendered HTML, a stable `/jobs/{code}/` URL, and a fully
 structured city/state/country. India density is the best of the three — chargebee, browserstack,
-capillary, mindtickle, zeta and darwinbox are all on it.
+capillary, zeta, darwinbox, exotel, icertis and toppr are all on it.
+
+Audited across 9 live tenants (2026-09-04). Unlike iCIMS and SuccessFactors there is **no
+theme-dependent field** here: every tenant rendered a title and a city/state/country location
+identically, so the card parser needed no work.
+
+> **It paginates, and it does not look like it.** The careers page renders 25 openings and shows
+> no pagination control, no "load more" and no next link — so a single GET looks complete. One
+> live tenant's own header read "43 Openings" while the page carried 25: a **silent 42% loss**,
+> the same truncation class as SmartRecruiters and SuccessFactors. The undocumented `limit` and
+> `p` query parameters both work (`limit=100` returned all 43; `limit=10&p=2` returned a
+> disjoint 10), so the walk asks for a large page and pages on until the site stops producing
+> new ids.
 
 > **It publishes NO posting date, anywhere.** Checked every public surface: the openings list,
 > the job page, JSON-LD (none present), a relative "N days ago" string (none), and

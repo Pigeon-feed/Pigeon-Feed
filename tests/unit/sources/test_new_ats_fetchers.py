@@ -260,6 +260,41 @@ class TestTrakstar:
         _n, jobs, _e = ats.fetch_trakstar("acme")
         assert jobs[0]["published"] is None
 
+    def test_pages_past_the_first_screen(self, stub_net):
+        """REGRESSION. The careers page renders 25 openings and shows NO pagination control —
+        no next link, no "load more" — so a single GET looks complete. One live tenant's own
+        header read "43 Openings" while the page carried 25: a silent 42% loss."""
+        pages = {1: "".join(_tk_item(f"a{i}", f"Engineer {i}", "Pune, India") for i in range(3)),
+                 2: "".join(_tk_item(f"b{i}", f"Developer {i}", "Pune, India") for i in range(3)),
+                 3: _tk_item("c0", "Analyst", "Pune, India")}   # short page -> the end
+
+        calls = stub_net({"hire.trakstar.com":
+                          lambda url: pages.get(int(url.split("&p=")[1]), "")})
+        with_size = 3
+        from src.config import Config
+        old_size = Config.ATS_TRAKSTAR_PAGE_SIZE
+        Config.ATS_TRAKSTAR_PAGE_SIZE = with_size
+        try:
+            _n, jobs, _e = ats.fetch_trakstar("acme")
+        finally:
+            Config.ATS_TRAKSTAR_PAGE_SIZE = old_size
+
+        assert len(jobs) == 7, "every page's openings must land"
+        pages_asked = sorted({int(u.split("&p=")[1]) for u in calls})
+        assert pages_asked == [1, 2, 3]
+
+    def test_a_replayed_page_stops_the_walk(self, stub_net):
+        """A site that ignores `p` would otherwise be walked to the cap collecting duplicates."""
+        calls = stub_net({"hire.trakstar.com": _tk_item("aaa", "Engineer", "Pune, India")})
+        _n, jobs, _e = ats.fetch_trakstar("acme")
+        assert len(jobs) == 1
+        assert len(calls) == 1, "a short first page is already the end"
+
+    def test_asks_for_a_large_page(self, stub_net):
+        calls = stub_net({"hire.trakstar.com": _tk_item("aaa", "Engineer", "Pune, India")})
+        ats.fetch_trakstar("acme")
+        assert "limit=" in calls[0] and "&p=1" in calls[0]
+
     def test_dead_tenant_is_a_health_failure(self, stub_net):
         stub_net({})
         assert ats.fetch_trakstar("acme") is None

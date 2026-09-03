@@ -257,6 +257,7 @@ once, which is what produced the periodic CPU spikes.
 | `ATS_MAX_PAGES_PER_BOARD` | `30` | Several ATS APIs cap a response, so without an offset loop a big board is silently truncated. |
 | `ATS_SR_COUNTRY` | `"in"` | SmartRecruiters server-side India scope: pages ~670 instead of ~5,700 on a big board. |
 | `ATS_SR_MAX_DETAIL_FETCHES` | `40` | Caps the SmartRecruiters per-posting JD fetch (an N+1). |
+| `ATS_TRAKSTAR_PAGE_SIZE` | `100` | Trakstar renders 25 openings with **no pagination control**, so a single GET silently truncates a bigger board (one live tenant: 25 of 43). The undocumented `limit`/`p` params both work. |
 | `ATS_ICIMS_MAX_DETAIL_FETCHES` | `40` | iCIMS keeps the POSTING DATE on the job page, so unlike SmartRecruiters' budget this one decides whether a row is deliverable at all. Over-budget rows are kept with `published=None` and the fetcher logs `budget_exhausted`. |
 | `ATS_SF_MAX_PAGES` | `6` | SuccessFactors listing depth — deliberately **not** the shared 30-page cap. Its listing is recency-ordered, so depth buys backfill not freshness, and each row costs a paced detail GET. Page size is per-tenant (SAP 25, Bayer 10) and is learned from page 1, never assumed. |
 | `ATS_SF_MAX_DETAIL_FETCHES` | `60` | Same story for SuccessFactors, and sized higher because its listing is India-scoped server-side so almost every row is worth the GET. |

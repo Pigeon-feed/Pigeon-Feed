@@ -156,6 +156,14 @@ board. And on the one tenant with real India roles, the detail address was worse
 listing's, so buying the date cost the job. **Status: Active.** The gate itself was NOT relaxed:
 accepting a bare `IN` would swallow Indiana, which is the airport-code bug family.
 
+### Trakstar paginates invisibly (2026-09-04)
+**Decision:** the Trakstar walk requests `?limit=100&p=N` and pages until no new ids, rather
+than issuing one GET. **Why:** the careers page renders 25 openings with no pagination control
+of any kind, so a single request looks complete — while one live tenant's own header read "43
+Openings". A 42% silent loss on that board. Audited across 9 live tenants; the card markup
+itself needed no change, which makes Trakstar the only one of the four new platforms with no
+theme-dependent field. **Status: Active.**
+
 ### HireBridge, Taleo and micro1 investigated and NOT built
 **Decision:** no fetcher for any of the three. HireBridge answers "Blocked" on the candidate path
 from every client tried including Chrome impersonation, so the payload has never been seen and

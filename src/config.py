@@ -387,6 +387,10 @@ class Config:
     # board burns its page budget on rows the India gate rejects, and India roles past the cap
     # are never seen. "" fetches unscoped and filters client-side.
     ATS_ICIMS_LOCATION = "India"
+    # Trakstar renders 25 openings and shows NO pagination control, so a single GET looks
+    # complete while silently dropping the rest -- one live tenant carried 43. The undocumented
+    # `limit`/`p` params both work; ask for a big page and let the walk page on from there.
+    ATS_TRAKSTAR_PAGE_SIZE = 100
     ATS_SF_MAX_DETAIL_FETCHES = 60
     # SuccessFactors listing depth. Deliberately NOT ATS_MAX_PAGES_PER_BOARD: this listing is
     # recency-ordered, so depth is backfill rather than freshness, and every row costs a paced

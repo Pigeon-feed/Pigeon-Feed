@@ -834,48 +834,83 @@ def fetch_trakstar(slug, etag=None):
     """Trakstar Hire, formerly RecruiterBox. `{slug}.recruiterbox.com` 301s to
     `{slug}.hire.trakstar.com`; we request the canonical host directly.
 
-    NO POSTING DATE EXISTS. Checked every public surface on a live tenant: the openings list,
-    the job page, JSON-LD (none present), a "N days ago" string (none), and `sitemap.xml`,
-    whose `<lastmod>` is a fixed 2017-03-07 on every job and is therefore NOT a posting date --
-    using it would be the fake-date bug the freshness gate exists to prevent. The old public
-    API (`api.recruiterbox.com`, `app.recruiterbox.com/widget/{client_id}/openings/`) answers
-    401/400 without credentials.
+    PAGINATED, and it does not look it. The careers page renders 25 openings and shows no
+    pagination control, no "load more" and no next link -- so a single GET looks complete. It
+    is not: one live tenant's own header read "43 Openings" while the page carried 25 of them,
+    a silent 42% loss. The undocumented `limit` and `p` query parameters both work (`limit=100`
+    returned all 43; `limit=10&p=2` returned a disjoint 10), so the walk asks for a big page and
+    pages until the site stops producing new ids.
+
+    NO POSTING DATE EXISTS. Checked every public surface on live tenants: the openings list,
+    the job page, JSON-LD (none present), a relative "N days ago" string (none), and
+    `sitemap.xml`, whose `<lastmod>` is a fixed 2017-03-07 on every job and is therefore NOT a
+    posting date -- using it would be the fake-date bug the freshness gate exists to prevent.
+    The old public API (`api.recruiterbox.com`, `app.recruiterbox.com/widget/{client_id}/
+    openings/`) answers 401/400 without credentials.
 
     So every row here is `published=None`: written to the corpus, never delivered. That is a
     DELIBERATE, documented state, not an oversight -- the value is recall (these are live,
-    apply-able reqs at India tech companies: chargebee, browserstack, capillary, mindtickle,
-    zeta and darwinbox are all on this platform) and dedup coverage against the same job
-    reposted by an aggregator. Do not "fix" it by stamping now().
+    apply-able reqs at India tech companies: chargebee, browserstack, capillary, zeta,
+    darwinbox, exotel, icertis and toppr are all on this platform) and dedup coverage against
+    the same job reposted by an aggregator. Do not "fix" it by stamping now().
 
-    No detail GET for the same reason: a row that can never be delivered does not earn one.
+    No detail GET for the same reason: a row that can never be delivered has not earned one.
+
+    The card markup held identically across 9 live tenants (title, and a city/state/country
+    location, on every one), so unlike iCIMS and SuccessFactors there is no theme-dependent
+    field to work around here.
     """
-    html = _get_text_ua(f"https://{slug}.hire.trakstar.com/", timeout=25)
-    if html is None:
+    from src.config import Config
+    page_size = max(1, getattr(Config, "ATS_TRAKSTAR_PAGE_SIZE", 100))
+    max_pages = max(1, getattr(Config, "ATS_MAX_PAGES_PER_BOARD", 30))
+    base = f"https://{slug}.hire.trakstar.com"
+
+    jobs, seen, reached, truncated = [], set(), False, False
+    for page in range(1, max_pages + 1):
+        html = _get_text_ua(f"{base}/?limit={page_size}&p={page}", timeout=25)
+        if page == 1:
+            if html is None:
+                return None          # page 1 unreachable -> a real health verdict
+            reached = True           # the site answered; zero openings is not a failure
+        if not html:
+            break
+        cards = _TK_CARD.findall(html)
+        if not cards:
+            break
+        new_on_page = 0
+        for href, body in cards:
+            href = href.strip()
+            if not href or href in seen:
+                continue
+            seen.add(href)
+            new_on_page += 1
+            t = _TK_TITLE.search(body)
+            title = _strip_tags(t.group(1)) if t else ""
+            if not title:
+                continue
+            l = _TK_LOC.search(body)
+            jobs.append({"title": title,
+                         "location": _strip_tags(l.group(1)) if l else "",
+                         "url": f"{base}{href}",
+                         "job_type": None,
+                         "published": None,   # the platform publishes none -- see the docstring
+                         "experience": None})
+        # Terminate on observable facts only: a replayed page, a short page, or the cap.
+        if new_on_page == 0 or len(cards) < page_size:
+            break
+        if page == max_pages:
+            truncated = True
+    if not reached:
         return None
-    jobs, seen = [], set()
-    for href, body in _TK_CARD.findall(html):
-        href = href.strip()
-        if not href or href in seen:
-            continue
-        seen.add(href)
-        t = _TK_TITLE.search(body)
-        title = _strip_tags(t.group(1)) if t else ""
-        if not title:
-            continue
-        l = _TK_LOC.search(body)
-        jobs.append({"title": title,
-                     "location": _strip_tags(l.group(1)) if l else "",
-                     "url": f"https://{slug}.hire.trakstar.com{href}",
-                     "job_type": None,
-                     "published": None,      # the platform publishes none -- see the docstring
-                     "experience": None})
+    if truncated:
+        logger.warning("trakstar board hit the page cap — openings beyond it were not fetched",
+                       extra={"service": "AtsSource", "operation": "fetch_trakstar",
+                              "event_category": "source", "status": "truncated",
+                              "board_slug": slug[:80], "fetched": len(jobs),
+                              "max_pages": max_pages})
     return _slug_to_name(slug), jobs, None
 
 
-# One tile: id + url from the <li>, then the title from the anchor INSIDE it. Both the <li>
-# attributes and the `jobTitle-link` anchor are Career Site Builder's own markup, present
-# identically on every tenant checked -- unlike the tile's optional columns, which are theme
-# configuration and must never be parsed.
 _SF_TILE = re.compile(
     r'<li class="job-tile job-id-(\d+)[^"]*"[^>]*data-url="([^"]+)"(.*?)(?=<li class="job-tile|\Z)',
     re.S)
