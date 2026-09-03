@@ -386,6 +386,32 @@ Measured against a live tenant, 2026-08-29:
 > the company" text on every req, and feeding them to the experience parser makes it fire on a
 > company fact instead of a requirement.
 
+**Discovery: [`tools/oracle_discover.py`](../tools/oracle_discover.py).** ORC does not fit
+`ats_prober.py` — there is no slug to interpolate, and a pod code (`eeho`, `jpmc`) is not
+derivable from a company name, so brute force is ~457k hosts per region. Instead: harvest hosts
+from the Wayback CDX index per host family, ask each host for its own sites, validate, upsert.
+
+- **Sites are asked for, not guessed.** ORC publishes `recruitingCESites`, listing every career
+  site with its `SiteNumber` and `StatusCode` — so unlike the Workday prober, which sweeps a
+  hand-written list of plausible site names, this is told the answer.
+- **One board per host.** Measured: three sites on one tenant (a main board, a Chase-branded
+  board, an alumni board) returned **byte-identical requisition ids**, and every site on a host
+  reports the same `TotalJobsCount`. The site controls branding, not which reqs exist. Seeding
+  several sites per host would fetch the same jobs repeatedly and write the same `_id`s from
+  different URLs.
+- **`StatusCode` is the only thing separating a live site from a dead one.** Most sites on a
+  tenant are decommissioned — the names say so out loud ("FOR REFERENCE ONLY - REPLACED BY",
+  "Backup", "Baseline DO NOT UPDATE") — and they still answer the jobs API perfectly, so probing
+  cannot tell them apart. On one tenant only 1 of 6 sites was `ORA_ACTIVE`.
+- **Oracle's own dev pods are filtered by hostname.** A `-dev13-` host advertised 6,221 test
+  postings and is otherwise indistinguishable from a real employer. The pattern is
+  delimiter-anchored so a company legitimately named Devoteam or Trendyol survives it.
+- **`has_india` is measured, not assumed.** The registry seeds a board with `has_india=1` onto
+  the aggressive `new` tier and everything else onto the 7-day dormant cadence, so a blanket
+  `True` would put a catalog full of US universities on the fast queue forever.
+
+Dry run is the default; `--execute` writes. Verdicts are checkpointed, so a killed run resumes.
+
 **Known gap: experience.** Oracle states seniority as a career-level code
 (`ExternalQualificationsStr: "Career Level - IC4"`), not as years, so the JD parser correctly
 returns `None` for most reqs — 1 of 5 in a live sample. Mapping `IC1..IC6`/`M1..M5` to bands

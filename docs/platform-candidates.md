@@ -19,7 +19,7 @@ before treating one as permanent.
 
 | Platform | Code / kind | Date on listing? | Notes |
 |---|---|---|---|
-| **Oracle Recruiting Cloud** | `oracle` (own kind) | **yes**, 180/180 | Cleanest of the batch. 200 rows/req, offset paging, server-side India facet. |
+| **Oracle Recruiting Cloud** | `oracle` (own kind) | **yes**, 180/180 | Cleanest of the batch. 200 rows/req, offset paging, per-tenant India facet. Discovery: `tools/oracle_discover.py`. |
 | **SuccessFactors** | `sf` (ATS fetcher) | no → detail | 49 jobs live, 100% dated, 84% with an experience band. |
 | **iCIMS** | `ic` (ATS fetcher) | no → detail | Needs curl_cffi `chrome124`. Detail JSON-LD gives date + JD + location. |
 | **Trakstar Hire** (RecruiterBox) | `tk` (ATS fetcher) | **never** | Best India density; corpus-only, never delivered. See below. |
@@ -30,8 +30,8 @@ Details for each in [sources-and-adapters](./sources-and-adapters.md#per-platfor
 
 Trakstar publishes no posting date on any public surface, so every row lands `published=None`
 and the freshness gate never releases it. It was built anyway, deliberately: the tenants are
-India tech companies we otherwise miss entirely (chargebee, browserstack, capillary, mindtickle,
-zeta, darwinbox), the postings are real live reqs, and the corpus and the dedup ledger both
+India tech companies we otherwise miss entirely (chargebee, browserstack, capillary, zeta,
+darwinbox, exotel, icertis and toppr, across 9 live tenants audited), the postings are real live reqs, and the corpus and the dedup ledger both
 benefit. It is declared in `ATS_DATELESS` so the 100% `no_date` deliverability reading has an
 explanation on the dashboard instead of looking like a defect.
 

@@ -213,6 +213,52 @@ class TestHealthVerdict:
             oracle.fetch("h.oraclecloud.com", "CX_1", pages=1)
 
 
+# --------------------------------------------------------------- sites
+def _sites(*records):
+    return {"items": list(records)}
+
+
+def _site(number, status="ORA_ACTIVE", name="Careers", seq=None):
+    r = {"SiteNumber": number, "StatusCode": status, "SiteName": name}
+    if seq is not None:
+        r["SequenceNumber"] = seq
+    return r
+
+
+class TestSiteEnumeration:
+    """ORC lists its own sites, so nothing here guesses site numbers the way the Workday
+    prober guesses site names. What it must get right is WHICH site to use."""
+
+    def test_picks_the_active_site(self, stub_api):
+        stub_api(_sites(_site("CX_1", "ORA_INACTIVE"), _site("CX_45001", "ORA_ACTIVE")))
+        assert oracle.active_site("h") == "CX_45001"
+
+    def test_inactive_sites_are_never_chosen(self, stub_api):
+        """Decommissioned sites still answer the jobs API perfectly -- their names say what
+        they are ("FOR REFERENCE ONLY - REPLACED BY", "Backup", "Baseline DO NOT UPDATE") but
+        probing cannot tell them apart. StatusCode is the only discriminator."""
+        stub_api(_sites(_site("CX_1", "ORA_INACTIVE", "Backup 19Jan25"),
+                        _site("CX_2", "ORA_INACTIVE", "FOR REFERENCE ONLY")))
+        assert oracle.active_site("h") is None
+
+    def test_several_active_sites_resolve_stably(self, stub_api):
+        """One live tenant runs three active sites, all serving identical requisitions. The
+        choice must not churn between runs or the catalog rewrites itself every sweep."""
+        stub_api(_sites(_site("CX_2001", seq=3), _site("CX_1001", seq=1), _site("CX_1002", seq=2)))
+        assert oracle.active_site("h") == "CX_1001"
+        assert oracle.active_site("h") == "CX_1001"
+
+    def test_unreadable_tenant_is_none_not_a_guess(self, stub_api):
+        stub_api(lambda url: None)
+        assert oracle.list_sites("h") == []
+        assert oracle.active_site("h") is None
+
+    def test_a_site_without_a_number_is_ignored(self, stub_api):
+        stub_api(_sites({"StatusCode": "ORA_ACTIVE", "SiteName": "broken"},
+                        _site("CX_9")))
+        assert oracle.active_site("h") == "CX_9"
+
+
 # --------------------------------------------------------------- probe
 class TestProbe:
     def test_fails_closed_on_anything_unparseable(self, stub_api):

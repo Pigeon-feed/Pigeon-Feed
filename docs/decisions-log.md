@@ -164,6 +164,16 @@ Openings". A 42% silent loss on that board. Audited across 9 live tenants; the c
 itself needed no change, which makes Trakstar the only one of the four new platforms with no
 theme-dependent field. **Status: Active.**
 
+### ORC discovery: harvest hosts, then ask each tenant for its sites (2026-09-04)
+**Decision:** a dedicated `tools/oracle_discover.py` rather than an `ats_prober.py` platform.
+Hosts come from the Wayback CDX index per host family; sites come from ORC's own
+`recruitingCESites`; one board is seeded per HOST. **Why:** ORC has no slug to probe and a pod
+code cannot be derived from a company name, so the prober's shape does not apply — and guessing
+pods is ~457k hosts per region. The site list does not need guessing because the API publishes
+it, which is strictly better than the Workday prober's hand-written site-name sweep. One board
+per host because three sites on one tenant returned byte-identical requisitions: the site is
+branding, not scope. **Status: Active.**
+
 ### HireBridge, Taleo and micro1 investigated and NOT built
 **Decision:** no fetcher for any of the three. HireBridge answers "Blocked" on the candidate path
 from every client tried including Chrome impersonation, so the payload has never been seen and

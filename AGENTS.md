@@ -123,4 +123,6 @@ These are load-bearing invariants. Violating one is a real incident, not a style
 - [`src/config.py`](./src/config.py) — `Config`, OCI Vault load, logging, `run_context`.
 - [`src/database/`](./src/database/) — Mongo access + schemas.
 - [`tools/`](./tools/) — offline operator scripts, run by hand and never by the server: board
-  discovery/refresh (`refresh_boards.py` is the monthly entry point) and the RSS feed helpers.
+  discovery/refresh (`refresh_boards.py` is the monthly entry point for the slug-shaped
+  platforms; `oracle_discover.py` is the separate entry point for Oracle Recruiting Cloud,
+  whose boards are a (host, site) pair rather than a slug) and the RSS feed helpers.

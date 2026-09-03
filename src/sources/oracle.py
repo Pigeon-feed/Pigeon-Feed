@@ -313,6 +313,56 @@ def fetch_jds(host, site, jobs, jitter=(0.3, 1.0)):
             j["experience"] = exp
 
 
+_SITES_API = "/hcmRestApi/resources/latest/recruitingCESites"
+
+
+def list_sites(host, timeout=25):
+    """Every career site this tenant publishes, newest-usable first. [] when unreadable.
+
+    ORC will enumerate its own sites, so a discovery tool never has to GUESS site numbers the
+    way the Workday prober guesses site names. Each record carries `SiteNumber` (the addressing
+    key), `SiteName` and `StatusCode`.
+
+    TWO THINGS MEASURED ON LIVE TENANTS (2026-09-04) THAT DECIDE HOW THIS IS USED:
+
+    1. THE REQUISITIONS ARE TENANT-WIDE, NOT PER-SITE. Three different sites on one tenant
+       (CX_1001, CX_1002, CX_2001 -- a main board, a Chase-branded board and an alumni board)
+       returned byte-identical requisition ids, and every site on a host reports the same
+       `TotalJobsCount`. The site controls branding and search configuration, not which reqs
+       exist. So a BOARD IS A HOST: seeding more than one site per host fetches the same jobs
+       twice and writes the same `_id`s from two URLs.
+    2. MOST SITES ARE DEAD ONES. The names say so out loud -- "FOR REFERENCE ONLY - REPLACED
+       BY", "Backup", "Baseline DO NOT UPDATE", "NO LONGER USED" -- and they still answer the
+       jobs API perfectly well, so probing cannot tell them apart. `StatusCode` can:
+       `ORA_ACTIVE` vs `ORA_INACTIVE`. On one tenant only 1 of 6 sites was active.
+    """
+    q = urllib.parse.urlencode({"onlyData": "true", "limit": 50})
+    d = _get_json(f"https://{host}{_SITES_API}?{q}", timeout=timeout)
+    if not isinstance(d, dict):
+        return []
+    return [x for x in (d.get("items") or []) if isinstance(x, dict)]
+
+
+def active_site(host, timeout=25):
+    """The one site number to poll this tenant through, or None.
+
+    Fails CLOSED on purpose: a tenant with no ORA_ACTIVE site is not a board we can trust, and
+    an inactive site is exactly the kind of phantom that burns a poll slot forever while
+    serving a decommissioned board's jobs.
+    """
+    live = [s for s in list_sites(host, timeout=timeout)
+            if str(s.get("StatusCode") or "").upper() == "ORA_ACTIVE" and s.get("SiteNumber")]
+    if not live:
+        return None
+    # Stable choice when a tenant runs several active sites (one had three, all serving the
+    # same reqs): the lowest SequenceNumber, then the lowest site number, so re-running
+    # discovery does not churn the catalog between equivalent sites.
+    def _key(s):
+        seq = s.get("SequenceNumber")
+        return (seq if isinstance(seq, (int, float)) else 1e9, str(s.get("SiteNumber")))
+    return str(sorted(live, key=_key)[0]["SiteNumber"])
+
+
 def probe(host, site, location_id=None):
     """Is this (host, site) a real, readable ORC career site? Used by the discovery tool.
 
