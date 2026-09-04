@@ -185,15 +185,23 @@ SuccessFactors, iCIMS and HireBridge. Taleo publishes a real posting date (200/2
 unlike Trakstar and HireBridge its jobs are deliverable. **Open:** zone discovery -- codes are
 opaque and assigned, so zones must come from a crawl like ORC's hosts. **Status: Active.**
 
-### A dateless source can suppress a deliverable one (2026-09-04)
-**Finding, not yet a decision.** `dedup_key` is company+title, deliberately cross-board, and the
+### A dateless source can suppress a deliverable one — fixed (2026-09-04)
+**Decision:** the `seen_jobs` ledger records whether the row that claimed a key could ever be
+delivered (`dateless`), and a row carrying a date may take a key held by a dateless one. The
+rescue is narrow: the flag is rewritten on every record so the override happens ONCE, a dated
+row still suppresses a later dateless one (nothing is lost — it was undeliverable), and two
+dateless rows still dedup against each other. That last property is also why a dateless row
+still WRITES a ledger entry rather than skipping it: `ingest` embeds SURVIVORS, not inserts, so
+a dateless board with no entry would re-survive and re-embed its whole board on every poll.
+
+**The finding it fixes.** `dedup_key` is company+title, deliberately cross-board, and the
 `seen_jobs` ledger drops any key seen within `LEDGER_GAP_DAYS` (21). Measured: a dateless
 Trakstar/HireBridge row ingested on day 1 claims the ledger key, and the SAME job arriving from
 LinkedIn on day 2 **with** a posting date is dropped as a repost and never delivered. So a
 platform that publishes no date is not merely "corpus-only" — where another source also carries
-the job, it is net-negative. **Consequence:** the `tk` and `hb` catalogs stay unseeded until this
-is decided. Options: leave them off; stop dateless rows from claiming a ledger key; or accept the
-loss on evidence that the overlap is small (unmeasured). **Status: Open.**
+the job, it is net-negative. **Status: Active.** With the fix in place a dateless platform is once again
+merely corpus-only rather than net-negative, so seeding `tk` and `hb` is now a plain
+cost/benefit call rather than a trade against the aggregator tier.
 
 ### Taleo is reachable — the documented request body was the problem (2026-09-04)
 **Correction.** Taleo was recorded as a session-bound POST API with a version-varying schema,

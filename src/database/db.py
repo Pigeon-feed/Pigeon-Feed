@@ -328,11 +328,13 @@ class Database:
                 within[k] = s
         keys = list(within.keys())
 
-        # ledger lookup: last_seen per key
-        last_seen = {}
+        # ledger lookup: last_seen + whether the row that claimed the key could ever be delivered
+        last_seen, was_dateless = {}, {}
         for i in range(0, len(keys), 500):
-            for d in self.seen_jobs.find({"_id": {"$in": keys[i:i + 500]}}, {"last_seen": 1}):
+            for d in self.seen_jobs.find({"_id": {"$in": keys[i:i + 500]}},
+                                         {"last_seen": 1, "dateless": 1}):
                 last_seen[d["_id"]] = d.get("last_seen")
+                was_dateless[d["_id"]] = bool(d.get("dateless"))
 
         cutoff = now - timedelta(days=gap_days)
         survivors, reposts = list(keyless), 0
@@ -340,16 +342,44 @@ class Database:
             ls = last_seen.get(k)
             if ls is not None and ls.tzinfo is None:
                 ls = ls.replace(tzinfo=timezone.utc)
-            if ls is not None and ls >= cutoff:
+            recent = ls is not None and ls >= cutoff
+            # A DATELESS ROW MUST NOT BLOCK A DELIVERABLE ONE.
+            #
+            # `dedup_key` is company + title, deliberately cross-board, so the same posting from
+            # Trakstar and from LinkedIn share a key. Two platforms (tk, hb) publish no posting
+            # date at ALL, so their rows are written with published_time=None and the delivery
+            # freshness gate can never release them. Measured 2026-09-04: with a plain
+            # last_seen check, a dateless row ingested on day 1 claimed the key and the SAME job
+            # arriving from LinkedIn on day 2 WITH a date was dropped as a repost -- so a
+            # corpus-only platform was silently COSTING deliveries rather than merely not
+            # making them.
+            #
+            # The rescue is deliberately narrow: only a row that carries a date may override,
+            # and only a key whose holder was dateless may be overridden. Two dateless rows
+            # still dedup against each other, and a dated row still suppresses a later dateless
+            # one (that one is undeliverable anyway, so nothing is lost by dropping it).
+            if recent and was_dateless.get(k) and self._has_date(within[k]):
+                recent = False
+            if recent:
                 reposts += 1                 # recent / continuous repost -> drop
             else:
                 survivors.append(within[k])  # new, or a new-cycle repost after a gap -> fresh
 
-        # record the ledger for every key seen this run (survivors + reposts)
+        # Record the ledger for every key seen this run (survivors + reposts). `dateless` is
+        # written EVERY time, not $setOnInsert, so a dated row taking over a key clears the flag
+        # and the next dated copy is correctly treated as a repost -- the override happens once,
+        # not on every run.
+        #
+        # NOTE the entry is still recorded for a dateless row rather than skipped. Skipping
+        # looks tempting (it would remove the suppression outright) but ingest embeds SURVIVORS,
+        # not inserts -- so a dateless board with no ledger entry would re-survive and re-embed
+        # its whole board on every single poll.
         if keys:
             def _uop(k):
                 return ({"_id": k},
-                        {"$set": {"last_seen": now}, "$inc": {"repost_count": 1},
+                        {"$set": {"last_seen": now,
+                                  "dateless": not self._has_date(within[k])},
+                         "$inc": {"repost_count": 1},
                          "$setOnInsert": {"first_seen": now}})
             try:
                 self.seen_jobs.bulk_write(
@@ -363,6 +393,15 @@ class Database:
                 except Exception:
                     logger.exception("seen_jobs ledger write failed", extra={"service": "Database"})
         return survivors, reposts
+
+    @staticmethod
+    def _has_date(schema) -> bool:
+        """Could this row ever pass the delivery freshness gate?
+
+        That gate is `published_time >= cutoff`, and a null never satisfies `$gte` -- so a row
+        with no posting date is stored and then never delivered, however fresh it actually is.
+        """
+        return getattr(schema, "published_time", None) is not None
 
     def update_job_status(self, job_id: str, new_status: str, error_message: Optional[str] = None):
         """

@@ -20,8 +20,9 @@ from tests.conftest import make_job
 NOW = datetime.now(timezone.utc).replace(microsecond=0)
 
 
-def _job(dedup_key, source="greenhouse.io"):
-    return make_job(_id=dedup_key, dedup_key=dedup_key, source=source)
+def _job(dedup_key, source="greenhouse.io", published=...):
+    kw = {} if published is ... else {"published_time": published}
+    return make_job(_id=dedup_key, dedup_key=dedup_key, source=source, **kw)
 
 
 def test_first_sighting_survives(mock_db):
@@ -59,6 +60,66 @@ def test_ledger_records_appearances_and_advances_last_seen(mock_db):
     if ls.tzinfo is None:
         ls = ls.replace(tzinfo=timezone.utc)
     assert ls == NOW + timedelta(days=30)
+
+
+class TestDatelessDoesNotBlockDeliverable:
+    """`dedup_key` is company+title, deliberately cross-board, so the same posting from a
+    dateless platform (tk, hb — they publish no posting date at all) and from a dated one share
+    a key. Measured 2026-09-04: with a plain last_seen check the dateless row claimed the key
+    and the SAME job arriving from LinkedIn a day later WITH a date was dropped as a repost.
+
+    That made a corpus-only platform actively COST deliveries rather than merely not make them,
+    which is the whole reason these tests exist. The rescue is deliberately narrow — the three
+    tests after the first one are what keep it narrow.
+    """
+
+    def test_a_dated_row_survives_a_dateless_claim(self, mock_db):
+        mock_db.dedup_and_ledger([_job("k1", source="hire.trakstar.com", published=None)],
+                                 now=NOW)
+        survivors, reposts = mock_db.dedup_and_ledger(
+            [_job("k1", source="linkedin.com", published=NOW + timedelta(days=1))],
+            now=NOW + timedelta(days=1))
+        assert len(survivors) == 1 and reposts == 0
+
+    def test_the_override_happens_once_not_every_run(self, mock_db):
+        """`dateless` is rewritten on every record, not $setOnInsert — otherwise the key stays
+        flagged and EVERY later dated copy overrides it, delivering the same job repeatedly."""
+        mock_db.dedup_and_ledger([_job("k1", source="hire.trakstar.com", published=None)],
+                                 now=NOW)
+        mock_db.dedup_and_ledger([_job("k1", source="linkedin.com",
+                                       published=NOW + timedelta(days=1))],
+                                 now=NOW + timedelta(days=1))
+        survivors, reposts = mock_db.dedup_and_ledger(
+            [_job("k1", source="naukri.com", published=NOW + timedelta(days=2))],
+            now=NOW + timedelta(days=2))
+        assert survivors == [] and reposts == 1
+
+    def test_a_dated_row_still_suppresses_a_later_dateless_one(self, mock_db):
+        """Nothing is lost by dropping it — it could never have been delivered."""
+        mock_db.dedup_and_ledger([_job("k1", source="linkedin.com", published=NOW)], now=NOW)
+        survivors, reposts = mock_db.dedup_and_ledger(
+            [_job("k1", source="hire.trakstar.com", published=None)],
+            now=NOW + timedelta(days=1))
+        assert survivors == [] and reposts == 1
+
+    def test_two_dateless_rows_still_dedup(self, mock_db):
+        """The reason the entry is RECORDED for a dateless row rather than skipped: ingest
+        embeds SURVIVORS, not inserts, so a dateless board with no ledger entry would
+        re-survive and re-embed its whole board on every poll."""
+        mock_db.dedup_and_ledger([_job("k1", source="hire.trakstar.com", published=None)],
+                                 now=NOW)
+        survivors, reposts = mock_db.dedup_and_ledger(
+            [_job("k1", source="hirebridge.com", published=None)],
+            now=NOW + timedelta(days=1))
+        assert survivors == [] and reposts == 1
+
+    def test_the_flag_is_recorded_on_the_ledger(self, mock_db):
+        mock_db.dedup_and_ledger([_job("k1", source="hire.trakstar.com", published=None)],
+                                 now=NOW)
+        assert mock_db.seen_jobs.find_one({"_id": "k1"})["dateless"] is True
+        mock_db.dedup_and_ledger([_job("k1", source="linkedin.com", published=NOW)],
+                                 now=NOW + timedelta(days=1))
+        assert mock_db.seen_jobs.find_one({"_id": "k1"})["dateless"] is False
 
 
 def test_empty_is_noop(mock_db):

@@ -44,10 +44,10 @@ explanation on the dashboard instead of looking like a defect.
 > `LEDGER_GAP_DAYS` (21) and never delivered. So a dateless platform is not merely
 > "corpus-only"; on a job that another source also carries, it is net-negative.
 >
-> This applies to both dateless platforms (`tk`, `hb`). It is why their catalogs should stay
-> unseeded until the trade is decided deliberately. The options, none of them taken yet: leave
-> them off; exclude dateless rows from claiming a ledger key; or accept the loss because the
-> overlap with the aggregator tier is small (unmeasured).
+> **Fixed 2026-09-04.** The ledger now records whether the row holding a key could ever be
+> delivered, and a dated row may take a key held by a dateless one — once, narrowly. So a
+> dateless platform is merely corpus-only again, not net-negative. See
+> [pipeline-and-filtering](./pipeline-and-filtering.md#a-dateless-row-must-not-block-a-deliverable-one).
 
 **If a date is ever found, this becomes a first-class source with no other work.** Places already
 checked and ruled out: the openings list, the job page, JSON-LD (absent), a relative "N days ago"

@@ -326,7 +326,8 @@ city/seniority/req-id/years so the same role cross-posted across boards maps to 
    Indeed repost of a Lever job doesn't win over the direct ATS posting).
 2. Look up each surviving key in the `seen_jobs` ledger.
 3. A key **last seen within `LEDGER_GAP_DAYS`** (default 21) → **drop** as a continuous repost
-   we already delivered. A key unseen, or last seen **after a longer gap** → **survivor**
+   we already delivered — *unless* the key is held by a **dateless** row and the incoming one
+   carries a date (see below). A key unseen, or last seen **after a longer gap** → **survivor**
    (new, or a new hiring cycle → treated as fresh, *not* demoted).
 4. Record `{last_seen, first_seen, repost_count}` for every key seen this run (best-effort).
 
@@ -334,6 +335,39 @@ The ledger has its own TTL (`SEEN_TTL_DAYS`, default 60) so a key not seen for t
 forgotten and its next appearance counts as new. See [data-model](./data-model.md).
 
 ---
+
+
+### A dateless row must not block a deliverable one
+
+Two platforms publish **no posting date at all** (`tk` Trakstar, `hb` HireBridge — see
+[sources-and-adapters](./sources-and-adapters.md)). Their rows are written with
+`published_time=None`, and the delivery freshness gate is `published_time >= cutoff`, which a
+null can never satisfy — so those jobs are corpus-only by construction.
+
+That is fine on its own. What is **not** fine is what it did to the ledger. `dedup_key` is
+company + title, deliberately cross-board, so the same posting from Trakstar and from LinkedIn
+share one key. Measured 2026-09-04:
+
+```
+day 1   trakstar (no date)  → survives, claims the ledger key
+day 2   linkedin (dated)    → dropped as a repost, never delivered
+```
+
+A corpus-only platform was therefore **costing** deliveries rather than merely not making them.
+
+The ledger entry now records whether the row that claimed the key could ever be delivered
+(`dateless`), and a dated row is allowed to take a key held by a dateless one. The rescue is
+deliberately narrow, and three properties keep it that way:
+
+- **The override happens once.** `dateless` is rewritten on every record, not `$setOnInsert`,
+  so once a dated row takes the key the flag clears and the next dated copy is correctly a
+  repost. Otherwise the same job would be delivered on every run that carried it.
+- **A dated row still suppresses a later dateless one.** Nothing is lost — that row could never
+  have been delivered.
+- **Two dateless rows still dedup against each other.** This is also why the entry is *recorded*
+  for a dateless row rather than skipped: `ingest` embeds **survivors**, not inserts, so a
+  dateless board with no ledger entry would re-survive and re-embed its whole board every poll.
+
 
 ## Embedding
 
