@@ -29,8 +29,15 @@ class TestParseRelativeDate:
     def test_months_ago(self):
         assert parse_relative_date("1 month ago", NOW) == NOW - timedelta(days=30)
 
-    def test_hours_ago(self):
-        assert parse_relative_date("5 hours ago", NOW) == NOW - timedelta(hours=5)
+    def test_hours_ago_lands_in_the_MIDDLE_of_the_hour_the_board_named(self):
+        """A board floors a relative hour: "5 hours ago" is shown from 5h00m to 5h59m, so the
+        true age is somewhere in that hour. Measured on LinkedIn over 2,458 rows scraped while
+        under an hour old, the displayed minute runs the full 0-59 range before flipping to
+        "1 hour ago" -- a board that rounded would never show a value above 29.
+
+        Landing on the bare hour therefore called every such job up to 59 minutes NEWER than it
+        was, always in the same direction. The midpoint removes that bias."""
+        assert parse_relative_date("5 hours ago", NOW) == NOW - timedelta(hours=5, minutes=30)
 
     def test_plus_days(self):
         assert parse_relative_date("30+ days ago", NOW) == NOW - timedelta(days=30)
@@ -44,10 +51,11 @@ class TestParseRelativeDate:
 
     # --- singular hour: used to fall into the "a few hours" bucket and get aged 3h ---
     def test_an_hour_ago_is_one_hour(self):
-        assert parse_relative_date("an hour ago", NOW) == NOW - timedelta(hours=1)
+        assert parse_relative_date("an hour ago", NOW) == NOW - timedelta(hours=1, minutes=30)
 
     def test_about_an_hour_ago_is_one_hour(self):
-        assert parse_relative_date("about an hour ago", NOW) == NOW - timedelta(hours=1)
+        assert parse_relative_date("about an hour ago", NOW) == NOW - timedelta(hours=1,
+                                                                               minutes=30)
 
     def test_a_few_hours_still_three(self):
         assert parse_relative_date("a few hours ago", NOW) == NOW - timedelta(hours=3)
@@ -112,9 +120,11 @@ class TestMinutesArePreserved:
         assert parse_relative_date("99999999999999 minutes ago", NOW) is None
 
     def test_hours_and_days_unaffected(self):
-        assert parse_relative_date("5 hours ago", NOW) == NOW - timedelta(hours=5)
+        assert parse_relative_date("5 hours ago", NOW) == NOW - timedelta(hours=5, minutes=30)
+        assert parse_relative_date("an hour ago", NOW) == NOW - timedelta(hours=1, minutes=30)
+        # DAYS are deliberately NOT shifted: half a day can move the value onto the previous
+        # calendar date, and a day-precision row is rendered to the user AS a date.
         assert parse_relative_date("Posted 3 Days Ago", NOW) == NOW - timedelta(days=3)
-        assert parse_relative_date("an hour ago", NOW) == NOW - timedelta(hours=1)
 
 
 class TestDedupKeyDoesNotEatRealWords:

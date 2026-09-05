@@ -17,6 +17,22 @@ from datetime import datetime, timezone, timedelta
 from src.pipeline import precision
 
 
+# Boards FLOOR a relative hour: "4 hours ago" is shown from 4h00m right up to 4h59m. Measured
+# on LinkedIn over 5 days of production, 2,458 rows scraped while still under an hour old: the
+# displayed minute value runs the full 0-59 range (384 rows in 0-9, 236 in 40-49, and plenty in
+# 50-59) before the card flips to "1 hour ago". A board that ROUNDED would never show a value
+# above 29.
+#
+# Landing on the bare hour therefore claimed every such job was up to 59 minutes NEWER than it
+# was, always in the same direction. Half an hour is the middle of the interval the board
+# actually named: it removes the bias and halves the worst case to +/-30 min.
+#
+# Only the HOUR unit. "3 days ago" is NOT shifted: a half-day offset can move the value onto the
+# previous CALENDAR DAY, and a day-precision row is rendered as a date -- so the shift that helps
+# here would print the wrong day there.
+_HOUR_MIDPOINT = timedelta(minutes=30)
+
+
 def parse_relative_date(text, now=None):
     """Parse platform 'posted X ago' / 'Posted 3 Days Ago' strings into a real UTC
     datetime, so the freshness gate works for sources that don't give ISO dates.
@@ -69,7 +85,7 @@ def parse_relative_date_precise(text, now=None):
     # Singular "an hour ago" is ONE hour -- it used to fall into the "few hours" bucket and
     # get aged by 3h. Checked before the "few" branch; "a few hours" can't match "a hour".
     if re.search(r"\ban?\s+hour\b", t):
-        return now - timedelta(hours=1), precision.HOUR
+        return now - timedelta(hours=1) - _HOUR_MIDPOINT, precision.HOUR
     if re.search(r"\bfew\s+hours?\b", t) or (re.search(r"\bhours?\s+ago\b", t) and not re.search(r"\d", t)):
         return now - timedelta(hours=3), precision.HOUR   # "a few hours ago" -> recent
     m = re.search(r"(\d+)\s*\+?\s*(hour|day|week|month|year)", t)
@@ -77,7 +93,7 @@ def parse_relative_date_precise(text, now=None):
         n, unit = int(m.group(1)), m.group(2)
         try:
             if unit == "hour":
-                return now - timedelta(hours=n), precision.HOUR
+                return now - timedelta(hours=n) - _HOUR_MIDPOINT, precision.HOUR
             return now - timedelta(days=n * {"day": 1, "week": 7, "month": 30, "year": 365}[unit]), precision.DAY
         except (OverflowError, ValueError, KeyError):
             return None, None   # nonsense magnitude -> unknown date, same as an unparseable string
