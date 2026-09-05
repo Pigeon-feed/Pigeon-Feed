@@ -120,6 +120,7 @@ from src.config import Config, logger
 # own latency toward the gap and can borrow the pool's per-phone clock. Both encode measurements
 # that were expensive to get; importing them keeps the two clients from drifting apart.
 from src.sources.linkedin import TransportError, _externally_paced, _paced
+from src.pipeline import precision
 from src.sources.jobspy import BLOCKED, BROKEN, EMPTY, OK, PROXY_ERROR
 
 BASE = "https://www.naukri.com"
@@ -358,6 +359,8 @@ def _row(raw, location, now=None):
         "location": ph.get("location") or "India",
         "published": published,
         "posted_text": posted_text,
+        # `createdDate` is epoch MILLIS: a real instant, not a rounded date.
+        "published_precision": precision.EXACT,
         # Naukri has no second "refreshed" clock, so there is nothing honest to put here.
         "source_refreshed_at": None,
         "job_type": "Full-time",     # Internship is decided, word-bounded, by the pipeline

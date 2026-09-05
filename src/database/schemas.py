@@ -58,6 +58,17 @@ class JobSchema(BaseModel):
     published_time: Optional[datetime] = Field(
         None, description="Real posted date (None if the source doesn't expose one)"
     )
+    published_precision: Optional[str] = Field(
+        None,
+        description=("How much of published_time the SOURCE actually stated: exact | hour | "
+                     "day, or None when it published no date. A bare date parses to midnight, "
+                     "so after parsing there is no way to tell 'midnight because that is the "
+                     "date' from 'midnight because that is the time' -- which is why this is "
+                     "recorded at the parse site. Measured 2026-09-05: 62% of Indeed cards "
+                     "showed 'Posted 10:30 AM IST' (midnight US-Eastern) and 100% of Workable "
+                     "and Zoho cards showed '5:30 AM IST' (midnight UTC). Missing is read as "
+                     "'day' -- see src/pipeline/precision.py."),
+    )
     added_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
     job_summary: Optional[str] = Field(

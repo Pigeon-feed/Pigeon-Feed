@@ -50,6 +50,11 @@ def job_payload(doc: Dict) -> Dict:
         "source": doc.get("source"),
         "quality_tier": doc.get("quality_tier"),
         "published_time": _dt_to_str(doc.get("published_time")),
+        # HOW MUCH of that time the source stated: "exact" | "hour" | "day" | None. The bot
+        # renders a wall clock only for "exact"; on a "day" row the clock is one WE computed by
+        # parsing a bare date, and printing it claimed the employer posted at 10:30 AM IST on
+        # 62% of Indeed cards. Absent means "day" on the bot side too -- fail toward honesty.
+        "published_precision": doc.get("published_precision"),
         "staffing_shell": bool(doc.get("staffing_shell")),
     }
     vec = doc.get("embedding")

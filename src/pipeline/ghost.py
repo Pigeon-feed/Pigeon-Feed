@@ -14,11 +14,30 @@ import re
 import hashlib
 from datetime import datetime, timezone, timedelta
 
+from src.pipeline import precision
+
 
 def parse_relative_date(text, now=None):
     """Parse platform 'posted X ago' / 'Posted 3 Days Ago' strings into a real UTC
     datetime, so the freshness gate works for sources that don't give ISO dates.
     Returns None if unparseable (caller decides). NEVER returns now() as a guess.
+
+    Use `parse_relative_date_precise` when you also need to know how much of the answer is
+    real: "3 days ago" is answered with TODAY's time of day, so it looks exact and is not.
+    """
+    return parse_relative_date_precise(text, now)[0]
+
+
+def parse_relative_date_precise(text, now=None):
+    """As `parse_relative_date` -> (datetime_or_None, precision_or_None).
+
+    The precision is the point. This function answers "3 days ago" with `now - 3 days`, which
+    carries the CURRENT time of day -- a date wearing a timestamp -- and LinkedIn, Workday and
+    Internshala all reach it. Returning the matched unit's resolution alongside the value is
+    what stops that being rendered to a user as a wall clock. See src/pipeline/precision.py.
+
+    "today" is the sharpest case: it used to answer `now`, which reads as "posted this second".
+    It means the DAY, and is tagged as such.
 
     TOTAL BY CONTRACT: this must never raise. Callers (adapters/workday.py,
     adapters/naukri.py, sources/niche.py) invoke it inside per-job loops that are NOT
@@ -30,39 +49,39 @@ def parse_relative_date(text, now=None):
     now = now or datetime.now(timezone.utc)
     t = str(text or "").strip().lower()
     if not t:
-        return None
+        return None, None
     if "just now" in t or "few seconds" in t or "few minutes" in t:
-        return now
+        return now, precision.EXACT
     # "45 minutes ago" used to collapse to exactly now, discarding up to 59 minutes. Read the
     # number when there is one; a bare "minutes ago" still means "essentially just now".
     m = re.search(r"(\d+)\s*(?:minutes?|mins?)\b", t)
     if m:
         try:
-            return now - timedelta(minutes=int(m.group(1)))
+            return now - timedelta(minutes=int(m.group(1))), precision.EXACT
         except (OverflowError, ValueError):
-            return None
+            return None, None
     if re.search(r"\bminute", t):
-        return now
+        return now, precision.EXACT
     if "today" in t or "just posted" in t:
-        return now
+        return now, precision.DAY
     if "yesterday" in t:
-        return now - timedelta(days=1)
+        return now - timedelta(days=1), precision.DAY
     # Singular "an hour ago" is ONE hour -- it used to fall into the "few hours" bucket and
     # get aged by 3h. Checked before the "few" branch; "a few hours" can't match "a hour".
     if re.search(r"\ban?\s+hour\b", t):
-        return now - timedelta(hours=1)
+        return now - timedelta(hours=1), precision.HOUR
     if re.search(r"\bfew\s+hours?\b", t) or (re.search(r"\bhours?\s+ago\b", t) and not re.search(r"\d", t)):
-        return now - timedelta(hours=3)    # "a few hours ago" -> recent
+        return now - timedelta(hours=3), precision.HOUR   # "a few hours ago" -> recent
     m = re.search(r"(\d+)\s*\+?\s*(hour|day|week|month|year)", t)
     if m:
         n, unit = int(m.group(1)), m.group(2)
         try:
             if unit == "hour":
-                return now - timedelta(hours=n)
-            return now - timedelta(days=n * {"day": 1, "week": 7, "month": 30, "year": 365}[unit])
+                return now - timedelta(hours=n), precision.HOUR
+            return now - timedelta(days=n * {"day": 1, "week": 7, "month": 30, "year": 365}[unit]), precision.DAY
         except (OverflowError, ValueError, KeyError):
-            return None   # nonsense magnitude -> unknown date, same as an unparseable string
-    return None
+            return None, None   # nonsense magnitude -> unknown date, same as an unparseable string
+    return None, None
 
 # ---------------- 1. hard-reject rail (scam by definition) ----------------
 _HARD_REJECT_RE = re.compile(

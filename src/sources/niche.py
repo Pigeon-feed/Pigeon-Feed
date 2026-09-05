@@ -33,7 +33,8 @@ import hashlib
 from datetime import datetime, timezone
 
 from src.config import Config, logger
-from src.pipeline.ghost import parse_relative_date
+from src.pipeline import precision
+from src.pipeline.ghost import parse_relative_date, parse_relative_date_precise
 from src.registry import pacing
 from src.sources.jobspy import REFUSAL_STATUSES as _REFUSAL_STATUSES, verdict_for_exception
 
@@ -98,24 +99,36 @@ _GMT_OFFSET_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})\s*GMT(
 
 def _pub(v):
     """Parse a source's date into a real UTC datetime, or None. Never guesses now()."""
+    return _pub_precise(v)[0]
+
+
+def _pub_precise(v):
+    """As `_pub` -> (datetime|None, tier|None).
+
+    These three boards state the date three different ways -- Unstop an exact stamp with an
+    offset, Cutshort an ISO datetime, Internshala free text -- and the last of those reaches
+    `parse_relative_date`, which answers "3 days ago" with today's time of day. The tier says
+    which of those it was. See src/pipeline/precision.py.
+    """
     if not v:
-        return None                        # unknown -> freshness gate stays conservative
+        return None, None                  # unknown -> freshness gate stays conservative
     s = str(v).strip()
     m = _GMT_OFFSET_RE.match(s)
     if m:
         try:
             return datetime.fromisoformat(
-                f"{m.group(1)}T{m.group(2)}{m.group(3)}:{m.group(4)}").astimezone(timezone.utc)
+                f"{m.group(1)}T{m.group(2)}{m.group(3)}:{m.group(4)}").astimezone(timezone.utc),                 precision.EXACT
         except ValueError:
-            return None
+            return None, None
     try:
         dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
         if dt.tzinfo is None:      # naive -> assume UTC, not the machine's local zone
             dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
+        # A bare "2026-07-20" parses fine and means the DAY; only a clock makes it exact.
+        return dt.astimezone(timezone.utc), precision.for_raw_date(s)
     except Exception:
         pass
-    return parse_relative_date(s)          # "posted 3 days ago" etc.; None if unparseable
+    return parse_relative_date_precise(s)  # "posted 3 days ago" etc.; (None, None) if unparseable
 
 
 # ---------------- Unstop ----------------

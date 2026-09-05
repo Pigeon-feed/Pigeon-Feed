@@ -502,6 +502,9 @@ class JobSpyAdapter:
             location=loc,
             job_type=r.get("job_type") or "Full-time",
             published=_pub(r.get("published")),
+            # Indeed rounds two thirds of its dates to midnight US-Eastern; LinkedIn and
+            # Naukri state their own. Each source decides, at its parse site.
+            published_precision=r.get("published_precision"),
             # Read from the FULL description at fetch time, before it was truncated. Indeed
             # publishes no structured experience field, so without this 64% of its jobs would
             # reach the scorer with nothing at all. See _row_to_dict.

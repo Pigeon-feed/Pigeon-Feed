@@ -34,9 +34,10 @@ import logging
 import re
 import time
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from src.config import Config, logger
+from src.pipeline import precision
 from src.pipeline.experience import extract_experience_from_jd
 from src.sources import indeed_raw
 
@@ -591,6 +592,37 @@ def _verdict_from(messages, rows):
     return EMPTY
 
 
+# Indeed rounds `datePublished` to the start of the day in its OWN timezone. Measured over 380
+# live jobs (2026-09-05, temp_files/indeed_dates): testing every whole-hour UTC offset, midnight
+# at UTC-05 explains 84.7% of them and no other offset explains more than 1.3% -- so it is a
+# FIXED US-Eastern-standard offset, not a DST-aware one, and 334 of the 380 carried zero
+# milliseconds. 05:00 UTC is 10:30 IST, which is why 62% of production Indeed cards told the
+# reader the employer posted at exactly 10:30 AM.
+_INDEED_DAY_OFFSET = timezone(timedelta(hours=-5))
+
+
+def _indeed_precision(published, on_indeed):
+    """How much of Indeed's `datePublished` is a real clock reading?
+
+    Rounded to midnight US-Eastern -> the value carries a DATE and nothing else. The one
+    exception is a listing that really was published at that instant, which `dateOnIndeed`
+    agreeing to the second proves: those keep EXACT. Measured at production's hours_old=6,
+    that split is 37% exact / 63% day, and the exact rows have a median true age of 2.3h --
+    which is Indeed's real freshness, and is in the same class as LinkedIn and Naukri.
+
+    No capture at all -> jobspy hands us its own `date_posted`, which it built with
+    strftime("%Y-%m-%d"). That is a date by construction.
+    """
+    if not isinstance(published, datetime):
+        return precision.DAY
+    local = published.astimezone(_INDEED_DAY_OFFSET)
+    if not (local.hour == 0 and local.minute == 0 and local.second == 0):
+        return precision.EXACT
+    if isinstance(on_indeed, datetime) and abs((on_indeed - published).total_seconds()) < 1:
+        return precision.EXACT       # published and listed at the same instant: a real reading
+    return precision.DAY
+
+
 def _row_to_dict(r, site, location):
     url = _clean(r.get("job_url"))
     title = _clean(r.get("title"))
@@ -604,6 +636,11 @@ def _row_to_dict(r, site, location):
     raw = indeed_raw.get(r.get("id")) if site == "indeed" else None
     loc = (raw or {}).get("location") or _clean(r.get("location")) or "India"
     published = (raw or {}).get("published") or r.get("date_posted")
+    on_indeed = (raw or {}).get("on_indeed")
+    # LinkedIn and Naukri answer from their own clients and set this themselves; only the
+    # jobspy path (Indeed) lands here.
+    published_precision = (_indeed_precision(_pub(published), on_indeed) if site == "indeed"
+                           else precision.EXACT)
     return {
         "title": title,
         "url": url,
@@ -622,7 +659,9 @@ def _row_to_dict(r, site, location):
         # refresh would then read as a new job. It feeds two measurements only: an honest ingest
         # lag (over listings never refreshed, where this equals `published`) and the share of a
         # tick that is recycled postings.
-        "source_refreshed_at": (raw or {}).get("on_indeed"),
+        "source_refreshed_at": on_indeed,
+        # How much of `published` is real. See _indeed_precision.
+        "published_precision": published_precision,
         "job_type": _job_type(r, title),
         "published": published,
         # Read the experience out of the WHOLE description before it is truncated. Indeed

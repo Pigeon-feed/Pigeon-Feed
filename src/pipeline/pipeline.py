@@ -21,6 +21,7 @@ from src import metrics
 from src.config import Config, logger
 from src.database.db import Database
 from src.database.schemas import JobSchema, _RETENTION_DAYS
+from src.pipeline import precision
 from src.pipeline.categorize import classify_category, _is_blocked, take_prose_counters
 from src.pipeline.embed import embed_schemas_inline
 from src.pipeline.ghost import hard_reject, dedup_key
@@ -66,6 +67,8 @@ def to_schema(raw, category: str, *, status: str, expire_at: datetime,
         source=raw.source,
         category=category,
         published_time=raw.published,
+        published_precision=precision.normalize(raw.published_precision)
+        if raw.published else None,
         experience_required=exp_norm,
         experience_source=exp_source,
         # Owed when the source says a description is still outstanding AND what we have is not

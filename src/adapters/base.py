@@ -40,6 +40,18 @@ class RawJob:
     location: str = "India"
     job_type: Optional[str] = None
     published: Optional[datetime] = None   # real posted date, or None if unknown
+    # HOW MUCH of `published` the source actually stated: "exact" | "hour" | "day", or None when
+    # there is no date at all. Set at the parse site, next to the format that produced it -- the
+    # same shape as `experience` / `experience_source` below, and for the same reason.
+    #
+    # Without it every source's date is rendered to a user as a wall clock, and three of them do
+    # not have one: measured over 7 days, 62% of Indeed cards read "Posted: 10:30 AM IST" (which
+    # is midnight in New York) and 100% of Workable and Zoho Recruit cards read "5:30 AM IST"
+    # (midnight UTC). None of those times were ever published by anybody.
+    #
+    # An adapter that leaves it None is treated as "day", never "exact" -- see
+    # src/pipeline/precision.py. Assuming precision we do not have is the bug this ends.
+    published_precision: Optional[str] = None
     experience: Optional[str] = None
     source: str = ""        # job domain, e.g. "greenhouse.io", "naukri.com"
     source_tag: str = ""    # provenance, e.g. "ats:greenhouse", "jobspy:indeed:India"

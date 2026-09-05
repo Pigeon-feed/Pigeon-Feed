@@ -11,10 +11,28 @@ Gated by `DELIVERY_ENABLED` (default OFF). Scheduled every 15 minutes.
 
 ## How it works (`deliver_pending`)
 
-1. **Query** `{status: "processed", delivered != True, published_time >= cutoff}` where
+1. **Query** `{status: "processed", delivered != True}` plus a freshness gate against
    `cutoff = now - MAX_DELIVER_AGE_HOURS` (default 24h). A legacy `quality_tier != "low_signal"`
    clause remains but only filters *legacy* docs — the pipeline no longer produces
    `low_signal` (ghost retired).
+
+   **The gate is precision-aware.** A row whose source published only a DATE
+   (`published_precision == "day"`) gets a 24h window on top of the cutoff, because rounding a
+   posting time to the start of a day can only ever move it BACKWARDS — a job posted at 18:00
+   and stamped 00:00 reads eighteen hours older than it is. `exact` and `hour` rows get no
+   window, and a legacy document with no `published_precision` matches only the plain cutoff, so
+   its behaviour is unchanged. Everything past the window is still dropped: this buys back the
+   rounding, not the staleness.
+
+   Measured over 7 days of production before the change: 12.1% of Indeed rows were already past
+   the cutoff the moment we wrote them, and 21% of those sat in the 24–48h band where rounding
+   is the entire explanation — about **22 real jobs a day**, on the board where applying early
+   matters most. Workable and Zoho recover ~8 a fortnight each.
+
+   The widest bound (`published_time >= cutoff - 24h`) is ALSO kept at the top level of the
+   filter, redundantly. `$or` branches are planned separately and this query sorts on
+   `published_time`, so leaving the only range predicate inside the `$or` would cost the
+   `{status, published_time}` index and turn the queue-depth count into a scan.
 2. **Materialize the batch first** (`list(...)`), oldest-fresh-first (`sort published_time
    +1`), capped at `DELIVERY_MAX_PER_RUN` (200). It materializes before flipping `delivered`
    because iterating a live cursor over the same field it filters on can skip/re-yield docs,

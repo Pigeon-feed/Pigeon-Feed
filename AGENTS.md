@@ -70,9 +70,17 @@ These are load-bearing invariants. Violating one is a real incident, not a style
    family comes from substring matching — do not relax these.
    ([pipeline-and-filtering](./docs/pipeline-and-filtering.md),
    [sources-and-adapters](./docs/sources-and-adapters.md))
-4. **`RawJob`/`published_time` is real-datetime-or-`None`, never `now()`.** A faked date poisons
-   the freshness gate (old jobs would look new and get pushed). Each adapter normalizes its own
-   source's date; unknown → `None` (stored, never delivered). ([sources-and-adapters](./docs/sources-and-adapters.md))
+4. **`RawJob`/`published_time` is real-datetime-or-`None`, never `now()`, and it travels with
+   `published_precision`.** A faked date poisons the freshness gate (old jobs would look new and
+   get pushed). Each adapter normalizes its own source's date; unknown → `None` (stored, never
+   delivered).
+   **Set `published_precision` at the parse site** — `exact` | `hour` | `day`
+   (`src/pipeline/precision.py`). Most boards publish a DATE, not a time: it parses to midnight,
+   and after that there is no way to tell "midnight because that is the date" from "midnight
+   because that is the time". Measured 2026-09-05, before this existed: 62% of Indeed cards and
+   100% of Workable and Zoho Recruit cards showed users a clock nobody had published. Leaving it
+   unset is read as `day`, never `exact` — silence must fail toward honesty.
+   ([sources-and-adapters](./docs/sources-and-adapters.md))
 5. **Metrics label only bounded enums (the cardinality law).** `source`/`category`/
    `experience_band`/`reason`/`status`/`stage` — **never** `job_id`/`url`/`company`/`user_id`.
    Unbounded labels explode series/stream counts. ([observability](./docs/observability.md))

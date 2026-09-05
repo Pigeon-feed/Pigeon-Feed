@@ -14,6 +14,7 @@ from src.config import Config, logger, run_context
 from src.database.db import Database
 from src import metrics
 from src.delivery.bot_client import BotClient, job_payload
+from src.pipeline import precision
 
 
 # How many candidates to read before interleaving. Reading exactly `max_deliver` would defeat
@@ -71,12 +72,38 @@ def deliver_pending(db=None, client=None, max_deliver: Optional[int] = None,
     # slightly less well targeted beats never being sent, and this source's whole value is being
     # early. `$or` keeps every doc that never owed anything (detail_status missing or null).
     grace = now - timedelta(minutes=float(getattr(Config, "DELIVER_DETAIL_GRACE_MINUTES", 20)))
+    # A DAY-precision row is given the benefit of its own uncertainty.
+    #
+    # Rounding a posting time to the start of a day can only ever move it BACKWARDS, so a job
+    # posted at 18:00 and stamped 00:00 reads eighteen hours older than it is. Gating that on a
+    # bare hour count drops jobs that are genuinely inside the window. Measured over 7 days of
+    # production: 12.1% of Indeed rows were already past the cutoff the moment we wrote them,
+    # and 21% of those sat in the 24-48h band where rounding is the whole explanation -- about
+    # 22 real jobs a day, on the one board where applying early matters most.
+    #
+    # Only `day` widens. `exact` and `hour` keep the plain cutoff (precision.WINDOW_SECONDS),
+    # and a legacy doc with no precision field matches only the first branch, so its behaviour
+    # is unchanged. Everything past the window is still dropped: this buys back the rounding,
+    # not the staleness.
+    day_cutoff = cutoff - timedelta(seconds=precision.window_seconds(precision.DAY))
+    fresh_enough = [{"published_time": {"$gte": cutoff}},
+                    {"published_precision": precision.DAY,
+                     "published_time": {"$gte": day_cutoff}}]
     deliverable_q = {"status": "processed", "delivered": {"$ne": True},
-                     "published_time": {"$gte": cutoff},
+                     # The WIDEST bound, kept at the top level on purpose: `$or` branches are
+                     # planned separately, and this query also sorts on published_time. Leaving
+                     # the only range predicate inside an `$or` would cost the
+                     # {status, published_time} index and turn the queue-depth count into a
+                     # scan. This bound is redundant with the `$or` below and exists to be
+                     # indexable; the `$or` is what decides the actual rule.
+                     "published_time": {"$gte": day_cutoff},
                      "quality_tier": {"$ne": "low_signal"},
-                     "$or": [{"detail_status": {"$ne": "pending"}},
-                             {"first_seen": {"$lte": grace}},
-                             {"first_seen": {"$exists": False}}]}
+                     # Two independent OR groups, so they are $and-ed explicitly -- a second
+                     # "$or" key would silently replace the first.
+                     "$and": [{"$or": fresh_enough},
+                              {"$or": [{"detail_status": {"$ne": "pending"}},
+                                       {"first_seen": {"$lte": grace}},
+                                       {"first_seen": {"$exists": False}}]}]}
     # Oversample, then INTERLEAVE BY SOURCE.
     #
     # Oldest-first alone let a single source own every batch: one real run was 200/200 Naukri,

@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 
 from src.config import logger
 from src.database.db import Database
+from src.pipeline import precision
 from src.pipeline.experience import extract_experience_from_jd, smartrecruiters_exp
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
@@ -143,7 +144,7 @@ def fetch_greenhouse(slug, etag=None):
         content = j.get("content") or ""
         jobs.append({"title": j.get("title", ""), "location": (j.get("location") or {}).get("name", "") or "",
                      "url": j.get("absolute_url", ""), "job_type": None,
-                     "published": _epoch_or_iso(j.get("updated_at")),
+                     **_dated(j.get("updated_at")),
                      "experience": extract_experience_from_jd(content)})
     return name, jobs, new_etag
 
@@ -160,7 +161,7 @@ def fetch_lever(slug, etag=None):
         desc = j.get("descriptionPlain") or ""
         jobs.append({"title": j.get("text", ""), "location": (j.get("categories") or {}).get("location", "") or "",
                      "url": j.get("hostedUrl", ""), "job_type": (j.get("categories") or {}).get("commitment"),
-                     "published": _epoch_or_iso(j.get("createdAt")),
+                     **_dated(j.get("createdAt")),
                      "experience": extract_experience_from_jd(desc)})
     return _slug_to_name(slug), jobs, new_etag
 
@@ -183,7 +184,7 @@ def fetch_ashby(slug, etag=None):
         jobs.append({"title": j.get("title", ""), "location": j.get("location", "") or "",
                      "url": j.get("jobUrl") or j.get("applicationUrl") or "",
                      "job_type": j.get("employmentType"),
-                     "published": _epoch_or_iso(j.get("publishedAt") or j.get("publishedDate")),
+                     **_dated(j.get("publishedAt") or j.get("publishedDate")),
                      "experience": extract_experience_from_jd(desc)})
     return _slug_to_name(slug), jobs, new_etag
 
@@ -284,7 +285,7 @@ def fetch_smartrecruiters(slug, etag=None):
         jobs.append({"title": title, "location": loc_str,
                      "url": f"https://jobs.smartrecruiters.com/{slug}/{j.get('id')}" if j.get("id") else "",
                      "job_type": (j.get("typeOfEmployment") or {}).get("label"),
-                     "published": _epoch_or_iso(j.get("releasedDate")),
+                     **_dated(j.get("releasedDate")),
                      "experience": exp})
     return _slug_to_name(slug), jobs, new_etag
 
@@ -300,7 +301,7 @@ def fetch_workable(slug, etag=None):
         jobs.append({"title": j.get("title", ""),
                      "location": ", ".join(x for x in [j.get("city"), j.get("country")] if x),
                      "url": j.get("url") or j.get("application_url") or "",
-                     "job_type": j.get("employment_type"), "published": _epoch_or_iso(j.get("published_on")),
+                     "job_type": j.get("employment_type"), **_dated(j.get("published_on")),
                      "experience": extract_experience_from_jd(desc)})
     return name, jobs, None
 
@@ -331,7 +332,7 @@ def fetch_breezy(slug, etag=None):
                      "url": _uniq_url(j.get("url"), j.get("_id"),
                                       lambda i: f"https://{slug}.breezy.hr/p/{i}"),
                      "job_type": jt.get("name") if isinstance(jt, dict) else jt,
-                     "published": _epoch_or_iso(j.get("published_date")),
+                     **_dated(j.get("published_date")),
                      "experience": extract_experience_from_jd(desc)})
     return _slug_to_name(slug), jobs, new_etag
 
@@ -361,7 +362,7 @@ def fetch_keka(slug, etag=None):
         jobs.append({"title": j.get("title", ""), "location": loc_str,
                      "url": _uniq_url(None, j.get("id"),
                                       lambda i: f"https://{slug}.keka.com/careers/jobdetails/{i}"),
-                     "job_type": j.get("jobType"), "published": _epoch_or_iso(j.get("publishedOn"))})
+                     "job_type": j.get("jobType"), **_dated(j.get("publishedOn"))})
     return _slug_to_name(slug), jobs, None
 
 def _post_json_body(url, payload, timeout=15):
@@ -435,7 +436,7 @@ def fetch_zoho(slug, etag=None):
                      "url": _uniq_url(j.get("$url"), j.get("id"),
                                       lambda i: f"https://{slug}.zohorecruit.com/jobs/Careers/{i}"),
                      "job_type": j.get("Job_Type"),
-                     "published": _zoho_date(j.get("Date_Opened"), order)})
+                     **_dated(_zoho_date(j.get("Date_Opened"), order), precision.DAY)})
     return _slug_to_name(slug), jobs, None
 
 def fetch_greythr(slug, etag=None):
@@ -450,7 +451,7 @@ def fetch_greythr(slug, etag=None):
     jobs = [{"title": j.get("title", ""), "location": "India",
              "url": _uniq_url(None, j.get("slug") or j.get("id"),
                               lambda i: f"https://{slug}.greythr.com/hire/jobs/{i}"),
-             "job_type": j.get("job_type"), "published": _epoch_or_iso(j.get("created_at"))} for j in raw]
+             "job_type": j.get("job_type"), **_dated(j.get("created_at"))} for j in raw]
     return _slug_to_name(slug), jobs, None
 
 # Elasticsearch sorts documents missing the sort field to Long.MIN_VALUE; it means
@@ -562,6 +563,26 @@ def _epoch_or_iso(v):
         return dt.astimezone(timezone.utc)
     except Exception:
         return None
+
+def _dated(v, known=None):
+    """-> {"published": ..., "published_precision": ...} to splat into a job dict.
+
+    A date is only half the answer; how much of it is REAL is the other half. These APIs are
+    split between true timestamps ("2026-07-20T10:00:00Z", an epoch) and bare dates
+    ("2026-07-20", Zoho's "03/19/2024"), and a bare date parses to midnight -- which we then
+    rendered to users as a wall clock. Measured over 7 days: 100% of Workable and 100% of Zoho
+    Recruit cards claimed the employer posted at exactly 5:30 AM IST, which is midnight UTC.
+
+    Reading the tier off the RAW value rather than the parsed datetime is the point: once it is
+    a datetime, "midnight because that is the date" and "midnight because that is the time" are
+    the same object. `known` is for a parser whose input format is date-only by definition.
+
+    A new ATS added tomorrow gets the right answer here without touching anything, which is why
+    this sits at the one choke point every fetcher already goes through.
+    """
+    return {"published": _epoch_or_iso(v) if known is None else v,
+            "published_precision": known or precision.for_raw_date(v)}
+
 
 def _job_id(url):
     return hashlib.md5((url or "").encode("utf-8")).hexdigest()

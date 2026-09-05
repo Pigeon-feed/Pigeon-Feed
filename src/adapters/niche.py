@@ -214,7 +214,7 @@ class NicheAdapter:
         return out
 
     def _to_raw(self, r, src) -> Optional[RawJob]:
-        from src.sources.niche import SRC_DOMAIN, _pub
+        from src.sources.niche import SRC_DOMAIN, _pub_precise
         url = (r.get("url") or "").strip()
         title = (r.get("title") or "").strip()
         if not url or not title:
@@ -227,6 +227,7 @@ class NicheAdapter:
         if is_foreign(loc):
             metrics.errors_total.labels("NicheAdapter", "foreign_location").inc()
             return None
+        published, published_precision = _pub_precise(r.get("published"))
         return RawJob(
             title=title,
             url=url,
@@ -236,7 +237,11 @@ class NicheAdapter:
             # everything under Internshala's /internships/ tree is an internship even when the
             # title reads "Android App Development".
             job_type=r.get("job_type") or "Full-time",
-            published=_pub(r.get("published")),
+            published=published,
+            # Unstop states an exact stamp, Cutshort an ISO datetime, Internshala
+            # "3 days ago" -- and the last one parses to today's time of day, which is
+            # ours and not the board's. See src/pipeline/precision.py.
+            published_precision=published_precision,
             experience=r.get("exp"),
             # A niche board states the requirement on the card itself (Internshala's chip,
             # Unstop's field), so a value here is the board's own structured claim.

@@ -110,6 +110,31 @@ failure had two answers depending on whether the library happened to raise or lo
 codes are matched word-bounded (`(?<!\d)(403|406|429|999)(?!\d)`) because curl quotes elapsed
 milliseconds — "after 21403 ms" is a timeout, not a refusal (guardrail #3). **Status: Active.**
 
+### `published_time` carries its own precision
+**Decision:** every adapter sets `published_precision` (`exact` | `hour` | `day`) at the site
+that parses the date; an adapter that says nothing is read as `day`. The delivery gate gives a
+`day` row a 24h window (`precision.WINDOW_SECONDS`) because rounding to the start of a day can
+only move a stamp BACKWARDS; `exact` and `hour` get none. **Why:** most boards publish a DATE,
+which parses to midnight, and once parsed it is indistinguishable from a job genuinely posted at
+midnight. Measured 2026-09-05 over 380 live Indeed jobs: `datePublished` is midnight at UTC-05
+on 84.7% of them (Indeed's own timezone), so 62% of production Indeed cards told the reader
+"Posted: 10:30 AM IST" — midnight in New York. Workable's `published_on` is `"2026-08-14"` and
+Zoho's `Date_Opened` is `"25/08/2026"`, so 100% of their cards read "5:30 AM IST". None of those
+times were published by anyone. `parse_relative_date` is the same trap from the other side: it
+answers "3 days ago" with today's time of day, and LinkedIn, Workday and Internshala all reach
+it — which is why precision is per ROW at the parse site, not a per-source constant.
+**Measured effect of the window:** ~22 Indeed jobs a day recovered, ~8 a fortnight each on
+Workable and Zoho; the 10-day-old refreshed listings are still dropped. **Status: Active.**
+
+### Indeed's `hours_old` filters the refresh date, not the posting date
+**Decision:** recorded, not worked around. **Why:** measured at `hours_old=24`, 380/380 returned
+rows were within 24h by `dateOnIndeed` but only 62/380 by `datePublished`, and the oldest stated
+posting date was 624 days. Asking Indeed for "fresh" gets "recently refreshed". The seen-URL
+cache absorbs most of it (a refreshed listing keeps its URL), and the delivery gate drops the
+rest — 15.2% of ingested Indeed rows die there. Indeed's REAL median lag, measured over only the
+rows whose timestamp is exact, is **2.3h** — the 6-9h figure the old dashboards showed was the
+rounding artefact measuring itself. **Status: Active.**
+
 ---
 
 ## Delivery & architecture

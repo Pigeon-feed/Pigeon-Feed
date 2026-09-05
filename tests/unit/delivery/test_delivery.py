@@ -1,6 +1,6 @@
 """Delivery worker + bot client: polls fresh processed+undelivered jobs, posts once,
 marks delivered, gated by DELIVERY_ENABLED."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
 
 from src.delivery import worker, bot_client
@@ -14,6 +14,30 @@ def _fake_db(docs):
     db = MagicMock()
     db.jobs.find.return_value.sort.return_value.limit.return_value = docs
     return db
+
+
+def _or_groups(q):
+    """Every `$or` clause list in the filter, top level or nested under `$and`.
+
+    The filter carries TWO independent OR groups now (freshness, and the detail grace), which a
+    single "$or" key cannot express -- the second would silently replace the first. These tests
+    are about what the query MEANS, so they find the group wherever it sits.
+    """
+    groups = []
+    if "$or" in q:
+        groups.append(q["$or"])
+    for clause in q.get("$and", []):
+        if "$or" in clause:
+            groups.append(clause["$or"])
+    return groups
+
+
+def _group_with(q, key):
+    """The OR group whose clauses mention `key`."""
+    for g in _or_groups(q):
+        if any(key in c for c in g):
+            return g
+    raise AssertionError(f"no $or group mentions {key!r}: {q}")
 
 
 def test_job_payload_maps_fields():
@@ -112,7 +136,7 @@ def test_query_targets_fresh_processed_undelivered(mocker):
     filt = db.jobs.find.call_args.args[0]
     assert filt["status"] == "processed"
     assert filt["delivered"] == {"$ne": True}
-    assert "$gte" in filt["published_time"]
+    assert any("$gte" in c["published_time"] for c in _group_with(filt, "published_time"))
 
 
 def test_run_delivery_gated_off(mocker):
@@ -154,7 +178,7 @@ class TestAJobStillOwedItsDescriptionWaitsBriefly:
     def test_pending_rows_are_excluded_until_the_grace_expires(self, mocker):
         from src.config import Config
         q = self._query(mocker)
-        clauses = q["$or"]
+        clauses = _group_with(q, "detail_status")
         assert {"detail_status": {"$ne": "pending"}} in clauses, \
             "a row still owed its JD must not be delivered as match-all straight away"
         cut = next(c["first_seen"]["$lte"] for c in clauses if "first_seen" in c
@@ -166,21 +190,22 @@ class TestAJobStillOwedItsDescriptionWaitsBriefly:
         """Past the window the job is delivered anyway. Slightly worse targeting beats never
         sending it at all."""
         q = self._query(mocker)
-        assert any("first_seen" in c and "$lte" in c["first_seen"] for c in q["$or"]), \
+        assert any("first_seen" in c and "$lte" in c["first_seen"]
+                   for c in _group_with(q, "first_seen")), \
             "there must be an escape clause on age, or an unenriched job is stuck forever"
 
     def test_a_job_that_never_owed_anything_is_unaffected(self, mocker):
         """Every other source sets no detail_status at all. Those docs must still deliver, so
         the clause has to tolerate a MISSING field, not just a non-pending one."""
         q = self._query(mocker)
-        assert {"first_seen": {"$exists": False}} in q["$or"]
+        assert {"first_seen": {"$exists": False}} in _group_with(q, "first_seen")
 
     def test_the_freshness_and_quality_gates_are_untouched(self, mocker):
         q = self._query(mocker)
         assert q["status"] == "processed"
         assert q["delivered"] == {"$ne": True}
         assert q["quality_tier"] == {"$ne": "low_signal"}
-        assert "published_time" in q
+        assert _group_with(q, "published_time"), "the freshness gate must still be there"
 
 
 # ---------------------------------------------------------------- round-robin across sources
@@ -226,3 +251,73 @@ class TestTheRetrySweepInterleavesSources:
         from src.delivery.worker import _round_robin_by_source
         pool = [{"_id": "a"}, {"_id": "b", "source": "x.com"}]
         assert len(_round_robin_by_source(pool, limit=5)) == 2
+
+
+# ------------------------------------------------- freshness vs the precision of the timestamp
+class TestARoundedDateGetsTheBenefitOfItsOwnUncertainty:
+    """Rounding a posting time to the start of a day can only move it BACKWARDS.
+
+    Indeed stamps `datePublished` at midnight US-Eastern on 63% of its rows (measured over 380
+    live jobs, 2026-09-05); Workable and Zoho Recruit publish a bare `YYYY-MM-DD`. So a job
+    posted at 18:00 arrives claiming 00:00 and reads eighteen hours older than it is, and a flat
+    hour count then drops jobs that are genuinely inside the window. Measured over 7 days of
+    production, 12.1% of Indeed rows were already past the cutoff when we wrote them and 21% of
+    those sat in the 24-48h band where rounding is the entire explanation -- ~22 real jobs a day.
+
+    These run the REAL query against mongomock, so they assert what it matches, not how it looks.
+    """
+
+    def _delivered(self, mock_db, docs, now=NOW, max_age_hours=24):
+        from src.database.schemas import JobSchema
+        for d in docs:
+            mock_db.jobs.insert_one(JobSchema(**d).model_dump(by_alias=True))
+        client = MagicMock()
+        client.post_job_alert.return_value = True
+        deliver_pending(db=mock_db, client=client, now=now, max_age_hours=max_age_hours,
+                        pace_seconds=0)
+        return {c.args[0]["id"] for c in client.post_job_alert.call_args_list}
+
+    def _job(self, jid, hours_old, prec):
+        return dict(_id=jid, title="SE", job_url=f"https://x/{jid}", source_url="s",
+                    source="indeed.com", category="software engineering and development",
+                    status="processed", delivered=False,
+                    published_time=NOW - timedelta(hours=hours_old),
+                    published_precision=prec)
+
+    def test_a_rounded_date_just_past_the_cutoff_is_still_delivered(self, mock_db):
+        out = self._delivered(mock_db, [self._job("rounded", 30, "day")])
+        assert out == {"rounded"}, \
+            "30h by a midnight stamp can be 6h in truth -- dropping it loses a live job"
+
+    def test_an_exact_timestamp_past_the_cutoff_is_still_dropped(self, mock_db):
+        """The window buys back the ROUNDING, not the staleness. A source that told us the
+        real minute gets no benefit of the doubt, because there is no doubt."""
+        out = self._delivered(mock_db, [self._job("exact", 30, "exact")])
+        assert out == set()
+
+    def test_an_hour_precision_row_is_not_widened(self, mock_db):
+        """Deliberate scope: measured over 7 days, the hour-precision sources lose nothing to
+        the gate (LinkedIn: zero rows dropped as stale), so widening for them changes no
+        outcome. One number in precision.WINDOW_SECONDS if that ever stops being true."""
+        out = self._delivered(mock_db, [self._job("hourly", 30, "hour")])
+        assert out == set()
+
+    def test_a_rounded_date_past_its_OWN_window_is_dropped(self, mock_db):
+        """Rounding can hide at most 24h. Past 48h the job really is old."""
+        out = self._delivered(mock_db, [self._job("ancient", 50, "day")])
+        assert out == set()
+
+    def test_a_legacy_row_with_no_precision_behaves_exactly_as_before(self, mock_db):
+        """Every document written before this field existed must keep the old gate. Silently
+        widening the whole back catalogue would push days of stale jobs on the next tick."""
+        fresh = dict(self._job("legacy-fresh", 2, None)); fresh.pop("published_precision")
+        old = dict(self._job("legacy-old", 30, None)); old.pop("published_precision")
+        out = self._delivered(mock_db, [fresh, old])
+        assert out == {"legacy-fresh"}
+
+    def test_the_grace_period_still_applies_on_top(self, mock_db):
+        """Two independent OR groups. A second `$or` key would have replaced the first and
+        silently deleted one of these gates -- which is why they are $and-ed explicitly."""
+        owed = dict(self._job("owed", 2, "exact"), detail_status="pending", first_seen=NOW)
+        out = self._delivered(mock_db, [owed])
+        assert out == set(), "a row still owed its JD must wait out the grace"

@@ -147,6 +147,10 @@ class AtsAdapter:
                     company=company or b.get("company_name") or "",
                     location=loc or "India", job_type=j.get("job_type"),
                     published=pub,   # real date or None (fetchers never fake now())
+                    # Set by _dated() at the fetcher, off the RAW value: these APIs are split
+                    # between true timestamps and bare "2026-07-20" dates, and once parsed the
+                    # two are the same object.
+                    published_precision=j.get("published_precision"),
                     experience=j.get("experience"),
                     source=ATS_SOURCE.get(code, code),
                     source_tag=b.get("board_url") or f"ats:{code}",

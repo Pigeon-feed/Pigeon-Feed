@@ -46,7 +46,7 @@ class WorkdayAdapter:
         from src.registry import boards as registry
         from src.sources.workday import _fetch
         from src.pipeline.categorize import is_india, classify_category
-        from src.pipeline.ghost import parse_relative_date
+        from src.pipeline.ghost import parse_relative_date_precise
 
         # `is not None`, not `or`: max_boards=0 means "fetch no boards", not "use the default".
         limit = (self.max_boards if self.max_boards is not None
@@ -122,7 +122,7 @@ class WorkdayAdapter:
                 seen.add(url)
                 tech_count += 1
 
-                pub = parse_relative_date(j.get("posted"))
+                pub, pub_precision = parse_relative_date_precise(j.get("posted"))
                 if pub:
                     try:
                         pub_epoch = int(pub.timestamp())
@@ -132,6 +132,7 @@ class WorkdayAdapter:
                         pass
 
                 passing.append({"title": title, "url": url, "loc": loc, "pub": pub,
+                                "pub_precision": pub_precision,
                                 "_externalPath": j.get("_externalPath", "")})
 
             metrics.record_gate("workday", "myworkdayjobs.com",
@@ -157,7 +158,8 @@ class WorkdayAdapter:
                 raws.append(RawJob(
                     title=p["title"], url=p["url"], company=b.get("company_name", ""),
                     location=p["loc"] or "India", job_type="Full-time",
-                    published=p["pub"], experience=p.get("experience"),
+                    published=p["pub"], published_precision=p.get("pub_precision"),
+                    experience=p.get("experience"),
                     source="myworkdayjobs.com", source_tag=b.get("host", "workday"),
                 ))
 

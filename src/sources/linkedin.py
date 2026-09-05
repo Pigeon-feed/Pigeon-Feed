@@ -57,7 +57,8 @@ from bs4 import BeautifulSoup
 
 from src.config import Config, logger
 from src.pipeline.experience import extract_experience_from_jd
-from src.pipeline.ghost import parse_relative_date
+from src.pipeline import precision
+from src.pipeline.ghost import parse_relative_date_precise
 # The verdict vocabulary is shared with the rest of the tier. It lives in sources/jobspy.py for
 # historical reasons -- that module owns the queue's term/location matrix and the target model
 # as well as the library call. Importing it here is safe: jobspy.py only imports THIS module
@@ -226,7 +227,11 @@ def _card_id(card):
 
 
 def _card_published(card, now=None):
-    """The posting time, at the best precision LinkedIn offers -> (datetime|None, raw_text).
+    """The posting time, at the best precision LinkedIn offers -> (dt|None, raw_text, tier).
+
+    The tier is what stops the minute being rendered as if LinkedIn had stated it: "4 hours ago"
+    is parsed to `now - 4h`, so the minutes and seconds in the result are OURS. See
+    src/pipeline/precision.py.
 
     The relative text is preferred over the `datetime` attribute because it is strictly more
     precise: the attribute is a DATE ("2026-08-06") while the text carries the hour ("4 hours
@@ -239,17 +244,20 @@ def _card_published(card, now=None):
     """
     tag = card.find("time")
     if not tag:
-        return None, ""
+        return None, "", None
     raw = _text(tag)
-    when = parse_relative_date(raw, now=now) if raw else None
+    when, prec = parse_relative_date_precise(raw, now=now) if raw else (None, None)
     if when is None:
         attr = tag.get("datetime")
         if attr:
             try:
                 when = datetime.strptime(attr, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+                # The attribute is a bare DATE. It parses to midnight, which is not a time
+                # LinkedIn ever stated, so the row must not be rendered as a wall clock.
+                prec = precision.DAY
             except ValueError:
                 when = None
-    return when, raw
+    return when, raw, prec or precision.DAY
 
 
 def _card_row(card, location, now=None):
@@ -261,7 +269,7 @@ def _card_row(card, location, now=None):
         card.find("span", class_="sr-only"))
     if not url or not title:
         return None
-    published, posted_text = _card_published(card, now=now)
+    published, posted_text, published_precision = _card_published(card, now=now)
     return {
         "id": jid,
         "title": title,
@@ -272,6 +280,10 @@ def _card_row(card, location, now=None):
         "location": _text(card.find("span", class_="job-search-card__location")) or "India",
         "published": published,
         "posted_text": posted_text,
+        # "4 hours ago" is hour-resolution; the datetime attribute is a date. Either way the
+        # minute in `published` was computed by us, not stated by LinkedIn. See
+        # src/pipeline/precision.py.
+        "published_precision": published_precision,
         # LinkedIn has no second "refreshed" clock the way Indeed does, so there is nothing
         # honest to put here. Left None rather than copied from `published`, which would make
         # the freshness sample look like a measurement it is not.
