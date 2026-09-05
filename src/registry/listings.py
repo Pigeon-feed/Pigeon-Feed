@@ -204,14 +204,19 @@ def ensure_next_page(target, max_pages, now=None):
 def record_target_results(results, now=None):
     """Apply the tier policy to each outcome and write every update in ONE transaction.
 
-    results: iterable of {"target": <row dict>, "ok": bool, "rows_seen": int,
+    results: iterable of {"target": <row dict>, "outcome": str, "rows_seen": int,
              "new_rows": int, "exhausted": bool}. Returns the number of rows updated.
+
+    "outcome" is the pacing vocabulary (src/registry/pacing.py) and is what decides how long a
+    failed target waits -- a transport blip costs one cycle, a shape change costs a day. A
+    caller that only has the older "ok" boolean still works and paces as TRANSPORT.
     """
     now = now if now is not None else _now()
     updates = []
     for r in results:
         t = r["target"]
-        cols = apply_result(t, ok=r.get("ok", False), rows_seen=r.get("rows_seen", 0),
+        cols = apply_result(t, ok=r.get("ok", False), outcome=r.get("outcome"),
+                            rows_seen=r.get("rows_seen", 0),
                             new_rows=r.get("new_rows", 0),
                             exhausted=r.get("exhausted", False), now=now)
         updates.append((cols, t["id"]))

@@ -15,6 +15,7 @@ Deterministic hash-based jitter keeps a 50k bulk insert from all coming due at o
 import hashlib
 
 from src.config import Config
+from src.registry import pacing
 
 _DAY = 86400
 _MAX_BACKOFF = 14 * _DAY
@@ -110,8 +111,8 @@ def spread_offset(board_id, window_seconds):
 
 # --- Main result applier ---
 
-def apply_result(board, *, india_count, ok, total=0, now, last_india_seen=None,
-                 tech_heavy=False, etag_changed=True):
+def apply_result(board, *, india_count, ok=None, total=0, now, last_india_seen=None,
+                 tech_heavy=False, etag_changed=True, outcome=None):
     """Given the current board row (dict) + a scrape outcome, return the dict of polling
     columns to UPDATE. Pure — no DB, no clock.
 
@@ -119,12 +120,17 @@ def apply_result(board, *, india_count, ok, total=0, now, last_india_seen=None,
            consecutive_failures, probation_checks, etag).
     india_count: jobs from this scrape that passed the India filter.
     ok: True if the fetch itself succeeded (even with 0 jobs); False on error.
+    outcome: the pacing vocabulary (src/registry/pacing.py), when the caller can tell a
+             transport blip from a refusal from a real shape change. Preferred over `ok`,
+             which paces every failure the same way.
     total: total jobs the board returned this scrape (for last_status ok-vs-empty).
     tech_heavy: True if board meets the tech-heavy heuristic (≥30% tech AND ≥5 tech jobs).
     etag_changed: False when ETag matched (304) — skip re-classification, keep tier,
                   just advance next_poll_at.
     """
     bid = board.get("id", "")
+    outcome = pacing.normalize(outcome, ok)
+    ok = outcome == pacing.OK
 
     # --- ETag 304: no change detected ---
     if ok and not etag_changed:
@@ -143,10 +149,17 @@ def apply_result(board, *, india_count, ok, total=0, now, last_india_seen=None,
         failures = int(board.get("consecutive_failures") or 0) + 1
         is_active = 0 if failures >= _i("POLL_MAX_BOARD_FAILURES", 8) else 1
         queue = hps_to_queue(_hps_from_board(board, now))
-        backoff = min(queue_interval_seconds(queue) * (2 ** failures), _MAX_BACKOFF)
+        # Same policy as the listing queue next door, for the same reason: how long a board
+        # sleeps has to depend on WHY it failed. A board unreachable for ten seconds is not a
+        # board whose API changed shape, and only the second one gains anything from a long
+        # sleep. This queue was never as badly mis-scaled as the listing one -- it at least
+        # started from the board's own cadence -- but it still punished all three the same.
+        backoff = pacing.failure_backoff(
+            outcome, failures, base_seconds=queue_interval_seconds(queue),
+            floor_seconds=queue_interval_seconds("floor"), max_seconds=_MAX_BACKOFF)
         return {"consecutive_failures": failures, "is_active": is_active,
                 "next_poll_at": now + jitter(bid, backoff),
-                "last_checked_at": now, "last_status": "error"}
+                "last_checked_at": now, "last_status": outcome}
 
     # --- Fetch succeeded (full response, ETag changed or non-cacheable) ---
     updates = {

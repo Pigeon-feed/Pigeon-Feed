@@ -26,6 +26,8 @@ from src import metrics
 from src.config import Config, logger
 from src.adapters.base import RawJob
 from src.notifier.admin_alerts import try_admin_alert
+from src.registry import pacing
+from src.sources.jobspy import verdict_for_exception
 # Module-level: the metrics call sites need it too, not just _to_raw. Maps the internal tag
 # (unstop/cutshort/internshala) to the domain the ingest metrics and Mongo already use, so a
 # vendor reads identically on every panel instead of appearing as three different names.
@@ -100,12 +102,18 @@ class NicheAdapter:
                     "event": "niche_target_failed", "service": "Niche", "source": src,
                     "target": target["id"], "error_type": type(e).__name__,
                     "error": str(e)[:200]})
-                self._pending_results.append({"target": target, "ok": False})
+                # Classified, not collapsed: a fetcher that raised a timeout must cost this
+                # target one cycle, while one that raised on a shape change must cost it a day.
+                # See src/registry/pacing.py for what a single boolean here cost Indeed.
+                self._pending_results.append({
+                    "target": target,
+                    "outcome": pacing.outcome_for_verdict(verdict_for_exception(e))})
                 continue
 
             if not meta.get("ok"):
-                self._pending_results.append({"target": target, "ok": False})
-                metrics.record_target_poll("niche", SRC_DOMAIN.get(src, src), "error")
+                outcome = meta.get("outcome") or pacing.TRANSPORT
+                self._pending_results.append({"target": target, "outcome": outcome})
+                metrics.record_target_poll("niche", SRC_DOMAIN.get(src, src), outcome)
                 continue
             ok_count += 1
 
@@ -122,7 +130,7 @@ class NicheAdapter:
                     self._pending_seen.append((src, r["url_hash"], r["url"]))
 
             self._pending_results.append({
-                "target": target, "ok": True, "rows_seen": meta.get("rows_seen", 0),
+                "target": target, "outcome": pacing.OK, "rows_seen": meta.get("rows_seen", 0),
                 "new_rows": meta.get("new_rows", 0), "exhausted": meta.get("exhausted", False)})
 
             # A full slate means the listing continues past this page, so make sure the next

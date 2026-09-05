@@ -25,6 +25,7 @@ from typing import List, Optional
 
 from src import metrics
 from src.config import Config, logger
+from src.registry import pacing
 # Module-level: the metrics call sites need it too, not just _to_raw. Maps jobspy's site key
 # to the domain the ingest metrics and Mongo already use, so one vendor is one name everywhere.
 from src.sources.jobspy import SITE_SOURCE
@@ -147,9 +148,14 @@ class JobSpyAdapter:
                     self._pending_seen.append((r["url_hash"], r["url"]))
 
             # A block or an error is NOT exhaustion -- the query is still valid, the board just
-            # refused us. `ok=False` backs the target off and keeps it queued.
+            # refused us or we never reached it, so the target backs off and stays queued.
+            #
+            # The VERDICT is passed through rather than collapsed to a boolean. Collapsing is
+            # what made a ten-second Indeed read timeout cost 48 hours: `blocked`, `proxy_error`
+            # and `broken` are three different problems with three different right answers, and
+            # a bool can only say "not ok". See src/registry/pacing.py.
             self._pending_results.append({
-                "target": target, "ok": verdict in (js.OK, js.EMPTY),
+                "target": target, "outcome": pacing.outcome_for_verdict(verdict),
                 "rows_seen": meta.get("rows_seen", 0), "new_rows": meta.get("new_rows", 0),
                 "exhausted": False})
 

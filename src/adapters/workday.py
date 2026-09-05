@@ -14,7 +14,8 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import List, Optional
 
 from src import metrics
-from src.adapters.base import RawJob
+from src.adapters.base import RawJob, failed_board_result as _failed
+from src.sources.jobspy import verdict_for_exception
 
 _local = threading.local()
 
@@ -84,20 +85,20 @@ class WorkdayAdapter:
             # board is guardrail #2; a board that throws is just an unhealthy board.
             try:
                 return _fetch_board_inner(b)
-            except Exception:
+            except Exception as e:
                 logger.warning("workday board fetch failed", extra={
                     "service": "WorkdayAdapter", "operation": "fetch_board",
                     "event_category": "source", "status": "error",
                     "board_host": b.get("host", ""), "board_tenant": b.get("tenant", "")},
                     exc_info=True)
-                return {"board": b, "raws": [], "india_count": 0, "total": 0, "ok": False}
+                return _failed(b, verdict_for_exception(e))
 
         def _fetch_board_inner(b):
             try:
                 jobs, total = _fetch(_thread_session(), b["host"], b["tenant"], b["site"],
                                      pages=self.pages)
-            except Exception:
-                return {"board": b, "raws": [], "india_count": 0, "total": 0, "ok": False}
+            except Exception as e:
+                return _failed(b, verdict_for_exception(e))
             raws, seen, tech_count = [], set(), 0
             newest_pub = None
             # Collect jobs that pass India+tech filter, with their external paths.

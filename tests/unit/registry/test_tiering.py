@@ -178,9 +178,22 @@ def test_error_increments_failures_and_backs_off():
     u = T.apply_result(board, india_count=0, ok=False, now=NOW)
     assert u["consecutive_failures"] == 1
     assert u["is_active"] == 1
-    assert u["last_status"] == "error"
-    # backoff = medium(6h) * 2^1 = 12h, +-10%
-    assert NOW + int(12 * 3600 * 0.9) <= u["next_poll_at"] <= NOW + int(12 * 3600 * 1.1)
+    # A bare `ok=False` from a caller that cannot say why paces as TRANSPORT -- the forgiving
+    # direction. The FIRST failure costs one normal cycle, not double one: medium(6h), +-10%.
+    assert u["last_status"] == "transport"
+    assert NOW + int(6 * 3600 * 0.9) <= u["next_poll_at"] <= NOW + int(6 * 3600 * 1.1)
+
+
+def test_a_shape_change_sleeps_far_longer_than_a_timeout():
+    """The whole point of the vocabulary: an API that changed shape will not fix itself and
+    alerts a human, so it may sleep. A board we could not reach for ten seconds may not."""
+    board = {"id": "gh:why", "poll_tier": "medium", "last_india_seen": NOW - 2 * DAY,
+             "probation_checks": 0, "consecutive_failures": 0, "india_count": 0, "etag": None}
+    blip = T.apply_result(board, india_count=0, outcome="transport", now=NOW)
+    shape = T.apply_result(board, india_count=0, outcome="broken", now=NOW)
+    assert blip["next_poll_at"] < shape["next_poll_at"]
+    assert blip["next_poll_at"] <= NOW + int(6 * 3600 * 1.1), "a blip costs one cycle"
+    assert shape["next_poll_at"] >= NOW + int(24 * 3600 * 0.9), "a shape change costs a day"
 
 
 def test_error_deactivates_after_threshold():

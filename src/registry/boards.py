@@ -76,8 +76,12 @@ def record_board_results(kind, results, now=None):
     (never per-thread writes -> no SQLite lock contention).
 
     results: iterable of {"board": <row dict from get_due_boards>, "india_count": int,
-             "total": int, "ok": bool, "tech_heavy": bool, "etag_changed": bool,
+             "total": int, "outcome": str, "tech_heavy": bool, "etag_changed": bool,
              "etag": str|None}. Returns the number of boards updated.
+
+    "outcome" is the pacing vocabulary (src/registry/pacing.py) and decides how long a failed
+    board waits. A caller that only has the older "ok" boolean still works and paces as
+    TRANSPORT -- the forgiving direction, on purpose.
     """
     now = now if now is not None else _now()
     table = _table(kind)
@@ -85,7 +89,8 @@ def record_board_results(kind, results, now=None):
     for r in results:
         board = r["board"]
         upd = apply_result(board, india_count=r.get("india_count", 0),
-                           ok=r.get("ok", True), total=r.get("total", 0), now=now,
+                           ok=r.get("ok", True), outcome=r.get("outcome"),
+                           total=r.get("total", 0), now=now,
                            last_india_seen=r.get("last_india_seen"),
                            tech_heavy=r.get("tech_heavy", False),
                            etag_changed=r.get("etag_changed", True))

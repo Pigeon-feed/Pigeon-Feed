@@ -265,6 +265,52 @@ class TestExceptionsAreClassified:
                                      scrape=_scraper(raises=RuntimeError("boom")))
         assert rows == [] and meta["verdict"] == js.BROKEN
 
+    def test_the_indeed_read_timeout_is_transport_not_a_broken_scraper(self):
+        """THE regression, 2026-08-29. python-jobspy RAISED this against Indeed:
+
+            ReadTimeout: HTTPSConnectionPool(host='apis.indeed.com', port=443):
+                         Read timed out. (read timeout=10)
+
+        The raised-exception path classified with a two-token check ("Proxy" in the class name)
+        while the logged-failure path three lines away read the same wording through the marker
+        lists. So the identical failure was PROXY_ERROR when jobspy logged it and BROKEN when
+        jobspy raised it. BROKEN means "our code is wrong": it paged a human to go looking for
+        an Indeed shape change that never happened, and parked every target it touched.
+        """
+        class ReadTimeout(Exception):
+            pass
+        msg = ("HTTPSConnectionPool(host='apis.indeed.com', port=443): "
+               "Read timed out. (read timeout=10)")
+        _r, meta = js.fetch_target(_target(), ALL_NEW, scrape=_scraper(raises=ReadTimeout(msg)))
+        assert meta["verdict"] == js.PROXY_ERROR,             "a ten-second network blip is not a scraper that needs fixing"
+
+    def test_a_raised_failure_and_a_logged_failure_agree(self):
+        """The two paths must not be able to drift apart again -- that drift IS the bug."""
+        class Boom(Exception):
+            pass
+        for wording in ("Read timed out. (read timeout=10)",
+                        "Max retries exceeded: unable to connect to proxy",
+                        "Failed to perform, curl: (28) Could not connect to server",
+                        "NameResolutionError: failed to resolve host"):
+            _r, raised = js.fetch_target(_target(), ALL_NEW,
+                                         scrape=_scraper(raises=Boom(wording)))
+            _r2, logged = js.fetch_target(_target(), ALL_NEW,
+                                          scrape=_scraper(rows=[], log=wording))
+            assert raised["verdict"] == logged["verdict"] == js.PROXY_ERROR,                 f"raised={raised['verdict']} logged={logged['verdict']} for {wording!r}"
+
+    def test_a_millisecond_count_is_not_a_403(self):
+        """The refusal codes used to be bare substrings, so curl's "after 21403 ms" made a
+        plain timeout look like a refusal -- and a refusal is the one verdict that must NOT be
+        retried soon. Word-bounded now (guardrail #3)."""
+        class Boom(Exception):
+            pass
+        msg = ("Failed to connect to asc1.proxi.es port 2197 after 21403 ms: "
+               "Could not connect to server.")
+        _r, meta = js.fetch_target(_target(), ALL_NEW, scrape=_scraper(raises=Boom(msg)))
+        assert meta["verdict"] == js.PROXY_ERROR
+        assert js.is_block("429 too many requests"), "a real code still reads as a refusal"
+        assert not js.is_block("connected after 4290 ms")
+
 
 class TestSeenCacheGate:
     def test_known_rows_are_not_rebuilt(self):

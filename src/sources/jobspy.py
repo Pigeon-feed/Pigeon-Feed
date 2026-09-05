@@ -300,9 +300,23 @@ DEFAULT_SITES = ["indeed", "linkedin", "naukri"]
 # request. A department target is the one that actually uses the depth.
 RESULTS_PER_QUERY = {"indeed": 100, "linkedin": 15, "naukri": 100}
 
-# Substrings that mean "refused", not "broken". Read out of the site's own log line.
-_BLOCK_MARKERS = ("recaptcha", "429", "too many requests", "403", "406", "captcha",
+# Phrases that mean "refused", not "broken". Read out of the site's own log line.
+#
+# The refusal STATUS CODES are matched separately, word-bounded, by `_BLOCK_CODE_RE`. They used
+# to sit in this tuple as bare substrings and that is a live hazard on the exception path added
+# below: curl and urllib3 both quote elapsed milliseconds, so "Failed to connect ... after 21403
+# ms" contains "403" and a plain timeout would be read as a refusal -- the exact substring bug
+# family guardrail #3 exists for.
+_BLOCK_MARKERS = ("recaptcha", "too many requests", "captcha",
                   "blocked", "rate limit", "forbidden")
+
+# 999 is LinkedIn's long-standing anti-automation code; the rest are the ordinary refusals.
+# The lookarounds are what stop a millisecond count or a port number matching.
+_BLOCK_CODE_RE = re.compile(r"(?<!\d)(403|406|429|999)(?!\d)")
+
+# The same codes as a set, for callers holding a real status rather than a log line. One
+# definition so a board added tomorrow reads refusal the way every other board already does.
+REFUSAL_STATUSES = frozenset({403, 406, 429, 999})
 
 # Substrings that mean "the request never reached the board" -- a dead phone, a dropped mobile
 # link, DNS, TLS. jobspy catches these internally and only LOGS them, exactly like it does with a
@@ -317,6 +331,12 @@ _BLOCK_MARKERS = ("recaptcha", "429", "too many requests", "403", "406", "captch
 # to the second phone and never degraded to Indeed-only; it raised a "scraper broken" admin alert
 # asking someone to fix a scraper that was fine; and the throttle counted a clean tick and stayed
 # at full rate. A dead phone must look like a dead phone.
+#
+# This is the ONE list for the whole tier. src/sources/linkedin.py used to keep a second, longer
+# copy of it, and the copies were the problem rather than either list: the curl_cffi wordings in
+# the second half below were learned from a live phone going offline on the LinkedIn path and
+# never travelled back here, so Indeed stayed blind to them. Two lists cannot agree for long --
+# linkedin and naukri now import this one.
 _TRANSPORT_MARKERS = ("proxyerror", "unable to connect to proxy", "tunnel connection failed",
                       "max retries exceeded", "connecttimeout", "readtimeout", "timed out",
                       # urllib3's retry line is always "after connection broken by '<Cause>'",
@@ -325,7 +345,50 @@ _TRANSPORT_MARKERS = ("proxyerror", "unable to connect to proxy", "tunnel connec
                       # messages quote the cause without the urllib3 wrapper.
                       "connection broken",
                       "connection refused", "connection aborted", "connection reset",
-                      "newconnectionerror", "nameresolutionerror", "sslerror")
+                      "newconnectionerror", "nameresolutionerror", "sslerror",
+                      # curl_cffi's wording, measured on a live phone that went offline mid-run.
+                      # Nothing above matched any of it.
+                      "curlerror", "operation timed out", "failed to connect",
+                      "could not connect", "failed to perform", "curl: (", "timeout")
+
+
+def is_block(text):
+    """Does this text say the board REFUSED us? Phrase or word-bounded status code."""
+    low = (text or "").lower()
+    return any(m in low for m in _BLOCK_MARKERS) or bool(_BLOCK_CODE_RE.search(low))
+
+
+def is_transport(text):
+    """Does this text say the request never REACHED the board?"""
+    low = (text or "").lower()
+    return any(m in low for m in _TRANSPORT_MARKERS)
+
+
+def verdict_for_exception(e):
+    """A RAISED exception -> the same verdict vocabulary a LOGGED failure gets.
+
+    This function exists because those two paths disagreed, and the disagreement cost two days
+    of Indeed. `_verdict_from` below has always read a logged failure through the marker lists,
+    so a read timeout jobspy only LOGGED came back PROXY_ERROR. A read timeout jobspy RAISED hit
+    a two-token check -- `"Proxy" in type(e).__name__` -- fell through to BROKEN, and BROKEN is
+    the one verdict that means "our code is wrong".
+
+    Measured consequence, 2026-08-29: `ReadTimeout: HTTPSConnectionPool(host='apis.indeed.com',
+    port=443): Read timed out. (read timeout=10)` raised a false SCRAPER BROKEN alert asking a
+    human to check Indeed for a shape change, and parked every target it touched for 48 hours
+    (see src/registry/listing_tiers.py). Indeed's own recovery could not shorten that -- the feed
+    came back exactly 48h later, on our timer, not theirs.
+
+    Order matches `_verdict_from`: a refusal outranks transport noise, because a real 429 can
+    arrive wrapped in retry wording and hammering a board that already said no is the worse
+    mistake.
+    """
+    blob = f"{type(e).__name__}: {e}"
+    if is_block(blob):
+        return BLOCKED
+    if is_transport(blob):
+        return PROXY_ERROR
+    return BROKEN
 
 
 def _cfg(name, default):
@@ -511,15 +574,15 @@ def _verdict_from(messages, rows):
     said no. A transport fault is checked next, because it is the difference between "the phone is
     dead" and "our scraper is broken" -- two problems with opposite fixes.
     """
-    blob = " ".join(messages).lower()
-    if any(m in blob for m in _BLOCK_MARKERS):
+    blob = " ".join(messages)
+    if is_block(blob):
         return BLOCKED
     # Rows outrank transport noise. urllib3 logs a warning for every RETRY, and a retry that then
     # succeeded is not a failure -- on a mobile link that is routine. Only a call that came back
     # empty AND complained about the connection is a real transport failure.
     if rows:
         return OK
-    if any(m in blob for m in _TRANSPORT_MARKERS):
+    if is_transport(blob):
         return PROXY_ERROR
     if blob:
         # It complained about something that is neither a refusal nor a failure to connect --
@@ -653,11 +716,11 @@ def fetch_target(target, filter_new, proxy_url=None, scrape=None, results=None, 
                         proxies=[proxy_url] if proxy_url else None,
                         verbose=0)
     except Exception as e:
+        # Read through the SAME markers a logged failure gets. A KeyError on an unknown site name
+        # still lands on BROKEN, which is what that verdict is for; a read timeout no longer does.
         name = type(e).__name__
-        if "Proxy" in name or "ProxyError" in str(e):
-            return [], dict(meta, verdict=PROXY_ERROR, blocked_reason=f"{name}: {str(e)[:150]}")
-        # KeyError on an unknown site name, or anything else the library throws at us.
-        return [], dict(meta, verdict=BROKEN, blocked_reason=f"{name}: {str(e)[:150]}")
+        return [], dict(meta, verdict=verdict_for_exception(e),
+                        blocked_reason=f"{name}: {str(e)[:150]}")
 
     rows_seen = 0 if df is None or len(df) == 0 else len(df)
     verdict = _verdict_from(messages, rows_seen)

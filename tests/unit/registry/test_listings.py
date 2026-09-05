@@ -16,6 +16,7 @@ import time
 import pytest
 
 from src.config import Config
+from src.registry import listing_tiers as LT
 
 
 @pytest.fixture(autouse=True)
@@ -174,10 +175,26 @@ class TestPacing:
 
     def test_nothing_is_ever_scheduled_beyond_the_daily_floor(self, L):
         """A hard product requirement: every page is fetched at least once a day whatever its
-        history. It is also the backstop under the seen-cache."""
+        history. It is also the backstop under the seen-cache.
+
+        This used to check only the SUCCESS intervals, which is why it stayed green through the
+        incident: the promise was broken by the FAILURE path, where a first timeout scheduled a
+        target 48h out — twice the floor it is supposed to be clamped to. Both paths now.
+        """
         from src.registry.listing_tiers import tier_interval_seconds, TIERS
         for tier in TIERS:
             assert tier_interval_seconds(tier) <= 24 * 3600 * 1.1
+        day = 24 * 3600 * 1.1
+        for tier in TIERS:
+            for failures in range(0, 12):
+                for outcome in ("transport", "blocked"):
+                    t = {"id": f"t:{tier}:{failures}", "poll_tier": tier, "floor_tier": "floor",
+                         "consecutive_failures": failures}
+                    u = LT.apply_result(t, outcome=outcome, rows_seen=0, new_rows=0,
+                                        exhausted=False, now=NOW)
+                    assert u["next_poll_at"] - NOW <= day, (
+                        f"{outcome} on a {tier} target with {failures} prior failures was "
+                        f"scheduled past the daily floor")
 
     def test_a_failed_fetch_backs_off_but_keeps_the_target_active(self, L):
         """A listing page that times out is far more likely to be a transient block than a
@@ -186,8 +203,45 @@ class TestPacing:
         t = L.get_due_targets(1, now=NOW + 10 ** 6)[0]
         L.record_target_results([{"target": t, "ok": False}], now=NOW)
         after = L.get_due_targets(5, now=NOW + 10 ** 7)[0]
-        assert after["is_active"] == 1 and after["last_status"] == "error"
+        assert after["is_active"] == 1 and after["last_status"] == "transport"
         assert after["consecutive_failures"] == 1
+
+    def test_one_timeout_costs_one_cycle_not_two_days(self, L):
+        """THE regression. 2026-08-29: python-jobspy raised a ten-second `ReadTimeout` against
+        apis.indeed.com. The backoff was computed from the FLOOR tier (24h) and doubled, so the
+        first failure of an hourly target parked it for 48 hours. Indeed recovered within
+        minutes; our feed came back exactly 48h later, on our timer, and ~34 hours of Indeed
+        went missing because the queue was asleep, not because the board was down.
+        """
+        t = {"id": "jobspy:indeed:software engineer|India:1", "poll_tier": "hot",
+             "floor_tier": "floor", "consecutive_failures": 0}
+        u = LT.apply_result(t, outcome="transport", rows_seen=0, new_rows=0, exhausted=False,
+                            now=NOW)
+        waited_h = (u["next_poll_at"] - NOW) / 3600.0
+        assert waited_h <= 1.1, f"a hot target waited {waited_h:.1f}h after ONE timeout"
+        assert u["is_active"] == 1, "a timeout is not a removal"
+
+    def test_a_persistently_unreachable_target_still_converges_to_the_floor(self, L):
+        """The other half: forgiving must not mean hammering. A target nothing can reach walks
+        out to the daily floor and stays there."""
+        waits = []
+        for failures in range(0, 8):
+            t = {"id": "t:dead", "poll_tier": "hot", "floor_tier": "floor",
+                 "consecutive_failures": failures}
+            u = LT.apply_result(t, outcome="transport", rows_seen=0, new_rows=0,
+                                exhausted=False, now=NOW)
+            waits.append((u["next_poll_at"] - NOW) / 3600.0)
+        assert waits == sorted(waits), "backoff must be monotonic"
+        assert waits[-1] >= 20, f"never reached the floor: {waits}"
+
+    def test_a_shape_change_is_the_one_failure_allowed_to_sleep(self, L):
+        """BROKEN means our code or the site's shape, which no amount of waiting-less fixes and
+        which alerts a human anyway. It is the ONLY outcome that may pass the daily floor."""
+        t = {"id": "t:broken", "poll_tier": "hot", "floor_tier": "floor",
+             "consecutive_failures": 0}
+        u = LT.apply_result(t, outcome="broken", rows_seen=0, new_rows=0, exhausted=False,
+                            now=NOW)
+        assert (u["next_poll_at"] - NOW) / 3600.0 >= 20
 
 
 class TestPageDiscovery:

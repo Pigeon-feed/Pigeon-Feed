@@ -16,6 +16,7 @@ from unittest.mock import patch
 from src.config import Config
 from src.adapters.jobspy import JobSpyAdapter, reset_site_health
 from src.sources import jobspy as js
+from src.registry import pacing
 
 
 @pytest.fixture(autouse=True)
@@ -378,7 +379,8 @@ class TestCommitOrdering:
         """Never skipped: a refused query is still a valid query."""
         a, _j, _c = _run([_target("naukri")], [([], _meta(js.BLOCKED, 0, 0, "429"))],
                          max_targets=0, proxied_per_tick=1)
-        assert a._pending_results and a._pending_results[0]["ok"] is False
+        assert a._pending_results
+        assert a._pending_results[0]["outcome"] == pacing.BLOCKED,             "a refusal must reach the queue AS a refusal -- not as a bare 'not ok', which is "             "what let a read timeout be paced like a broken scraper"
         assert a._pending_results[0]["exhausted"] is False, "a block is not end-of-data"
 
     def test_commit_failure_does_not_sink_a_good_ingest(self):

@@ -14,6 +14,21 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import List, Optional, Protocol, runtime_checkable
 
+from src.registry import pacing
+
+
+def failed_board_result(board, why):
+    """The result row a board adapter returns when a fetch produced nothing, tagged with WHY.
+
+    `why` is a source verdict (src/sources/jobspy.verdict_for_exception) or a pacing outcome;
+    both land on an outcome. This exists because the ways a board fetch can fail -- unreachable,
+    refused, no fetcher for the platform, an API that no longer parses -- used to arrive at the
+    registry as one indistinguishable `ok: False`, and the queue then slept on all of them for
+    the same length of time. See src/registry/pacing.py for what that cost.
+    """
+    return {"board": board, "raws": [], "india_count": 0, "total": 0,
+            "ok": False, "outcome": pacing.outcome_for_verdict(why)}
+
 
 @dataclass
 class RawJob:

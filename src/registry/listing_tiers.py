@@ -41,6 +41,7 @@ extremes, and a single quiet visit cannot crash a good page to the floor.
 import hashlib
 
 from src.config import Config
+from src.registry import pacing
 
 _HOUR = 3600
 _DAY = 86400
@@ -106,24 +107,37 @@ def next_tier(current, floor_tier, new_rows):
     return _clamp(TIERS[i], floor_tier)
 
 
-def apply_result(target, *, ok, rows_seen, new_rows, exhausted, now):
+def apply_result(target, *, rows_seen, new_rows, exhausted, now, ok=None, outcome=None):
     """Current target row (dict) + one fetch outcome -> the polling columns to UPDATE.
 
     Pure: no DB, no clock, no network. `exhausted` means the fetch proved this page is past
     the end of its listing (zero cards), which is different from "returned nothing new" —
     the first deactivates the target, the second only slows it down.
+
+    `outcome` is the pacing vocabulary (src/registry/pacing.py); `ok` is the older boolean and
+    still works, pacing as TRANSPORT when false.
     """
     tid = target.get("id", "")
     floor_tier = target.get("floor_tier") or "floor"
+    outcome = pacing.normalize(outcome, ok)
 
-    if not ok:
+    if outcome != pacing.OK:
         failures = int(target.get("consecutive_failures") or 0) + 1
         # A listing page is not a company board: a page that 404s or times out repeatedly is
-        # far more likely to be a transient block than a permanent removal, so back off hard
-        # but keep it active. Only `exhausted` (a clean, empty answer) retires a target.
-        backoff = min(tier_interval_seconds("floor") * (2 ** min(failures, 6)), _MAX_BACKOFF)
+        # far more likely to be a transient block than a permanent removal, so it stays active.
+        # Only `exhausted` (a clean, empty answer) retires a target.
+        #
+        # The backoff starts from the target's OWN cadence, never from the floor. Starting at the
+        # floor is what made one ten-second read timeout cost 48 hours of Indeed, and it broke the
+        # daily-sweep promise at the top of this file from the inside: a target's FIRST failure
+        # put it further out than the floor it is supposed to be clamped to. See
+        # pacing.failure_backoff for the curve and the incident.
+        base = tier_interval_seconds(_clamp(target.get("poll_tier") or "fast", floor_tier))
+        backoff = pacing.failure_backoff(
+            outcome, failures, base_seconds=base,
+            floor_seconds=tier_interval_seconds("floor"), max_seconds=_MAX_BACKOFF)
         return {"consecutive_failures": failures, "is_active": 1,
-                "last_checked_at": now, "last_status": "error",
+                "last_checked_at": now, "last_status": outcome,
                 "next_poll_at": now + jitter(tid, backoff)}
 
     if exhausted:

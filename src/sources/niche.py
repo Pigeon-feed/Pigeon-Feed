@@ -34,6 +34,8 @@ from datetime import datetime, timezone
 
 from src.config import Config, logger
 from src.pipeline.ghost import parse_relative_date
+from src.registry import pacing
+from src.sources.jobspy import REFUSAL_STATUSES as _REFUSAL_STATUSES, verdict_for_exception
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 SRC_DOMAIN = {"unstop": "unstop.com", "internshala": "internshala.com", "cutshort": "cutshort.io"}
@@ -53,22 +55,40 @@ def _job_id(url):
 
 
 def _get(session, url, *, timeout=30, retries=1):
-    """GET with one retry. Returns the response, or None when the transport failed.
+    """GET with one retry -> (response, outcome). `response` is None when the fetch failed.
 
     `None` means "could not reach", never "was empty" — the callers depend on that distinction
     to tell a dead source from an exhausted listing. A single transient timeout on page 2 used
     to be indistinguishable from end-of-data and silently truncated the whole source.
+
+    `outcome` is why it failed, in the pacing vocabulary (src/registry/pacing.py), and it is the
+    second half of that same idea: a page the site REFUSED, a page we never reached, and a page
+    whose shape we could not read all used to arrive here as one undifferentiated None, so the
+    queue slept on all three identically. It is None on success.
     """
+    outcome = pacing.TRANSPORT
     for attempt in range(retries + 1):
         try:
             r = session.get(url, timeout=timeout)
-        except Exception:
+        except Exception as e:
             r = None
-        if r is not None and getattr(r, "status_code", 0) == 200:
-            return r
+            outcome = pacing.outcome_for_verdict(verdict_for_exception(e))
+        if r is not None:
+            status = getattr(r, "status_code", 0)
+            if status == 200:
+                return r, None
+            # A refusal is a status, not an exception. 5xx is the site being unwell rather than
+            # us being wrong, so it paces like transport: retrying soon is the right move.
+            outcome = pacing.BLOCKED if status in _REFUSAL_STATUSES else pacing.TRANSPORT
         if attempt < retries:
             time.sleep(0.4 + random.random() * 0.6)
-    return None
+    return None, outcome
+
+
+def _failed(outcome):
+    """The meta a listing fetcher returns when it could not read the page."""
+    return {"ok": False, "outcome": outcome or pacing.TRANSPORT,
+            "exhausted": False, "full_slate": False}
 
 
 # Unstop stamps `approved_date` as "2026-07-29 00:38:24 GMT+0530" — not ISO, so a bare
@@ -145,13 +165,15 @@ def _unstop_page(session, opp, page, per_page=30):
     exposes no sort parameter, so no page is more valuable than another and every one of them
     has to be swept at the freshness target — see `floor_tier` in listing_tiers.py.
     """
-    r = _get(session, _UNSTOP_URL.format(opp=opp, per_page=per_page, page=page))
+    r, why = _get(session, _UNSTOP_URL.format(opp=opp, per_page=per_page, page=page))
     if r is None:
-        return [], {"ok": False, "exhausted": False, "full_slate": False}
+        return [], _failed(why)
     try:
         d = (r.json() or {}).get("data") or {}
     except Exception:
-        return [], {"ok": False, "exhausted": False, "full_slate": False}
+        # 200 that will not parse: the API's shape moved under us, which no amount of waiting
+        # fixes. That is what BROKEN is for.
+        return [], _failed(pacing.BROKEN)
     rows = [j for j in (d.get("data") or []) if isinstance(j, dict)]
     last_page = d.get("last_page")
     # `last_page` is authoritative for where the listing ends, so a page beyond it is
@@ -235,7 +257,7 @@ def _cutshort_detail_date(session, url):
     /jobs/<category> (plural). Content sniffing was the alternative and it is weaker — the
     listing page contains __NEXT_DATA__ and ld+json too, just not for a job.
     """
-    r = _get(session, url, timeout=20, retries=0)
+    r, _why = _get(session, url, timeout=20, retries=0)
     if r is None:
         return None, "retry"
     final = str(getattr(r, "url", "") or "")
@@ -256,9 +278,9 @@ def _cutshort_page(session, skill, page=1):
     Cutshort's `?page=N` does not paginate — SSR always renders page 1 — so a skill slug is a
     single target and `full_slate` is always False. Breadth comes from the slug list.
     """
-    r = _get(session, f"https://cutshort.io/jobs/{skill}-jobs", timeout=25)
+    r, why = _get(session, f"https://cutshort.io/jobs/{skill}-jobs", timeout=25)
     if r is None:
-        return [], {"ok": False, "exhausted": False, "full_slate": False}
+        return [], _failed(why)
     items = [j for j in (_cutshort_jobs(r.text) or []) if isinstance(j, dict)]
     return items, {"ok": True, "exhausted": not items, "full_slate": False}
 
@@ -480,13 +502,13 @@ def _internshala_page(session, tree, slug, page):
     from bs4 import BeautifulSoup
     url = (f"https://internshala.com/{tree}/{slug}/" if page == 1
            else f"https://internshala.com/{tree}/{slug}/page-{page}/")
-    r = _get(session, url)
+    r, why = _get(session, url)
     if r is None:
-        return [], {"ok": False, "exhausted": False, "full_slate": False}
+        return [], _failed(why)
     try:
         cards = BeautifulSoup(r.text, "html.parser").select(".individual_internship")
     except Exception:
-        return [], {"ok": False, "exhausted": False, "full_slate": False}
+        return [], _failed(pacing.BROKEN)
     # A short slate is the last page of this slug; a full one means there is another.
     return cards, {"ok": True, "exhausted": not cards, "full_slate": len(cards) >= 40}
 

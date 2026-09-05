@@ -13,7 +13,9 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import List, Optional
 
 from src import metrics
-from src.adapters.base import RawJob
+from src.adapters.base import RawJob, failed_board_result as _failed
+from src.registry import pacing
+from src.sources.jobspy import verdict_for_exception
 
 
 def _log_backlog(kind, registry, batch, taken, logger):
@@ -78,26 +80,30 @@ class AtsAdapter:
             # must cost one board, never the run.
             try:
                 return _fetch_board_inner(b)
-            except Exception:
+            except Exception as e:
                 logger.warning("ats board fetch failed", extra={
                     "service": "AtsAdapter", "operation": "fetch_board",
                     "event_category": "source", "status": "error",
                     "board_id": str(b.get("id", ""))[:120]}, exc_info=True)
-                return {"board": b, "raws": [], "india_count": 0, "total": 0, "ok": False}
+                return _failed(b, verdict_for_exception(e))
 
         def _fetch_board_inner(b):
             # id is canonical "{code}:{slug}" (e.g. "gh:stripe") -> code selects the fetcher
             code = (b.get("id") or "").split(":", 1)[0]
             fetcher = FETCHERS.get(code)
             if not fetcher:
-                return {"board": b, "raws": [], "india_count": 0, "total": 0, "ok": False}
+                # A board id whose platform we have no fetcher for is OUR problem, and waiting
+                # will not grow one.
+                return _failed(b, pacing.BROKEN)
             old_etag = b.get("etag")
             try:
                 res = fetcher(b["slug"], etag=old_etag)
-            except Exception:
-                return {"board": b, "raws": [], "india_count": 0, "total": 0, "ok": False}
+            except Exception as e:
+                # The three ways this fails are a timeout, a refusal and a changed API, and
+                # until now all three cost the board the same sleep. See src/registry/pacing.py.
+                return _failed(b, verdict_for_exception(e))
             if not res:   # fetcher returns None when the board is gone / API shape is wrong
-                return {"board": b, "raws": [], "india_count": 0, "total": 0, "ok": False}
+                return _failed(b, pacing.BROKEN)
             company, jobs, new_etag = res
 
             # ETag 304: fetcher returned empty list + same etag → no change

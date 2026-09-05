@@ -86,6 +86,30 @@ reconcile. **Why:** a recurring full re-import is wasteful when the catalog chan
 `registry_meta` version stamp makes the common case a no-op. A recurring migration is explicitly
 rejected. **Status: Active.**
 
+### Failure backoff is paced by WHY a poll failed, not whether it failed
+**Decision:** both schedulers take an outcome from a four-word vocabulary — `ok` / `blocked` /
+`transport` / `broken` (`src/registry/pacing.py`) — instead of a boolean. `blocked` and
+`transport` back off from the target's **own** cadence and are clamped to the daily floor;
+`broken` starts at the floor and may exceed it. An outcome the caller cannot name paces as
+`transport`. **Why:** a single `ok=False` cannot distinguish a ten-second network blip from an
+API that changed shape, and the two need opposite responses. Measured 2026-08-29: a `ReadTimeout`
+against `apis.indeed.com` was classified `broken` by the source and then given the *floor* tier
+as its backoff base and doubled — parking every affected Indeed target for **48 hours** off one
+timeout, and breaking the listing queue's own "every page at least once a day" promise from
+inside its failure path. Indeed recovered in minutes; the feed recovered 48h later on our timer.
+**Status: Active.** See [registry-and-scheduler](./registry-and-scheduler.md).
+
+### One classifier for "refused / unreachable / broken", shared by every source
+**Decision:** the marker lists, the word-bounded refusal-code regex and
+`verdict_for_exception()` live once, in `src/sources/jobspy.py`; linkedin, naukri, niche, ats and
+workday all read through them. **Why:** the same bug had already been found and fixed on the
+LinkedIn path (curl_cffi wording that no marker matched) and the fix never travelled back,
+because there were two copies of the list. The Indeed path additionally classified *raised*
+exceptions with a two-token check while classifying *logged* ones through the markers, so one
+failure had two answers depending on whether the library happened to raise or log it. Refusal
+codes are matched word-bounded (`(?<!\d)(403|406|429|999)(?!\d)`) because curl quotes elapsed
+milliseconds — "after 21403 ms" is a timeout, not a refusal (guardrail #3). **Status: Active.**
+
 ---
 
 ## Delivery & architecture

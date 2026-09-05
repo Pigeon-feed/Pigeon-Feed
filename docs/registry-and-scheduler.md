@@ -75,10 +75,31 @@ Plus two special queues that HPS never returns directly:
 
 ### Axis 2 — failure backoff
 
-On a fetch error (`apply_result`, `ok=False`): increment `consecutive_failures`, set
-`next_poll_at` to an exponential backoff (`queue_interval × 2^failures`, capped at 14 days),
-and **deactivate** the board (`is_active=0`) once failures reach `POLL_MAX_BOARD_FAILURES`
-(default 8). A later success resets the streak.
+On a fetch error: increment `consecutive_failures`, back `next_poll_at` off, and **deactivate**
+the board (`is_active=0`) once failures reach `POLL_MAX_BOARD_FAILURES` (default 8). A later
+success resets the streak.
+
+**How far it backs off depends on WHY it failed**, and that distinction is load-bearing.
+`src/registry/pacing.py` owns one policy for both queues (this one and the listing queue):
+
+| outcome | means | backoff |
+|---|---|---|
+| `ok` | answered — rows or a healthy empty | normal cadence, the tier controller takes it |
+| `blocked` | the board refused us (429/403/406/captcha) | own cadence × 2^(n−1), **clamped to the daily floor** |
+| `transport` | we never reached it — timeout, dead proxy, DNS, TLS | same |
+| `broken` | our config, or the site's shape changed | floor × 2^(n−1), may exceed the floor; also alerts |
+
+The first failure therefore costs exactly **one normal cycle**, not double one, and only
+`broken` — the outcome that pages a human and will not fix itself — is allowed to sleep past the
+daily sweep. A caller that can only say `ok=False` paces as `transport`: the forgiving direction,
+on purpose.
+
+**Why it is written down this carefully.** On 2026-08-29 python-jobspy raised a ten-second
+`ReadTimeout` against `apis.indeed.com`. The source called it `broken`, and the listing queue
+computed its backoff from the *floor* tier and doubled it — so the first failure of an hourly
+Indeed target parked it for **48 hours**. Indeed recovered within minutes; the feed came back
+exactly 48h later, on our timer. ~34 hours of Indeed went missing because the queue was asleep,
+not because the board was down, and nothing said so: every log line read "healthy".
 
 ### The single `next_poll_at` epoch
 

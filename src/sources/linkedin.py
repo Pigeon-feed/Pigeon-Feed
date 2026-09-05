@@ -62,7 +62,8 @@ from src.pipeline.ghost import parse_relative_date
 # historical reasons -- that module owns the queue's term/location matrix and the target model
 # as well as the library call. Importing it here is safe: jobspy.py only imports THIS module
 # lazily, inside fetch_target, so there is no cycle.
-from src.sources.jobspy import BLOCKED, BROKEN, EMPTY, OK, PROXY_ERROR
+from src.sources.jobspy import (BLOCKED, BROKEN, EMPTY, OK, PROXY_ERROR, REFUSAL_STATUSES,
+                                _TRANSPORT_MARKERS, is_transport)
 
 BASE = "https://www.linkedin.com"
 SEARCH_URL = f"{BASE}/jobs-guest/jobs/api/seeMoreJobPostings/search"
@@ -77,20 +78,14 @@ _EMPTY_BODY_BYTES = 200
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 
-# Statuses LinkedIn uses to refuse. 999 is its long-standing anti-automation code.
-_REFUSAL_STATUSES = {403, 429, 999}
+# Statuses LinkedIn uses to refuse -- the shared set, so "what does a refusal look like" has one
+# answer across the tier. 999 is LinkedIn's long-standing anti-automation code.
+_REFUSAL_STATUSES = REFUSAL_STATUSES
 
-# Substrings that mean the request never reached LinkedIn. Same list of causes the jobspy path
-# learned the hard way, minus everything specific to that library's logging.
-_TRANSPORT_MARKERS = ("proxyerror", "unable to connect to proxy", "tunnel connection failed",
-                      "max retries exceeded", "connecttimeout", "readtimeout", "timed out",
-                      "connection broken", "connection refused", "connection aborted",
-                      "connection reset", "newconnectionerror", "nameresolutionerror",
-                      "sslerror", "curlerror", "operation timed out",
-                      # curl_cffi's wording, measured on a live phone that went offline
-                      # mid-run. Nothing above matched any of it.
-                      "failed to connect", "could not connect", "failed to perform",
-                      "curl: (", "timeout")
+# Substrings that mean the request never reached LinkedIn. This module used to keep its OWN copy
+# of the list; the curl_cffi wordings below were learned here and never travelled back to the
+# jobspy path, which left Indeed unable to recognise a read timeout as transport at all. One list
+# now, owned next to the verdict constants it feeds.
 
 # LinkedIn's seniority values. "Not Applicable" is the DEFAULT on most postings -- 6 of 8 in the
 # first sample -- and it is not an experience statement. Left in, `normalize_experience` matches
@@ -388,8 +383,7 @@ def _is_transport(err):
     """
     if isinstance(err, TransportError):
         return True
-    low = f"{type(err).__name__}: {err}".lower()
-    return any(m in low for m in _TRANSPORT_MARKERS)
+    return is_transport(f"{type(err).__name__}: {err}")
 
 
 def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, http=None,
