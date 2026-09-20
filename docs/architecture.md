@@ -71,6 +71,10 @@ Cutshort's official broad pages, and Wellfound's India ring plus official role r
 [coverage backbones](coverage-backbones.md) and
 [Wellfound/Zappyhire](wellfound-and-zappyhire.md).
 
+Maintenance no longer uses process-relative six-hour/daily timers. Anchored due-times, fenced
+leases, and the exact provider/work-lane snapshot live in the same named SQLite registry; see
+[durable maintenance and provider observability](durable-maintenance-and-provider-observability.md).
+
 ---
 
 ## Per-source isolation & the circuit breaker

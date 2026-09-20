@@ -108,6 +108,31 @@ CREATE TABLE IF NOT EXISTS registry_meta (
 );
 """
 
+_MAINTENANCE_DDL = """
+CREATE TABLE IF NOT EXISTS maintenance_tasks (
+  task_name TEXT PRIMARY KEY,
+  schedule_version TEXT NOT NULL,
+  interval_seconds INTEGER NOT NULL,
+  priority INTEGER NOT NULL DEFAULT 100,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  last_success_at INTEGER,
+  last_scheduled_due_at INTEGER,
+  next_due_at INTEGER NOT NULL,
+  last_started_at INTEGER,
+  last_finished_at INTEGER,
+  last_outcome TEXT,
+  last_error_code TEXT,
+  retry_not_before INTEGER,
+  failure_count INTEGER NOT NULL DEFAULT 0,
+  lease_owner TEXT,
+  lease_token TEXT,
+  lease_until INTEGER,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_maintenance_due
+  ON maintenance_tasks(enabled,next_due_at,retry_not_before,priority);
+"""
+
 # ---------------------------------------------------------------------------
 # Listing sources (aggregators): a work QUEUE + a seen-URL CACHE.
 #
@@ -332,7 +357,7 @@ def connect():
 def bootstrap_schema(conn=None):
     """Create the tables + indexes (idempotent) and migrate existing tables."""
     conn = conn or connect()
-    conn.executescript(_ATS_DDL + _WORKDAY_DDL + _META_DDL
+    conn.executescript(_ATS_DDL + _WORKDAY_DDL + _META_DDL + _MAINTENANCE_DDL
                        + _LISTING_TARGETS_DDL + _SEEN_LISTINGS_DDL + _HEALTH_DDL
                        + _DETAIL_WORK_DDL + _SCAN_DDL)
     for table in (ATS_TABLE, WORKDAY_TABLE):

@@ -269,6 +269,10 @@ A log shipper that drops in silence is worse than none: the dashboard just looks
   always the largest, so that expression returns the right number whether or not a given build
   emits the `ats` label. This matters because the label has already been reverted off main once,
   and a panel that breaks on a rollback is a panel you stop trusting.
+- **Provider/work-lane state is now the primary health boundary.** One exact cached SQLite
+  snapshot replaces vanished label children and measures lateness from durable due-times, including
+  never-polled work. A parent adapter success cannot hide a broken sibling provider. See
+  [durable maintenance and provider observability](durable-maintenance-and-provider-observability.md).
 - **Pull endpoint, not Pushgateway.** The feed is long-lived, so scraping gives `up`/TTL for
   free; Pushgateway would throw those away and is meant for short jobs.
 - **Alloy over promtail, host-native.** Alloy reads container logs via the Docker API (driver-

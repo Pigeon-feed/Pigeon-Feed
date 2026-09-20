@@ -284,3 +284,11 @@ and `DISPATCHER_ENABLED=0` rollback.
 | `CAPACITY_ALERT_JOBS_PER_DAY` | `15000` | Alert fires on a projection, not today's disk: every job has a 10-day TTL, so steady state is retention × daily ingest. ~2.6 KB/job on disk gives ~19.7k/day at the limit; 15k leaves ~25% headroom. |
 | `CAPACITY_ALERT_PROJECTED_PCT` | `75` | Projected-usage threshold that triggers the alert. |
 | `CAPACITY_CHECK_H` | `24` | Once a day is plenty. |
+
+Maintenance intervals are persisted in SQLite rather than counted from process start. The fixed
+`registry_snapshot` task is due every 60 seconds; the catalog reconciliation is due every six
+hours; janitor and listing-cache prune are due daily. `REGISTRY_RECONCILE_H` and
+`CAPACITY_CHECK_H` supply the two configurable durable intervals above. One 30-second
+`maintenance_lane` only pumps due work and never owns the schedule, so a deploy cannot reset or
+repeat these clocks. See
+[durable-maintenance-and-provider-observability](./durable-maintenance-and-provider-observability.md).

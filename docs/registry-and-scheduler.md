@@ -216,6 +216,14 @@ off independently and end in an explicit incomplete terminal state after the bou
 The next recurring due time remains anchored to the root's intended cadence, not completion time,
 so slow work is visible as overdue rather than silently drifting its schedule.
 
+### Durable maintenance schedules
+
+Six-hour and daily housekeeping no longer belong to APScheduler's process-relative clock. The
+`maintenance_tasks` table holds the anchored due boundary, success history, bounded failure retry,
+and fenced short lease. One 30-second low-priority pump runs at most one due task; missed pump ticks
+or deploys cannot erase debt. Catalog adoption and the first exact metrics snapshot remain
+boot-critical. Full contract: [durable maintenance and provider observability](durable-maintenance-and-provider-observability.md).
+
 ---
 
 ## Design decisions & rationale

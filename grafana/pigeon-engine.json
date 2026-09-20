@@ -24,6 +24,618 @@
   "description": "The machinery: board-polling registry, run performance, the two latencies, embedding and the log panes. Open this when Overview says something is wrong.",
   "editable": true,
   "elements": {
+    "panel-26": {
+      "kind": "Panel",
+      "spec": {
+        "id": 26,
+        "title": "Provider lanes enabled",
+        "description": "Every fixed provider/lane is explicit: 1 enabled, 0 disabled. A missing row is a metrics defect, never interpreted as an intentional off switch.",
+        "links": [],
+        "data": {
+          "kind": "QueryGroup",
+          "spec": {
+            "queries": [
+              {
+                "kind": "PanelQuery",
+                "spec": {
+                  "query": {
+                    "kind": "DataQuery",
+                    "group": "prometheus",
+                    "version": "v0",
+                    "datasource": {
+                      "name": "${prom}"
+                    },
+                    "spec": {
+                      "editorMode": "code",
+                      "expr": "feed_provider_enabled",
+                      "range": true,
+                      "legendFormat": "{{provider}} {{lane}}"
+                    }
+                  },
+                  "refId": "A",
+                  "hidden": false
+                }
+              }
+            ],
+            "transformations": [],
+            "queryOptions": {}
+          }
+        },
+        "vizConfig": {
+          "kind": "VizConfig",
+          "group": "bargauge",
+          "version": "13.2.0-30537469096",
+          "spec": {
+            "options": {
+              "reduceOptions": {
+                "calcs": [
+                  "lastNotNull"
+                ],
+                "fields": "",
+                "values": false
+              },
+              "orientation": "horizontal",
+              "displayMode": "gradient",
+              "valueMode": "color",
+              "showUnfilled": true,
+              "minVizWidth": 8,
+              "minVizHeight": 16,
+              "maxVizHeight": 300,
+              "namePlacement": "auto",
+              "sizing": "auto",
+              "legend": {
+                "calcs": [],
+                "displayMode": "list",
+                "placement": "bottom",
+                "showLegend": false
+              }
+            },
+            "fieldConfig": {
+              "defaults": {
+                "unit": "short",
+                "color": {
+                  "mode": "palette-classic"
+                },
+                "thresholds": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "value": null,
+                      "color": "red"
+                    },
+                    {
+                      "value": 1,
+                      "color": "green"
+                    }
+                  ]
+                },
+                "decimals": 0,
+                "min": 0
+              },
+              "overrides": []
+            }
+          }
+        }
+      }
+    },
+    "panel-27": {
+      "kind": "Panel",
+      "spec": {
+        "id": 27,
+        "title": "Exact durable queue state",
+        "description": "One exact cached SQLite snapshot each minute. Runnable, leased, retry-wait, not-due and terminal work are separate; adapter-level success cannot hide a provider that received no service.",
+        "links": [],
+        "data": {
+          "kind": "QueryGroup",
+          "spec": {
+            "queries": [
+              {
+                "kind": "PanelQuery",
+                "spec": {
+                  "query": {
+                    "kind": "DataQuery",
+                    "group": "prometheus",
+                    "version": "v0",
+                    "datasource": {
+                      "name": "${prom}"
+                    },
+                    "spec": {
+                      "editorMode": "code",
+                      "expr": "sum by (provider, lane, state) (feed_queue_units)",
+                      "range": true,
+                      "legendFormat": "{{provider}} {{lane}} {{state}}"
+                    }
+                  },
+                  "refId": "A",
+                  "hidden": false
+                }
+              }
+            ],
+            "transformations": [],
+            "queryOptions": {}
+          }
+        },
+        "vizConfig": {
+          "kind": "VizConfig",
+          "group": "timeseries",
+          "version": "13.2.0-30537469096",
+          "spec": {
+            "options": {
+              "legend": {
+                "calcs": [
+                  "mean",
+                  "max"
+                ],
+                "displayMode": "table",
+                "placement": "bottom",
+                "showLegend": true
+              },
+              "tooltip": {
+                "hideZeros": false,
+                "mode": "multi",
+                "sort": "desc"
+              }
+            },
+            "fieldConfig": {
+              "defaults": {
+                "unit": "short",
+                "color": {
+                  "mode": "palette-classic"
+                },
+                "thresholds": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "value": null,
+                      "color": "green"
+                    }
+                  ]
+                },
+                "decimals": 0,
+                "min": 0,
+                "custom": {
+                  "axisBorderShow": false,
+                  "axisCenteredZero": false,
+                  "axisColorMode": "text",
+                  "axisLabel": "units",
+                  "axisPlacement": "auto",
+                  "barAlignment": 0,
+                  "barWidthFactor": 0.6,
+                  "drawStyle": "line",
+                  "fillOpacity": 30,
+                  "gradientMode": "none",
+                  "hideFrom": {
+                    "legend": false,
+                    "tooltip": false,
+                    "viz": false
+                  },
+                  "insertNulls": false,
+                  "lineInterpolation": "linear",
+                  "lineWidth": 2,
+                  "pointSize": 5,
+                  "scaleDistribution": {
+                    "type": "linear"
+                  },
+                  "showPoints": "never",
+                  "showValues": false,
+                  "spanNulls": true,
+                  "stacking": {
+                    "group": "A",
+                    "mode": "normal"
+                  },
+                  "thresholdsStyle": {
+                    "mode": "off"
+                  }
+                }
+              },
+              "overrides": []
+            }
+          }
+        }
+      }
+    },
+    "panel-28": {
+      "kind": "Panel",
+      "spec": {
+        "id": 28,
+        "title": "Oldest due by provider/lane",
+        "description": "True lateness from next_poll_at, including work never attempted. This replaces the misleading last-checked clock that reported zero for never-polled debt.",
+        "links": [],
+        "data": {
+          "kind": "QueryGroup",
+          "spec": {
+            "queries": [
+              {
+                "kind": "PanelQuery",
+                "spec": {
+                  "query": {
+                    "kind": "DataQuery",
+                    "group": "prometheus",
+                    "version": "v0",
+                    "datasource": {
+                      "name": "${prom}"
+                    },
+                    "spec": {
+                      "editorMode": "code",
+                      "expr": "feed_queue_oldest_due_age_seconds",
+                      "range": true,
+                      "legendFormat": "{{provider}} {{lane}}"
+                    }
+                  },
+                  "refId": "A",
+                  "hidden": false
+                }
+              }
+            ],
+            "transformations": [],
+            "queryOptions": {}
+          }
+        },
+        "vizConfig": {
+          "kind": "VizConfig",
+          "group": "bargauge",
+          "version": "13.2.0-30537469096",
+          "spec": {
+            "options": {
+              "reduceOptions": {
+                "calcs": [
+                  "lastNotNull"
+                ],
+                "fields": "",
+                "values": false
+              },
+              "orientation": "horizontal",
+              "displayMode": "gradient",
+              "valueMode": "color",
+              "showUnfilled": true,
+              "minVizWidth": 8,
+              "minVizHeight": 16,
+              "maxVizHeight": 300,
+              "namePlacement": "auto",
+              "sizing": "auto",
+              "legend": {
+                "calcs": [],
+                "displayMode": "list",
+                "placement": "bottom",
+                "showLegend": false
+              }
+            },
+            "fieldConfig": {
+              "defaults": {
+                "unit": "s",
+                "color": {
+                  "mode": "palette-classic"
+                },
+                "thresholds": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "value": null,
+                      "color": "green"
+                    },
+                    {
+                      "value": 3600,
+                      "color": "orange"
+                    },
+                    {
+                      "value": 21600,
+                      "color": "red"
+                    }
+                  ]
+                },
+                "decimals": 0,
+                "min": 0
+              },
+              "overrides": []
+            }
+          }
+        }
+      }
+    },
+    "panel-29": {
+      "kind": "Panel",
+      "spec": {
+        "id": 29,
+        "title": "Work-unit outcomes per hour",
+        "description": "Provider/work-unit boundary, not parent adapter ticks. `empty_success` is useful service; `no_attempt` means due work had no usable route; typed failures remain visible even when a sibling provider succeeds.",
+        "links": [],
+        "data": {
+          "kind": "QueryGroup",
+          "spec": {
+            "queries": [
+              {
+                "kind": "PanelQuery",
+                "spec": {
+                  "query": {
+                    "kind": "DataQuery",
+                    "group": "prometheus",
+                    "version": "v0",
+                    "datasource": {
+                      "name": "${prom}"
+                    },
+                    "spec": {
+                      "editorMode": "code",
+                      "expr": "sum by (provider, lane, outcome) (rate(feed_work_units_total[30m])) * 3600",
+                      "range": true,
+                      "legendFormat": "{{provider}} {{lane}} {{outcome}}"
+                    }
+                  },
+                  "refId": "A",
+                  "hidden": false
+                }
+              }
+            ],
+            "transformations": [],
+            "queryOptions": {}
+          }
+        },
+        "vizConfig": {
+          "kind": "VizConfig",
+          "group": "timeseries",
+          "version": "13.2.0-30537469096",
+          "spec": {
+            "options": {
+              "legend": {
+                "calcs": [
+                  "mean",
+                  "max"
+                ],
+                "displayMode": "table",
+                "placement": "bottom",
+                "showLegend": true
+              },
+              "tooltip": {
+                "hideZeros": false,
+                "mode": "multi",
+                "sort": "desc"
+              }
+            },
+            "fieldConfig": {
+              "defaults": {
+                "unit": "short",
+                "color": {
+                  "mode": "palette-classic"
+                },
+                "thresholds": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "value": null,
+                      "color": "green"
+                    }
+                  ]
+                },
+                "decimals": 1,
+                "min": 0,
+                "custom": {
+                  "axisBorderShow": false,
+                  "axisCenteredZero": false,
+                  "axisColorMode": "text",
+                  "axisLabel": "units/hour",
+                  "axisPlacement": "auto",
+                  "barAlignment": 0,
+                  "barWidthFactor": 0.6,
+                  "drawStyle": "line",
+                  "fillOpacity": 10,
+                  "gradientMode": "none",
+                  "hideFrom": {
+                    "legend": false,
+                    "tooltip": false,
+                    "viz": false
+                  },
+                  "insertNulls": false,
+                  "lineInterpolation": "linear",
+                  "lineWidth": 2,
+                  "pointSize": 5,
+                  "scaleDistribution": {
+                    "type": "linear"
+                  },
+                  "showPoints": "never",
+                  "showValues": false,
+                  "spanNulls": true,
+                  "stacking": {
+                    "group": "A",
+                    "mode": "none"
+                  },
+                  "thresholdsStyle": {
+                    "mode": "off"
+                  }
+                }
+              },
+              "overrides": []
+            }
+          }
+        }
+      }
+    },
+    "panel-30": {
+      "kind": "Panel",
+      "spec": {
+        "id": 30,
+        "title": "Maintenance overdue",
+        "description": "Durable anchored schedules survive deploys. A failed task stays overdue and waits only for bounded retry; successful runs advance from the scheduled boundary.",
+        "links": [],
+        "data": {
+          "kind": "QueryGroup",
+          "spec": {
+            "queries": [
+              {
+                "kind": "PanelQuery",
+                "spec": {
+                  "query": {
+                    "kind": "DataQuery",
+                    "group": "prometheus",
+                    "version": "v0",
+                    "datasource": {
+                      "name": "${prom}"
+                    },
+                    "spec": {
+                      "editorMode": "code",
+                      "expr": "feed_maintenance_overdue_age_seconds",
+                      "range": true,
+                      "legendFormat": "{{task}}"
+                    }
+                  },
+                  "refId": "A",
+                  "hidden": false
+                }
+              }
+            ],
+            "transformations": [],
+            "queryOptions": {}
+          }
+        },
+        "vizConfig": {
+          "kind": "VizConfig",
+          "group": "bargauge",
+          "version": "13.2.0-30537469096",
+          "spec": {
+            "options": {
+              "reduceOptions": {
+                "calcs": [
+                  "lastNotNull"
+                ],
+                "fields": "",
+                "values": false
+              },
+              "orientation": "horizontal",
+              "displayMode": "gradient",
+              "valueMode": "color",
+              "showUnfilled": true,
+              "minVizWidth": 8,
+              "minVizHeight": 16,
+              "maxVizHeight": 300,
+              "namePlacement": "auto",
+              "sizing": "auto",
+              "legend": {
+                "calcs": [],
+                "displayMode": "list",
+                "placement": "bottom",
+                "showLegend": false
+              }
+            },
+            "fieldConfig": {
+              "defaults": {
+                "unit": "s",
+                "color": {
+                  "mode": "palette-classic"
+                },
+                "thresholds": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "value": null,
+                      "color": "green"
+                    },
+                    {
+                      "value": 300,
+                      "color": "orange"
+                    },
+                    {
+                      "value": 3600,
+                      "color": "red"
+                    }
+                  ]
+                },
+                "decimals": 0,
+                "min": 0
+              },
+              "overrides": []
+            }
+          }
+        }
+      }
+    },
+    "panel-31": {
+      "kind": "Panel",
+      "spec": {
+        "id": 31,
+        "title": "Exact snapshot age",
+        "description": "Must stay below two 60-second snapshot intervals. A failed refresh retains the previous complete values and lets this age become visibly stale.",
+        "links": [],
+        "data": {
+          "kind": "QueryGroup",
+          "spec": {
+            "queries": [
+              {
+                "kind": "PanelQuery",
+                "spec": {
+                  "query": {
+                    "kind": "DataQuery",
+                    "group": "prometheus",
+                    "version": "v0",
+                    "datasource": {
+                      "name": "${prom}"
+                    },
+                    "spec": {
+                      "editorMode": "code",
+                      "expr": "time() - feed_registry_snapshot_completed_timestamp_seconds",
+                      "range": true,
+                      "legendFormat": "age"
+                    }
+                  },
+                  "refId": "A",
+                  "hidden": false
+                }
+              }
+            ],
+            "transformations": [],
+            "queryOptions": {}
+          }
+        },
+        "vizConfig": {
+          "kind": "VizConfig",
+          "group": "stat",
+          "version": "13.2.0-30537469096",
+          "spec": {
+            "options": {
+              "reduceOptions": {
+                "calcs": [
+                  "lastNotNull"
+                ],
+                "fields": "",
+                "values": false
+              },
+              "orientation": "auto",
+              "textMode": "auto",
+              "colorMode": "value",
+              "graphMode": "none",
+              "justifyMode": "auto",
+              "wideLayout": true,
+              "showPercentChange": false,
+              "percentChangeColorMode": "standard"
+            },
+            "fieldConfig": {
+              "defaults": {
+                "unit": "s",
+                "color": {
+                  "mode": "palette-classic"
+                },
+                "thresholds": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "value": null,
+                      "color": "green"
+                    },
+                    {
+                      "value": 120,
+                      "color": "orange"
+                    },
+                    {
+                      "value": 300,
+                      "color": "red"
+                    }
+                  ]
+                },
+                "decimals": 0
+              },
+              "overrides": []
+            }
+          }
+        }
+      }
+    },
     "panel-1": {
       "kind": "Panel",
       "spec": {
@@ -710,7 +1322,7 @@
       "spec": {
         "id": 7,
         "title": "Longest-unpolled unit",
-        "description": "Age of the least-recently-checked ACTIVE unit, per kind. Rendered in seconds so Grafana picks the readable scale by itself.",
+        "description": "Compatibility view of true oldest due age, derived from next_poll_at. Never-polled work is included instead of incorrectly reading as zero.",
         "links": [],
         "data": {
           "kind": "QueryGroup",
@@ -2954,6 +3566,98 @@
     "kind": "RowsLayout",
     "spec": {
       "rows": [
+        {
+          "kind": "RowsLayoutRow",
+          "spec": {
+            "title": "Provider-first operational state",
+            "collapse": false,
+            "layout": {
+              "kind": "GridLayout",
+              "spec": {
+                "items": [
+                  {
+                    "kind": "GridLayoutItem",
+                    "spec": {
+                      "x": 0,
+                      "y": 0,
+                      "width": 8,
+                      "height": 7,
+                      "element": {
+                        "kind": "ElementReference",
+                        "name": "panel-26"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "GridLayoutItem",
+                    "spec": {
+                      "x": 8,
+                      "y": 0,
+                      "width": 10,
+                      "height": 7,
+                      "element": {
+                        "kind": "ElementReference",
+                        "name": "panel-28"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "GridLayoutItem",
+                    "spec": {
+                      "x": 18,
+                      "y": 0,
+                      "width": 6,
+                      "height": 7,
+                      "element": {
+                        "kind": "ElementReference",
+                        "name": "panel-31"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "GridLayoutItem",
+                    "spec": {
+                      "x": 0,
+                      "y": 9,
+                      "width": 12,
+                      "height": 9,
+                      "element": {
+                        "kind": "ElementReference",
+                        "name": "panel-27"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "GridLayoutItem",
+                    "spec": {
+                      "x": 12,
+                      "y": 9,
+                      "width": 12,
+                      "height": 9,
+                      "element": {
+                        "kind": "ElementReference",
+                        "name": "panel-29"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "GridLayoutItem",
+                    "spec": {
+                      "x": 0,
+                      "y": 16,
+                      "width": 24,
+                      "height": 7,
+                      "element": {
+                        "kind": "ElementReference",
+                        "name": "panel-30"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
         {
           "kind": "RowsLayoutRow",
           "spec": {

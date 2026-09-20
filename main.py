@@ -7,7 +7,9 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.executors.pool import ThreadPoolExecutor
 
 # --- Job backbone (feed is jobs-only; insta/twitter tech-news split to ../pigeon-news-wip) ---
-from src.maintenance import run_janitor
+from src.maintenance import (configure_maintenance, run_capacity_check, run_due_maintenance_once,
+                             run_named_maintenance, run_registry_reconcile,
+                             run_registry_snapshot)
 from src.discovery.discoverer import JobDiscovererService     # RSS -> pending
 from src.enrichment.worker import EnrichmentWorker            # pending -> processed (no push)
 from src.orchestrator import SOURCES, run_source, misfire_grace_seconds  # adapters -> pipeline -> processed
@@ -50,87 +52,6 @@ def run_detail_enrich_sweep():
         if res.get("scanned"):
             logger.info("Detail enrich sweep", extra={
                 "event": "detail_enrich_sweep", "service": "DetailEnrich", **res})
-
-
-def run_registry_reconcile():
-    """Auto-sync the SQLite polling engine from the durable Mongo catalog so a BigQuery
-    refresh (which updates Mongo externally) reaches the running server with NO manual step.
-    Cheap fingerprint-gated inside -> a near-free no-op when the catalog is unchanged."""
-    from src.sources.ats import _boards_col
-    from src.sources.workday import _wd_col
-    with run_context("registry_reconcile"):
-        try:
-            if Config.ATS_INGESTER_ENABLED:
-                registry.reconcile_from_mongo("ats", _boards_col())
-            if Config.WORKDAY_ENABLED:
-                registry.reconcile_from_mongo("workday", _wd_col())
-        except Exception:
-            logger.exception("Registry reconcile failed",
-                             extra={"event": "reconcile_failed", "service": "Registry"})
-
-
-def run_capacity_check():
-    """Warn (admin-only) before Atlas M0 runs out of room -- on a PROJECTION, not on today's disk.
-
-    Every job written carries a 10-day TTL (schemas.py `_RETENTION_DAYS`), so the collection
-    reaches a steady state of `retention_days x daily_ingest` rather than growing forever. That
-    makes the ingest RATE the real limit: at the measured ~1.12 KB/job on disk, 512 MB is about
-    456k jobs, i.e. ~40k/day. Alerting on current usage would fire only after writes had already
-    begun failing, so we alert when the PROJECTED steady state crosses the threshold.
-
-    Runs on the blocking pool; never raises (a monitoring failure must not stop ingestion).
-    """
-    if not getattr(Config, "CAPACITY_ALERT_ENABLED", True):
-        return
-    from datetime import datetime, timedelta, timezone as _tz
-    with run_context("capacity_check"):
-        try:
-            from src.database.db import Database
-            from src.database.schemas import _RETENTION_DAYS
-            db = Database()
-            stats = db.db.command("dbstats")
-            mb = 1024 * 1024
-            used_mb = (stats.get("storageSize", 0) + stats.get("indexSize", 0)) / mb
-            limit_mb = float(getattr(Config, "CAPACITY_LIMIT_MB", 512))
-
-            since = datetime.now(_tz.utc) - timedelta(days=1)
-            ingest_24h = db.jobs.count_documents({"added_at": {"$gte": since}})
-            n_jobs = db.jobs.count_documents({})
-            # Per-job cost measured from THIS deployment, not a constant -- index and document
-            # shape drift over time, and a hardcoded 1.12 KB would silently go stale.
-            jobs_mb = 0.0
-            try:
-                js = db.db.command("collstats", "jobs")
-                jobs_mb = (js.get("storageSize", 0) + js.get("totalIndexSize", 0)) / mb
-            except Exception:
-                pass
-            kb_per_job = (jobs_mb * 1024 / n_jobs) if n_jobs else 1.12
-            other_mb = max(0.0, used_mb - jobs_mb)
-            projected_mb = other_mb + (ingest_24h * _RETENTION_DAYS * kb_per_job / 1024)
-            pct_now = 100 * used_mb / limit_mb
-            pct_proj = 100 * projected_mb / limit_mb
-
-            logger.info("Capacity check", extra={
-                "event": "capacity_check", "service": "Capacity", "event_category": "maintenance",
-                "used_mb": round(used_mb, 1), "pct_now": round(pct_now, 1),
-                "ingest_24h": ingest_24h, "kb_per_job": round(kb_per_job, 2),
-                "projected_mb": round(projected_mb, 1), "pct_projected": round(pct_proj, 1),
-                "retention_days": _RETENTION_DAYS})
-
-            rate_limit = getattr(Config, "CAPACITY_ALERT_JOBS_PER_DAY", 30000)
-            pct_limit = getattr(Config, "CAPACITY_ALERT_PROJECTED_PCT", 75)
-            reason = None
-            if pct_proj >= pct_limit:
-                reason = f"projected {pct_proj:.0f}% of {limit_mb:.0f} MB"
-            elif ingest_24h >= rate_limit:
-                reason = f"ingest {ingest_24h:,}/day over {rate_limit:,}"
-            if reason:
-                from src.notifier.admin_alerts import try_admin_alert
-                try_admin_alert(lambda c: c.send_capacity_alert(
-                    reason, ingest_24h, used_mb, pct_now, projected_mb, _RETENTION_DAYS))
-        except Exception:
-            logger.exception("Capacity check failed",
-                             extra={"event": "capacity_check_failed", "service": "Capacity"})
 
 
 async def run_continuous_enrichment_loop():
@@ -196,27 +117,6 @@ async def main():
                           misfire_grace_time=_grace(minutes=20),
                           coalesce=True, max_instances=1)
 
-    # --- Janitor: reset stuck jobs (expiry handled by the Mongo TTL index) ---
-    #
-    # `_grace()` on every blocking-pool job below. APScheduler's default misfire_grace_time is
-    # ONE SECOND: a job that cannot be dispatched within a second of its slot is DISCARDED, not
-    # deferred. The pool has 5 workers shared with 12 jobs, and a source tick really does hold
-    # one for 9-56 s (measured p50/p99 on the server), so anything with the default grace was
-    # being dropped whenever a tick was in flight. B22 fixed exactly this for `delivery_job`
-    # and the fix was never applied to the other five -- including `detail_enrich_job`, the
-    # second-chance experience sweep whose whole value depends on running often.
-    scheduler.add_job(run_janitor, trigger="interval", hours=24, id="janitor_job",
-                      executor="blocking_pool", misfire_grace_time=_grace(hours=24),
-                      coalesce=True, max_instances=1)
-
-    # --- Atlas M0 capacity watch: admin-only alert on the PROJECTED steady state. ---
-    if getattr(Config, "CAPACITY_ALERT_ENABLED", True):
-        _cap_h = getattr(Config, "CAPACITY_CHECK_H", 24)
-        scheduler.add_job(run_capacity_check, trigger="interval", hours=_cap_h,
-                          id="capacity_check", executor="blocking_pool",
-                          misfire_grace_time=_grace(hours=_cap_h),
-                          coalesce=True, max_instances=1)
-
     # --- Board registry: bootstrap the local SQLite polling engine from the durable Mongo
     # catalog when empty (fresh box / wiped volume). No-op once populated -- never clobbers
     # live polling state. Only for the registry-backed sources that are enabled. ---
@@ -236,50 +136,24 @@ async def main():
     # --- Aggregator catalogs: validate and atomically reconcile each real provider ONCE before
     # any request work is claimed. Last-known-good generations remain runnable if another
     # provider's candidate is invalid; adapters never mutate catalogs in their hot fetch path. ---
-    if (Config.NICHE_ENABLED or Config.JOBSPY_ENABLED or Config.WELLFOUND_ENABLED or
-            Config.WELLFOUND_FETCH_ONLY):
-        from src.registry.catalogs import reconcile_code_catalogs
-        reconcile_code_catalogs(include_niche=Config.NICHE_ENABLED,
-                                include_jobspy=Config.JOBSPY_ENABLED,
-                                include_wellfound=(Config.WELLFOUND_ENABLED or
-                                                   Config.WELLFOUND_FETCH_ONLY))
-
-    if Config.NICHE_ENABLED:
-        from src.registry import listings as _listings
-        def _prune_seen_listings():
-            _listings.prune_seen()
-
-        # Daily: expire cache entries not seen for LISTING_SEEN_TTL_DAYS, so every job is
-        # re-parsed at least weekly (picks up edits, bounds the table).
-        scheduler.add_job(_prune_seen_listings, trigger="interval", hours=24,
-                          id="listing_seen_prune", executor="blocking_pool",
-                          misfire_grace_time=_grace(hours=24),
-                          coalesce=True, max_instances=1)
-
-    # --- Registry reconcile: keep SQLite in sync with the Mongo catalog on an interval, so a
-    # BigQuery refresh (updates Mongo from a laptop) auto-propagates to the running server --
-    # adds new boards, retires dropped ones, never touches live polling state. No-op when the
-    # catalog fingerprint is unchanged, so it's cheap to run often. ---
-    if Config.ATS_INGESTER_ENABLED or Config.WORKDAY_ENABLED:
-        _rec_h = getattr(Config, "REGISTRY_RECONCILE_H", 6)
-        scheduler.add_job(run_registry_reconcile, trigger="interval", hours=_rec_h,
-                          id="registry_reconcile", executor="blocking_pool",
-                          misfire_grace_time=_grace(hours=_rec_h),
-                          coalesce=True, max_instances=1)
-
-        # Publish registry state (poll_tier / has_india / last_status counts) to Prometheus.
-        # This is the ONLY way to see those numbers: they are computed into local SQLite and
-        # never written back to Mongo, so `has_india` in Atlas is 0 for every board forever.
-        # Reads local SQLite only -- no Atlas round-trip, no M0 storage cost. 5 min because it
-        # is a snapshot of slow-moving state, not an event stream.
-        def _registry_gauges():
-            from src.metrics import refresh_registry_gauges
-            refresh_registry_gauges()
-
-        scheduler.add_job(_registry_gauges, trigger="interval", minutes=5,
-                          id="registry_gauges", executor="blocking_pool",
-                          misfire_grace_time=_grace(minutes=5),
-                          coalesce=True, max_instances=1)
+    # --- Durable maintenance. Every known task is due-time/lease state in the named SQLite
+    # registry, so deploys cannot reset a six-hour or daily clock. Catalog adoption is a boot
+    # contract and the first exact metrics snapshot is built before source work becomes visible.
+    # Remaining overdue tasks share one low-priority scheduler lane and execute one at a time.
+    configure_maintenance()
+    run_named_maintenance("catalog_reconcile")
+    if run_named_maintenance("registry_snapshot") is None:
+        # Prometheus state is process-local. Republish durable truth on every boot without
+        # pretending the scheduled maintenance boundary was due or moving that boundary.
+        try:
+            run_registry_snapshot()
+        except Exception:
+            logger.exception("Initial registry snapshot failed", extra={
+                "event": "registry_snapshot_boot_failed", "service": "Maintenance"})
+    scheduler.add_job(run_due_maintenance_once, trigger="interval", seconds=30,
+                      id="maintenance_lane", executor="blocking_pool",
+                      misfire_grace_time=60, coalesce=True, max_instances=1,
+                      start_date=datetime.now(timezone.utc) + timedelta(seconds=5))
 
     # --- Structured sources. Registry-backed work, including browserless Wellfound, runs
     # through one long-lived dispatcher.

@@ -42,6 +42,7 @@ class Unit:
     estimated_bytes: int = 512 * 1024
     byte_reservation: int = 0
     ingest_enabled: bool = True
+    provider: str = ""
 
 
 @dataclass
@@ -99,6 +100,7 @@ class ContinuousDispatcher:
         self.processor = None
         self._futures = {}
         self._inflight = defaultdict(int)
+        self._last_no_attempt = {}
         self.bytes = ByteBudget(int(getattr(Config, "DISPATCH_DECODED_BYTES",
                                             32 * 1024 * 1024)))
         self._lanes = self._build_lanes()
@@ -189,6 +191,7 @@ class ContinuousDispatcher:
             deadline_at=float(selected.get("deadline_at") or time.time()),
             estimated_seconds=2.0, estimated_bytes=2 * 1024 * 1024,
             ingest_enabled=not fetch_only,
+            provider="wellfound",
         )
 
     def _claim_board(self, kind):
@@ -211,12 +214,16 @@ class ContinuousDispatcher:
             adapter = WorkdayAdapter(claimed_boards=rows, claim_owner=self.owner,
                                      drain_details=False)
             deliver = bool(Config.WORKDAY_DELIVER)
+        provider = (str(row.get("ats") or "ats") if kind == "ats" else "workday")
+        if kind == "ats":
+            from src.sources.ats import ATS_NAME
+            provider = ATS_NAME.get(provider, provider)
         return Unit(kind, kind, adapter, deliver, "direct", route_key,
                     lambda: boards.release_board_claim(kind, row["id"], owner=self.owner),
                     deadline_at=float(row.get("next_poll_at") or time.time()),
                     estimated_seconds=4.0,
                     estimated_bytes=(4 * 1024 * 1024 if kind == "ats"
-                                     else 2 * 1024 * 1024))
+                                     else 2 * 1024 * 1024), provider=provider)
 
     def _claim_listing_provider(self, provider):
         scans.start_due_generations(provider, 4)
@@ -233,21 +240,24 @@ class ContinuousDispatcher:
                     f"listing:{provider}",
                     lambda: scans.release(row["work_id"], owner=self.owner),
                     deadline_at=float(row.get("deadline_at") or time.time()),
-                    estimated_seconds=2.0, estimated_bytes=1024 * 1024)
+                    estimated_seconds=2.0, estimated_bytes=1024 * 1024,
+                    provider=provider)
 
     def _claim_jobspy(self, provider):
         route = "direct" if provider == "indeed" else "phone"
-        proxy_choice = None
-        if route == "phone":
-            from src.sources.proxy_pool import get_pool
-            proxy_choice = get_pool().choose(site=provider)
-            if not proxy_choice[1]:
-                return None
         scans.start_due_generations(provider, 4)
         rows = scans.claim(provider, 1, owner=self.owner, lease_seconds=300)
         if not rows:
             return None
         row = rows[0]
+        proxy_choice = None
+        if route == "phone":
+            from src.sources.proxy_pool import get_pool
+            proxy_choice = get_pool().choose(site=provider)
+            if not proxy_choice[1]:
+                scans.release(row["work_id"], owner=self.owner)
+                self._record_no_attempt(provider, provider, "no_healthy_phone")
+                return None
         route_key = (f"phone:{proxy_choice[0]}:{provider}" if proxy_choice
                      else "direct:indeed")
         adapter = JobSpyAdapter(
@@ -260,7 +270,7 @@ class ContinuousDispatcher:
                     lambda: scans.release(row["work_id"], owner=self.owner),
                     deadline_at=float(row.get("deadline_at") or time.time()),
                     estimated_seconds=5.0 if route == "phone" else 2.0,
-                    estimated_bytes=1024 * 1024)
+                    estimated_bytes=1024 * 1024, provider=provider)
 
     def _claim_detail(self, provider):
         proxy_choice = None
@@ -268,6 +278,7 @@ class ContinuousDispatcher:
             from src.sources.proxy_pool import get_pool
             proxy_choice = get_pool().choose(site="linkedin")
             if not proxy_choice[1]:
+                self._record_no_attempt("linkedin", "linkedin-detail", "no_healthy_phone")
                 return None
         rows = detail_work.claim(provider, 1, lease_seconds=300)
         if not rows:
@@ -297,7 +308,19 @@ class ContinuousDispatcher:
                     lambda: detail_work.release(row["work_key"]),
                     deadline_at=float(row.get("next_attempt_at") or time.time()),
                     estimated_seconds=4.0 if route == "phone" else 2.0,
-                    estimated_bytes=256 * 1024)
+                    estimated_bytes=256 * 1024, provider=provider)
+
+    def _record_no_attempt(self, provider, lane, reason):
+        now = time.time()
+        key = (provider, lane, reason)
+        if now - self._last_no_attempt.get(key, 0) < 60:
+            return
+        self._last_no_attempt[key] = now
+        metrics.work_units.labels(provider=provider, lane=lane, outcome="no_attempt").inc()
+        logger.warning("Dispatcher work blocked before attempt", extra={
+            "event": "dispatcher_no_attempt", "service": "Dispatcher",
+            "provider": provider, "lane": lane, "reason": reason,
+        })
 
     # --------------------------------------------------------------- admission
     def _admit(self, unit):
@@ -509,6 +532,11 @@ class ContinuousDispatcher:
         unit = fetched.unit
         with run_context(f"dispatch_{unit.lane}"):
             if fetched.error is not None:
+                provider = unit.provider or unit.source_name
+                metrics.work_units.labels(provider=provider, lane=unit.lane,
+                                          outcome="transient_failure").inc()
+                metrics.work_unit_seconds.labels(provider=provider, lane=unit.lane).observe(
+                    fetched.fetch_ms / 1000.0)
                 logger.error("Dispatcher fetch unit failed", exc_info=(
                     type(fetched.error), fetched.error, fetched.error.__traceback__), extra={
                     "event": "dispatcher_unit_failed", "service": "Dispatcher",
@@ -534,6 +562,16 @@ class ContinuousDispatcher:
                 if callable(commit):
                     commit(stats)
                 outcome = getattr(unit.adapter, "run_outcome", "success")
+                typed = ("empty_success" if not fetched.raws and outcome == "success" else
+                         "partial" if outcome == "degraded" else
+                         outcome if outcome in {"success", "empty_success", "blocked",
+                                                "transient_failure", "permanent_failure",
+                                                "partial"} else "success")
+                provider = unit.provider or unit.source_name
+                metrics.work_units.labels(provider=provider, lane=unit.lane,
+                                          outcome=typed).inc()
+                metrics.work_unit_seconds.labels(provider=provider, lane=unit.lane).observe(
+                    fetched.fetch_ms / 1000.0 + time.perf_counter() - started)
                 self.db.record_source_health(unit.source_name, ok=True, outcome=outcome,
                                              counts=stats)
                 metrics.record_ingest(unit.source_name, stats)
@@ -548,6 +586,11 @@ class ContinuousDispatcher:
                     "pipeline_ms": int((time.perf_counter() - started) * 1000),
                 })
             except Exception as exc:
+                provider = unit.provider or unit.source_name
+                metrics.work_units.labels(provider=provider, lane=unit.lane,
+                                          outcome="transient_failure").inc()
+                metrics.work_unit_seconds.labels(provider=provider, lane=unit.lane).observe(
+                    fetched.fetch_ms / 1000.0 + time.perf_counter() - started)
                 metrics.record_source_run(unit.source_name, ok=False,
                                           duration_seconds=fetched.fetch_ms / 1000.0)
                 logger.exception("Dispatcher pipeline unit failed", extra={

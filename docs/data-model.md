@@ -167,6 +167,12 @@ one last-known-good version/fingerprint/generation per provider. `health_scopes`
 bounded current safety state for `provider`, `device`, `phone_route`, and `contract`; it is not an
 unbounded request log.
 
+`detail_work`, `scan_generations`, and `scan_work` are restart-safe continuation ledgers for
+mandatory job details and complete paginated traversals. `maintenance_tasks` gives each named
+housekeeping task an anchored due boundary, last success, typed failure retry, and fenced short
+lease. Deploys therefore do not reset six-hour/daily work. See
+[durable maintenance and provider observability](durable-maintenance-and-provider-observability.md).
+
 ---
 
 ## Design decisions & rationale

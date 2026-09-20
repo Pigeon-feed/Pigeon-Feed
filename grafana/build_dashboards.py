@@ -432,6 +432,51 @@ def build_engine():
     P = []
     A = P.append
 
+    A(bargauge(26, "Provider lanes enabled", [q(
+        "feed_provider_enabled", "{{provider}} {{lane}}")],
+        desc="Every fixed provider/lane is explicit: 1 enabled, 0 disabled. A missing row is a "
+             "metrics defect, never interpreted as an intentional off switch.",
+        unit="short", decimals=0, mn=0, thr=thresholds((None, RED), (1, GREEN))))
+
+    A(timeseries(27, "Exact durable queue state", [q(
+        'sum by (provider, lane, state) (feed_queue_units)',
+        "{{provider}} {{lane}} {{state}}")],
+        desc="One exact cached SQLite snapshot each minute. Runnable, leased, retry-wait, "
+             "not-due and terminal work are separate; adapter-level success cannot hide a "
+             "provider that received no service.",
+        unit="short", decimals=0, mn=0, axis_label="units",
+        custom=ts_custom(stack="normal", fillOpacity=30)))
+
+    A(bargauge(28, "Oldest due by provider/lane", [q(
+        "feed_queue_oldest_due_age_seconds", "{{provider}} {{lane}}")],
+        desc="True lateness from next_poll_at, including work never attempted. This replaces "
+             "the misleading last-checked clock that reported zero for never-polled debt.",
+        unit="s", decimals=0, mn=0,
+        thr=thresholds((None, GREEN), (3600, AMBER), (21600, RED))))
+
+    A(timeseries(29, "Work-unit outcomes per hour", [q(
+        'sum by (provider, lane, outcome) (rate(feed_work_units_total[30m])) * 3600',
+        "{{provider}} {{lane}} {{outcome}}")],
+        desc="Provider/work-unit boundary, not parent adapter ticks. `empty_success` is useful "
+             "service; `no_attempt` means due work had no usable route; typed failures remain "
+             "visible even when a sibling provider succeeds.",
+        unit="short", decimals=1, mn=0, axis_label="units/hour",
+        custom=ts_custom(fillOpacity=10)))
+
+    A(bargauge(30, "Maintenance overdue", [q(
+        "feed_maintenance_overdue_age_seconds", "{{task}}")],
+        desc="Durable anchored schedules survive deploys. A failed task stays overdue and waits "
+             "only for bounded retry; successful runs advance from the scheduled boundary.",
+        unit="s", decimals=0, mn=0,
+        thr=thresholds((None, GREEN), (300, AMBER), (3600, RED))))
+
+    A(stat(31, "Exact snapshot age", [q(
+        "time() - feed_registry_snapshot_completed_timestamp_seconds", "age")],
+        desc="Must stay below two 60-second snapshot intervals. A failed refresh retains the "
+             "previous complete values and lets this age become visibly stale.",
+        unit="s", decimals=0,
+        thr=thresholds((None, GREEN), (120, AMBER), (300, RED))))
+
     A(timeseries(1, "Polling units by tier", [q(
         'sum by (kind, poll_tier) (feed_registry_boards{kind=~"$kind"})',
         "{{kind}} {{poll_tier}}")],
@@ -498,8 +543,8 @@ def build_engine():
 
     A(stat(7, "Longest-unpolled unit", [q(
         'feed_registry_oldest_check_age_seconds{kind=~"$kind"}', "{{kind}}")],
-        desc="Age of the least-recently-checked ACTIVE unit, per kind. Rendered in seconds so "
-             "Grafana picks the readable scale by itself.",
+        desc="Compatibility view of true oldest due age, derived from next_poll_at. Never-polled "
+             "work is included instead of incorrectly reading as zero.",
         unit="s", decimals=1,
         thr=thresholds((None, GREEN), (172800, AMBER), (604800, RED))))
 
@@ -707,6 +752,10 @@ def build_engine():
              "not an indexed label, so it is searchable without exploding the stream count."))
 
     rows = [
+        row("Provider-first operational state",
+            [("panel-26", 8, 7), ("panel-28", 10, 7), ("panel-31", 6, 7),
+             ("panel-27", 12, 9), ("panel-29", 12, 9),
+             ("panel-30", 24, 7)]),
         row("Registry: is the poller keeping up?",
             [("panel-1", 12, 8), ("panel-2", 12, 8),
              ("panel-3", 8, 7), ("panel-7", 4, 7), ("panel-4", 6, 7), ("panel-6", 6, 7)]),

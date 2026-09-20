@@ -53,8 +53,9 @@ def test_every_scheduled_job_is_singleton_and_coalesces():
 def test_the_jobs_we_expect_are_all_there():
     """Guards the two properties above against silently passing on an empty match."""
     ids = set(_job_ids())
+    assert {"maintenance_lane", "detail_enrich_job", "delivery_job"} <= ids
     assert {"janitor_job", "capacity_check", "registry_reconcile", "registry_gauges",
-            "detail_enrich_job", "delivery_job", "listing_seen_prune"} <= ids
+            "listing_seen_prune"}.isdisjoint(ids), "durable tasks must have one owner"
 
 
 # ------------------------------------------------------------------ the helper itself

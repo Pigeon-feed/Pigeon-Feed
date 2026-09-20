@@ -4,6 +4,7 @@ import time
 from collections import defaultdict
 
 import pytest
+from prometheus_client import REGISTRY
 
 from src.config import Config
 from src.dispatch.continuous import ByteBudget, ContinuousDispatcher, Lane, Unit
@@ -24,6 +25,7 @@ def _dispatcher(byte_total=32 * 1024 * 1024):
     dispatch.max_workers = 32
     dispatch._futures = {}
     dispatch._inflight = defaultdict(int)
+    dispatch._last_no_attempt = {}
     dispatch.bytes = ByteBudget(byte_total)
     dispatch._lanes = []
     dispatch.stop_event = __import__("threading").Event()
@@ -100,3 +102,30 @@ def test_every_hidden_board_request_returns_to_the_broker(monkeypatch):
     result = dispatch._fetch(unit)
     assert result.error is None
     assert admitted == [unit, unit], "the outer admission pays only for request one"
+
+
+def test_jobspy_without_healthy_phone_releases_work_and_throttles_no_attempt(monkeypatch):
+    dispatch = _dispatcher()
+    dispatch.owner = "dispatcher-test"
+    released = []
+    work = {"work_id": "scan-1", "deadline_at": time.time()}
+    monkeypatch.setattr("src.dispatch.continuous.scans.start_due_generations",
+                        lambda *args, **kwargs: 1)
+    monkeypatch.setattr("src.dispatch.continuous.scans.claim",
+                        lambda *args, **kwargs: [work])
+    monkeypatch.setattr("src.dispatch.continuous.scans.release",
+                        lambda work_id, owner: released.append((work_id, owner)))
+
+    class NoPhone:
+        @staticmethod
+        def choose(site=None):
+            return None, None
+
+    monkeypatch.setattr("src.sources.proxy_pool.get_pool", lambda: NoPhone())
+    labels = {"provider": "linkedin", "lane": "linkedin", "outcome": "no_attempt"}
+    before = REGISTRY.get_sample_value("feed_work_units_total", labels) or 0
+    assert dispatch._claim_jobspy("linkedin") is None
+    assert dispatch._claim_jobspy("linkedin") is None
+    after = REGISTRY.get_sample_value("feed_work_units_total", labels) or 0
+    assert released == [("scan-1", "dispatcher-test"), ("scan-1", "dispatcher-test")]
+    assert after == before + 1, "an unavailable route is visible without log/metric storms"

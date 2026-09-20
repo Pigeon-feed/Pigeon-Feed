@@ -563,3 +563,15 @@ Telegram as an operational proof—not a coverage or accuracy estimate. **Why:**
 are valid observations, forcing cadence would bias the source system, and accuracy already belongs
 to frozen human review. The final feed and bot suites passed 2,252 and 1,247 tests. **Status:**
 Development accepted; not deployed.
+
+## 2026-09-21 — Persist maintenance cadence and publish provider-first queue truth
+
+**Decision:** Store every periodic maintenance boundary, retry, and fenced lease in the registry
+SQLite database. APScheduler owns only one 30-second pump and cannot reset six-hour/daily clocks
+on deployment. Build one exact bounded-label snapshot across board, listing, detail, scan, and
+maintenance queues; preserve the last complete metric set when a read fails and explicitly publish
+disabled providers. **Why:** process-relative interval jobs can be starved indefinitely by frequent
+restarts, while adapter-level success hides a failed sibling provider and incremental gauges retain
+vanished labels. Empty success, blocked/no-attempt, partial work, and typed failures must remain
+distinct. **Status:** Implemented and tested; not deployed. See
+[`durable-maintenance-and-provider-observability.md`](durable-maintenance-and-provider-observability.md).
