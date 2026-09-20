@@ -9,12 +9,14 @@ so the India filter is applied here. 'Posted X Days Ago' -> real date.
 curl_cffi sessions are not safe to share across threads, so each pool thread gets its own
 (thread-local) session.
 """
+import hashlib
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import List, Optional
 
 from src import metrics
 from src.adapters.base import RawJob
+from src.registry.contracts import INDIA_CLASSIFICATION_VERSION
 
 _local = threading.local()
 
@@ -88,14 +90,16 @@ class WorkdayAdapter:
                     "event_category": "source", "status": "error",
                     "board_host": b.get("host", ""), "board_tenant": b.get("tenant", "")},
                     exc_info=True)
-                return {"board": b, "raws": [], "india_count": 0, "total": 0, "ok": False}
+                return {"board": b, "raws": [], "india_count": 0, "total": 0,
+                        "outcome": "failed", "failure_kind": "schema", "ok": False}
 
         def _fetch_board_inner(b):
             try:
                 jobs, total = _fetch(_thread_session(), b["host"], b["tenant"], b["site"],
                                      pages=self.pages)
             except Exception:
-                return {"board": b, "raws": [], "india_count": 0, "total": 0, "ok": False}
+                return {"board": b, "raws": [], "india_count": 0, "total": 0,
+                        "outcome": "failed", "failure_kind": "transient", "ok": False}
             raws, seen, tech_count = [], set(), 0
             newest_pub = None
             # Collect jobs that pass India+tech filter, with their external paths.
@@ -130,6 +134,20 @@ class WorkdayAdapter:
 
             metrics.record_gate("workday", "myworkdayjobs.com",
                                 seen=n_seen, not_india=n_not_india)
+
+            snapshot_fingerprint = hashlib.sha256(
+                "\n".join(sorted(str(p["url"]) for p in passing)).encode("utf-8")
+            ).hexdigest()
+            if (b.get("poll_tier") == "dormant" and
+                    b.get("snapshot_fingerprint") == snapshot_fingerprint and
+                    b.get("classification_version") == INDIA_CLASSIFICATION_VERSION):
+                return {"board": b, "raws": [],
+                        "india_count": int(b.get("india_count") or 0),
+                        "total": int(b.get("total_count") or 0), "ok": True,
+                        "outcome": "not_modified", "etag_changed": False,
+                        "etag": None, "validator_scope": "workday:india-listing:v1",
+                        "classification_version": INDIA_CLASSIFICATION_VERSION,
+                        "snapshot_fingerprint": snapshot_fingerprint}
 
             # Fetch JDs for passing jobs (concurrent, batched with jitter)
             if passing:
@@ -167,8 +185,12 @@ class WorkdayAdapter:
                           and (tech_count / max(total, 1)) >= 0.30)
 
             return {"board": b, "raws": raws, "india_count": len(raws), "total": total,
-                    "ok": True, "last_india_seen": newest_pub,
-                    "tech_heavy": tech_heavy, "etag_changed": True, "etag": None}
+                    "ok": True, "outcome": "empty" if not total else "changed",
+                    "last_india_seen": newest_pub,
+                    "tech_heavy": tech_heavy, "etag_changed": True, "etag": None,
+                    "validator_scope": "workday:india-listing:v1",
+                    "classification_version": INDIA_CLASSIFICATION_VERSION,
+                    "snapshot_fingerprint": snapshot_fingerprint}
 
         # Fallback matches Config (was 24, the pre-redesign value; unreachable but misleading).
         workers = getattr(Config, "WORKDAY_FETCH_WORKERS", 4)

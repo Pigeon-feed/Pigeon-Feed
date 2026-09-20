@@ -64,11 +64,54 @@ def test_bootstrap_maps_polling_state(reg):
     assert stripe["source"] == "migrated"
     acme = dict(conn.execute("SELECT * FROM ats_boards WHERE id='lv:acme'").fetchone())
     assert acme["last_india_seen"] is None            # no India in the catalog
-    assert acme["poll_tier"] == "dormant"             # Mongo saw no India -> rare re-check, not probation
+    assert acme["poll_tier"] == "new"                 # legacy false is unknown during recovery
+    assert acme["recovery_pending"] == 1
 
 
 def test_bootstrap_empty_catalog_noop(reg):
     assert boards.bootstrap_from_mongo("ats", _catalog([])) == 0
+
+
+def test_production_cold_registry_requires_explicit_authorization(reg):
+    with pytest.raises(RuntimeError, match="cold_registry_detected"):
+        boards.bootstrap_from_mongo(
+            "ats", _catalog([_ats_doc("gh:stripe")]), allow_cold_recovery=False,
+        )
+
+
+def test_cold_recovery_release_rate_is_bounded_to_1800_per_hour(reg):
+    col = _catalog([_ats_doc(f"gh:{i:04d}") for i in range(1801)])
+    boards.bootstrap_from_mongo("ats", col, now=1_800_000_000,
+                                allow_cold_recovery=True)
+    rows = rdb.connect().execute(
+        "SELECT next_poll_at FROM ats_boards WHERE is_active=1 ORDER BY next_poll_at"
+    ).fetchall()
+    assert rows[0][0] == 1_800_000_000
+    assert rows[1799][0] < 1_800_003_600
+    assert rows[1800][0] == 1_800_003_600
+
+
+def test_cold_recovery_rejects_more_than_supported_active_boards(reg):
+    class OversizedCatalog:
+        def count_documents(self, query):
+            return 43_201
+
+    with pytest.raises(RuntimeError, match="cold_registry_capacity_exceeded"):
+        boards.bootstrap_from_mongo(
+            "ats", OversizedCatalog(), allow_cold_recovery=True,
+        )
+
+
+def test_recovery_claims_reserve_capacity_for_regular_work(reg):
+    col = _catalog([_ats_doc(f"gh:r{i}") for i in range(8)])
+    boards.bootstrap_from_mongo("ats", col, now=100, allow_cold_recovery=True)
+    conn = rdb.connect()
+    conn.execute("UPDATE ats_boards SET next_poll_at=0")
+    conn.execute("UPDATE ats_boards SET recovery_pending=0 WHERE id='gh:r7'")
+    conn.commit()
+    due = boards.get_due_boards("ats", limit=4, now=1000)
+    assert len(due) == 4
+    assert sum(row["recovery_pending"] for row in due) == 3
 
 
 # ---------------------------------------------------------------- due-board reads
@@ -87,6 +130,21 @@ def test_inactive_boards_not_returned(reg):
     boards.bootstrap_from_mongo("ats", _catalog([_ats_doc("as:dead", is_active=False)]))
     future = int(time.time()) + 400 * 3600
     assert boards.get_due_boards("ats", limit=10, now=future) == []
+
+
+def test_open_ats_provider_does_not_consume_healthy_provider_capacity(reg):
+    from src.registry import health
+    boards.bootstrap_from_mongo(
+        "ats", _catalog([_ats_doc("gh:blocked"), _ats_doc("lv:healthy")]),
+    )
+    conn = rdb.connect()
+    conn.execute("UPDATE ats_boards SET next_poll_at=0")
+    conn.commit()
+    health.record(
+        "provider", "ats:gh", state="open", now=100, cooldown_until=10_000,
+    )
+    due = boards.get_due_boards("ats", limit=1, now=1_000)
+    assert [row["id"] for row in due] == ["lv:healthy"]
 
 
 # ---------------------------------------------------------------- result writes
@@ -167,6 +225,23 @@ def test_reconcile_retires_dropped_boards(reg):
     row = dict(rdb.connect().execute(
         "SELECT is_active, last_status FROM ats_boards WHERE id='gh:c'").fetchone())
     assert row["is_active"] == 0 and row["last_status"] == "retired"
+
+
+def test_reconcile_honours_catalog_activation_without_resetting_cadence(reg):
+    col = _catalog([_ats_doc("gh:a")])
+    boards.bootstrap_from_mongo("ats", col)
+    conn = rdb.connect()
+    conn.execute("UPDATE ats_boards SET next_poll_at=123456, poll_tier='fast' WHERE id='gh:a'")
+    conn.commit()
+    col.update_one({"_id": "gh:a"}, {"$set": {"is_active": False}})
+    col.database["registry_meta"].insert_one({"_id": "ats_boards_version", "version": 2})
+    result = boards.reconcile_from_mongo("ats", col)
+    row = dict(conn.execute(
+        "SELECT is_active,last_status,next_poll_at,poll_tier FROM ats_boards WHERE id='gh:a'"
+    ).fetchone())
+    assert result["deactivated"] == 1
+    assert row == {"is_active": 0, "last_status": "retired",
+                   "next_poll_at": 123456, "poll_tier": "fast"}
 
 
 def test_reconcile_guards_against_truncated_catalog(reg):

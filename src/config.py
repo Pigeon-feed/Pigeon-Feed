@@ -162,6 +162,11 @@ class Config:
     # Local SQLite: the board catalog plus live polling state, and the listing queue.
     # MUST sit on a Docker volume in prod, or a redeploy wipes the schedule.
     REGISTRY_DB_PATH = os.getenv("REGISTRY_DB_PATH", "data/registry.db")
+    # A production-empty registry is exceptional and must be explicitly authorized once.
+    # Development/test databases are intentionally disposable, so they opt in by default.
+    REGISTRY_ALLOW_COLD_RECOVERY = _flag(
+        "REGISTRY_ALLOW_COLD_RECOVERY", "1" if _DEV else "0"
+    )
     METRICS_PORT = _int_env("METRICS_PORT", 9109)          # Prometheus port Alloy scrapes
     LOG_LEVEL = logging.DEBUG if os.getenv("LOG_LEVEL") == "DEBUG" else logging.INFO
 
@@ -346,9 +351,9 @@ class Config:
     POLL_SLOW_H = 12.0         # HPS 2: stale but not dead
     POLL_FLOOR_H = 24.0        # HPS 1: floor cadence
     POLL_NEW_H = 3.0           # probation, before a board has been judged
-    POLL_DORMANT_H = 168.0     # 7d: alive but never yields India jobs
+    POLL_DORMANT_H = 20.0      # observation deadline: never leave a live board unseen >20h
     POLL_PROBATION_CHECKS = 3    # empty-India checks before a board goes dormant
-    POLL_MAX_BOARD_FAILURES = 8  # consecutive errors before a board is deactivated
+    POLL_MAX_BOARD_FAILURES = 8  # legacy compatibility; failures no longer own membership
 
     # Reconcile SQLite from the Mongo catalog, so a BigQuery refresh propagates with no manual
     # step. Fingerprint-gated, so the heavy diff runs only when the catalog actually changed.

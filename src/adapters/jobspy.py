@@ -73,6 +73,7 @@ class JobSpyAdapter:
         self.results_per_query = results_per_query
         self._pending_seen = []
         self._pending_results = []
+        self.run_outcome = "success"
 
     # ------------------------------------------------------------------ fetch
 
@@ -83,12 +84,6 @@ class JobSpyAdapter:
 
         from src.sources.proxy_pool import get_throttle
 
-        specs = js.seed_specs()
-        from src.sources.query_vocabulary import QUERY_VOCABULARY_VERSION
-        reconciliation = listings.reconcile_targets(
-            "jobspy", specs, QUERY_VOCABULARY_VERSION, min_expected=100)
-        logger.info("JobSpy target vocabulary reconciled", extra={
-            "event": "jobspy_targets_reconciled", "service": "JobSpy", **reconciliation})
         pool, throttle = get_pool(), get_throttle()
 
         due = self._claim(listings, js, pool, throttle)
@@ -149,8 +144,25 @@ class JobSpyAdapter:
 
             # A block or an error is NOT exhaustion -- the query is still valid, the board just
             # refused us. `ok=False` backs the target off and keeps it queued.
+            if verdict == js.OK:
+                outcome, failure_kind = "changed", None
+            elif verdict == js.EMPTY:
+                outcome, failure_kind = "empty", None
+            elif verdict == js.BLOCKED:
+                outcome, failure_kind = "failed", "policy"
+            elif verdict == js.BROKEN:
+                outcome, failure_kind = "failed", "schema"
+            elif verdict == js.PROXY_ERROR:
+                # No usable phone means the work was never attempted.  It is capacity
+                # deferral, not evidence that the target itself is broken.
+                no_route = not pool.configured or pool.all_benched()
+                outcome = "deferred" if no_route else "failed"
+                failure_kind = "capacity" if no_route else "transient"
+            else:
+                outcome, failure_kind = "failed", "transient"
             self._pending_results.append({
-                "target": target, "ok": verdict in (js.OK, js.EMPTY),
+                "target": target, "outcome": outcome, "failure_kind": failure_kind,
+                "ok": outcome in {"changed", "empty"},
                 "rows_seen": meta.get("rows_seen", 0), "new_rows": meta.get("new_rows", 0),
                 "exhausted": False})
 
@@ -183,16 +195,16 @@ class JobSpyAdapter:
             **self._freshness(fresh_rows),
             "queue_active": active})
 
-        # Raise ONLY when every target we tried was `broken` -- a bad site name, a schema change,
-        # the library failing against a redesign. That is our problem and the breaker should
-        # count it.
-        #
-        # Blocks and proxy exhaustion deliberately do NOT raise. Both are expected weather here:
-        # LinkedIn and Naukri fingerprint more than IP, and the proxies are phones that go out of
-        # signal. Treating either as a run failure would trip the breaker and pause the whole
-        # source -- including Indeed, which needs no proxy and was working fine.
-        if attempted and ok_count == 0 and broken_count == attempted:
-            raise RuntimeError(f"all {attempted} jobspy targets failed this tick (broken)")
+        # Provider-local failures are persisted on their targets.  They must not trip the
+        # adapter-wide breaker and pause a healthy provider (for example Indeed because
+        # LinkedIn changed schema).  The orchestrator records this as degraded/deferred while
+        # still committing every completed target.
+        if attempted and ok_count < attempted:
+            self.run_outcome = "degraded"
+        elif not attempted and getattr(self, "_deferred_proxied", 0):
+            self.run_outcome = "deferred"
+        else:
+            self.run_outcome = "success"
         return out
 
     # ------------------------------------------------------------------ helpers
@@ -223,6 +235,7 @@ class JobSpyAdapter:
                 # Degrade rather than fail: with no usable phone we simply do not schedule the
                 # proxied boards this tick, and Indeed keeps producing.
                 if not proxies_up or self._site_cooling(t["kind"]):
+                    deferred_prox += 1
                     continue
                 if prox_budget <= 0:
                     deferred_prox += 1

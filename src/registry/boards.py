@@ -8,8 +8,13 @@ import time
 
 from src.config import Config, logger
 from src.registry import db as rdb
+from src.registry import health
+from src.registry.contracts import (INDIA_CLASSIFICATION_VERSION,
+                                    RECOVERY_MAX_ACTIVE_BOARDS,
+                                    RECOVERY_VISITS_PER_HOUR)
 from src.registry.tiering import (apply_result, compute_tier, jitter,
                                   spread_offset, tier_interval_seconds)
+from src.registry.outcomes import normalize_result
 
 _TABLES = {"ats": rdb.ATS_TABLE, "workday": rdb.WORKDAY_TABLE}
 # identity columns per kind (everything else is shared polling state)
@@ -19,6 +24,9 @@ _IDENTITY = {"ats": ("ats", "slug", "company_name", "board_url"),
 _POLL_COLS = ("total_count", "india_count", "has_india", "is_blocked", "is_active",
               "last_india_seen", "last_checked_at", "last_status",
               "consecutive_failures", "probation_checks", "poll_tier", "etag",
+              "fetch_outcome", "failure_kind", "health_state", "last_success_at",
+              "retry_after_at", "validator_scope", "classification_version",
+              "snapshot_fingerprint", "recovery_pending", "first_observed_at",
               "next_poll_at", "added_at", "source")
 
 
@@ -43,11 +51,35 @@ def get_due_boards(kind, limit, now=None):
     The cap is what bounds a run's wall-clock + memory."""
     now = now if now is not None else _now()
     table = _table(kind)
+    limit = max(0, int(limit))
     with rdb._lock:
-        cur = rdb.connect().execute(
-            f"SELECT * FROM {table} WHERE is_active=1 AND next_poll_at<=? "
-            f"ORDER BY next_poll_at ASC LIMIT ?", (now, int(limit)))
-        return [dict(r) for r in cur.fetchall()]
+        conn = rdb.connect()
+        # Cold/rebaseline first visits get a bounded 75% lane. The remaining quarter protects
+        # already-productive work and retries; either lane may borrow unused capacity.
+        recovery_cap = min(limit, int(limit * .75))
+        recovery = [dict(r) for r in conn.execute(
+            f"SELECT * FROM {table} WHERE is_active=1 AND recovery_pending=1 "
+            "AND next_poll_at<=? ORDER BY next_poll_at ASC LIMIT ?",
+            (now, max(limit, limit * 4)),
+        ).fetchall()]
+        regular = [dict(r) for r in conn.execute(
+            f"SELECT * FROM {table} WHERE is_active=1 AND recovery_pending=0 "
+            "AND next_poll_at<=? ORDER BY next_poll_at ASC LIMIT ?",
+            (now, max(limit, limit * 4)),
+        ).fetchall()]
+    provider_of = ((lambda row: f"ats:{row.get('ats')}") if kind == "ats"
+                   else (lambda row: f"workday:{str(row.get('host') or '').lower()}"))
+    recovery = health.filter_provider_eligible(recovery, provider_of, now=now)
+    regular = health.filter_provider_eligible(regular, provider_of, now=now)
+    selected = recovery[:recovery_cap]
+    selected.extend(regular[:limit - len(selected)])
+    selected_ids = {r["id"] for r in selected}
+    extras = sorted(
+        (r for r in recovery + regular if r["id"] not in selected_ids),
+        key=lambda row: row["next_poll_at"],
+    )
+    selected.extend(extras[:limit - len(selected)])
+    return sorted(selected, key=lambda row: row["next_poll_at"])
 
 
 def count_due_boards(kind, now=None):
@@ -81,21 +113,42 @@ def record_board_results(kind, results, now=None):
     """
     now = now if now is not None else _now()
     table = _table(kind)
+    results = list(results)
     updates = []
+    observations = {}
     for r in results:
         board = r["board"]
+        normalized = normalize_result(
+            outcome=r.get("outcome"), failure_kind=r.get("failure_kind"),
+            ok=r.get("ok", True), empty=bool(r.get("ok", True) and not r.get("total")),
+            not_modified=r.get("etag_changed") is False,
+            partial=r.get("partial", False), deferred=r.get("deferred", False),
+            retry_after_at=r.get("retry_after_at"),
+        )
         upd = apply_result(board, india_count=r.get("india_count", 0),
                            ok=r.get("ok", True), total=r.get("total", 0), now=now,
                            last_india_seen=r.get("last_india_seen"),
                            tech_heavy=r.get("tech_heavy", False),
-                           etag_changed=r.get("etag_changed", True))
+                           etag_changed=r.get("etag_changed", True), result=normalized)
         # Persist the new ETag (fetcher returns it; None for non-cacheable platforms)
-        new_etag = r.get("etag")
-        if new_etag is not None:
-            upd["etag"] = new_etag
+        # Presence matters: a full 200 response without a validator must CLEAR the old
+        # validator.  Otherwise a later conditional request can validate a different
+        # representation against stale state.
+        if "etag" in r:
+            upd["etag"] = r.get("etag")
+        for field in ("validator_scope", "classification_version", "snapshot_fingerprint"):
+            if r.get(field) is not None:
+                upd[field] = r[field]
         cols = list(upd.keys())
         updates.append((", ".join(f"{c}=?" for c in cols),
                         [upd[c] for c in cols] + [board["id"]]))
+        provider = (f"ats:{board.get('ats')}" if kind == "ats"
+                    else f"workday:{str(board.get('host') or '').lower()}")
+        observations.setdefault(provider, []).append({
+            "target_id": board["id"], "outcome": normalized.outcome.value,
+            "failure_kind": normalized.failure_kind.value if normalized.failure_kind else None,
+            "retry_after_at": normalized.retry_after_at,
+        })
     if not updates:
         return 0
     # RETIREMENT WINS OVER AN IN-FLIGHT RESULT. reconcile_from_mongo and the source runs are
@@ -106,12 +159,15 @@ def record_board_results(kind, results, now=None):
     # Guarding on last_status skips exactly those rows and leaves every other update untouched.
     with rdb._lock:
         conn = rdb.connect()
+        updated = 0
         for set_clause, params in updates:
-            conn.execute(
+            updated += conn.execute(
                 f"UPDATE {table} SET {set_clause} "
-                f"WHERE id=? AND COALESCE(last_status, '') != 'retired'", params)
+                f"WHERE id=? AND COALESCE(last_status, '') != 'retired'", params).rowcount or 0
         conn.commit()
-    return len(updates)
+    for provider, batch in observations.items():
+        health.classify_provider_batch(provider, batch, now=now)
+    return updated
 
 
 # ---------------------------------------------------------------- seeding
@@ -145,7 +201,7 @@ def _mongo_to_row(kind, d, now):
         # Mongo ALREADY checked this board and saw no India job -> don't put it in aggressive
         # "new" probation (that's for never-checked seeds). Seed it 'dormant' so the initial
         # sweep prioritizes the boards that actually yield India jobs; the dormant cadence
-        # (POLL_DORMANT_H, default 7d) still re-checks it in case it starts hiring in India.
+        # (POLL_DORMANT_H, capped at 20h) still re-checks it in case it starts hiring in India.
         last_india = None
         tier = "dormant"
     row = {
@@ -165,6 +221,13 @@ def _mongo_to_row(kind, d, now):
         "consecutive_failures": 0,
         "probation_checks": 0,
         "poll_tier": tier,
+        "health_state": "closed",
+        "fetch_outcome": None,
+        "failure_kind": None,
+        "last_success_at": last_checked,
+        "retry_after_at": None,
+        "recovery_pending": 1,
+        "first_observed_at": None,
         "next_poll_at": now + spread_offset(str(d.get("_id")), tier_interval_seconds(tier)),
         "added_at": _epoch(d.get("added_at")) or now,
         "source": "migrated",
@@ -190,21 +253,61 @@ def _insert_rows(kind, rows, *, replace=True):
     return len(rows)
 
 
-def bootstrap_from_mongo(kind, mongo_col, now=None):
-    """Seed SQLite from the durable Mongo catalog IF the table is empty (fresh box or
-    wiped volume). No-op once populated — so it never clobbers live polling state.
-    Returns rows inserted."""
-    if count_boards(kind) > 0:
+def bootstrap_from_mongo(kind, mongo_col, now=None, *, allow_cold_recovery=None):
+    """Deliberately recover an empty registry from the durable catalog in bounded chunks."""
+    marker = f"{kind}_bootstrap_state"
+    current = count_boards(kind)
+    if current > 0 and _meta_get(marker) != "in_progress":
+        _meta_set(marker, "complete")
         return 0
     now = now if now is not None else _now()
-    docs = list(mongo_col.find({}))
-    if not docs:
+    total = int(mongo_col.count_documents({}))
+    if not total:
         return 0
-    n = _insert_rows(kind, [_mongo_to_row(kind, d, now) for d in docs])
+    allowed = (getattr(Config, "REGISTRY_ALLOW_COLD_RECOVERY", False)
+               if allow_cold_recovery is None else bool(allow_cold_recovery))
+    if not allowed:
+        raise RuntimeError(
+            f"cold_registry_detected:{kind}: {total} catalog rows require explicit recovery"
+        )
+    active = int(mongo_col.count_documents({"is_active": {"$ne": False}}))
+    if kind == "ats" and active > RECOVERY_MAX_ACTIVE_BOARDS:
+        raise RuntimeError(
+            f"cold_registry_capacity_exceeded:{active}>{RECOVERY_MAX_ACTIVE_BOARDS}"
+        )
+    logger.critical("Cold registry recovery authorized", extra={
+        "event": "cold_registry_detected", "service": "Registry", "kind": kind,
+        "catalog_rows": total, "active_rows": active,
+        "release_per_hour": RECOVERY_VISITS_PER_HOUR,
+    })
+    _meta_set(marker, "in_progress")
+    inserted = 0
+    recovery_index = 0
+    batch = []
+    cursor = mongo_col.find({}).sort("_id", 1)
+    for doc in cursor:
+        row = _mongo_to_row(kind, doc, now)
+        if row["is_active"]:
+            row["poll_tier"] = "new"
+            row["recovery_pending"] = 1
+            row["classification_version"] = None
+            row["etag"] = None
+            row["next_poll_at"] = now + int(
+                recovery_index * 3600 / RECOVERY_VISITS_PER_HOUR
+            )
+            recovery_index += 1
+        batch.append(row)
+        if len(batch) >= 500:
+            inserted += _insert_rows(kind, batch, replace=False)
+            batch = []
+    if batch:
+        inserted += _insert_rows(kind, batch, replace=False)
+    _meta_set(marker, "complete")
     _meta_set(_fp_key(kind), _catalog_fingerprint(mongo_col) or "")   # baseline so reconcile no-ops next
     logger.info("Registry bootstrapped from Mongo catalog", extra={
-        "service": "Registry", "event_category": "initialization", "kind": kind, "boards": n})
-    return n
+        "service": "Registry", "event_category": "initialization", "kind": kind,
+        "boards": inserted, "recovery_finish_hours": round(active / RECOVERY_VISITS_PER_HOUR, 2)})
+    return inserted
 
 
 # ---------------------------------------------------------------- reconcile (auto Mongo -> SQLite sync)
@@ -285,7 +388,11 @@ def reconcile_from_mongo(kind, mongo_col, now=None):
     # extrapolates to 85 MB / 339 MB at 50k / 200k boards on a 1 GB box shared with the
     # pipeline and the embedder. Full documents are then fetched ONLY for the ids that are
     # actually new, which after the first sync is a small set.
-    mongo_ids = {d.get("_id") for d in mongo_col.find({}, {"_id": 1})}
+    identity_projection = {"_id": 1, "is_active": 1, "company_name": 1}
+    for field in _IDENTITY[kind]:
+        identity_projection[field] = 1
+    catalog_rows = {d.get("_id"): d for d in mongo_col.find({}, identity_projection)}
+    mongo_ids = set(catalog_rows)
     with rdb._lock:
         existing = {r[0] for r in rdb.connect().execute(f"SELECT id FROM {table}").fetchall()}
     new_ids = mongo_ids - existing
@@ -293,6 +400,34 @@ def reconcile_from_mongo(kind, mongo_col, now=None):
 
     new_docs = list(mongo_col.find({"_id": {"$in": list(new_ids)}})) if new_ids else []
     added = _seed_new_boards(kind, new_docs, now)
+
+    # Catalog-owned identity and explicit activation apply to retained rows without touching
+    # local cadence, validators, failure streaks, or learned tier state.
+    reactivated = deactivated = 0
+    with rdb._lock:
+        conn = rdb.connect()
+        for board_id in (mongo_ids & existing):
+            doc = catalog_rows[board_id]
+            current = conn.execute(
+                f"SELECT is_active FROM {table} WHERE id=?", (board_id,)
+            ).fetchone()
+            desired_active = 0 if doc.get("is_active") is False else 1
+            sets = {"is_active": desired_active}
+            for field in _IDENTITY[kind]:
+                if doc.get(field) is not None:
+                    sets[field] = doc.get(field)
+            if desired_active and not current["is_active"]:
+                sets.update(last_status=None, recovery_pending=1,
+                            next_poll_at=now + spread_offset(str(board_id), _seed_spread_seconds()))
+                reactivated += 1
+            elif not desired_active and current["is_active"]:
+                sets["last_status"] = "retired"
+                deactivated += 1
+            conn.execute(
+                f"UPDATE {table} SET {', '.join(f'{key}=?' for key in sets)} WHERE id=?",
+                list(sets.values()) + [board_id],
+            )
+        conn.commit()
 
     retired = 0
     if removed and len(mongo_ids) >= 0.5 * len(existing):   # sane catalog -> honor deletions
@@ -312,14 +447,18 @@ def reconcile_from_mongo(kind, mongo_col, now=None):
         _meta_set(_fp_key(kind), fp)
     logger.info("Registry reconciled from Mongo", extra={
         "service": "Registry", "event_category": "reconcile", "kind": kind,
-        "added": added, "retired": retired, "mongo_total": len(mongo_ids)})
-    return {"changed": True, "added": added, "retired": retired, "mongo_total": len(mongo_ids)}
+        "added": added, "retired": retired, "reactivated": reactivated,
+        "deactivated": deactivated, "mongo_total": len(mongo_ids)})
+    return {"changed": True, "added": added, "retired": retired,
+            "reactivated": reactivated, "deactivated": deactivated,
+            "mongo_total": len(mongo_ids)}
 
 
 def upsert_seed(kind, seed_rows, now=None):
     """BigQuery import (finalized once the export format exists — see spec §14.3).
     New id -> insert as `new` tier, due soon (spread). Existing id -> refresh identity,
-    PRESERVE polling state; reactivate a failure-deactivated board. Returns {new, updated}.
+    PRESERVE polling state; release a catalog-retired/config-quarantined board when a changed
+    catalog proves it should be attempted. Returns {new, updated}.
     Each seed row must carry `id` (or identity fields) + optional company_name/has_india."""
     now = now if now is not None else _now()
     table = _table(kind)
@@ -333,7 +472,9 @@ def upsert_seed(kind, seed_rows, now=None):
         for s in seed_rows:
             bid = s.get("id")
             try:
-                row = conn.execute(f"SELECT is_active FROM {table} WHERE id=?", (bid,)).fetchone()
+                row = conn.execute(
+                    f"SELECT is_active, health_state FROM {table} WHERE id=?", (bid,)
+                ).fetchone()
                 if row is not None:
                     sets = {"source": "bigquery"}
                     for c in _IDENTITY[kind]:
@@ -342,12 +483,16 @@ def upsert_seed(kind, seed_rows, now=None):
                     if row["is_active"] == 0:   # BigQuery re-seeing a dead board == aliveness signal
                         sets.update(is_active=1, consecutive_failures=0,
                                     next_poll_at=now + jitter(bid, tier_interval_seconds("new")))
+                    if row["health_state"] == "config_quarantined":
+                        sets.update(health_state="closed", consecutive_failures=0,
+                                    next_poll_at=now + jitter(bid, tier_interval_seconds("new")))
                     conn.execute(f"UPDATE {table} SET {', '.join(f'{c}=?' for c in sets)} WHERE id=?",
                                  list(sets.values()) + [bid])
                     updated += 1
                 else:
                     r = {"id": bid, "source": "bigquery", "added_at": now, "is_active": 1,
                          "poll_tier": "new", "has_india": 1 if s.get("has_india") else 0,
+                         "health_state": "closed", "recovery_pending": 1,
                          "next_poll_at": now + spread_offset(str(bid), tier_interval_seconds("new"))}
                     for c in _IDENTITY[kind]:
                         r[c] = s.get(c)

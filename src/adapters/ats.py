@@ -9,11 +9,13 @@ records the per-board outcome back to the registry so the backoff tiering can ad
 ATS boards are GLOBAL, so the adapter applies the India filter itself (India-native
 sources like niche/naukri/wellfound must NOT be filtered — their "Remote" is India-remote).
 """
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from typing import List, Optional
 
 from src import metrics
 from src.adapters.base import RawJob
+from src.registry.contracts import INDIA_CLASSIFICATION_VERSION
 
 
 def _log_backlog(kind, registry, batch, taken, logger):
@@ -81,25 +83,72 @@ class AtsAdapter:
                     "service": "AtsAdapter", "operation": "fetch_board",
                     "event_category": "source", "status": "error",
                     "board_id": str(b.get("id", ""))[:120]}, exc_info=True)
-                return {"board": b, "raws": [], "india_count": 0, "total": 0, "ok": False}
+                return {"board": b, "raws": [], "india_count": 0, "total": 0,
+                        "outcome": "failed", "failure_kind": "schema", "ok": False}
 
         def _fetch_board_inner(b):
             # id is canonical "{code}:{slug}" (e.g. "gh:stripe") -> code selects the fetcher
             code = (b.get("id") or "").split(":", 1)[0]
             fetcher = FETCHERS.get(code)
             if not fetcher:
-                return {"board": b, "raws": [], "india_count": 0, "total": 0, "ok": False}
+                return {"board": b, "raws": [], "india_count": 0, "total": 0,
+                        "outcome": "failed", "failure_kind": "configuration", "ok": False}
             old_etag = b.get("etag")
             try:
                 res = fetcher(b["slug"], etag=old_etag)
             except Exception:
-                return {"board": b, "raws": [], "india_count": 0, "total": 0, "ok": False}
+                return {"board": b, "raws": [], "india_count": 0, "total": 0,
+                        "outcome": "failed", "failure_kind": "transient", "ok": False}
             if not res:   # fetcher returns None when the board is gone / API shape is wrong
-                return {"board": b, "raws": [], "india_count": 0, "total": 0, "ok": False}
+                return {"board": b, "raws": [], "india_count": 0, "total": 0,
+                        "outcome": "failed", "failure_kind": "transient", "ok": False}
             company, jobs, new_etag = res
+            outcome = getattr(res, "outcome", "changed")
+            failure_kind = getattr(res, "failure_kind", None)
+            retry_after_at = getattr(res, "retry_after_at", None)
+            validator_scope = f"{code}:listing:v2"
+            classification_version = INDIA_CLASSIFICATION_VERSION
+            if outcome == "not_modified":
+                # A validator from an unknown contract or a row without a prior complete
+                # snapshot cannot establish unchanged state. Clear it and require a full read.
+                snapshot_known = b.get("last_success_at") is not None
+                scope_matches = b.get("validator_scope") == validator_scope
+                classification_matches = b.get("classification_version") == classification_version
+                if (not old_etag or not snapshot_known or not scope_matches or
+                        not classification_matches):
+                    return {"board": b, "raws": [], "india_count": 0, "total": 0,
+                            "outcome": "failed", "failure_kind": "schema", "ok": False,
+                            "etag": "", "validator_scope": validator_scope,
+                            "classification_version": classification_version}
+                return {"board": b, "raws": [],
+                        "india_count": int(b.get("india_count") or 0),
+                        "total": int(b.get("total_count") or 0), "ok": True,
+                        "outcome": "not_modified", "etag_changed": False,
+                        "etag": new_etag, "validator_scope": validator_scope,
+                        "classification_version": classification_version}
+            if outcome == "failed":
+                return {"board": b, "raws": [], "india_count": 0, "total": 0,
+                        "outcome": outcome, "failure_kind": failure_kind or "unknown",
+                        "retry_after_at": retry_after_at, "ok": False,
+                        "validator_scope": validator_scope}
 
-            # ETag 304: fetcher returned empty list + same etag → no change
-            etag_changed = (new_etag != old_etag) if (old_etag and new_etag) else True
+            snapshot_fingerprint = hashlib.sha256(
+                "\n".join(sorted(str(job.get("url") or job.get("id") or "")
+                                 for job in jobs)).encode("utf-8")
+            ).hexdigest()
+            # Non-conditional vendors still get a cheap dormant probe: after downloading the
+            # list, an unchanged stable-ID fingerprint skips job normalization/pipeline work.
+            # Conditional vendors normally take the earlier 304 path.
+            if (b.get("poll_tier") == "dormant" and
+                    b.get("snapshot_fingerprint") == snapshot_fingerprint and
+                    b.get("classification_version") == classification_version):
+                return {"board": b, "raws": [],
+                        "india_count": int(b.get("india_count") or 0),
+                        "total": int(b.get("total_count") or 0), "ok": True,
+                        "outcome": "not_modified", "etag_changed": False,
+                        "etag": new_etag, "validator_scope": validator_scope,
+                        "classification_version": classification_version,
+                        "snapshot_fingerprint": snapshot_fingerprint}
 
             raws, seen, tech_count = [], set(), 0
             newest_pub = None
@@ -162,9 +211,12 @@ class AtsAdapter:
                           and (tech_count / max(total_jobs, 1)) >= 0.30)
 
             return {"board": b, "raws": raws, "india_count": len(raws), "total": total_jobs,
-                    "ok": True, "last_india_seen": newest_pub,
-                    "tech_heavy": tech_heavy, "etag_changed": etag_changed,
-                    "etag": new_etag}
+                    "ok": True, "outcome": "empty" if not total_jobs else "changed",
+                    "last_india_seen": newest_pub,
+                    "tech_heavy": tech_heavy, "etag_changed": True,
+                    "etag": new_etag, "validator_scope": validator_scope,
+                    "classification_version": classification_version,
+                    "snapshot_fingerprint": snapshot_fingerprint}
 
         # Fallback matches Config. It used to read 32 -- the pre-redesign value -- which is
         # unreachable (Config always defines the attribute) but told every reader the pool was

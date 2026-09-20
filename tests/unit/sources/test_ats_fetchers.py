@@ -37,8 +37,9 @@ def stub_http(monkeypatch):
             calls.append(url)
             for frag, payload in routes.items():
                 if frag in url:
-                    return (payload() if callable(payload) else payload), None
-            return None, None
+                    return ((payload() if callable(payload) else payload), None,
+                            "changed", None, None)
+            return None, None, "failed", "transient", None
 
         def _post_json_body(url, payload_body, timeout=15):
             calls.append(url)
@@ -174,7 +175,7 @@ def test_smartrecruiters_fetches_duties_even_when_board_experience_is_present(mo
         "totalFound": 1,
     }
     monkeypatch.setattr(ats, "_get_text_with_etag",
-                        lambda *a, **k: (summary, None))
+                        lambda *a, **k: (summary, None, "changed", None, None))
     monkeypatch.setattr(ats, "_get_json", lambda *a, **k: {
         "jobAd": {"sections": {"jobDescription": {
             "text": "Responsibilities: Build payment APIs."
@@ -206,7 +207,8 @@ class TestSmartRecruitersPagination:
     def test_fetches_past_the_first_page(self, monkeypatch):
         route = self._paged(250)
         monkeypatch.setattr(ats, "_get_text_with_etag",
-                            lambda url, timeout=20, etag=None: (route(url), None))
+                            lambda url, timeout=20, etag=None:
+                            (route(url), None, "changed", None, None))
         monkeypatch.setattr(ats, "_get_json", lambda url, **k: route(url))
         _n, jobs, _e = ats.fetch_smartrecruiters("acme")
         assert len(jobs) == 250, "board was truncated"
@@ -215,7 +217,8 @@ class TestSmartRecruitersPagination:
     def test_stops_at_the_page_cap_and_warns(self, monkeypatch, caplog):
         route = self._paged(100_000)
         monkeypatch.setattr(ats, "_get_text_with_etag",
-                            lambda url, timeout=20, etag=None: (route(url), None))
+                            lambda url, timeout=20, etag=None:
+                            (route(url), None, "changed", None, None))
         monkeypatch.setattr(ats, "_get_json", lambda url, **k: route(url))
         from src.config import Config
         monkeypatch.setattr(Config, "ATS_MAX_PAGES_PER_BOARD", 3, raising=False)
@@ -231,16 +234,20 @@ class TestSmartRecruitersPagination:
             return {"offset": off, "content": [{"id": f"p{off + i}", "name": "Engineer",
                                                 "location": {"city": "Pune"}} for i in range(n)]}
         monkeypatch.setattr(ats, "_get_text_with_etag",
-                            lambda url, timeout=20, etag=None: (route(url), None))
+                            lambda url, timeout=20, etag=None:
+                            (route(url), None, "changed", None, None))
         monkeypatch.setattr(ats, "_get_json", lambda url, **k: route(url))
         _n, jobs, _e = ats.fetch_smartrecruiters("acme")
         assert len(jobs) == 150
 
     def test_304_still_short_circuits(self, monkeypatch):
         monkeypatch.setattr(ats, "_get_text_with_etag",
-                            lambda url, timeout=20, etag=None: ({}, "etag-1"))
-        name, jobs, etag = ats.fetch_smartrecruiters("acme", etag="etag-1")
+                            lambda url, timeout=20, etag=None:
+                            (None, "etag-1", "not_modified", None, None))
+        result = ats.fetch_smartrecruiters("acme", etag="etag-1")
+        name, jobs, etag = result
         assert jobs == [] and etag == "etag-1"
+        assert result.outcome == "not_modified"
 
 
 class TestZappyhirePagination:

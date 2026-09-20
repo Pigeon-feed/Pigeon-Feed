@@ -11,7 +11,9 @@ one table. See [multi-domain-source-expansion-plan](multi-domain-source-expansio
 Files: [`src/registry/db.py`](../src/registry/db.py) (SQLite connection + schema),
 [`src/registry/boards.py`](../src/registry/boards.py) (operations: due reads, batched writes,
 bootstrap, reconcile), [`src/registry/tiering.py`](../src/registry/tiering.py) (the pure HPS
-logic).
+logic), [`src/registry/outcomes.py`](../src/registry/outcomes.py) (typed result vocabulary),
+[`src/registry/health.py`](../src/registry/health.py) (bounded provider/device health), and
+[`src/registry/catalogs.py`](../src/registry/catalogs.py) (startup manifest adoption).
 
 ---
 
@@ -74,15 +76,22 @@ Plus two special queues that HPS never returns directly:
 
 - **`new`** — a probation board: gets a one-shot fast (`POLL_NEW_H` = 3h) check; HPS assigns its
   real queue after the first scrape.
-- **`dormant`** — alive but yields no India jobs. Re-checked rarely (`POLL_DORMANT_H` = 7d) so
-  tens of thousands of dead-for-India boards don't consume the daily poll budget.
+- **`dormant`** — alive but yields no India jobs. Re-observed within 20h so a newly opened job
+  still has time for retry, ingestion, matching, and delivery inside the 24h freshness window.
+  Jitter is one-sided: it may spread work earlier, never later than the deadline.
 
-### Axis 2 — failure backoff
+### Axis 2 — typed outcome and health state
 
-On a fetch error (`apply_result`, `ok=False`): increment `consecutive_failures`, set
-`next_poll_at` to an exponential backoff (`queue_interval × 2^failures`, capped at 14 days),
-and **deactivate** the board (`is_active=0`) once failures reach `POLL_MAX_BOARD_FAILURES`
-(default 8). A later success resets the streak.
+Every board/query records one of `changed`, `empty`, `not_modified`, `partial`, `failed`, or
+`deferred`. `deferred` means no request was made and therefore does not advance the attempt or
+failure clock. Complete query successes advance the coverage watermark. Failures follow the
+bounded 5m → 20m → 1h → 6h → 12h → 20h retry ladder; 429 honors a later `Retry-After`; a first
+404/410 is confirmed after about 6h and then observed weekly. Configuration failures are
+quarantined until a new catalog generation releases them.
+
+Fetch health never writes `is_active=0`. Membership belongs only to the provider catalog or an
+explicit admin decision. Provider health is stored separately in `health_scopes`, so a LinkedIn
+schema change cannot pause healthy Indeed work in the same adapter.
 
 ### The single `next_poll_at` epoch
 
@@ -104,7 +113,7 @@ is stored for observability; the epoch is what's authoritative.
 When a scrape yields no India jobs (`apply_result`, empty branch): increment
 `probation_checks`. If the board had India recently (within 7d) it stays warm (HPS decays it).
 Otherwise, after `POLL_PROBATION_CHECKS` (default 3) sustained empties — or if it's a
-never-India probation board that's exhausted its window — it goes **`dormant`** (7-day
+never-India probation board that's exhausted its window — it goes **`dormant`** (at most 20-hour
 re-check). A board that had India long ago but not recently is let decay toward floor rather
 than aggressively re-probed. Any India job at all resets `probation_checks` and re-tiers it
 into a live queue.
@@ -145,14 +154,20 @@ frequency first.
 
 `main.py` wires two operations, both gated on the source being enabled:
 
-### Bootstrap (`bootstrap_from_mongo`)
+### Bootstrap and deliberate cold recovery (`bootstrap_from_mongo`)
 
-Runs at startup. **No-op if the table is already populated** — so it never clobbers live poll
-state; it only fills an empty registry (fresh box / wiped volume). Maps each catalog doc to a
-SQLite row: a board Mongo already knows has India is seeded into its right tier; a board Mongo
-checked and saw *no* India is seeded **`dormant`** (not aggressive `new` probation — that's for
-never-checked boards), so the first sweep prioritizes boards that actually yield India jobs. It
-stamps a baseline catalog fingerprint so the first reconcile no-ops.
+Runs at startup and is a no-op when the table is populated. An empty production table with a
+non-empty catalog raises `cold_registry_detected` unless the one-shot
+`REGISTRY_ALLOW_COLD_RECOVERY=1` authorization is present. Authorized recovery streams catalog
+rows into SQLite in batches of 500, treats legacy negative `has_india` as unknown, preserves
+catalog-inactive rows, clears old validators, and releases active first visits deterministically
+at 1,800/hour. The ATS recovery lane uses at most 60 of an 80-board tick, leaving 20 slots for
+productive/retry work. At 43,201 active ATS boards the projected first sweep exceeds 24 hours and
+recovery fails visibly instead of stretching the freshness promise. An `in_progress` marker makes
+an interrupted bootstrap resumable.
+
+A versioned India-classification change uses the same bounded recovery lane once. Complete
+observations clear `recovery_pending`; ordinary restarts preserve the exact learned schedule.
 
 ### Reconcile (`reconcile_from_mongo`)
 
@@ -173,7 +188,16 @@ refresh** (which updates Mongo from a laptop) reach the running server with **no
 > **A recurring full migration is explicitly rejected.** The sync is event-driven
 > (bootstrap-if-empty + fingerprint-gated reconcile), not a periodic "re-import everything."
 > There is also an `upsert_seed` path for direct BigQuery seed rows that preserves polling state
-> and reactivates a failure-deactivated board when discovery re-sees it (an aliveness signal).
+> and releases a configuration quarantine when a changed catalog reasserts the board.
+
+### Code-defined provider manifests
+
+Niche and JobSpy query catalogs are reconciled once at startup, before any target is claimed.
+Each real provider has its own minimum size, required query kinds, version, fingerprint, and
+generation in `provider_catalogs`. Adoption is atomic. An unchanged version is a zero-write
+no-op; the same version with different contents is rejected; an invalid candidate retains that
+provider's last-known-good generation without blocking other providers. Adapter hot paths only
+claim work and record results—they never add or retire catalog members.
 
 ---
 
@@ -190,16 +214,15 @@ refresh** (which updates Mongo from a laptop) reach the running server with **no
   3-live-queues + probation/dormant because it reacts to *observed India-hiring behavior* (did
   this board actually post India-tech jobs recently?) rather than a static schedule. See
   [decisions-log](./decisions-log.md).
-- **Discovery is recall-first; the registry prunes.** Discovery grabs every board with no geo/
-  rank hard-filter; the `is_india` job filter + the dormant tier retire the ones that never
-  yield India jobs. A useless board costs one 7-day re-check, not a per-cycle poll.
+- **Discovery is recall-first; cadence adapts without deleting membership.** Discovery grabs
+  every board with no geo/rank hard-filter; the `is_india` job filter plus the dormant tier keep
+  quiet boards cheap while still observing them before the freshness deadline.
 - **Deterministic jitter + spread offsets.** A bulk seed of 50k boards must not create a
   synchronized poll spike. md5-keyed determinism means the spread survives process restarts.
 - **Fingerprint-gated reconcile.** Diffing the whole catalog every 6h would be wasteful when it
   changes ~quarterly. The version stamp makes the common case a no-op.
-- **Query vocabularies need the same warm-state guarantee.** JobSpy currently seeds only an empty
-  target table, so code additions do not reach a warm registry and removals never retire. The next
-  implementation adds idempotent add/preserve/retire reconciliation with vocabulary fingerprints.
+- **Query vocabularies have the same warm-state guarantee.** Provider manifests perform
+  idempotent add/preserve/retire reconciliation without resetting target cadence/history.
 - **Capacity is part of coverage correctness.** A role query that remains overdue beyond the
   freshness SLA is not real coverage. Query scheduling will measure marginal unique yield, role
   supply gaps, request/proxy cost, and queue lag rather than instantiate every role × city pair.

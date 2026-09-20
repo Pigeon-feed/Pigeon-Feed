@@ -74,7 +74,7 @@ loop and retried). If RSS is off (structured-only run), the process idles on
 - **try/except around everything.** A broken adapter is caught, logged
   (`source_run_failed`), and recorded to `source_health` — it can never affect the other
   sources. It returns `None`, not an exception.
-- **Circuit breaker.** Consecutive failures are tracked in `source_health`. After
+- **Circuit breaker.** Whole-adapter consecutive failures are tracked in `source_health`. After
   `CIRCUIT_FAIL_THRESHOLD` (3) failing runs, the breaker **opens**: `disabled_until = now +
   CIRCUIT_COOLDOWN_MINUTES` (60), and subsequent runs are skipped (`source_skipped_cooldown`) —
   no wasted fetches on a wedged source. Exactly **one admin alert** fires on the run that trips
@@ -82,6 +82,11 @@ loop and retried). If RSS is off (structured-only run), the process idles on
   streak. See [observability](./observability.md).
 - **Fail-open on infra errors.** Even `record_source_health` is wrapped — an alerting/health
   write failure must not break the run that triggered it.
+
+Queue-backed adapters also expose `success`, `degraded`, or `deferred`. Provider-local failures
+are persisted in SQLite and do not increment the shared adapter breaker; a LinkedIn outage must
+not suppress Indeed. `deferred` means capacity prevented an attempt, so it is not failure
+evidence. The durable `health_scopes` table holds provider/device/phone-route/contract state.
 
 On success it records health, fans the pipeline stats out to [metrics](./observability.md), and
 logs the canonical `source_run_complete` event (fetched, per-platform counts, uniqueness,

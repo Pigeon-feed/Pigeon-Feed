@@ -181,7 +181,9 @@ def run_source(spec: SourceSpec, db=None) -> Optional[dict]:
             if callable(commit):
                 commit(stats)
 
-            db.record_source_health(spec.name, ok=True, counts=stats, **_breaker_kwargs())
+            run_outcome = getattr(adapter, "run_outcome", "success")
+            db.record_source_health(spec.name, ok=True, outcome=run_outcome,
+                                    counts=stats, **_breaker_kwargs())
             metrics.record_ingest(spec.name, stats)
             # An adapter that gates (ATS/Workday) counts what it READ itself, because by the
             # time we get here the rejected rows are gone. One that does not gate passes every
@@ -196,7 +198,8 @@ def run_source(spec: SourceSpec, db=None) -> Optional[dict]:
             fetched = stats.get("fetched", 0) or 0
             logger.info("Source run complete", extra={
                 "event": "source_run_complete", "service": "Orchestrator", "source": spec.name,
-                "outcome": "ok" if fetched else "empty",
+                "outcome": (run_outcome if run_outcome != "success"
+                            else ("ok" if fetched else "empty")),
                 "fetched": fetched, "per_platform": per_platform,
                 "candidates": stats.get("candidates"), "unique": stats.get("unique"),
                 "duplicates": stats.get("deduped"), "reposts": stats.get("reposts"),

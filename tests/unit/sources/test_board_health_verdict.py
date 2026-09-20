@@ -33,10 +33,10 @@ def _verdict_after_repeated(ok, n, india_count=0):
 
 
 class TestEmptyBoardIsNotAFailure:
-    def test_repeated_failures_do_deactivate(self):
-        # the behaviour we must NOT trigger for a merely-empty board
+    def test_repeated_failures_do_not_change_catalog_membership(self):
         b = _verdict_after_repeated(ok=False, n=8)
-        assert b["is_active"] == 0, "sanity: 8 real errors should deactivate"
+        assert b["is_active"] == 1
+        assert b["health_state"] == "retrying"
 
     def test_repeated_empty_polls_keep_the_board_alive(self):
         b = _verdict_after_repeated(ok=True, n=12)
@@ -135,19 +135,23 @@ class TestGlobalFetchersUnchanged:
     """The 6 global fetchers already separated shape from emptiness -- don't regress them."""
 
     def test_greenhouse_empty(self, monkeypatch):
-        monkeypatch.setattr(ats, "_get_text_with_etag", lambda *a, **k: ({"jobs": []}, "e1"))
+        monkeypatch.setattr(ats, "_get_text_with_etag",
+                            lambda *a, **k: ({"jobs": []}, "e1", "changed", None, None))
         monkeypatch.setattr(ats, "_get_json", lambda *a, **k: {"name": "Acme"})
         res = ats.fetch_greenhouse("acme")
-        assert res is not None and res[1] == []
+        assert res is not None and res.jobs == []
 
     def test_greenhouse_transport_failure(self, monkeypatch):
-        monkeypatch.setattr(ats, "_get_text_with_etag", lambda *a, **k: (None, None))
-        assert ats.fetch_greenhouse("acme") is None
+        monkeypatch.setattr(ats, "_get_text_with_etag",
+                            lambda *a, **k: (None, None, "failed", "transient", None))
+        result = ats.fetch_greenhouse("acme")
+        assert result.outcome == "failed" and result.failure_kind == "transient"
 
     def test_lever_empty(self, monkeypatch):
-        monkeypatch.setattr(ats, "_get_text_with_etag", lambda *a, **k: ([], "e1"))
-        # an empty list is falsy -> treated as 304-style no-change, still not None
-        assert ats.fetch_lever("acme") is not None
+        monkeypatch.setattr(ats, "_get_text_with_etag",
+                            lambda *a, **k: ([], "e1", "changed", None, None))
+        result = ats.fetch_lever("acme")
+        assert result.outcome == "changed" and result.jobs == []
 
 
 class TestWorkdayUnreachableIsDistinct:

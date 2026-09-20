@@ -19,7 +19,9 @@ import random
 import hashlib
 import urllib.request
 import urllib.error
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 from src.config import logger
 from src.database.db import Database
@@ -27,6 +29,23 @@ from src.pipeline.experience import extract_experience_from_jd, smartrecruiters_
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
 _CTX = ssl.create_default_context()
+
+
+@dataclass(frozen=True)
+class AtsFetchResult:
+    company: str
+    jobs: list
+    etag: str | None
+    outcome: str = "changed"
+    failure_kind: str | None = None
+    retry_after_at: int | None = None
+
+    def __iter__(self):
+        # Preserve the established three-value source contract for tools/tests while exposing
+        # typed state to the adapter.
+        yield self.company
+        yield self.jobs
+        yield self.etag
 
 
 # ------------------------- low-level HTTP -------------------------
@@ -38,7 +57,7 @@ def _get_text(url, timeout=20):
     except Exception:
         return None
 
-def _get_json(url, timeout=20, retries=1, etag=None):
+def _get_json(url, timeout=20, retries=0, etag=None):
     """JSON fetch without ETag tracking. Returns parsed data or None.
     For ETag-aware fetching, use _get_text_with_etag directly."""
     for attempt in range(retries + 1):
@@ -52,9 +71,20 @@ def _get_json(url, timeout=20, retries=1, etag=None):
             time.sleep(1.5 * (attempt + 1))  # transient error / rate-limit backoff
     return None
 
+def _retry_after(value):
+    if not value:
+        return None
+    try:
+        return int(time.time()) + max(0, int(value))
+    except (TypeError, ValueError):
+        try:
+            return int(parsedate_to_datetime(value).timestamp())
+        except Exception:
+            return None
+
+
 def _get_text_with_etag(url, timeout=20, etag=None):
-    """Fetch JSON with optional ETag conditional request. Returns (data, new_etag) or
-    (None, None) on error. On 304, returns ({}, etag) to signal no change."""
+    """Return data, validator, explicit outcome, failure class, and Retry-After."""
     try:
         headers = {"User-Agent": UA}
         if etag:
@@ -63,18 +93,27 @@ def _get_text_with_etag(url, timeout=20, etag=None):
         with urllib.request.urlopen(req, timeout=timeout, context=_CTX) as r:
             new_etag = r.headers.get("ETag")
             if r.status == 304:
-                return {}, etag
+                return None, etag, "not_modified", None, None
             if r.status == 200:
                 body = r.read().decode("utf-8", "replace")
-                data = json.loads(body)
-                return data, new_etag
-            return None, None
+                try:
+                    data = json.loads(body)
+                except Exception:
+                    return None, etag, "failed", "schema", None
+                return data, new_etag, "changed", None, None
+            return None, etag, "failed", "transient", None
     except urllib.error.HTTPError as e:
         if e.code == 304:
-            return {}, etag
-        return None, None
+            return None, etag, "not_modified", None, None
+        if e.code == 429:
+            return None, etag, "failed", "rate_limited", _retry_after(e.headers.get("Retry-After"))
+        if e.code in (404, 410):
+            return None, etag, "failed", "absent", None
+        if e.code in (401, 403, 407):
+            return None, etag, "failed", "policy", None
+        return None, etag, "failed", "transient", None
     except Exception:
-        return None, None
+        return None, etag, "failed", "transient", None
 
 def _post_json(url, payload, headers, timeout=15):
     try:
@@ -114,28 +153,23 @@ def _uniq_url(primary, ident, build):
 
 
 # ------------------------- per-ATS fetchers -------------------------
-# each returns (company_name, [ {title, location, url, job_type} ], new_etag)
-# or None if the board doesn't exist
+# Conditional fetchers return AtsFetchResult, which remains iterable as the established
+# three-value tuple while also carrying an explicit outcome/failure class.
 #
-# RETURNING None IS A HEALTH VERDICT, NOT "no jobs". The adapter maps None to `ok: False`,
-# which registry.apply_result treats as a FETCH ERROR: consecutive_failures += 1, exponential
-# backoff, and `is_active=0` (board permanently deactivated) on the 8th one. An alive company
-# that simply has no openings right now must therefore return `(name, [], etag)` -- that path
-# records last_status='empty', keeps failures at 0, and lets the probation/dormant cadence park
-# the board instead of killing it. Most small Indian firms are empty most of the time, so
-# conflating the two silently prunes the healthy long tail of the catalog.
+# Returning None from a legacy non-conditional fetcher means "no usable response". The adapter
+# records a typed failure and backs off, but fetch health never changes catalog membership. An
+# alive company with no current openings must still return an explicit empty success.
 #
 # The rule every fetcher below follows: the HTTP layer (`_get_json`/`_get_text`/`_post_json_body`)
 # returns None only on transport/parse failure -- that is the ONLY thing that may become None
 # here. A response that arrived and parsed means the board is alive, however few jobs it holds.
 def fetch_greenhouse(slug, etag=None):
-    d, new_etag = _get_text_with_etag(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true", etag=etag)
-    if d is None:
-        return None
-    if not d:  # 304 Not Modified
-        return _slug_to_name(slug), [], new_etag
+    d, new_etag, outcome, failure, retry_after_at = _get_text_with_etag(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true", etag=etag)
+    if outcome != "changed":
+        return AtsFetchResult(_slug_to_name(slug), [], new_etag, outcome, failure,
+                              retry_after_at)
     if not isinstance(d, dict) or "jobs" not in d:
-        return None
+        return AtsFetchResult(_slug_to_name(slug), [], new_etag, "failed", "schema")
     meta = _get_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}")
     name = (meta or {}).get("name") or _slug_to_name(slug)
     jobs = []
@@ -147,16 +181,15 @@ def fetch_greenhouse(slug, etag=None):
                      "experience": extract_experience_from_jd(content),
                      "role_evidence_raw": content,
                      "role_evidence_source": "greenhouse_description"})
-    return name, jobs, new_etag
+    return AtsFetchResult(name, jobs, new_etag)
 
 def fetch_lever(slug, etag=None):
-    d, new_etag = _get_text_with_etag(f"https://api.lever.co/v0/postings/{slug}?mode=json", etag=etag)
-    if d is None:
-        return None
-    if not d:  # 304
-        return _slug_to_name(slug), [], new_etag
+    d, new_etag, outcome, failure, retry_after_at = _get_text_with_etag(f"https://api.lever.co/v0/postings/{slug}?mode=json", etag=etag)
+    if outcome != "changed":
+        return AtsFetchResult(_slug_to_name(slug), [], new_etag, outcome, failure,
+                              retry_after_at)
     if not isinstance(d, list):
-        return None
+        return AtsFetchResult(_slug_to_name(slug), [], new_etag, "failed", "schema")
     jobs = []
     for j in d:
         # Lever stores the substantive duties in `lists` on most boards; using only
@@ -181,7 +214,7 @@ def fetch_lever(slug, etag=None):
                      "experience": extract_experience_from_jd(desc),
                      "role_evidence_raw": desc,
                      "role_evidence_source": "lever_description"})
-    return _slug_to_name(slug), jobs, new_etag
+    return AtsFetchResult(_slug_to_name(slug), jobs, new_etag)
 
 def fetch_ashby(slug, etag=None):
     """Ashby public job-board API. NOTE: the posted date is `publishedAt` -- there is no
@@ -189,13 +222,12 @@ def fetch_ashby(slug, etag=None):
     job published=None, which the delivery freshness gate ($gte skips nulls) then dropped,
     so the whole platform was ingested but never deliverable. `publishedDate` is kept as a
     fallback only in case the API ever adds it."""
-    d, new_etag = _get_text_with_etag(f"https://api.ashbyhq.com/posting-api/job-board/{slug}?includeCompensation=false", etag=etag)
-    if d is None:
-        return None
-    if not d:  # 304
-        return _slug_to_name(slug), [], new_etag
+    d, new_etag, outcome, failure, retry_after_at = _get_text_with_etag(f"https://api.ashbyhq.com/posting-api/job-board/{slug}?includeCompensation=false", etag=etag)
+    if outcome != "changed":
+        return AtsFetchResult(_slug_to_name(slug), [], new_etag, outcome, failure,
+                              retry_after_at)
     if not isinstance(d, dict) or "jobs" not in d:
-        return None
+        return AtsFetchResult(_slug_to_name(slug), [], new_etag, "failed", "schema")
     jobs = []
     for j in d["jobs"]:
         desc = j.get("descriptionPlain") or ""
@@ -206,7 +238,7 @@ def fetch_ashby(slug, etag=None):
                      "experience": extract_experience_from_jd(desc),
                      "role_evidence_raw": desc,
                      "role_evidence_source": "ashby_description"})
-    return _slug_to_name(slug), jobs, new_etag
+    return AtsFetchResult(_slug_to_name(slug), jobs, new_etag)
 
 def fetch_smartrecruiters(slug, etag=None):
     """SmartRecruiters public postings API. Two recall fixes live here.
@@ -234,13 +266,12 @@ def fetch_smartrecruiters(slug, etag=None):
     base = f"https://api.smartrecruiters.com/v1/companies/{slug}/postings"
 
     # Page 0 keeps the ETag path (only the first page is conditional; the rest are plain).
-    d, new_etag = _get_text_with_etag(f"{base}?limit={page_size}&offset=0{scope}", etag=etag)
-    if d is None:
-        return None
-    if not d:  # 304
-        return _slug_to_name(slug), [], new_etag
+    d, new_etag, outcome, failure, retry_after_at = _get_text_with_etag(f"{base}?limit={page_size}&offset=0{scope}", etag=etag)
+    if outcome != "changed":
+        return AtsFetchResult(_slug_to_name(slug), [], new_etag, outcome, failure,
+                              retry_after_at)
     if not isinstance(d, dict) or "content" not in d:
-        return None
+        return AtsFetchResult(_slug_to_name(slug), [], new_etag, "failed", "schema")
     content = list(d.get("content") or [])
     total = d.get("totalFound")
     for page in range(1, max_pages):
@@ -310,7 +341,7 @@ def fetch_smartrecruiters(slug, etag=None):
                      "experience": exp,
                      "role_evidence_raw": jd_text,
                      "role_evidence_source": "smartrecruiters_description"})
-    return _slug_to_name(slug), jobs, new_etag
+    return AtsFetchResult(_slug_to_name(slug), jobs, new_etag)
 
 def fetch_workable(slug, etag=None):
     # Workable API does not support ETag — always full fetch.
@@ -336,13 +367,12 @@ def _bz_part(v):
     return str(v) if v else ""
 
 def fetch_breezy(slug, etag=None):
-    d, new_etag = _get_text_with_etag(f"https://{slug}.breezy.hr/json", etag=etag)
-    if d is None:
-        return None
-    if not d:  # 304
-        return _slug_to_name(slug), [], new_etag
+    d, new_etag, outcome, failure, retry_after_at = _get_text_with_etag(f"https://{slug}.breezy.hr/json", etag=etag)
+    if outcome != "changed":
+        return AtsFetchResult(_slug_to_name(slug), [], new_etag, outcome, failure,
+                              retry_after_at)
     if not isinstance(d, list):
-        return None
+        return AtsFetchResult(_slug_to_name(slug), [], new_etag, "failed", "schema")
     jobs = []
     for j in d:
         loc = j.get("location") or {}
@@ -361,7 +391,7 @@ def fetch_breezy(slug, etag=None):
                      "experience": extract_experience_from_jd(desc),
                      "role_evidence_raw": desc,
                      "role_evidence_source": "breezy_description"})
-    return _slug_to_name(slug), jobs, new_etag
+    return AtsFetchResult(_slug_to_name(slug), jobs, new_etag)
 
 _KEKA_GUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 

@@ -11,6 +11,7 @@ indexable comparison.
 import os
 import sqlite3
 import threading
+import time
 
 from src.config import Config, logger
 
@@ -39,6 +40,16 @@ CREATE TABLE IF NOT EXISTS ats_boards (
   probation_checks     INTEGER DEFAULT 0,
   poll_tier     TEXT DEFAULT 'new',
   etag          TEXT DEFAULT NULL,
+  fetch_outcome TEXT,
+  failure_kind  TEXT,
+  health_state  TEXT NOT NULL DEFAULT 'closed',
+  last_success_at INTEGER,
+  retry_after_at INTEGER,
+  validator_scope TEXT,
+  classification_version TEXT,
+  snapshot_fingerprint TEXT,
+  recovery_pending INTEGER NOT NULL DEFAULT 0,
+  first_observed_at INTEGER,
   next_poll_at  INTEGER NOT NULL DEFAULT 0,
   added_at      INTEGER,
   source        TEXT
@@ -65,6 +76,16 @@ CREATE TABLE IF NOT EXISTS workday_boards (
   probation_checks     INTEGER DEFAULT 0,
   poll_tier     TEXT DEFAULT 'new',
   etag          TEXT DEFAULT NULL,
+  fetch_outcome TEXT,
+  failure_kind  TEXT,
+  health_state  TEXT NOT NULL DEFAULT 'closed',
+  last_success_at INTEGER,
+  retry_after_at INTEGER,
+  validator_scope TEXT,
+  classification_version TEXT,
+  snapshot_fingerprint TEXT,
+  recovery_pending INTEGER NOT NULL DEFAULT 0,
+  first_observed_at INTEGER,
   next_poll_at  INTEGER NOT NULL DEFAULT 0,
   added_at      INTEGER,
   source        TEXT
@@ -130,9 +151,49 @@ CREATE TABLE IF NOT EXISTS listing_targets (
   target_state  TEXT NOT NULL DEFAULT 'established',
   query_kind    TEXT,
   canonical_role_id TEXT
+  ,provider      TEXT
+  ,fetch_outcome TEXT
+  ,failure_kind  TEXT
+  ,health_state  TEXT NOT NULL DEFAULT 'closed'
+  ,last_success_at INTEGER
+  ,coverage_watermark_at INTEGER
+  ,retry_after_at INTEGER
+  ,catalog_generation INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS ix_listing_due ON listing_targets (is_active, next_poll_at);
 CREATE INDEX IF NOT EXISTS ix_listing_src ON listing_targets (source, kind, slug, page);
+CREATE INDEX IF NOT EXISTS ix_listing_provider_due
+  ON listing_targets (provider, is_active, next_poll_at);
+"""
+
+_HEALTH_DDL = """
+CREATE TABLE IF NOT EXISTS health_scopes (
+  scope_type TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'closed',
+  cooldown_until INTEGER,
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  half_open_lease_until INTEGER,
+  token_balance REAL,
+  token_refill_at INTEGER,
+  last_request_start_at INTEGER,
+  reason_code TEXT,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (scope_type, scope_id)
+);
+CREATE INDEX IF NOT EXISTS ix_health_cooldown
+  ON health_scopes (scope_type, state, cooldown_until);
+
+CREATE TABLE IF NOT EXISTS provider_catalogs (
+  provider TEXT PRIMARY KEY,
+  version TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  target_count INTEGER NOT NULL,
+  generation INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'active',
+  rejection_reason TEXT,
+  updated_at INTEGER NOT NULL
+);
 """
 
 # One row per job URL we have already processed. Keyed on md5(url) -- the SAME hash the
@@ -205,12 +266,28 @@ def bootstrap_schema(conn=None):
     """Create the tables + indexes (idempotent) and migrate existing tables."""
     conn = conn or connect()
     conn.executescript(_ATS_DDL + _WORKDAY_DDL + _META_DDL
-                       + _LISTING_TARGETS_DDL + _SEEN_LISTINGS_DDL)
+                       + _LISTING_TARGETS_DDL + _SEEN_LISTINGS_DDL + _HEALTH_DDL)
     for table in (ATS_TABLE, WORKDAY_TABLE):
-        try:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN etag TEXT DEFAULT NULL")
-        except sqlite3.OperationalError:
-            pass  # column already exists
+        for column, ddl in (
+                ("etag", "TEXT DEFAULT NULL"),
+                ("fetch_outcome", "TEXT"),
+                ("failure_kind", "TEXT"),
+                ("health_state", "TEXT NOT NULL DEFAULT 'closed'"),
+                ("last_success_at", "INTEGER"),
+                ("retry_after_at", "INTEGER"),
+                ("validator_scope", "TEXT"),
+                ("classification_version", "TEXT"),
+                ("snapshot_fingerprint", "TEXT")):
+            try:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+            except sqlite3.OperationalError:
+                pass  # column already exists
+        for column, ddl in (("recovery_pending", "INTEGER NOT NULL DEFAULT 0"),
+                            ("first_observed_at", "INTEGER")):
+            try:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+            except sqlite3.OperationalError:
+                pass
     # Added after seen_listings shipped, so an existing volume needs the column backfilled.
     try:
         conn.execute("ALTER TABLE seen_listings ADD COLUMN attempts INTEGER DEFAULT 0")
@@ -220,11 +297,54 @@ def bootstrap_schema(conn=None):
             ("vocabulary_version", "TEXT"),
             ("target_state", "TEXT NOT NULL DEFAULT 'established'"),
             ("query_kind", "TEXT"),
-            ("canonical_role_id", "TEXT")):
+            ("canonical_role_id", "TEXT"),
+            ("provider", "TEXT"),
+            ("fetch_outcome", "TEXT"),
+            ("failure_kind", "TEXT"),
+            ("health_state", "TEXT NOT NULL DEFAULT 'closed'"),
+            ("last_success_at", "INTEGER"),
+            ("coverage_watermark_at", "INTEGER"),
+            ("retry_after_at", "INTEGER"),
+            ("catalog_generation", "INTEGER NOT NULL DEFAULT 0")):
         try:
             conn.execute(f"ALTER TABLE listing_targets ADD COLUMN {column} {ddl}")
         except sqlite3.OperationalError:
             pass
+    # Provider identity was implicit before this migration.  Backfill once without changing
+    # cadence/history: JobSpy stores its platform in `kind`; native aggregators use `source`.
+    conn.execute(
+        "UPDATE listing_targets SET provider="
+        "CASE WHEN source='jobspy' THEN kind ELSE source END "
+        "WHERE provider IS NULL OR provider=''"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_listing_provider_due "
+        "ON listing_targets (provider, is_active, next_poll_at)"
+    )
+    # Old fetch failures were allowed to retire catalog members.  Catalog membership now owns
+    # is_active; revive only those rows whose recorded reason was a fetch error.
+    for table in (ATS_TABLE, WORKDAY_TABLE):
+        conn.execute(
+            f"UPDATE {table} SET is_active=1, health_state='open', "
+            "fetch_outcome='failed', failure_kind=COALESCE(failure_kind,'transient') "
+            "WHERE is_active=0 AND last_status='error'"
+        )
+    # A classification-contract change needs one real observation. Release those first visits
+    # at exactly 1,800/hour (one every two seconds), not as an all-at-once startup wave.
+    from src.registry.contracts import INDIA_CLASSIFICATION_VERSION
+    recovery_now = int(time.time())
+    for table in (ATS_TABLE, WORKDAY_TABLE):
+        pending = conn.execute(
+            f"SELECT id FROM {table} WHERE is_active=1 AND recovery_pending=0 "
+            "AND COALESCE(classification_version,'')!=? ORDER BY id",
+            (INDIA_CLASSIFICATION_VERSION,),
+        ).fetchall()
+        for index, row in enumerate(pending):
+            conn.execute(
+                f"UPDATE {table} SET recovery_pending=1, etag=NULL, validator_scope=NULL, "
+                "next_poll_at=? WHERE id=?",
+                (recovery_now + index * 2, row[0]),
+            )
     conn.commit()
 
 

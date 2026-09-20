@@ -48,6 +48,7 @@ Per-host paths and ports. These genuinely differ between machines.
 | Var | Default | Meaning |
 |---|---|---|
 | `REGISTRY_DB_PATH` | `data/registry.db` | Local SQLite: board catalog, live polling state, and the listing queue. **Must live on a Docker volume in prod** or a redeploy wipes it. |
+| `REGISTRY_ALLOW_COLD_RECOVERY` | `0` in prod, `1` in dev | One-shot authorization for rebuilding a truly empty production registry. Routine deploys must leave it off. |
 | `METRICS_PORT` | `9109` | Prometheus `/metrics` port that Alloy scrapes. |
 
 ## Source switches
@@ -240,9 +241,9 @@ once, which is what produced the periodic CPU spikes.
 |---|---|---|
 | `POLL_{FAST,MEDIUM,SLOW,FLOOR}_H` | `3 / 6 / 12 / 24` | Hybrid Priority Scheduler pace queues, in hours. |
 | `POLL_NEW_H` | `3` | Probation, before a board has been judged. |
-| `POLL_DORMANT_H` | `168` | 7d: alive but never yields India jobs. |
+| `POLL_DORMANT_H` | `20` | Maximum dormant observation interval. One-sided jitter can shorten it but never extend it beyond 20h. |
 | `POLL_PROBATION_CHECKS` | `3` | Empty-India checks before a board goes dormant. |
-| `POLL_MAX_BOARD_FAILURES` | `8` | Consecutive errors before a board is deactivated. |
+| `POLL_MAX_BOARD_FAILURES` | `8` | Legacy compatibility value. Fetch failures no longer deactivate catalog members. |
 | `REGISTRY_RECONCILE_H` | `6` | Fingerprint-gated sync of SQLite from the Mongo catalog. |
 | `REGISTRY_SEED_SPREAD_H` | `48` | First poll of a bulk seed, spread over this window. |
 

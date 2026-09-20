@@ -7,14 +7,16 @@ after the first scrape.
 
 Two independent axes:
   1. HPS (dynamic)       -> normal cadence: fast / medium / slow / floor.
-  2. Failure backoff     -> exponential backoff on fetch errors; deactivate after
-     POLL_MAX_BOARD_FAILURES consecutive failures.
+  2. Failure state       -> typed retry ladder and health state. Fetch failures never change
+     catalog membership; only catalog/admin decisions do.
 
 Deterministic hash-based jitter keeps a 50k bulk insert from all coming due at once.
 """
 import hashlib
 
 from src.config import Config
+from src.registry.outcomes import (FailureKind, FetchOutcome, bounded_retry_at,
+                                   normalize_result)
 
 _DAY = 86400
 _MAX_BACKOFF = 14 * _DAY
@@ -76,10 +78,11 @@ _QUEUE_INTERVALS = {
     "slow": lambda: _f("POLL_SLOW_H", 12),
     "floor": lambda: _f("POLL_FLOOR_H", 24),
     "new": lambda: _f("POLL_NEW_H", 3),
-    # 'dormant' = alive but yields no India jobs -> re-check rarely (default 7d) so tens of
-    # thousands of dead-for-India boards don't consume the daily poll budget. hps_to_queue
-    # never returns it; apply_result assigns it directly after repeated empty checks.
-    "dormant": lambda: _f("POLL_DORMANT_H", 168),
+    # 'dormant' = alive but yields no India jobs. hps_to_queue never returns it;
+    # apply_result assigns it directly after repeated empty checks.
+    # A15: every dormant tenant must be observed while a newly opened job can still be
+    # delivered. Twenty hours leaves four hours for retry, ingestion and delivery.
+    "dormant": lambda: min(_f("POLL_DORMANT_H", 20), 20.0),
 }
 
 
@@ -99,6 +102,12 @@ def jitter(board_id, base_seconds):
     return max(1, int(base_seconds * (1 + frac)))
 
 
+def deadline_safe_jitter(board_id, base_seconds):
+    """Spread a cohort without ever extending the configured maximum deadline."""
+    frac = (_stable_hash(board_id) % 1001) / 10000.0
+    return max(1, int(base_seconds * (1 - frac)))
+
+
 def spread_offset(board_id, window_seconds):
     """A deterministic offset in [0, window) — spreads a bulk insert across a window so
     freshly-seeded boards don't all come due simultaneously (thundering herd)."""
@@ -111,7 +120,8 @@ def spread_offset(board_id, window_seconds):
 # --- Main result applier ---
 
 def apply_result(board, *, india_count, ok, total=0, now, last_india_seen=None,
-                 tech_heavy=False, etag_changed=True):
+                 tech_heavy=False, etag_changed=True, result=None, failure_kind=None,
+                 retry_after_at=None):
     """Given the current board row (dict) + a scrape outcome, return the dict of polling
     columns to UPDATE. Pure — no DB, no clock.
 
@@ -125,34 +135,77 @@ def apply_result(board, *, india_count, ok, total=0, now, last_india_seen=None,
                   just advance next_poll_at.
     """
     bid = board.get("id", "")
+    result = result or normalize_result(
+        outcome=(FetchOutcome.NOT_MODIFIED if ok and not etag_changed else None),
+        failure_kind=failure_kind, ok=ok, empty=bool(ok and not total),
+        retry_after_at=retry_after_at,
+    )
+
+    if result.outcome is FetchOutcome.DEFERRED:
+        return {"fetch_outcome": result.outcome.value,
+                "failure_kind": result.failure_kind.value,
+                "last_status": "deferred",
+                "next_poll_at": max(now + 60, int(result.retry_after_at or 0))}
 
     # --- ETag 304: no change detected ---
-    if ok and not etag_changed:
-        queue = hps_to_queue(_hps_from_board(board, now))
+    if result.outcome is FetchOutcome.NOT_MODIFIED:
+        # Preserve the aggregate snapshot. A known zero-India representation may progress
+        # probation on each valid 304; a productive snapshot keeps its earned state.
+        checks = int(board.get("probation_checks") or 0)
+        if not board.get("has_india"):
+            checks += 1
+            queue = ("dormant" if checks >= _i("POLL_PROBATION_CHECKS", 3)
+                     else board.get("poll_tier") or "new")
+        else:
+            queue = hps_to_queue(_hps_from_board(board, now))
         next_q = queue_interval_seconds(queue)
         return {
             "consecutive_failures": 0, "is_active": 1, "last_checked_at": now,
-            "total_count": int(total or 0), "india_count": 0,
+            "total_count": int(board.get("total_count") or 0),
+            "india_count": int(board.get("india_count") or 0),
             "has_india": 1 if board.get("has_india") else 0,
+            "last_india_seen": board.get("last_india_seen"),
+            "probation_checks": checks, "poll_tier": queue,
             "last_status": "not_modified",
-            "next_poll_at": now + jitter(bid, next_q),
+            "fetch_outcome": result.outcome.value, "failure_kind": None,
+            "health_state": "closed", "last_success_at": now,
+            "recovery_pending": 0,
+            "first_observed_at": board.get("first_observed_at") or now,
+            "retry_after_at": None,
+            "next_poll_at": now + (deadline_safe_jitter(bid, next_q)
+                                    if queue == "dormant" else jitter(bid, next_q)),
         }
 
     # --- Fetch error ---
-    if not ok:
+    if result.outcome in (FetchOutcome.FAILED, FetchOutcome.PARTIAL):
         failures = int(board.get("consecutive_failures") or 0) + 1
-        is_active = 0 if failures >= _i("POLL_MAX_BOARD_FAILURES", 8) else 1
-        queue = hps_to_queue(_hps_from_board(board, now))
-        backoff = min(queue_interval_seconds(queue) * (2 ** failures), _MAX_BACKOFF)
-        return {"consecutive_failures": failures, "is_active": is_active,
-                "next_poll_at": now + jitter(bid, backoff),
-                "last_checked_at": now, "last_status": "error"}
+        retry_at = bounded_retry_at(
+            bid, now=now, failures=failures, failure_kind=result.failure_kind,
+            retry_after_at=result.retry_after_at,
+        )
+        health_state = "retrying"
+        if result.failure_kind is FailureKind.CONFIGURATION:
+            health_state = "config_quarantined"
+            retry_at = 2 ** 31 - 1  # a catalog/configuration change explicitly releases it
+        elif result.failure_kind is FailureKind.ABSENT and failures > 1:
+            health_state = "absent"
+        return {"consecutive_failures": failures, "is_active": 1,
+                "next_poll_at": retry_at, "retry_after_at": retry_at,
+                "last_checked_at": now,
+                "last_status": "partial" if result.outcome is FetchOutcome.PARTIAL else "error",
+                "fetch_outcome": result.outcome.value,
+                "failure_kind": result.failure_kind.value,
+                "health_state": health_state}
 
     # --- Fetch succeeded (full response, ETag changed or non-cacheable) ---
     updates = {
         "consecutive_failures": 0, "is_active": 1, "last_checked_at": now,
         "total_count": int(total or 0), "india_count": int(india_count or 0),
         "has_india": 1 if india_count > 0 else 0,
+        "fetch_outcome": result.outcome.value, "failure_kind": None,
+        "health_state": "closed", "last_success_at": now, "retry_after_at": None,
+        "recovery_pending": 0,
+        "first_observed_at": board.get("first_observed_at") or now,
     }
 
     if india_count > 0:
@@ -169,8 +222,7 @@ def apply_result(board, *, india_count, ok, total=0, now, last_india_seen=None,
         updates["last_status"] = "ok"
     else:
         # No India jobs this scrape. Count consecutive empties; a board that stays empty and
-        # has no RECENT India goes 'dormant' (re-checked every POLL_DORMANT_H, default 7d) so
-        # dead-for-India boards stop consuming the daily poll budget. Any India job (the
+        # has no RECENT India goes 'dormant' (observed within the 20h freshness deadline). Any India job (the
         # branch above) resets probation_checks and re-tiers it into a live queue.
         updates["last_status"] = "empty" if not total else "ok"
         checks = int(board.get("probation_checks") or 0) + 1
@@ -191,7 +243,9 @@ def apply_result(board, *, india_count, ok, total=0, now, last_india_seen=None,
             updates["poll_tier"] = "new"
 
     next_q = queue_interval_seconds(updates["poll_tier"])
-    updates["next_poll_at"] = now + jitter(bid, next_q)
+    updates["next_poll_at"] = now + (deadline_safe_jitter(bid, next_q)
+                                     if updates["poll_tier"] == "dormant"
+                                     else jitter(bid, next_q))
     return updates
 
 

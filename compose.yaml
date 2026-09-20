@@ -34,4 +34,9 @@ services:
   # so there is no log-shipper container here anymore.
 
 volumes:
-  registry_data:   # named volume for the SQLite board registry (survives redeploys)
+  # The physical name is explicit and deployment discovers it from the live container before
+  # replacement.  This prevents a compose-project rename from silently creating an empty
+  # registry and discarding the scheduler's durable clocks.
+  registry_data:
+    external: true
+    name: ${REGISTRY_VOLUME_NAME:-pigeon_feed_registry_data}

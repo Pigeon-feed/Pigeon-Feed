@@ -48,6 +48,7 @@ OTHER_SWITCHES: Tuple[str, ...] = (
     "DELIVERY_ENABLED",
     "CAPACITY_ALERT_ENABLED",
     "FRESH_MODE",
+    "REGISTRY_ALLOW_COLD_RECOVERY",
     # NAUKRI_HEADLESS was removed 2026-08-08 with the headed-browser Naukri source. There is no
     # browser left to run headed or headless.
 )

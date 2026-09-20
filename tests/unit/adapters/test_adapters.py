@@ -181,6 +181,20 @@ class TestAtsAdapter:
         mocker.patch("src.registry.boards.get_due_boards", return_value=[])
         assert AtsAdapter().fetch() == []
 
+    def test_unscoped_304_is_rejected_and_clears_stale_validator(self, mocker):
+        from src.sources.ats import AtsFetchResult
+        due = [{"id": "gh:acme", "slug": "acme", "etag": "old",
+                "last_success_at": 123, "india_count": 4, "total_count": 8}]
+        mocker.patch("src.registry.boards.get_due_boards", return_value=due)
+        rec = mocker.patch("src.registry.boards.record_board_results")
+        mocker.patch.dict("src.sources.ats.FETCHERS", {
+            "gh": lambda *a, **k: AtsFetchResult("Acme", [], "old", "not_modified")
+        })
+        assert AtsAdapter().fetch() == []
+        result = rec.call_args.args[1][0]
+        assert result["outcome"] == "failed" and result["failure_kind"] == "schema"
+        assert result["etag"] == ""
+
 
 class TestWorkdayAdapter:
     def test_maps_board_jobs_and_parses_date(self, mocker):
@@ -202,6 +216,27 @@ class TestWorkdayAdapter:
         assert j.source == "myworkdayjobs.com"
         assert j.source_tag == "acme.wd1.myworkdayjobs.com"
         assert j.published is not None    # "Posted 2 Days Ago" -> real datetime
+
+    def test_dormant_unchanged_listing_skips_detail_fetch(self, mocker):
+        import hashlib
+        from src.registry.contracts import INDIA_CLASSIFICATION_VERSION
+        url = "https://acme.wd1.myworkdayjobs.com/External/job/1"
+        fingerprint = hashlib.sha256(url.encode("utf-8")).hexdigest()
+        due = [{"id": "acme/External", "host": "acme.wd1.myworkdayjobs.com",
+                "tenant": "acme", "site": "External", "company_name": "Acme",
+                "poll_tier": "dormant", "snapshot_fingerprint": fingerprint,
+                "classification_version": INDIA_CLASSIFICATION_VERSION,
+                "india_count": 1, "total_count": 1}]
+        mocker.patch("src.registry.boards.get_due_boards", return_value=due)
+        rec = mocker.patch("src.registry.boards.record_board_results")
+        mocker.patch("src.sources.workday._fetch", return_value=([{
+            "title": "Data Engineer", "location": "Hyderabad, India", "url": url,
+            "posted": "Posted 2 Days Ago", "_externalPath": "/job/1",
+        }], 1))
+        details = mocker.patch("src.sources.workday.fetch_workday_jds")
+        assert WorkdayAdapter().fetch() == []
+        details.assert_not_called()
+        assert rec.call_args.args[1][0]["outcome"] == "not_modified"
 
 
 @pytest.mark.parametrize("adapter", [

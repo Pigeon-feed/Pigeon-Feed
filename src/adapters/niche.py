@@ -60,21 +60,13 @@ class NicheAdapter:
         self._pending_seen = []
         self._pending_results = []
         self._pending_resolved = []
+        self.run_outcome = "success"
 
     # ------------------------------------------------------------------ fetch
 
     def fetch(self) -> List[RawJob]:
         from src.registry import listings
         from src.sources import niche as ns
-
-        # Versioned warm-registry reconciliation: add new probes, retire removed vocabulary,
-        # and preserve live pacing/yield history for every unchanged target.
-        specs = ns.seed_specs()
-        from src.sources.query_vocabulary import QUERY_VOCABULARY_VERSION
-        reconciliation = listings.reconcile_targets(
-            "niche", specs, QUERY_VOCABULARY_VERSION, min_expected=20)
-        logger.info("Niche target vocabulary reconciled", extra={
-            "event": "niche_targets_reconciled", "service": "Niche", **reconciliation})
 
         # ALWAYS filtered to this adapter's own platforms. `listing_targets` is shared with
         # JobSpy (and, later, the browser sources), and an unfiltered drain takes whatever is
@@ -107,11 +99,13 @@ class NicheAdapter:
                     "event": "niche_target_failed", "service": "Niche", "source": src,
                     "target": target["id"], "error_type": type(e).__name__,
                     "error": str(e)[:200]})
-                self._pending_results.append({"target": target, "ok": False})
+                self._pending_results.append({"target": target, "outcome": "failed",
+                                              "failure_kind": "transient"})
                 continue
 
             if not meta.get("ok"):
-                self._pending_results.append({"target": target, "ok": False})
+                self._pending_results.append({"target": target, "outcome": "failed",
+                                              "failure_kind": "transient"})
                 metrics.record_target_poll("niche", SRC_DOMAIN.get(src, src), "error")
                 continue
             ok_count += 1
@@ -129,7 +123,9 @@ class NicheAdapter:
                     self._pending_seen.append((src, r["url_hash"], r["url"]))
 
             self._pending_results.append({
-                "target": target, "ok": True, "rows_seen": meta.get("rows_seen", 0),
+                "target": target,
+                "outcome": "empty" if not meta.get("rows_seen", 0) else "changed",
+                "ok": True, "rows_seen": meta.get("rows_seen", 0),
                 "new_rows": meta.get("new_rows", 0), "exhausted": meta.get("exhausted", False)})
 
             # A full slate means the listing continues past this page, so make sure the next
@@ -170,10 +166,9 @@ class NicheAdapter:
             "queue_active": listings.count_targets(active_only=True)})
         self._check_starvation(listings, total_rows, total_new)
 
-        # Every target we tried failed -> a real run failure the circuit breaker can see.
-        # An EMPTY queue is not a failure (nothing was due); only attempted-and-all-failed is.
-        if attempted and not ok_count:
-            raise RuntimeError(f"all {attempted} niche targets failed this tick")
+        # A provider-local failure cannot trip the shared adapter breaker. Persist the target
+        # outcomes in commit() and expose a degraded run to the orchestrator instead.
+        self.run_outcome = ("degraded" if attempted and ok_count < attempted else "success")
         return out
 
     # ------------------------------------------------------------------ helpers

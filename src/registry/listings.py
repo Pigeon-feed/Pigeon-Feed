@@ -16,7 +16,9 @@ import time
 
 from src.config import Config, logger
 from src.registry import db as rdb
+from src.registry import health
 from src.registry.listing_tiers import apply_result, seed_next_poll_at
+from src.registry.outcomes import normalize_result
 
 TABLE = "listing_targets"
 SEEN = "seen_listings"
@@ -24,7 +26,9 @@ SEEN = "seen_listings"
 _COLS = ("id", "source", "kind", "slug", "page", "poll_tier", "floor_tier", "next_poll_at",
          "last_checked_at", "last_status", "consecutive_failures", "is_active",
          "rows_seen", "new_rows", "total_new", "visits", "added_at",
-         "vocabulary_version", "target_state", "query_kind", "canonical_role_id")
+         "vocabulary_version", "target_state", "query_kind", "canonical_role_id",
+         "provider", "fetch_outcome", "failure_kind", "health_state", "last_success_at",
+         "coverage_watermark_at", "retry_after_at", "catalog_generation")
 
 
 def _now():
@@ -33,6 +37,12 @@ def _now():
 
 def target_id(source, kind, slug, page):
     return f"{source}:{kind}:{slug}:{page}"
+
+
+def provider_for(spec):
+    """Actual upstream provider, independent of the adapter grouping."""
+    return (spec.get("provider") or
+            (spec.get("kind") if spec.get("source") == "jobspy" else spec.get("source")))
 
 
 # ---------------------------------------------------------------- targets: reads
@@ -87,26 +97,32 @@ def get_due_targets(limit, now=None, source=None, probe_reserve=0, fair_by_sourc
                 query, query_args + [selection_limit]
             ).fetchall()]
 
+        # Breakers are applied after the due query. Over-fetch a bounded window so one
+        # unhealthy provider cannot occupy every returned row and starve healthy work.
+        window = max(limit, limit * 4)
         if not probe_reserve:
-            return select("", [], limit)
+            candidates = select("", [], window)
+        else:
+            # Keep a small, explicit discovery lane. Without it a large established backlog can
+            # keep newly-added cross-domain probes due forever, so the system never learns whether
+            # those queries produce useful supply. This is a FETCH reservation, not a delivery
+            # quota: every admitted job is still delivered and no user volume is targeted or capped.
+            probes = select(" AND target_state='probe'", [], max(probe_reserve, probe_reserve * 4))
+            regular_limit = limit - min(probe_reserve, len(probes))
+            regular = select(
+                " AND COALESCE(target_state,'established')!='probe'", [],
+                max(regular_limit, regular_limit * 4),
+            )
+            candidates = sorted(probes + regular, key=lambda r: r["next_poll_at"])
 
-        # Keep a small, explicit discovery lane. Without it a large established backlog can
-        # keep newly-added cross-domain probes due forever, so the system never learns whether
-        # those queries produce useful supply. This is a FETCH reservation, not a delivery
-        # quota: every admitted job is still delivered and no user volume is targeted or capped.
-        probes = select(" AND target_state='probe'", [], probe_reserve)
-        regular_limit = limit - len(probes)
-        regular = select(
-            " AND COALESCE(target_state,'established')!='probe'", [], regular_limit,
-        )
-        # If fewer established rows are due, use the otherwise-idle capacity for more probes.
-        remaining = limit - len(probes) - len(regular)
-        if remaining:
-            used = {r["id"] for r in probes}
-            extra = [row for row in select(" AND target_state='probe'", [], limit)
-                     if row["id"] not in used][:remaining]
-            probes.extend(extra)
-        return sorted(probes + regular, key=lambda r: r["next_poll_at"])
+    eligible = health.filter_provider_eligible(candidates, provider_for, now=now)
+    if not probe_reserve:
+        return eligible[:limit]
+    probes = [r for r in eligible if r.get("target_state") == "probe"][:probe_reserve]
+    selected = probes + [r for r in eligible if r.get("target_state") != "probe"]
+    selected_ids = {r["id"] for r in selected}
+    selected.extend(r for r in eligible if r["id"] not in selected_ids)
+    return sorted(selected[:limit], key=lambda r: r["next_poll_at"])
 
 
 def count_targets(source=None, active_only=False):
@@ -152,7 +168,7 @@ def seed_targets(specs, now=None):
                      s.get("poll_tier", "fast"), s.get("floor_tier", "floor"),
                      seed_next_poll_at(tid, now), now, s.get("vocabulary_version"),
                      s.get("state", "established"), s.get("query_kind"),
-                     s.get("canonical_role_id")))
+                     s.get("canonical_role_id"), provider_for(s)))
     if not rows:
         return 0
     with rdb._lock:
@@ -160,8 +176,8 @@ def seed_targets(specs, now=None):
         cur = conn.executemany(
             f"INSERT OR IGNORE INTO {TABLE} "
             f"(id, source, kind, slug, page, poll_tier, floor_tier, next_poll_at, added_at, "
-            f"vocabulary_version, target_state, query_kind, canonical_role_id) "
-            f"VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+            f"vocabulary_version, target_state, query_kind, canonical_role_id, provider) "
+            f"VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
         inserted = cur.rowcount or 0
         # Re-adding a slug that was previously removed must bring it back. INSERT OR IGNORE
         # alone cannot: the row already exists with is_active=0, so the insert is skipped and
@@ -181,50 +197,124 @@ def seed_targets(specs, now=None):
 
 
 def reconcile_targets(scope: str, specs, vocabulary_version: str, now=None, min_expected=1):
-    """Versioned add/update/retire for a warm listing registry.
-
-    The same vocabulary version must always describe the same target fingerprint. This catches a
-    truncated or partially written code snapshot before it retires healthy targets. An intentional
-    vocabulary change therefore requires an explicit version bump.
-    """
+    """Compatibility wrapper that reconciles each real provider independently."""
     specs = list(specs or [])
     if len(specs) < int(min_expected):
         raise ValueError(f"{scope}: refusing truncated vocabulary ({len(specs)} < {min_expected})")
+    providers = sorted({provider_for(s) for s in specs})
+    totals = {"added": 0, "retired": 0, "unchanged": 0, "total": len(specs)}
+    for provider in providers:
+        subset = [s for s in specs if provider_for(s) == provider]
+        result = reconcile_provider_manifest(
+            provider, subset, vocabulary_version, now=now, min_expected=1,
+        )
+        for key in ("added", "retired", "unchanged"):
+            totals[key] += result[key]
+    return totals
+
+
+def reconcile_provider_manifest(provider: str, specs, vocabulary_version: str, *, now=None,
+                                min_expected=1, required_kinds=()):
+    """Validate and atomically adopt one provider's last-known-good generation."""
+    provider = str(provider or "").strip()
+    specs = [{**s, "provider": provider, "vocabulary_version": vocabulary_version}
+             for s in (specs or [])]
+    if not provider:
+        raise ValueError("provider is required")
+    if len(specs) < int(min_expected):
+        raise ValueError(f"{provider}: refusing truncated catalog ({len(specs)} < {min_expected})")
     if any(not s.get("source") or not s.get("kind") for s in specs):
-        raise ValueError(f"{scope}: malformed target spec")
+        raise ValueError(f"{provider}: malformed target spec")
+    missing = set(required_kinds) - {str(s.get("kind")) for s in specs}
+    if missing:
+        raise ValueError(f"{provider}: missing required kinds: {sorted(missing)}")
     ids = sorted(target_id(s["source"], s["kind"], s.get("slug", ""),
                            int(s.get("page", 1))) for s in specs)
     if len(ids) != len(set(ids)):
-        raise ValueError(f"{scope}: duplicate target ids")
+        raise ValueError(f"{provider}: duplicate target ids")
     fingerprint = hashlib.sha256("\n".join(ids).encode()).hexdigest()
-    meta_key = f"listing_vocabulary:{scope}"
     now = now if now is not None else _now()
-    with rdb._lock:
-        conn = rdb.connect()
-        row = conn.execute("SELECT value FROM registry_meta WHERE key=?", (meta_key,)).fetchone()
-        prior = json.loads(row[0]) if row and row[0] else None
-    if prior and prior.get("version") == vocabulary_version \
-            and prior.get("fingerprint") != fingerprint:
-        raise ValueError(f"{scope}: vocabulary changed without a version bump")
 
-    enriched = [{**s, "vocabulary_version": vocabulary_version} for s in specs]
-    added = seed_targets(enriched, now=now)
-    retired = retire_unlisted_targets(enriched, now=now)
     with rdb._lock:
         conn = rdb.connect()
-        for s in enriched:
-            tid = target_id(s["source"], s["kind"], s.get("slug", ""), int(s.get("page", 1)))
+        prior = conn.execute(
+            "SELECT * FROM provider_catalogs WHERE provider=?", (provider,)
+        ).fetchone()
+        if prior and prior["version"] == vocabulary_version:
+            if prior["fingerprint"] != fingerprint:
+                raise ValueError(f"{provider}: catalog changed without a version bump")
+            return {"provider": provider, "changed": False, "added": 0, "retired": 0,
+                    "unchanged": len(ids), "total": len(ids),
+                    "generation": int(prior["generation"])}
+
+        active = {row[0] for row in conn.execute(
+            f"SELECT id FROM {TABLE} WHERE provider=? AND is_active=1", (provider,)
+        ).fetchall()}
+        known = {row[0] for row in conn.execute(
+            f"SELECT id FROM {TABLE} WHERE provider=?", (provider,)
+        ).fetchall()}
+        incoming = set(ids)
+        added_ids, removed_ids = incoming - active, active - incoming
+        new_ids = incoming - known
+        generation = int(prior["generation"] if prior else 0) + 1
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for s in specs:
+                tid = target_id(s["source"], s["kind"], s.get("slug", ""),
+                                int(s.get("page", 1)))
+                if tid in new_ids:
+                    conn.execute(
+                        f"""INSERT INTO {TABLE}
+                            (id, source, kind, slug, page, poll_tier, floor_tier,
+                             next_poll_at, added_at, vocabulary_version, target_state,
+                             query_kind, canonical_role_id, provider, catalog_generation)
+                            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (tid, s["source"], s["kind"], s.get("slug", ""),
+                         int(s.get("page", 1)), s.get("poll_tier", "fast"),
+                         s.get("floor_tier", "floor"), seed_next_poll_at(tid, now), now,
+                         vocabulary_version, s.get("state", "established"),
+                         s.get("query_kind"), s.get("canonical_role_id"), provider, generation),
+                    )
+                else:
+                    conn.execute(
+                        f"""UPDATE {TABLE} SET vocabulary_version=?, target_state=?,
+                            query_kind=?, canonical_role_id=?, provider=?, catalog_generation=?,
+                            is_active=CASE WHEN last_status='unlisted' THEN 1 ELSE is_active END,
+                            last_status=CASE WHEN last_status='unlisted' THEN NULL ELSE last_status END,
+                            health_state=CASE WHEN health_state='config_quarantined'
+                                              THEN 'closed' ELSE health_state END,
+                            consecutive_failures=CASE WHEN health_state='config_quarantined'
+                                                       THEN 0 ELSE consecutive_failures END,
+                            next_poll_at=CASE WHEN last_status='unlisted'
+                                                   OR health_state='config_quarantined'
+                                              THEN ? ELSE next_poll_at END
+                            WHERE id=?""",
+                        (vocabulary_version, s.get("state", "established"),
+                         s.get("query_kind"), s.get("canonical_role_id"), provider,
+                         generation, now, tid),
+                    )
+            if removed_ids:
+                conn.executemany(
+                    f"UPDATE {TABLE} SET is_active=0, last_status='unlisted' WHERE id=?",
+                    [(tid,) for tid in removed_ids],
+                )
             conn.execute(
-                f"UPDATE {TABLE} SET vocabulary_version=?, target_state=?, query_kind=?, "
-                "canonical_role_id=? WHERE id=?",
-                (vocabulary_version, s.get("state", "established"), s.get("query_kind"),
-                 s.get("canonical_role_id"), tid))
-        conn.execute("INSERT OR REPLACE INTO registry_meta(key,value) VALUES (?,?)",
-                     (meta_key, json.dumps({"version": vocabulary_version,
-                                            "count": len(ids), "fingerprint": fingerprint})))
-        conn.commit()
-    return {"added": int(added), "retired": int(retired),
-            "unchanged": max(0, len(ids) - int(added)), "total": len(ids)}
+                """INSERT INTO provider_catalogs
+                   (provider, version, fingerprint, target_count, generation, status, updated_at)
+                   VALUES (?,?,?,?,?,'active',?)
+                   ON CONFLICT(provider) DO UPDATE SET
+                     version=excluded.version, fingerprint=excluded.fingerprint,
+                     target_count=excluded.target_count, generation=excluded.generation,
+                     status='active', rejection_reason=NULL, updated_at=excluded.updated_at""",
+                (provider, vocabulary_version, fingerprint, len(ids), generation, now),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    return {"provider": provider, "changed": True, "added": len(added_ids),
+            "retired": len(removed_ids), "unchanged": len(incoming & active),
+            "total": len(ids), "generation": generation}
 
 
 def retire_unlisted_targets(specs, now=None):
@@ -286,13 +376,13 @@ def ensure_next_page(target, max_pages, now=None):
         cur = conn.execute(
             f"INSERT OR IGNORE INTO {TABLE} "
             f"(id, source, kind, slug, page, poll_tier, floor_tier, next_poll_at, added_at, "
-            f"vocabulary_version, target_state, query_kind, canonical_role_id) "
-            f"VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            f"vocabulary_version, target_state, query_kind, canonical_role_id, provider) "
+            f"VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (tid, target["source"], target["kind"], target.get("slug", ""), nxt,
              target.get("poll_tier", "fast"), target.get("floor_tier", "floor"),
              now, now, target.get("vocabulary_version"),
              target.get("target_state", target.get("state", "established")),
-             target.get("query_kind"), target.get("canonical_role_id")))
+             target.get("query_kind"), target.get("canonical_role_id"), provider_for(target)))
         inserted = bool(cur.rowcount)
         if not inserted:
             conn.execute(
@@ -309,13 +399,28 @@ def record_target_results(results, now=None):
              "new_rows": int, "exhausted": bool}. Returns the number of rows updated.
     """
     now = now if now is not None else _now()
+    results = list(results)
     updates = []
+    observations = {}
     for r in results:
         t = r["target"]
-        cols = apply_result(t, ok=r.get("ok", False), rows_seen=r.get("rows_seen", 0),
+        normalized = normalize_result(
+            outcome=r.get("outcome"), failure_kind=r.get("failure_kind"),
+            ok=r.get("ok", False), empty=bool(r.get("ok") and not r.get("rows_seen")),
+            partial=r.get("partial", False), deferred=r.get("deferred", False),
+            retry_after_at=r.get("retry_after_at"),
+        )
+        cols = apply_result(t, result=normalized, rows_seen=r.get("rows_seen", 0),
                             new_rows=r.get("new_rows", 0),
-                            exhausted=r.get("exhausted", False), now=now)
+                            exhausted=r.get("exhausted", False), now=now,
+                            coverage_watermark_at=r.get("coverage_watermark_at"))
         updates.append((cols, t["id"]))
+        provider = provider_for(t)
+        observations.setdefault(provider, []).append({
+            "target_id": t["id"], "outcome": normalized.outcome.value,
+            "failure_kind": normalized.failure_kind.value if normalized.failure_kind else None,
+            "retry_after_at": normalized.retry_after_at,
+        })
     if not updates:
         return 0
     with rdb._lock:
@@ -325,6 +430,8 @@ def record_target_results(results, now=None):
             conn.execute(f"UPDATE {TABLE} SET {sets} WHERE id=?",
                          list(cols.values()) + [tid])
         conn.commit()
+    for provider, batch in observations.items():
+        health.classify_provider_batch(provider, batch, now=now)
     return len(updates)
 
 

@@ -109,9 +109,10 @@ registry in **one batched transaction**.
   JD HTML is run through `extract_experience_from_jd` (Lever/Ashby/Workable/Breezy do the same
   with their description fields).
 - **ETag / 304 conditional GET** where supported (Greenhouse, Lever, Ashby, SmartRecruiters,
-  Breezy): sends `If-None-Match`, and on 304 returns empty with the same etag so the registry
-  just advances `next_poll_at` without re-classifying. Workable/Keka/Zoho/greytHR/Zappyhire have
-  no ETag support (always full fetch).
+  Breezy): sends `If-None-Match`. A 304 is accepted only when the registry already has a complete
+  snapshot produced by the same validator scope and classification version; it preserves that
+  snapshot and advances cadence. Otherwise the stale validator is cleared and a full response is
+  required. Workable/Keka/Zoho/greytHR/Zappyhire have no ETag support (always full fetch).
 - **SmartRecruiters N+1 avoidance:** a per-posting detail GET is spent **only** when the
   structured `experienceLevel` didn't resolve **and** the posting passes the India gate —
   paced serially with jitter (`0.2–0.6s`), and bounded by `ATS_SR_MAX_DETAIL_FETCHES=40` per
@@ -153,6 +154,21 @@ The T1 volume tier, queue-backed: a target is one **(term × location × site)**
 `listing_targets`, 44 terms × 12 locations × 3 sites. Indeed answers a plain IP; LinkedIn and
 Naukri are proxied. Separate per-tick budgets for proxied and non-proxied work, so a dead phone
 cannot starve the board that never needed one.
+
+JobSpy and Niche record typed per-target outcomes and expose an overall
+`success|degraded|deferred` run verdict. A provider-local schema/policy failure stays on that
+provider's targets and health scope instead of raising through the adapter-wide breaker. Their
+code-defined query manifests are validated and atomically reconciled at process startup; fetch
+ticks never mutate catalog membership.
+
+### Dormant revival probes
+
+Dormant boards are still observed within 20 hours. Conditional ATS vendors normally answer with
+a cheap 304. Non-conditional ATS vendors compare a compact stable-listing fingerprint after the
+list request and skip normalization when unchanged. Workday fingerprints the India listing set
+before its per-posting JD requests, so an unchanged dormant tenant avoids the expensive detail
+fan-out. A fingerprint/scope/classification-version mismatch forces one full observation; no
+listing bodies are retained.
 
 **Not one transport any more.** `sources/jobspy.py::native_fetcher_for` is a seam: a site with
 its own client is dispatched to it, and everything above — queue, proxy pool, throttle, verdicts,

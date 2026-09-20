@@ -41,6 +41,8 @@ extremes, and a single quiet visit cannot crash a good page to the floor.
 import hashlib
 
 from src.config import Config
+from src.registry.outcomes import (FailureKind, FetchOutcome, NormalizedResult,
+                                   bounded_retry_at, normalize_result)
 
 _HOUR = 3600
 _DAY = 86400
@@ -106,7 +108,8 @@ def next_tier(current, floor_tier, new_rows):
     return _clamp(TIERS[i], floor_tier)
 
 
-def apply_result(target, *, ok, rows_seen, new_rows, exhausted, now):
+def apply_result(target, *, result=None, ok=None, rows_seen=0, new_rows=0,
+                 exhausted=False, now, coverage_watermark_at=None):
     """Current target row (dict) + one fetch outcome -> the polling columns to UPDATE.
 
     Pure: no DB, no clock, no network. `exhausted` means the fetch proved this page is past
@@ -115,16 +118,34 @@ def apply_result(target, *, ok, rows_seen, new_rows, exhausted, now):
     """
     tid = target.get("id", "")
     floor_tier = target.get("floor_tier") or "floor"
+    result = result or normalize_result(ok=ok, empty=bool(ok and not rows_seen))
 
-    if not ok:
+    if result.outcome is FetchOutcome.DEFERRED:
+        # No request was made. Preserve the failure streak and last-attempt clock; move the
+        # row just enough to avoid a busy loop or to the provider-supplied recovery time.
+        return {"fetch_outcome": result.outcome.value,
+                "failure_kind": result.failure_kind.value,
+                "last_status": "deferred",
+                "next_poll_at": max(now + 60, int(result.retry_after_at or 0))}
+
+    if result.outcome in (FetchOutcome.FAILED, FetchOutcome.PARTIAL):
         failures = int(target.get("consecutive_failures") or 0) + 1
-        # A listing page is not a company board: a page that 404s or times out repeatedly is
-        # far more likely to be a transient block than a permanent removal, so back off hard
-        # but keep it active. Only `exhausted` (a clean, empty answer) retires a target.
-        backoff = min(tier_interval_seconds("floor") * (2 ** min(failures, 6)), _MAX_BACKOFF)
+        retry_at = bounded_retry_at(
+            tid, now=now, failures=failures, failure_kind=result.failure_kind,
+            retry_after_at=result.retry_after_at,
+        )
+        if result.failure_kind is FailureKind.CONFIGURATION:
+            retry_at = 2 ** 31 - 1  # released only by a new catalog generation
         return {"consecutive_failures": failures, "is_active": 1,
-                "last_checked_at": now, "last_status": "error",
-                "next_poll_at": now + jitter(tid, backoff)}
+                "last_checked_at": now,
+                "last_status": "partial" if result.outcome is FetchOutcome.PARTIAL else "error",
+                "fetch_outcome": result.outcome.value,
+                "failure_kind": result.failure_kind.value,
+                "health_state": ("config_quarantined"
+                                 if result.failure_kind is FailureKind.CONFIGURATION else
+                                 "absent" if result.failure_kind is FailureKind.ABSENT and failures > 1
+                                 else "retrying"),
+                "retry_after_at": retry_at, "next_poll_at": retry_at}
 
     if exhausted:
         # Past the end of the listing. Deactivate rather than delete: if the listing grows
@@ -132,6 +153,9 @@ def apply_result(target, *, ok, rows_seen, new_rows, exhausted, now):
         # tracks the real depth in both directions without anyone hardcoding it.
         return {"consecutive_failures": 0, "is_active": 0,
                 "last_checked_at": now, "last_status": "exhausted",
+                "fetch_outcome": FetchOutcome.EMPTY.value, "failure_kind": None,
+                "health_state": "closed", "last_success_at": now,
+                "coverage_watermark_at": int(coverage_watermark_at or now),
                 "rows_seen": 0, "new_rows": 0,
                 "next_poll_at": now + jitter(tid, tier_interval_seconds("floor"))}
 
@@ -139,6 +163,10 @@ def apply_result(target, *, ok, rows_seen, new_rows, exhausted, now):
     return {"consecutive_failures": 0, "is_active": 1,
             "last_checked_at": now,
             "last_status": "ok" if new_rows else "no_new",
+            "fetch_outcome": result.outcome.value, "failure_kind": None,
+            "health_state": "closed", "last_success_at": now,
+            "coverage_watermark_at": int(coverage_watermark_at or now),
+            "retry_after_at": None,
             "poll_tier": tier,
             "rows_seen": int(rows_seen or 0),
             "new_rows": int(new_rows or 0),

@@ -95,6 +95,23 @@ class TestVocabularyReconciliation:
         with pytest.raises(ValueError, match="truncated"):
             L.reconcile_targets("guard-test", [_spec()], "v1", min_expected=2)
 
+    def test_reintroduced_target_is_reactivated_by_new_generation(self, L):
+        L.reconcile_provider_manifest("internshala", [_spec(slug="returning")], "v1", now=NOW)
+        L.reconcile_provider_manifest("internshala", [_spec(slug="replacement")], "v2",
+                                      now=NOW + 1)
+        L.reconcile_provider_manifest("internshala", [_spec(slug="returning")], "v3",
+                                      now=NOW + 2)
+        active = L.get_due_targets(10, now=NOW + 10 ** 6)
+        assert [row["slug"] for row in active] == ["returning"]
+        assert active[0]["last_status"] is None
+
+    def test_required_provider_kind_is_validated_before_adoption(self, L):
+        with pytest.raises(ValueError, match="missing required kinds"):
+            L.reconcile_provider_manifest(
+                "internshala", [_spec(kind="jobs")], "v1", now=NOW,
+                required_kinds={"jobs", "internships"},
+            )
+
 
 class TestDueSelection:
     def test_only_due_targets_come_back(self, L):
@@ -105,6 +122,21 @@ class TestDueSelection:
     def test_limit_bounds_the_tick(self, L):
         L.seed_targets([_spec(slug=f"s{i}") for i in range(20)], now=NOW)
         assert len(L.get_due_targets(3, now=NOW + 10 ** 6)) == 3
+
+    def test_open_provider_does_not_consume_healthy_provider_capacity(self, L):
+        from src.registry import health
+        L.seed_targets(
+            [_spec(source="internshala", slug=f"blocked-{i}") for i in range(4)] +
+            [_spec(source="cutshort", slug=f"healthy-{i}") for i in range(2)],
+            now=NOW,
+        )
+        health.record(
+            "provider", "internshala", state="open", now=NOW,
+            cooldown_until=NOW + 10 ** 7,
+        )
+        due = L.get_due_targets(2, now=NOW + 10 ** 6)
+        assert len(due) == 2
+        assert {row["source"] for row in due} == {"cutshort"}
 
     def test_probe_reserve_samples_discovery_without_taking_over_tick(self, L):
         established = [_spec(slug=f"normal-{i}") for i in range(8)]

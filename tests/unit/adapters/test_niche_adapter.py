@@ -172,12 +172,12 @@ class TestHealthVerdicts:
                           ([_row(2)], [], _meta())], max_targets=2)
         assert len(out) == 1, "the healthy target must still deliver its jobs"
 
-    def test_all_targets_failing_raises_so_the_breaker_counts_it(self):
-        """Swallowing a total outage lets run_source record ok=True; the circuit breaker never
-        counts it and the zero-fetch alert is the only, much later, signal."""
+    def test_all_targets_failing_is_provider_degraded(self):
+        """Target failures remain durable without pausing every provider in the adapter."""
         _seed_all_due()
-        with pytest.raises(RuntimeError, match="niche targets failed"):
-            _drain([([], [], _meta(ok=False))] * 2, max_targets=2, seed=False)
+        adapter, out = _drain([([], [], _meta(ok=False))] * 2,
+                              max_targets=2, seed=False)
+        assert out == [] and adapter.run_outcome == "degraded"
 
     def test_an_exception_in_one_target_is_isolated(self):
         _a, out = _drain([ValueError("boom"), ([_row(2)], [], _meta())], max_targets=2)

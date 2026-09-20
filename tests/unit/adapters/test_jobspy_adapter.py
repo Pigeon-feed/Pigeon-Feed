@@ -400,13 +400,12 @@ class TestRunFailure:
                             max_targets=0, proxied_per_tick=2)
         assert jobs == []          # no exception: expected weather
 
-    def test_a_tick_of_only_hard_failures_raises(self):
-        """Swallowing this would let run_source record ok=True, so the breaker never counts it
-        and the zero-fetch alert is the only, much later, signal."""
+    def test_a_tick_of_only_hard_failures_is_provider_degraded(self):
+        """A provider schema failure must not pause unrelated providers in the adapter."""
         broken = [([], _meta(js.BROKEN, 0, 0, "KeyError"))]
-        with pytest.raises(RuntimeError, match="jobspy targets failed"):
-            _run([_target("indeed"), _target("indeed", "t2")], broken,
-                 max_targets=2, proxied_per_tick=0)
+        adapter, jobs, _ = _run([_target("indeed"), _target("indeed", "t2")], broken,
+                                max_targets=2, proxied_per_tick=0)
+        assert jobs == [] and adapter.run_outcome == "degraded"
 
     def test_one_healthy_target_saves_the_run(self):
         seq = [([_row(1)], _meta()), ([], _meta(js.BROKEN, 0, 0, "KeyError"))]

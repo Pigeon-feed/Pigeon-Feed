@@ -233,27 +233,26 @@ async def main():
     from src.sources.ats import _boards_col
     from src.sources.workday import _wd_col
     if Config.ATS_INGESTER_ENABLED:
-        registry.bootstrap_from_mongo("ats", _boards_col())
+        registry.bootstrap_from_mongo(
+            "ats", _boards_col(),
+            allow_cold_recovery=Config.REGISTRY_ALLOW_COLD_RECOVERY,
+        )
     if Config.WORKDAY_ENABLED:
-        registry.bootstrap_from_mongo("workday", _wd_col())
+        registry.bootstrap_from_mongo(
+            "workday", _wd_col(),
+            allow_cold_recovery=Config.REGISTRY_ALLOW_COLD_RECOVERY,
+        )
 
-    # --- Listing queue: seed the niche work units (one per listing page / skill slug). Runs on
-    # every boot because it is INSERT OR IGNORE -- it picks up slugs added since the last
-    # deploy and never resets live polling state. Depth beyond page 1 is discovered at runtime
-    # from a full slate, so this seeds only the entry points. ---
+    # --- Aggregator catalogs: validate and atomically reconcile each real provider ONCE before
+    # any request work is claimed. Last-known-good generations remain runnable if another
+    # provider's candidate is invalid; adapters never mutate catalogs in their hot fetch path. ---
+    if Config.NICHE_ENABLED or Config.JOBSPY_ENABLED:
+        from src.registry.catalogs import reconcile_code_catalogs
+        reconcile_code_catalogs(include_niche=Config.NICHE_ENABLED,
+                                include_jobspy=Config.JOBSPY_ENABLED)
+
     if Config.NICHE_ENABLED:
         from src.registry import listings as _listings
-        from src.sources import niche as _niche
-        _specs = _niche.seed_specs()
-        _seeded = _listings.seed_targets(_specs)
-        # A slug removed from the code must also leave the queue, or its already-discovered
-        # pages keep coming due and keep being fetched.
-        _retired = _listings.retire_unlisted_targets(_specs)
-        logger.info("Listing queue ready", extra={
-            "event_category": "initialization", "service": "Niche", "seeded": _seeded,
-            "retired": _retired, "targets_total": _listings.count_targets(),
-            "targets_active": _listings.count_targets(active_only=True)})
-
         def _prune_seen_listings():
             _listings.prune_seen()
 

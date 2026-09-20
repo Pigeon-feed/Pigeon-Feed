@@ -18,6 +18,10 @@ class _FakeAdapter:
         return self._raws
 
 
+class _DegradedAdapter(_FakeAdapter):
+    run_outcome = "degraded"
+
+
 def _spec(adapter, name="test", flag="X", deliver_flag="Y", batch=None):
     # factory takes the per-tick batch, so there is one place that says how much work a tick does
     return SourceSpec(name=name, factory=lambda b: adapter, tick_minutes=2, batch=batch,
@@ -53,6 +57,19 @@ def test_run_source_isolates_failure(mocker):
     assert result is None
     db.record_source_health.assert_called_once()
     assert db.record_source_health.call_args.kwargs["ok"] is False
+
+
+def test_run_source_records_provider_degradation_without_adapter_failure(mocker):
+    db = MagicMock()
+    db.is_source_in_cooldown.return_value = False
+    mocker.patch.object(orchestrator.pipeline, "ingest",
+                        return_value={"written": 1, "candidates": 1, "dropped": {}})
+    stats = run_source(_spec(_DegradedAdapter(raws=[1])), db=db)
+    assert stats["written"] == 1
+    assert db.record_source_health.call_args.kwargs == {
+        "ok": True, "outcome": "degraded", "counts": stats,
+        **orchestrator._breaker_kwargs(),
+    }
 
 
 def test_enabled_sources_respects_config(mocker):

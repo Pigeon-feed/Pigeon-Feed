@@ -772,7 +772,8 @@ class Database:
     # ------------------------------------------------------------------ Source health + circuit breaker
     def record_source_health(self, source: str, ok: bool, counts: Optional[Dict] = None,
                              error: Optional[str] = None, fail_threshold: int = 3,
-                             cooldown_minutes: int = 60) -> Dict:
+                             cooldown_minutes: int = 60,
+                             outcome: Optional[str] = None) -> Dict:
         """Upsert per-source health AND drive the circuit breaker (Phase 3).
 
         On success: reset the failure streak + clear any cooldown.
@@ -782,16 +783,30 @@ class Database:
         Returns {consecutive_failures, disabled_until, tripped} (tripped=True on the run
         that opens the breaker, so the caller fires exactly one alert)."""
         now = datetime.now(timezone.utc)
+        outcome = outcome or ("success" if ok else "failure")
+        if outcome in {"degraded", "deferred"}:
+            # Provider-local degradation and capacity deferral are useful run state, but
+            # neither is evidence that the entire adapter is dead.  Preserve the existing
+            # streak/cooldown instead of falsely resetting or incrementing it.
+            existing = self.source_health.find_one({"_id": source}) or {}
+            self.source_health.update_one({"_id": source}, {"$set": {
+                "last_run": now, "ok": True, "outcome": outcome,
+                "counts": counts or {}, "error": error,
+            }}, upsert=True)
+            return {"consecutive_failures": existing.get("consecutive_failures", 0),
+                    "disabled_until": existing.get("disabled_until"), "tripped": False}
         if ok:
             self.source_health.update_one({"_id": source}, {"$set": {
-                "last_run": now, "ok": True, "counts": counts or {}, "error": None,
+                "last_run": now, "ok": True, "outcome": outcome,
+                "counts": counts or {}, "error": None,
                 "consecutive_failures": 0, "disabled_until": None,
             }}, upsert=True)
             return {"consecutive_failures": 0, "disabled_until": None, "tripped": False}
 
         doc = self.source_health.find_one_and_update(
             {"_id": source},
-            {"$set": {"last_run": now, "ok": False, "error": error},
+            {"$set": {"last_run": now, "ok": False, "outcome": outcome,
+                      "error": error},
              "$inc": {"consecutive_failures": 1}},
             upsert=True, return_document=ReturnDocument.AFTER,
         )

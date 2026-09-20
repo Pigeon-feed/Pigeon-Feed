@@ -342,8 +342,8 @@ into a single run instead of stampeding the pool on resume: **start late if we m
   and depth buys everything. This inverts the usual instinct and is the reason `FRESH_MODE` does
   not shorten these walks.
 - **Empty vs unreachable, kept distinct end to end.** A health verdict that cannot tell "no jobs"
-  from "no answer" is worse than none — it converts an outage into silence. The adapter degrades
-  to partial output but escalates a total outage into a real run failure.
+  from "no answer" is worse than none — it converts an outage into silence. The adapter records
+  typed target failures and exposes a degraded run without pausing healthy sibling providers.
 - **Bounded, rotating detail fetches.** Cutshort's dates are worth real requests but not
   unbounded ones. A fixed budget bounds the cost per run; rotating the window is what stops the
   same head being re-dated forever while the tail stays permanently undeliverable.

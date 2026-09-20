@@ -64,13 +64,15 @@ without keeping whole job docs around. Keyed by `dedup_key`. Written by `dedup_a
 counts as new. The gap logic itself (drop within `LEDGER_GAP_DAYS`, keep after) lives in
 `dedup_and_ledger` — see [pipeline-and-filtering](./pipeline-and-filtering.md).
 
-### `source_health` — per-source health + circuit breaker
+### `source_health` — per-adapter health + circuit breaker
 
 One doc per source (`_id = source name`). `record_source_health` upserts `last_run`, `ok`,
 `counts`, `error`, `consecutive_failures`, and `disabled_until`. On success it resets the
 failure streak and clears cooldown; on the run where `consecutive_failures` reaches the
 threshold it sets `disabled_until = now + cooldown` and returns `tripped: True` so the
-orchestrator fires exactly one admin alert. `is_source_in_cooldown` gates the next run.
+orchestrator fires exactly one admin alert. `is_source_in_cooldown` gates the next run. A
+queue-backed adapter can record `outcome=degraded|deferred` without changing its existing failure
+streak; provider-local health lives in SQLite instead.
 
 ### `rss_feeds` — RSS discovery inputs (`RssFeedSchema`)
 
@@ -127,8 +129,10 @@ query `next_poll_at <= :now` is a plain indexed comparison.
 Identity: `id` (PK), `ats`, `slug`, `company_name`, `board_url`.
 Polling state (shared with `workday_boards`): `total_count`, `india_count`, `has_india`,
 `is_blocked`, `is_active`, `last_india_seen`, `last_checked_at`, `last_status`,
-`consecutive_failures`, `probation_checks`, `poll_tier`, `etag`, `next_poll_at`, `added_at`,
-`source`. Index: `ix_ats_due (is_active, next_poll_at)`.
+`consecutive_failures`, `probation_checks`, `poll_tier`, `etag`, `fetch_outcome`,
+`failure_kind`, `health_state`, `last_success_at`, `retry_after_at`, `validator_scope`,
+`classification_version`, `snapshot_fingerprint`, `next_poll_at`, `added_at`, `source`.
+Index: `ix_ats_due (is_active, next_poll_at)`.
 
 ### `workday_boards`
 
@@ -139,6 +143,15 @@ Index: `ix_wd_due (is_active, next_poll_at)`.
 
 `(key, value)` — e.g. `ats_catalog_fp` / `workday_catalog_fp`, the last-reconciled Mongo
 catalog fingerprint.
+
+### Aggregator targets, provider catalogs, and bounded health
+
+`listing_targets` is the durable JobSpy/niche work queue. In addition to query identity and pace,
+it stores the real upstream `provider`, typed outcome/failure state, last complete-success and
+coverage watermark, retry deadline, and adopted catalog generation. `provider_catalogs` stores
+one last-known-good version/fingerprint/generation per provider. `health_scopes` stores only
+bounded current safety state for `provider`, `device`, `phone_route`, and `contract`; it is not an
+unbounded request log.
 
 ---
 
