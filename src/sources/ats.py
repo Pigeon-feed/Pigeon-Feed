@@ -30,7 +30,8 @@ from src.pipeline.experience import extract_experience_from_jd, smartrecruiters_
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
 _CTX = ssl.create_default_context()
-_MAX_BUFFERED_BYTES = 32 * 1024 * 1024
+_MAX_BUFFERED_BYTES = 8 * 1024 * 1024
+_MAX_STREAM_OBJECT_BYTES = 2 * 1024 * 1024
 
 
 def _read_bounded(response, limit=_MAX_BUFFERED_BYTES):
@@ -45,6 +46,8 @@ def _read_bounded(response, limit=_MAX_BUFFERED_BYTES):
     body = response.read(limit + 1)
     if len(body) > limit:
         raise ValueError("response_too_large")
+    from src.dispatch.request_gate import note_decoded_bytes
+    note_decoded_bytes(len(body))
     return body
 
 
@@ -132,12 +135,16 @@ def _get_text_with_etag(url, timeout=20, etag=None):
         if e.code in (401, 403, 407):
             return None, etag, "failed", "policy", None
         return None, etag, "failed", "transient", None
+    except ValueError as error:
+        return None, etag, "failed", (
+            "response_too_large" if "response_too_large" in str(error) else "schema"), None
     except Exception:
         return None, etag, "failed", "transient", None
 
 
 def _stream_json_array_with_etag(url, array_key, *, timeout=20, etag=None,
-                                 max_object_bytes=_MAX_BUFFERED_BYTES):
+                                 max_object_bytes=_MAX_STREAM_OBJECT_BYTES,
+                                 item_handler=None):
     """Incrementally decode one top-level JSON array without buffering the response.
 
     Ashby's public endpoint is not pageable.  The decoder retains only the current object plus
@@ -167,9 +174,11 @@ def _stream_json_array_with_etag(url, array_key, *, timeout=20, etag=None,
                     buffer += decoder.decode(b"", final=True)
                     done = True
                 else:
+                    from src.dispatch.request_gate import note_decoded_bytes
+                    note_decoded_bytes(len(chunk))
                     buffer += decoder.decode(chunk)
                 if len(buffer.encode("utf-8", "replace")) > max_object_bytes:
-                    return [], etag, "failed", "response_too_large", None
+                    return items, new_etag, "partial", "posting_too_large", None
                 if not started:
                     pos = buffer.find(needle)
                     if pos < 0:
@@ -193,9 +202,11 @@ def _stream_json_array_with_etag(url, array_key, *, timeout=20, etag=None,
                     except json.JSONDecodeError:
                         break
                     if isinstance(item, dict):
-                        items.append(item)
+                        selected = item_handler(item) if item_handler is not None else item
+                        if selected is not None:
+                            items.append(selected)
                     buffer = buffer[end:]
-            return [], etag, "failed", "schema", None
+            return items, new_etag, "partial" if items else "failed", "schema", None
     except urllib.error.HTTPError as error:
         if error.code == 304:
             return [], etag, "not_modified", None, None
@@ -280,92 +291,132 @@ def fetch_greenhouse(slug, etag=None):
                                       "id": j.get("id")}})
     return AtsFetchResult(name, jobs, new_etag)
 
-def fetch_lever(slug, etag=None):
-    page_size = 250
-    base = f"https://api.lever.co/v0/postings/{slug}?mode=json&limit={page_size}"
-    d, new_etag, outcome, failure, retry_after_at = _get_text_with_etag(
-        f"{base}&skip=0", etag=etag)
-    if outcome != "changed":
-        return AtsFetchResult(_slug_to_name(slug), [], new_etag, outcome, failure,
-                              retry_after_at)
-    if not isinstance(d, list):
-        return AtsFetchResult(_slug_to_name(slug), [], new_etag, "failed", "schema")
-    rows = list(d)
+def fetch_lever(slug, etag=None, retain=None):
+    initial_page_size = 250
+    min_page_size = 25
+    base = f"https://api.lever.co/v0/postings/{slug}?mode=json"
+    rows, new_etag, offset, page_count, fallbacks, visited_rows = [], etag, 0, 0, 0, 0
+    page_size, partial, partial_failure = initial_page_size, False, None
     # Lever supports limit/skip.  Keeping each response at 250 prevents one large tenant from
     # monopolising the 32 MiB buffered-response budget; process one page before requesting the
     # next.  A page replay is treated as partial rather than looping forever.
-    seen_page_ids = {str(j.get("id")) for j in rows if isinstance(j, dict) and j.get("id")}
-    for offset in range(page_size, page_size * 200, page_size):
-        if len(d) < page_size:
+    seen_page_ids = set()
+    for _ in range(400):
+        current_size = page_size
+        while True:
+            d, validator, page_outcome, page_failure, retry_after_at = _get_text_with_etag(
+                f"{base}&limit={current_size}&skip={offset}",
+                etag=etag if offset == 0 else None)
+            if page_outcome == "failed" and page_failure == "response_too_large" \
+                    and current_size > min_page_size:
+                current_size = max(min_page_size, current_size // 2)
+                fallbacks += 1
+                continue
             break
-        d = _get_json(f"{base}&skip={offset}")
-        if not isinstance(d, list):
+        if offset == 0:
+            new_etag = validator
+            if page_outcome != "changed":
+                return AtsFetchResult(
+                    _slug_to_name(slug), [], new_etag, page_outcome, page_failure,
+                    retry_after_at,
+                    {"page_count": page_count, "page_size_fallbacks": fallbacks})
+        if page_outcome != "changed" or not isinstance(d, list):
+            partial, partial_failure = bool(rows), page_failure or "schema"
+            if not rows:
+                return AtsFetchResult(
+                    _slug_to_name(slug), [], new_etag, "failed", partial_failure,
+                    retry_after_at,
+                    {"page_count": page_count, "page_size_fallbacks": fallbacks})
             break
+        page_count += 1
+        visited_rows += len(d)
         fresh = [j for j in d if not isinstance(j, dict) or not j.get("id")
                  or str(j.get("id")) not in seen_page_ids]
         if not fresh and d:
+            partial, partial_failure = True, "schema"
             break
-        rows.extend(fresh)
+        for raw in fresh:
+            job = _lever_job(raw)
+            if retain is None or retain(job):
+                rows.append(job)
         seen_page_ids.update(str(j.get("id")) for j in fresh
                              if isinstance(j, dict) and j.get("id"))
-    jobs = []
-    for j in rows:
-        # Lever stores the substantive duties in `lists` on most boards; using only
-        # descriptionPlain left almost every listing without occupational evidence.
-        # Preserve the list heading so the deterministic extractor can distinguish
-        # responsibilities from qualifications and benefits.
-        list_sections = []
-        for section in j.get("lists") or []:
-            if not isinstance(section, dict):
-                continue
-            heading = str(section.get("text") or "").strip()
-            content = section.get("content") or ""
-            if heading or str(content).strip():
-                list_sections.append(f"{heading}\n{content}".strip())
-        desc = "\n".join(
-            part for part in [j.get("descriptionPlain") or "", *list_sections]
-            if str(part).strip()
-        )
-        jobs.append({"id": j.get("id"), "title": j.get("text", ""), "location": (j.get("categories") or {}).get("location", "") or "",
-                     "structured_places": j.get("allLocations") or [],
-                     "work_mode": str(j.get("workplaceType") or "").lower() or None,
-                     "url": j.get("hostedUrl", ""), "job_type": (j.get("categories") or {}).get("commitment"),
-                     "published": _epoch_or_iso(j.get("createdAt")),
-                     "source_posted_value": j.get("createdAt"),
-                     "publication_precision": "exact", "publication_provenance": "lever.createdAt",
-                     "experience": extract_experience_from_jd(desc),
-                     "role_evidence_raw": desc,
-                     "role_evidence_source": "lever_description"})
-    return AtsFetchResult(_slug_to_name(slug), jobs, new_etag)
+        offset += len(d)
+        if len(d) < current_size:
+            break
+        page_size = current_size
+    return AtsFetchResult(_slug_to_name(slug), rows, new_etag,
+                          "partial" if partial else "changed", partial_failure,
+                          metadata={"page_count": page_count,
+                                    "page_size_fallbacks": fallbacks,
+                                    "visited_rows": visited_rows})
 
-def fetch_ashby(slug, etag=None):
+
+def _lever_job(j):
+    # Lever stores the substantive duties in `lists` on most boards; using only
+    # descriptionPlain left almost every listing without occupational evidence.
+    list_sections = []
+    for section in j.get("lists") or []:
+        if not isinstance(section, dict):
+            continue
+        heading = str(section.get("text") or "").strip()
+        content = section.get("content") or ""
+        if heading or str(content).strip():
+            list_sections.append(f"{heading}\n{content}".strip())
+    desc = "\n".join(
+        part for part in [j.get("descriptionPlain") or "", *list_sections]
+        if str(part).strip()
+    )
+    return {"id": j.get("id"), "title": j.get("text", ""),
+            "location": (j.get("categories") or {}).get("location", "") or "",
+            "structured_places": j.get("allLocations") or [],
+            "work_mode": str(j.get("workplaceType") or "").lower() or None,
+            "url": j.get("hostedUrl", ""),
+            "job_type": (j.get("categories") or {}).get("commitment"),
+            "published": _epoch_or_iso(j.get("createdAt")),
+            "source_posted_value": j.get("createdAt"),
+            "publication_precision": "exact", "publication_provenance": "lever.createdAt",
+            "role_evidence_raw": desc, "role_evidence_source": "lever_description"}
+
+def fetch_ashby(slug, etag=None, retain=None):
     """Ashby public job-board API. NOTE: the posted date is `publishedAt` -- there is no
     `publishedDate` key in the response. Reading the wrong name silently gave EVERY Ashby
     job published=None, which the delivery freshness gate ($gte skips nulls) then dropped,
     so the whole platform was ingested but never deliverable. `publishedDate` is kept as a
     fallback only in case the API ever adds it."""
+    def selected(item):
+        if retain is None:
+            return item
+        preview = _ashby_job(item)
+        return item if retain(preview) else None
+
     rows, new_etag, outcome, failure, retry_after_at = _stream_json_array_with_etag(
         f"https://api.ashbyhq.com/posting-api/job-board/{slug}?includeCompensation=false",
-        "jobs", etag=etag)
-    if outcome != "changed":
+        "jobs", etag=etag, item_handler=selected)
+    if outcome not in {"changed", "partial"}:
         return AtsFetchResult(_slug_to_name(slug), [], new_etag, outcome, failure,
                               retry_after_at)
-    jobs = []
-    for j in rows:
-        desc = j.get("descriptionPlain") or ""
-        jobs.append({"id": j.get("id"), "title": j.get("title", ""), "location": j.get("location", "") or "",
-                     "structured_places": j.get("secondaryLocations") or [],
-                     "work_mode": str(j.get("workplaceType") or "").lower() or None,
-                     "remote_scope": "global" if j.get("isRemote") is True else None,
-                     "url": j.get("jobUrl") or j.get("applicationUrl") or "",
-                     "job_type": j.get("employmentType"),
-                     "published": _epoch_or_iso(j.get("publishedAt") or j.get("publishedDate")),
-                     "source_posted_value": j.get("publishedAt") or j.get("publishedDate"),
-                     "publication_precision": "exact", "publication_provenance": "ashby.publishedAt",
-                     "experience": extract_experience_from_jd(desc),
-                     "role_evidence_raw": desc,
-                     "role_evidence_source": "ashby_description"})
-    return AtsFetchResult(_slug_to_name(slug), jobs, new_etag)
+    jobs = [_ashby_job(j) for j in rows]
+    return AtsFetchResult(_slug_to_name(slug), jobs, new_etag, outcome, failure,
+                          retry_after_at,
+                          {"streamed_retained_rows": len(rows)})
+
+
+def _ashby_job(j):
+    desc = j.get("descriptionPlain") or ""
+    return {"id": j.get("id"), "title": j.get("title", ""),
+            "location": j.get("location", "") or "",
+            "structured_places": j.get("secondaryLocations") or [],
+            "work_mode": str(j.get("workplaceType") or "").lower() or None,
+            "remote_scope": "global" if j.get("isRemote") is True else None,
+            "url": j.get("jobUrl") or j.get("applicationUrl") or "",
+            "job_type": j.get("employmentType"),
+            "published": _epoch_or_iso(j.get("publishedAt") or j.get("publishedDate")),
+            "source_posted_value": j.get("publishedAt") or j.get("publishedDate"),
+            "publication_precision": "exact",
+            "publication_provenance": "ashby.publishedAt",
+            "role_evidence_raw": desc,
+            "role_evidence_source": "ashby_description"}
 
 def fetch_smartrecruiters(slug, etag=None):
     """SmartRecruiters public postings API. Two recall fixes live here.
@@ -401,6 +452,7 @@ def fetch_smartrecruiters(slug, etag=None):
         return AtsFetchResult(_slug_to_name(slug), [], new_etag, "failed", "schema")
     content = list(d.get("content") or [])
     total = d.get("totalFound")
+    partial, partial_failure = False, None
     for page in range(1, max_pages):
         # `totalFound` is normally present, but never REQUIRE it -- if it's ever absent the
         # short-page check alone must still terminate the loop (and must not stop it early).
@@ -408,8 +460,15 @@ def fetch_smartrecruiters(slug, etag=None):
             break                       # have everything the API says exists
         if len(content) < page * page_size:
             break                       # last page came back short -> that was the end
-        nxt = _get_json(f"{base}?limit={page_size}&offset={page * page_size}{scope}")
-        chunk = (nxt or {}).get("content") if isinstance(nxt, dict) else None
+        nxt, _, page_outcome, page_failure, _ = _get_text_with_etag(
+            f"{base}?limit={page_size}&offset={page * page_size}{scope}")
+        if page_outcome != "changed" or not isinstance(nxt, dict):
+            partial, partial_failure = True, page_failure or "schema"
+            break
+        chunk = nxt.get("content")
+        if chunk is None:
+            partial, partial_failure = True, "schema"
+            break
         if not chunk:
             break
         content.extend(chunk)
@@ -419,6 +478,8 @@ def fetch_smartrecruiters(slug, etag=None):
                               "event_category": "source", "status": "truncated",
                               "board_slug": slug[:80], "fetched": len(content),
                               "available": total, "max_pages": max_pages})
+        if len(content) >= max_pages * page_size:
+            partial, partial_failure = True, "capacity"
 
     jobs = []
     for j in content:
@@ -438,7 +499,8 @@ def fetch_smartrecruiters(slug, etag=None):
                      "experience_level": exp_level,
                      "_detail_spec": {"provider": "smartrecruiters", "slug": slug,
                                       "id": post_id, "experience_level": exp_level}})
-    return AtsFetchResult(_slug_to_name(slug), jobs, new_etag)
+    return AtsFetchResult(_slug_to_name(slug), jobs, new_etag,
+                          "partial" if partial else "changed", partial_failure)
 
 def fetch_workable(slug, etag=None):
     # Workable API does not support ETag — always full fetch.
@@ -531,7 +593,6 @@ def fetch_breezy(slug, etag=None):
                      "source_posted_value": j.get("published_date"),
                      "publication_precision": "exact",
                      "publication_provenance": "breezy.published_date",
-                     "experience": extract_experience_from_jd(desc),
                      "role_evidence_raw": desc,
                      "role_evidence_source": "breezy_description"})
     return AtsFetchResult(_slug_to_name(slug), jobs, new_etag)

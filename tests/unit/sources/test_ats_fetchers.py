@@ -59,7 +59,17 @@ class TestStreamingJsonArray:
             "https://example.invalid/jobs", "jobs", max_object_bytes=24)
 
         assert rows == []
-        assert (outcome, failure) == ("failed", "response_too_large")
+        assert (outcome, failure) == ("partial", "posting_too_large")
+
+    def test_item_handler_retains_only_selected_objects(self, monkeypatch):
+        response = _ChunkedResponse(
+            b'{"jobs":[{"id":"keep"},{"id":"drop"},{"id":"keep2"}]}', chunk_size=5)
+        monkeypatch.setattr(ats.urllib.request, "urlopen", lambda *_a, **_k: response)
+        rows, _etag, outcome, failure, _retry = ats._stream_json_array_with_etag(
+            "https://example.invalid/jobs", "jobs",
+            item_handler=lambda row: row if row["id"].startswith("keep") else None)
+        assert [row["id"] for row in rows] == ["keep", "keep2"]
+        assert (outcome, failure) == ("changed", None)
 
 
 # --------------------------------------------------------------- helpers
@@ -304,6 +314,73 @@ class TestSmartRecruitersPagination:
         name, jobs, etag = result
         assert jobs == [] and etag == "etag-1"
         assert result.outcome == "not_modified"
+
+    def test_later_page_failure_preserves_rows_but_marks_partial(self, monkeypatch):
+        first = self._paged(250)
+
+        def route(url, timeout=20, etag=None):
+            offset = int(url.split("offset=")[1].split("&")[0])
+            if offset:
+                return None, None, "failed", "rate_limited", None
+            return first(url), None, "changed", None, None
+
+        monkeypatch.setattr(ats, "_get_text_with_etag", route)
+        result = ats.fetch_smartrecruiters("acme")
+        assert len(result.jobs) == 100
+        assert result.outcome == "partial" and result.failure_kind == "rate_limited"
+
+
+def test_lever_later_page_failure_preserves_first_page_as_partial(monkeypatch):
+    first = [{"id": str(i), "text": "Engineer", "hostedUrl": f"https://x/{i}"}
+             for i in range(250)]
+
+    def route(url, timeout=20, etag=None):
+        if "skip=0" in url:
+            return first, None, "changed", None, None
+        return None, None, "failed", "transient", None
+
+    monkeypatch.setattr(ats, "_get_text_with_etag", route)
+    result = ats.fetch_lever("acme")
+    assert len(result.jobs) == 250
+    assert result.outcome == "partial" and result.failure_kind == "transient"
+
+
+def test_lever_retries_same_cursor_with_smaller_page_when_body_cap_hits(monkeypatch):
+    calls = []
+
+    def route(url, timeout=20, etag=None):
+        calls.append(url)
+        limit = int(url.split("limit=")[1].split("&")[0])
+        offset = int(url.split("skip=")[1])
+        if limit == 250:
+            return None, None, "failed", "response_too_large", None
+        remaining = max(0, 260 - offset)
+        rows = [{"id": str(offset + i), "text": "Engineer",
+                 "hostedUrl": f"https://x/{offset + i}"}
+                for i in range(min(limit, remaining))]
+        return rows, None, "changed", None, None
+
+    monkeypatch.setattr(ats, "_get_text_with_etag", route)
+    result = ats.fetch_lever("acme")
+    assert len(result.jobs) == 260
+    assert len({job["id"] for job in result.jobs}) == 260
+    assert result.metadata["page_size_fallbacks"] == 1
+    assert "limit=250&skip=0" in calls[0] and "limit=125&skip=0" in calls[1]
+
+
+def test_lever_discards_foreign_rows_before_retaining_description_objects(monkeypatch):
+    payload = [
+        {"id": "in", "text": "Engineer", "hostedUrl": "https://x/in",
+         "categories": {"location": "Pune, India"}, "descriptionPlain": "India duties"},
+        {"id": "us", "text": "Engineer", "hostedUrl": "https://x/us",
+         "categories": {"location": "Austin, United States"},
+         "descriptionPlain": "Foreign duties"},
+    ]
+    monkeypatch.setattr(ats, "_get_text_with_etag",
+                        lambda *a, **k: (payload, None, "changed", None, None))
+    result = ats.fetch_lever("acme", retain=lambda job: "India" in job["location"])
+    assert [job["id"] for job in result.jobs] == ["in"]
+    assert result.metadata["visited_rows"] == 2
 
 
 class TestZappyhirePagination:

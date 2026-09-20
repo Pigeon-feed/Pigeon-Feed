@@ -9,13 +9,15 @@ accessor the registry bootstrap reads. India-filter / ghost / dedup / write live
 pipeline.
 """
 import hashlib
+import json
 import time
 import random
+from dataclasses import dataclass
 
 from src.database.db import Database
 from src.config import Config, logger
 from src.pipeline.experience import extract_experience_from_jd
-from src.sources.http_limits import ensure_bounded
+from src.sources.http_limits import ensure_bounded, read_curl_bounded
 
 
 class BoardUnreachable(RuntimeError):
@@ -27,6 +29,41 @@ class BoardUnreachable(RuntimeError):
     7-day dormant cadence. An unreachable board must back off and be retried, never be parked.
     The adapter's per-board guard turns this into the correct `ok: False` verdict.
     """
+
+
+@dataclass(frozen=True)
+class WorkdayFetchResult:
+    jobs: list
+    total: int
+    outcome: str = "changed"
+    failure_kind: str | None = None
+
+    def __iter__(self):
+        yield self.jobs
+        yield self.total
+
+
+def _json_request(session, method, url, **kwargs):
+    """Use curl_cffi streaming in production, with a small fake-client fallback for tests."""
+    call = getattr(session, method.lower())
+    streamed = True
+    try:
+        response = call(url, stream=True, **kwargs)
+    except TypeError:
+        streamed = False
+        response = call(url, **kwargs)
+    try:
+        if response.status_code != 200:
+            return response.status_code, None
+        if streamed and callable(getattr(response, "iter_content", None)):
+            body = read_curl_bounded(response)
+            return response.status_code, json.loads(body.decode("utf-8", "replace"))
+        ensure_bounded(response)
+        return response.status_code, response.json()
+    finally:
+        close = getattr(response, "close", None)
+        if callable(close):
+            close()
 
 
 def _sess():
@@ -51,18 +88,25 @@ def _fetch(session, host, tenant, site, pages=None, search="India"):
     out, offset, total = [], 0, None
     reached = False
     pages_read = 0
+    partial = False
+    failure_kind = None
     for _ in range(max_pages):
         try:
             from src.dispatch.request_gate import before_request
             before_request()
-            r = session.post(f"https://{host}/wday/cxs/{tenant}/{site}/jobs",
-                             json={"appliedFacets": {}, "limit": 20, "offset": offset, "searchText": search},
-                             timeout=25)
-            ensure_bounded(r)
-            if r.status_code != 200:
+            status, d = _json_request(
+                session, "post", f"https://{host}/wday/cxs/{tenant}/{site}/jobs",
+                json={"appliedFacets": {}, "limit": 20, "offset": offset,
+                      "searchText": search}, timeout=25)
+            if status != 200:
+                if reached:
+                    partial, failure_kind = True, (
+                        "rate_limited" if status == 429 else
+                        "policy" if status in {401, 403, 407} else "transient")
                 break
-            d = r.json()
         except Exception:
+            if reached:
+                partial, failure_kind = True, "transient"
             break
         reached = True          # a page arrived and parsed -> the board is alive
         pages_read += 1
@@ -97,12 +141,14 @@ def _fetch(session, host, tenant, site, pages=None, search="India"):
     if not reached:
         raise BoardUnreachable(f"{host}/{tenant}/{site}: no page could be fetched")
     if total and offset < total and pages_read >= max_pages:
+        partial, failure_kind = True, "capacity"
         logger.warning("Workday pagination safety rail reached before reported total", extra={
             "event": "workday_pagination_rail", "service": "Workday",
             "host": host, "tenant": tenant, "site": site, "pages": pages_read,
             "rows": len(out), "reported_total": total,
             "jobs_not_fetched": max(0, int(total) - len(out))})
-    return out, (total or 0)
+    return WorkdayFetchResult(out, total or 0,
+                              "partial" if partial else "changed", failure_kind)
 
 
 def fetch_workday_jd_detail(session, host, tenant, site, external_path, timeout=12):
@@ -123,11 +169,9 @@ def fetch_workday_jd_detail(session, host, tenant, site, external_path, timeout=
         url = f"https://{host}/wday/cxs/{tenant}/{site}/job{ep}"
         from src.dispatch.request_gate import before_request
         before_request()
-        r = session.get(url, timeout=timeout)
-        ensure_bounded(r)
-        if r.status_code != 200:
+        status, detail = _json_request(session, "get", url, timeout=timeout)
+        if status != 200:
             return {}
-        detail = r.json()
         # Workday detail has jobPostingInfo.jobDescription (HTML)
         info = detail.get("jobPostingInfo") or detail
         jd = info.get("jobDescription") or info.get("description") or ""

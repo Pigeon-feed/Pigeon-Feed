@@ -39,9 +39,12 @@ Only the writer calls [`pipeline.ingest`](../src/pipeline/pipeline.py), then inv
 mark-seen-after-ingest guarantees.
 
 The queue between them holds at most two fetched results. A shared 32 MiB decoded-data reservation
-also covers admitted work until its result has been parsed and committed. Individual HTTP bodies
-still use the hard response limit in [`sources/http_limits.py`](../src/sources/http_limits.py);
-Lever pages and Ashby streaming remain the source-specific protection for unusually large boards.
+also covers admitted work until its result has been parsed and committed. Individual buffered HTTP
+bodies use the stricter 8 MiB response limit in
+[`sources/http_limits.py`](../src/sources/http_limits.py); bytes are charged as they are read and
+the counter spans every subrequest in a work unit. Ashby's streaming board visit reserves the
+whole shared byte budget and cannot overlap another decoded response. Lever's adaptive pages and
+Ashby streaming remain the source-specific protection for unusually large boards.
 
 ## Fixed admission contracts
 

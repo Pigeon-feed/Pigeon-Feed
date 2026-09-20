@@ -41,6 +41,14 @@ unit. Claims have leases, so a process death makes work reclaimable. A failure a
 own row; retries back off and stop after six attempts. Terminal states are `complete`,
 `complete_empty`, `permanent_failure`, and `freshness_expired`.
 
+The Mongo `source_listings` ledger is checked once for the whole retained list batch before detail
+debt is written. That durable check survives loss of the local SQLite volume. It also advances
+only `last_observed_at` for an exact repeat; it does not advance `last_processed_at`, a delivery
+clock, or a campaign clock. Title, location, job type, work mode, original source clock and target
+URL changes are material for ATS details. Workday deliberately excludes its moving
+`Posted N Days Ago` label from the detail fingerprint; the detail response's `startDate` is the
+authoritative clock.
+
 ## Source-specific rules
 
 ### Cutshort
@@ -64,13 +72,28 @@ cheap list facts pass. Lever and Ashby already carry usable duties in their list
 do not need this second request. Workday's relative list label is only an early rejection hint;
 the final stored publication time is the detail response's `startDate`.
 
+`deliverable_until` travels with every detail debt. It is checked both immediately before HTTP and
+when a retry is scheduled. Work that cannot finish inside its delivery window becomes
+`freshness_expired` without buying another request.
+
 ## Response-memory rules
 
-Buffered JSON/HTML responses have a hard 32 MiB ceiling in
-[`sources/http_limits.py`](../src/sources/http_limits.py). Lever paginates at 250 rows.
+The dispatcher has a cumulative 32 MiB decoded-data budget. An ordinary buffered response has a
+separate hard **8 MiB** ceiling in
+[`sources/http_limits.py`](../src/sources/http_limits.py). Actual chunks are charged while read,
+across every hidden continuation request in the same unit; admission estimates are not treated as
+a memory guarantee. Lever starts at 250 rows and retries the same cursor at a smaller page size if
+that body reaches the ceiling.
 Ashby's unpageable top-level `jobs` array is decoded incrementally by
-`_stream_json_array_with_etag()` in [`sources/ats.py`](../src/sources/ats.py); only the current raw
-object is buffered, and a single object over 32 MiB fails explicitly as `response_too_large`.
+`_stream_json_array_with_etag()` in [`sources/ats.py`](../src/sources/ats.py); foreign rows are
+discarded while their current object is in memory. One posting may occupy at most 2 MiB and becomes
+a visible `posting_too_large` partial outcome beyond that boundary. A partial chain preserves its
+accepted rows but cannot advance the board ETag or complete-snapshot fingerprint.
+
+Descriptions that necessarily arrive with a list row are retained as bounded raw evidence, but
+experience extraction, role-evidence parsing, content hashing and full schema construction occur
+only after the bulk source-listing decision says `new` or `material_revision`. An unchanged open
+listing therefore costs one bulk observation update and no semantic parsing.
 
 These are memory-safety rails, not job-count limiters. Every valid item in every reachable page is
 still eligible to flow onward.

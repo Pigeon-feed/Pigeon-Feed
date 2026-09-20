@@ -1,6 +1,7 @@
 from src.config import Config
 from src.registry import db as rdb
 from src.registry import detail_work
+from datetime import datetime, timezone
 
 
 def _db(tmp_path, monkeypatch):
@@ -46,3 +47,14 @@ def test_content_revision_gets_a_new_work_unit(tmp_path, monkeypatch):
     b = detail_work.enqueue("ats", "gh:a:1", "new", {"v": 2}, now=102)
     assert a != b
     assert detail_work.counts("ats") == {"complete": 1, "pending": 1}
+
+
+def test_retry_does_not_schedule_past_delivery_boundary(tmp_path, monkeypatch):
+    _db(tmp_path, monkeypatch)
+    boundary = datetime.fromtimestamp(150, tz=timezone.utc).isoformat()
+    key = detail_work.enqueue(
+        "workday", "wd:1", "fp", {"deliverable_until": boundary}, now=100)
+    assert detail_work.claim("workday", 1, now=101)
+    state = detail_work.retry(key, error="timeout", now=120, base_seconds=60)
+    assert state == "freshness_expired"
+    assert detail_work.counts("workday") == {"freshness_expired": 1}

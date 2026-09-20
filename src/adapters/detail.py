@@ -101,6 +101,11 @@ class DetailAdapter:
         from src.sources.workday import fetch_workday_jd_detail
 
         payload = self.work["payload"]
+        boundary = _epoch_or_iso(payload.get("deliverable_until"))
+        if boundary is not None and datetime.now(timezone.utc) > boundary:
+            detail_work.settle(self.work["work_key"], "freshness_expired")
+            self.work = None
+            return []
         spec = payload.get("detail_spec") or {}
         detail = fetch_workday_jd_detail(
             _thread_session(), spec.get("host"), spec.get("tenant"), spec.get("site"),

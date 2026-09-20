@@ -225,7 +225,8 @@ class ContinuousDispatcher:
                     lambda: boards.release_board_claim(kind, row["id"], owner=self.owner),
                     deadline_at=float(row.get("next_poll_at") or time.time()),
                     estimated_seconds=4.0,
-                    estimated_bytes=(4 * 1024 * 1024 if kind == "ats"
+                    estimated_bytes=((self.bytes.total if kind == "ats" and code.lower() == "as"
+                                      else 4 * 1024 * 1024) if kind == "ats"
                                      else 2 * 1024 * 1024), provider=provider)
 
     def _claim_listing_provider(self, provider):
@@ -446,7 +447,8 @@ class ContinuousDispatcher:
         try:
             from src.dispatch.request_gate import request_scope
             with run_context(f"dispatch_{unit.lane}"), \
-                    request_scope(lambda: self._wait_for_subrequest(unit)):
+                    request_scope(lambda: self._wait_for_subrequest(unit),
+                                  decoded_limit=unit.byte_reservation):
                 raws = unit.adapter.fetch()
             return Fetched(unit, raws, int((time.perf_counter() - started) * 1000))
         except BaseException as exc:

@@ -102,8 +102,9 @@ class WorkdayAdapter:
 
         def _fetch_board_inner(b):
             try:
-                jobs, total = _fetch(_thread_session(), b["host"], b["tenant"], b["site"],
-                                     pages=self.pages)
+                fetched = _fetch(_thread_session(), b["host"], b["tenant"], b["site"],
+                                 pages=self.pages)
+                jobs, total = fetched
             except Exception:
                 return {"board": b, "raws": [], "india_count": 0, "total": 0,
                         "outcome": "failed", "failure_kind": "transient", "ok": False}
@@ -160,19 +161,39 @@ class WorkdayAdapter:
                         continue
                 if not p.get("_externalPath"):
                     continue
+                deliverable_until = None
+                if preliminary is not None:
+                    from src.pipeline.freshness import evaluate
+                    provisional = RawJob(
+                        title=p.get("title") or "", url=p.get("url") or "",
+                        company=b.get("company_name", ""), location=p.get("loc") or "",
+                        published=preliminary, source="myworkdayjobs.com",
+                        source_posted_value=str(p.get("source_posted_value") or ""),
+                        publication_precision="day",
+                        publication_provenance="workday.postedOn",
+                    )
+                    deliverable_until = evaluate(provisional).deliverable_until
                 detail_debts.append({"job": p, "board": b,
                                      "detail_spec": {"provider": "workday",
                                          "host": b.get("host"), "tenant": b.get("tenant"),
                                          "site": b.get("site"),
-                                         "external_path": p.get("_externalPath")}})
+                                         "external_path": p.get("_externalPath")},
+                                     "deliverable_until": (
+                                         deliverable_until.isoformat()
+                                         if deliverable_until else None)})
 
             # Tech-heavy heuristic (same as ATS adapter)
             tech_heavy = (total >= 5 and tech_count >= 5
                           and (tech_count / max(total, 1)) >= 0.30)
 
+            final_outcome = ("partial" if getattr(fetched, "outcome", "changed") == "partial"
+                             else "empty" if not total else "changed")
             return {"board": b, "raws": raws, "detail_debts": detail_debts,
                     "india_count": len(passing), "total": total,
-                    "ok": True, "outcome": "empty" if not total else "changed",
+                    "ok": final_outcome != "partial", "outcome": final_outcome,
+                    "partial": final_outcome == "partial",
+                    "failure_kind": (getattr(fetched, "failure_kind", None)
+                                     if final_outcome == "partial" else None),
                     "last_india_seen": newest_pub,
                     "tech_heavy": tech_heavy, "etag_changed": True, "etag": None,
                     "validator_scope": "workday:india-listing:v1",
@@ -195,16 +216,38 @@ class WorkdayAdapter:
                                                      "detail_debts": []})
 
         from src.registry import detail_work
+        from src.database.db import Database
+        from src.pipeline.identity import native_key
+        candidates = []
         for result in results:
             for debt in result.get("detail_debts", []):
                 board, job = debt["board"], debt["job"]
                 account = f"{board.get('host')}:{board.get('tenant')}:{board.get('site')}"
-                listing_key = f"{account}:{job.get('_externalPath')}"
+                listing_key = native_key("myworkdayjobs.com", account,
+                                         job.get("_externalPath"))
                 fingerprint = hashlib.sha256(
-                    repr((job.get("title"), job.get("loc"),
-                          job.get("source_posted_value"))).encode("utf-8")
+                    # Workday's list clock is relative ("Posted 2 Days Ago") and changes on
+                    # every poll. It is a preliminary rejection hint, never a material content
+                    # revision. The detail's startDate remains final freshness truth in Mongo.
+                    repr((job.get("title"), job.get("loc"))).encode("utf-8")
                 ).hexdigest()
-                detail_work.enqueue("workday", listing_key, fingerprint, debt)
+                candidates.append({
+                    "source_listing_key": listing_key,
+                    "source": "myworkdayjobs.com", "source_account_id": account,
+                    "source_listing_id": job.get("_externalPath"),
+                    "raw_title": job.get("title"), "raw_location": job.get("loc"),
+                    "fingerprint": fingerprint, "debt": debt,
+                })
+        try:
+            needed = Database().filter_detail_candidates(candidates)
+        except Exception:
+            logger.exception("Workday detail novelty lookup failed open", extra={
+                "event": "workday_detail_novelty_failed", "service": "WorkdayAdapter"})
+            needed = {item["source_listing_key"] for item in candidates}
+        for item in candidates:
+            if item["source_listing_key"] in needed:
+                detail_work.enqueue("workday", item["source_listing_key"],
+                                    item["fingerprint"], item["debt"])
 
         out, seen = [], set()
         for r in results:
@@ -220,6 +263,10 @@ class WorkdayAdapter:
                         if self.drain_details else 0)
         for work in detail_work.claim("workday", detail_limit):
             payload = work["payload"]
+            boundary = _epoch_or_iso(payload.get("deliverable_until"))
+            if boundary is not None and datetime.now(timezone.utc) > boundary:
+                detail_work.settle(work["work_key"], "freshness_expired")
+                continue
             spec = payload.get("detail_spec") or {}
             detail = fetch_workday_jd_detail(
                 _thread_session(), spec.get("host"), spec.get("tenant"), spec.get("site"),

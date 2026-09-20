@@ -52,6 +52,13 @@ def canonicalize_url(url: str) -> str | None:
                        urlencode(sorted(query)), ""))
 
 
+def native_key(source, account, native_id) -> str:
+    """The canonical source-listing key without constructing a full RawJob."""
+    ref = f"{str(source or '').strip().lower()}:{str(account or '').strip() or '-'}:"
+    ref += str(native_id or "").strip()
+    return hashlib.sha256(ref.encode("utf-8")).hexdigest()
+
+
 def derive(raw) -> IdentityFacts:
     source = str(getattr(raw, "source", "") or "").strip().lower()
     account = str(getattr(raw, "source_account_id", "") or "").strip() or None
@@ -70,7 +77,8 @@ def derive(raw) -> IdentityFacts:
     else:
         return IdentityFacts(native, account, None, None, "missing", "none",
                              "identity_unresolved", canonical, apply_url, requisition, None)
-    key = hashlib.sha256(ref.encode("utf-8")).hexdigest()
+    key = (native_key(source, account, native) if native
+           else hashlib.sha256(ref.encode("utf-8")).hexdigest())
     return IdentityFacts(native, account, key, ref, method, confidence, status,
                          canonical, apply_url, requisition, f"listing:{key}")
 
@@ -99,7 +107,8 @@ def _digest(prefix: str, value: dict) -> str:
     return f"{prefix}:{hashlib.sha256(encoded).hexdigest()}"
 
 
-def cluster_identities(raw, identity: IdentityFacts, location_payload: dict) -> dict:
+def cluster_identities(raw, identity: IdentityFacts, location_payload: dict, *,
+                       include_content: bool = True) -> dict:
     """Derive only evidence-backed opening/campaign identities.
 
     This deliberately returns no fuzzy employer-opening ID from company + title. Employer-scoped
@@ -109,7 +118,8 @@ def cluster_identities(raw, identity: IdentityFacts, location_payload: dict) -> 
     """
     company = " ".join(str(getattr(raw, "company", "") or "").casefold().split())
     title = " ".join(str(getattr(raw, "title", "") or "").casefold().split())
-    evidence = " ".join(str(getattr(raw, "role_evidence_raw", "") or "").casefold().split())
+    evidence = (" ".join(str(getattr(raw, "role_evidence_raw", "") or "").casefold().split())
+                if include_content else "")
     content_fingerprint = None
     if len(evidence) >= 120:
         content_fingerprint = _digest("content", {

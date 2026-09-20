@@ -104,6 +104,19 @@ class TestTotalSurvivesPagination:
     def test_configured_rail_bounds_a_broken_huge_total(self, monkeypatch):
         monkeypatch.setattr(workday.Config, "WORKDAY_MAX_PAGES_PER_BOARD", 2)
         s = FakeSession(total=10_000)
-        jobs, total = workday._fetch(s, "h.myworkdayjobs.com", "t", "s")
+        result = workday._fetch(s, "h.myworkdayjobs.com", "t", "s")
+        jobs, total = result
         assert len(jobs) == 40 and total == 10_000
         assert s.calls == [0, 20]
+        assert result.outcome == "partial" and result.failure_kind == "capacity"
+
+    def test_later_page_failure_is_partial_not_a_complete_snapshot(self):
+        class Flaky(FakeSession):
+            def post(self, url, json=None, timeout=None):
+                if (json or {}).get("offset", 0) >= 20:
+                    raise ConnectionError("page two reset")
+                return super().post(url, json=json, timeout=timeout)
+
+        result = _fetch(Flaky(total=80), pages=3)
+        assert len(result.jobs) == 20 and result.total == 80
+        assert result.outcome == "partial" and result.failure_kind == "transient"

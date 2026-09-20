@@ -189,9 +189,11 @@ def record_board_results(kind, results, now=None):
         # Presence matters: a full 200 response without a validator must CLEAR the old
         # validator.  Otherwise a later conditional request can validate a different
         # representation against stale state.
-        if "etag" in r:
+        if "etag" in r and normalized.outcome.value not in {"failed", "partial"}:
             upd["etag"] = r.get("etag")
         for field in ("validator_scope", "classification_version", "snapshot_fingerprint"):
+            if normalized.outcome.value == "partial" and field == "snapshot_fingerprint":
+                continue
             if r.get(field) is not None:
                 upd[field] = r[field]
         if kind == "ats" and normalized.outcome.value not in {"failed", "partial"}:

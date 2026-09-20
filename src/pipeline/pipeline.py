@@ -25,6 +25,7 @@ from src.pipeline.categorize import _is_blocked
 from src.pipeline.ghost import hard_reject, dedup_key
 from src.pipeline.quality import quality_tier as compute_quality_tier
 from src.pipeline.role_evidence import extract_role_evidence
+from src.pipeline.experience import extract_experience_from_jd
 from src.pipeline.normalize import (normalize_experience,
                                     experience_band, normalize_job_type,
                                     canonical_job_types)
@@ -60,7 +61,10 @@ def _prepare(raw, now):
     freshness_payload = freshness.payload()
     fingerprint = (summary_fingerprint(raw, identity, location_payload, freshness_payload)
                    if identity.source_listing_key else None)
-    clusters = cluster_identities(raw, identity, location_payload)
+    # Content hashing scans and normalizes the duties text.  Keep it behind the durable bulk
+    # novelty gate; unchanged global ATS listings must not spend the single CPU on description
+    # work merely because their board was polled again.
+    clusters = cluster_identities(raw, identity, location_payload, include_content=False)
     cached = (location, freshness, identity, fingerprint, clusters)
     setattr(raw, "_pipeline_facts", cached)
     return cached
@@ -75,14 +79,18 @@ def to_schema(raw, *, status: str, expire_at: datetime,
     # Parsed ONCE. It used to be called twice -- for the field and again for the detail_status
     # decision -- which is wasted work on every row and two call sites that could disagree the
     # moment the function stops being pure. It now also feeds the dedup key.
-    exp_norm = normalize_experience(raw.experience, title)
+    evidence_experience = None
+    if not str(raw.experience or "").strip() and getattr(raw, "role_evidence_raw", ""):
+        evidence_experience = extract_experience_from_jd(raw.role_evidence_raw)
+    exp_norm = normalize_experience(raw.experience or evidence_experience, title)
     # Where the surviving number came from. The adapter says what IT had; if the adapter had
     # nothing and `normalize_experience` still produced a value, that value can only have come
     # from `guess_experience(title)` -- the weakest evidence there is, and the one the audit
     # showed disagreeing with the real description every single time it could be checked.
     exp_source = getattr(raw, "experience_source", None)
     if exp_norm and not exp_source:
-        exp_source = "jd" if (raw.experience or "").strip() else "title"
+        exp_source = ("jd" if (str(raw.experience or "").strip() or evidence_experience)
+                      else "title")
     raw_job_type = raw.job_type
     inferred_from_title = bool(title and canonical_job_types(None, title) == ["internship"])
     has_reported_type = isinstance(raw_job_type, str) and bool(raw_job_type.strip()) \
@@ -93,6 +101,9 @@ def to_schema(raw, *, status: str, expire_at: datetime,
         kind=getattr(raw, "role_evidence_kind", "description"),
         pending=bool(getattr(raw, "role_evidence_pending", False)),
     )
+    # The selected row is now known to be new/material.  Only here scan the duties for a
+    # content fingerprint and campaign identity.
+    clusters = cluster_identities(raw, identity, location_facts.payload())
     return JobSchema(
         _id=_job_id(identity.source_listing_key or raw.url),
         title=title[:200],
@@ -277,6 +288,9 @@ def ingest(raws: List, *, needs_enrichment: bool = False,
         "opening_id": clusters["opening_id"],
         "campaign_episode_id": clusters["campaign_episode_id"],
         "content_fingerprint": clusters["content_fingerprint"],
+        "raw_job_type": getattr(r, "job_type", None),
+        "work_mode": getattr(r, "work_mode", None),
+        "source_posted_value": getattr(r, "source_posted_value", None),
         # Protected review evidence, never metric labels. Terminal unknown/unresolved rows do
         # not enter the deliverable jobs corpus, but their source observation remains auditable.
         "raw_title": str(getattr(r, "title", "") or "")[:300],

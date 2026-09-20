@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from datetime import datetime, timezone
 
 from src.registry import db as rdb
 
@@ -115,13 +116,27 @@ def retry(work_key, *, error=None, now=None, base_seconds=60, max_attempts=6):
     with rdb._lock:
         conn = _connection()
         row = conn.execute(
-            "SELECT attempts FROM detail_work WHERE work_key=?", (work_key,)).fetchone()
-        attempts = int(row[0] if row else 0) + 1
+            "SELECT attempts,payload FROM detail_work WHERE work_key=?", (work_key,)).fetchone()
+        attempts = int(row["attempts"] if row else 0) + 1
+        payload = json.loads(row["payload"]) if row and row["payload"] else {}
+        boundary = payload.get("deliverable_until")
+        boundary_epoch = None
+        if boundary:
+            try:
+                value = str(boundary).replace("Z", "+00:00")
+                parsed = datetime.fromisoformat(value)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                boundary_epoch = int(parsed.timestamp())
+            except (TypeError, ValueError):
+                boundary_epoch = None
         if attempts >= max_attempts:
             state, due = "permanent_failure", timestamp
         else:
             state = "retry_wait"
             due = timestamp + min(3600, int(base_seconds) * (2 ** (attempts - 1)))
+        if boundary_epoch is not None and due >= boundary_epoch:
+            state, due = "freshness_expired", boundary_epoch
         conn.execute(
             "UPDATE detail_work SET state=?,attempts=?,next_attempt_at=?,lease_until=NULL,"
             "last_error=?,updated_at=? WHERE work_key=?",

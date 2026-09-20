@@ -249,6 +249,72 @@ class Database:
         )
 
     # ------------------------------------------------------------------ Jobs
+    def filter_detail_candidates(self, candidates, *, now=None):
+        """Return native listing keys that still require a mandatory detail request.
+
+        Discovery adapters call this once per fetched batch after identity/location/freshness
+        checks and before writing SQLite detail debt.  The durable Mongo listing ledger is the
+        authority, so losing the local registry does not refetch descriptions for every open job.
+        A changed title or location is a material listing revision and is allowed through. The
+        same bulk operation advances cheap observation state only. It never marks the
+        detail processed or advances delivery/campaign clocks, so a failed detail or ingest
+        remains retryable.
+        """
+        now = now or datetime.now(timezone.utc)
+        candidates = list(candidates or ())
+        keys = [str(item.get("source_listing_key") or "") for item in candidates
+                if item.get("source_listing_key")]
+        existing = {}
+        for offset in range(0, len(keys), 500):
+            for row in self.source_listings.find(
+                    {"source_listing_key": {"$in": keys[offset:offset + 500]}},
+                    {"source_listing_key": 1, "last_processed_at": 1,
+                     "raw_title": 1, "raw_location": 1, "raw_job_type": 1,
+                     "work_mode": 1, "source_posted_value": 1, "raw_url": 1}):
+                existing[str(row["source_listing_key"])] = row
+
+        def normalized(value):
+            return " ".join(str(value or "").casefold().split())
+
+        needed, observations = set(), []
+        for item in candidates:
+            key = str(item.get("source_listing_key") or "")
+            if not key:
+                continue
+            row = existing.get(key)
+            material_fields = tuple(field for field in (
+                "raw_title", "raw_location", "raw_job_type", "work_mode",
+                "source_posted_value", "raw_url") if field in item)
+            requires_detail = (not row or not row.get("last_processed_at") or any(
+                    normalized(row.get(field)) != normalized(item.get(field))
+                    for field in material_fields))
+            if requires_detail:
+                needed.add(key)
+            observations.append(UpdateOne(
+                {"source_listing_key": key},
+                {"$set": {
+                    "source": item.get("source"),
+                    "source_account_id": item.get("source_account_id"),
+                    "source_listing_id": item.get("source_listing_id"),
+                    "raw_title": item.get("raw_title"),
+                    "raw_location": item.get("raw_location"),
+                    "raw_job_type": item.get("raw_job_type"),
+                    "work_mode": item.get("work_mode"),
+                    "source_posted_value": item.get("source_posted_value"),
+                    "raw_url": item.get("raw_url"),
+                    "last_observed_at": now,
+                    "last_decision": "detail_required" if requires_detail else "unchanged",
+                }, "$setOnInsert": {"first_observed_at": now, "current_state": "open"}},
+                upsert=True,
+            ))
+        if observations:
+            try:
+                self.source_listings.bulk_write(observations, ordered=False)
+            except TypeError:
+                for op in observations:
+                    self.source_listings.update_one(op._filter, op._doc, upsert=op._upsert)
+        return needed
+
     def classify_listing_stubs(self, stubs, *, now=None):
         """One bulk novelty read and one bulk observation write for an ingest batch.
 
@@ -331,6 +397,9 @@ class Database:
                         "raw_title": stub.get("raw_title"),
                         "raw_location": stub.get("raw_location"),
                         "raw_url": stub.get("raw_url"),
+                        "raw_job_type": stub.get("raw_job_type"),
+                        "work_mode": stub.get("work_mode"),
+                        "source_posted_value": stub.get("source_posted_value"),
                         "identity_status": stub.get("identity_status"),
                         "india_eligibility": stub.get("india_eligibility"),
                         "freshness_decision": stub.get("freshness_decision"),

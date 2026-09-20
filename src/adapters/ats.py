@@ -135,8 +135,26 @@ class AtsAdapter:
                 return {"board": b, "raws": [], "india_count": 0, "total": 0,
                         "outcome": "failed", "failure_kind": "configuration", "ok": False}
             old_etag = b.get("etag")
+            stream_counts = {"seen": 0, "not_india": 0}
+
+            def _retain_streamed(job):
+                """Discard foreign heavy-provider rows while their source object is current."""
+                stream_counts["seen"] += 1
+                facts = parse_location(
+                    job.get("location"), structured_places=job.get("structured_places"),
+                    work_mode=job.get("work_mode"), remote_scope=job.get("remote_scope"),
+                    india_context=bool(job.get("india_context")), location_source="listing",
+                )
+                if facts.india_eligibility == "ineligible":
+                    stream_counts["not_india"] += 1
+                    return False
+                return True
+
             try:
-                res = fetcher(b["slug"], etag=old_etag)
+                if code in {"le", "as"}:
+                    res = fetcher(b["slug"], etag=old_etag, retain=_retain_streamed)
+                else:
+                    res = fetcher(b["slug"], etag=old_etag)
             except Exception:
                 return {"board": b, "raws": [], "india_count": 0, "total": 0,
                         "outcome": "failed", "failure_kind": "transient", "ok": False}
@@ -204,21 +222,24 @@ class AtsAdapter:
             # sales, HR, finance and operations alongside engineering, and the bot now targets
             # on the user's ideal-role vector, so filtering them out here was deleting the
             # supply that makes non-tech users servable at all. Removed 2026-09-04.
-            n_seen = n_not_india = 0
+            n_seen = stream_counts["seen"]
+            n_not_india = stream_counts["not_india"]
             for j in jobs:
                 url = j.get("url")
                 title = str(j.get("title") or "").strip()
                 loc = str(j.get("location") or "").strip()
                 if not url or not title or url in seen:
                     continue
-                n_seen += 1
+                if not stream_counts["seen"]:
+                    n_seen += 1
                 location_facts = parse_location(
                     j.get("location"), structured_places=j.get("structured_places"),
                     work_mode=j.get("work_mode"), remote_scope=j.get("remote_scope"),
                     india_context=bool(j.get("india_context")), location_source="listing",
                 )
                 if location_facts.india_eligibility == "ineligible":
-                    n_not_india += 1
+                    if not stream_counts["seen"]:
+                        n_not_india += 1
                     continue
                 seen.add(url)
                 if location_facts.india_eligibility == "eligible":
@@ -252,7 +273,8 @@ class AtsAdapter:
                                 seen=n_seen, not_india=n_not_india)
 
             # Tech-heavy heuristic: ≥30% of board's jobs are tech AND ≥5 tech jobs
-            total_jobs = len(jobs)
+            total_jobs = int(source_metadata.get("visited_rows") or
+                             stream_counts["seen"] or len(jobs))
             tech_heavy = (total_jobs >= 5 and tech_count >= 5
                           and (tech_count / max(total_jobs, 1)) >= 0.30)
 
@@ -281,16 +303,40 @@ class AtsAdapter:
         results = [in_current_context(_fetch_board)(board) for board in due]
 
         from src.registry import detail_work
+        from src.database.db import Database
+        from src.pipeline.identity import native_key
+        candidates = []
         for result in results:
             for debt in result.get("detail_debts", []):
                 job, board = debt["job"], debt["board"]
                 code = (board.get("id") or "").split(":", 1)[0]
-                listing_key = f"{code}:{board.get('slug','')}:{job.get('id')}"
+                account = f"{code}:{board.get('slug', '')}"
+                listing_key = native_key(ATS_SOURCE.get(code, code), account, job.get("id"))
                 fingerprint = hashlib.sha256(
                     repr((job.get("title"), job.get("location"), job.get("published"),
                           job.get("job_type"))).encode("utf-8")
                 ).hexdigest()
-                detail_work.enqueue("ats", listing_key, fingerprint, debt)
+                candidates.append({
+                    "source_listing_key": listing_key,
+                    "source": ATS_SOURCE.get(code, code),
+                    "source_account_id": account,
+                    "source_listing_id": str(job.get("id")),
+                    "raw_title": job.get("title"), "raw_location": job.get("location"),
+                    "raw_job_type": job.get("job_type"), "work_mode": job.get("work_mode"),
+                    "source_posted_value": job.get("source_posted_value"),
+                    "raw_url": job.get("url"),
+                    "fingerprint": fingerprint, "debt": debt,
+                })
+        try:
+            needed = Database().filter_detail_candidates(candidates)
+        except Exception:
+            logger.exception("ATS detail novelty lookup failed open", extra={
+                "event": "ats_detail_novelty_failed", "service": "AtsAdapter"})
+            needed = {item["source_listing_key"] for item in candidates}
+        for item in candidates:
+            if item["source_listing_key"] in needed:
+                detail_work.enqueue("ats", item["source_listing_key"],
+                                    item["fingerprint"], item["debt"])
 
         out, seen = [], set()
         for r in results:
