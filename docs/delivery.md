@@ -1,5 +1,12 @@
 # Delivery & the feed↔bot contract
 
+> **Accepted matching contract (2026-09-05, not implemented):** the bot will deliver every fresh,
+> relevant, applicable, deduplicated job—no cap, top-K, percentile quota, diminishing threshold, or
+> digest suppression. The feed must provide trustworthy semantic and field provenance; a missing
+> embedding must not silently become rules-only cross-domain delivery. See
+> [multi-domain-source-expansion-plan](multi-domain-source-expansion-plan.md) and the bot's
+> [personalization plan](../../bot/docs/personalization-implementation-plan.md).
+
 Delivery is a **separate, paced worker** ([`src/delivery/worker.py`](../src/delivery/worker.py))
 that is the **only** component that pushes jobs to the bot. The old in-fetcher push (jobs
 posted the moment they were scraped) was removed — ingestion and delivery are now fully
@@ -61,18 +68,18 @@ User-Agent: PigeonFeed-Delivery/1.0
 ```
 
 `job_payload(doc)` sends: `id` (md5 of the job URL — the bot's job identity everywhere),
-`dedup_key`, `title`, `job_url`, `company`, `category`, `location`, `job_type`, `job_types` (the
+`dedup_key`, `title`, `job_url`, `company`, `location`, `job_type`, `job_types` (the
 M1 canonical set, e.g. `["full_time", "internship"]`), `experience_required`, `salary_range`,
 `job_summary`, `tech_stack_must_have[]`, `tech_stack_good_to_have[]`, `source`, `quality_tier`,
-`staffing_shell` (M4 blocklist mark, never drops), `embedding_b64` (M2 phase-2 signal),
-`published_time` (M2 freshness signal). A non-200 or transport error returns `False` (the job
+`staffing_shell` (M4 blocklist mark, never drops), bounded role-evidence text/status/route/hash/
+version, discovery provenance, and `published_time`. No local vector is sent. A non-200 or transport error returns `False` (the job
 stays undelivered and is retried next tick).
 
-**Batch response contract.** The bot's `/api/v1/job-alert/batch` answers `200` with
-`{"accepted", "matched", "enqueued", "failed", "failed_ids": [...]}`. Delivery flips
-`delivered=True` only for the ids NOT in `failed_ids` — per-job failures inside a 200 batch are
-re-sent by the retry sweep instead of being lost (the old count-only body marked the whole batch
-delivered and silently dropped the rejected jobs — audit fix 2026-08-12).
+**Batch response contract.** Intake protocol v2 returns explicit identity sets:
+`{"intake_protocol": 2, "accepted_ids": [...], "deferred_ids": [...], "failed_ids": [...]}`.
+Delivery flips `delivered=True` only for `accepted_ids`. A deferred matcher decision and a provider
+failure both remain `delivered:false` and are retried by the durable sweep. A 200 response without
+the v2 acknowledgement fails closed; deploy-order mismatch may delay a job but cannot lose it.
 
 `BOT_SERVICE_URL` / `WORKER_API_KEY` have dev and prod variants (`*_DEV` selected under
 `DEVELOPMENT_MODE=1`) — see [configuration](./configuration.md). The bot must share the same key.
@@ -85,13 +92,13 @@ Anti-spam is deliberately **split across the two services**:
 
 - **Feed side (this worker):** pushes each fresh, processed job **once**, paced, within the
   freshness window. It does not know or care about individual users.
-- **Bot side:** owns **per-user matching** (category / experience / location / quality bar /
-  the M1 one-way job-type gate), the M6 relevance model (per-user taste multipliers, honest
-  labels, logged exploration), and the **per-user delivery exclusion** backed by its `pushed`
-  event ledger — so the same role isn't re-sent to a user (the old fingerprint collection and
-  the hourly/daily caps were removed 2026-08-12).
+- **Bot side:** owns **per-user matching** (calibrated role admission, experience, location,
+  job type, freshness, and source-trust evidence), ranking, logged exploration, and the
+  **per-user delivery exclusion** backed by its `pushed` event ledger — so the same posting is
+  not re-sent to a user. It delivers every job that passes; it does not target a count.
 
-The feed **paces at the bot**, not per-user, because the bot owns the per-user volume decision.
+The feed **paces at the bot**, not per-user, because the bot owns matching, ordering, Telegram
+rate pacing, and deduplication. Neither service owns a target delivery count.
 
 ---
 
@@ -103,7 +110,8 @@ The feed **paces at the bot**, not per-user, because the bot owns the per-user v
   explicit no-op. One pusher means one place to reason about rate, retries, and freshness.
 - **Instant sends, not a digest.** Jobs are pushed as soon as they're fresh and processed, not
   batched into a daily digest — freshness is the product edge (an ATS req can close within
-  hours). The bot's per-user cap prevents the firehose from becoming spam.
+  hours). The bot filters each job on relevance/applicability and delivers every valid match;
+  there is no per-user cap.
 - **Materialize before mutate.** Flipping `delivered` while iterating the filtering cursor is a
   correctness bug (skipped/re-yielded docs) and a timeout risk under pacing. The batch is
   snapshotted first.

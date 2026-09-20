@@ -98,7 +98,7 @@ SOURCES: List[SourceSpec] = [
     # for LinkedIn/Naukri because those share a single mobile phone and are limited by that IP
     # rather than by time. See docs/jobspy-adapter-design.md.
     SourceSpec("jobspy", lambda b: JobSpyAdapter(max_targets=b),
-               _cfg("JOBSPY_TICK_MINUTES", 2.0), _cfg("JOBSPY_MAX_TARGETS_PER_TICK", 20), 60,
+               _cfg("JOBSPY_TICK_MINUTES", 2.0), _cfg("JOBSPY_MAX_TARGETS_PER_TICK", 21), 60,
                "JOBSPY_ENABLED", "JOBSPY_DELIVER"),
     # Naukri used to sit here as its own headed-browser source. It was REMOVED 2026-08-08:
     # `jobapi/v3/search` turned out to gate on a single computable header, so Naukri now runs
@@ -166,8 +166,6 @@ def run_source(spec: SourceSpec, db=None) -> Optional[dict]:
             t1 = time.perf_counter()
             stats = pipeline.ingest(
                 raws,
-                source_scoped=getattr(adapter, "source_scoped", False),
-                extra_is_prose=getattr(adapter, "extra_is_prose", False),
                 needs_enrichment=getattr(adapter, "needs_enrichment", False),
                 deliverable=spec.deliver,
                 db=db,
@@ -203,7 +201,7 @@ def run_source(spec: SourceSpec, db=None) -> Optional[dict]:
                 "candidates": stats.get("candidates"), "unique": stats.get("unique"),
                 "duplicates": stats.get("deduped"), "reposts": stats.get("reposts"),
                 "written": stats.get("written"), "dropped": stats.get("dropped"),
-                "per_category": stats.get("per_category"), "per_experience": stats.get("per_experience"),
+                "per_experience": stats.get("per_experience"),
                 "deliverable": spec.deliver, "fetch_ms": fetch_ms, "pipeline_ms": pipeline_ms,
             })
             if not fetched:

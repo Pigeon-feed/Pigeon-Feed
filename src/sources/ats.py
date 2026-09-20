@@ -144,7 +144,9 @@ def fetch_greenhouse(slug, etag=None):
         jobs.append({"title": j.get("title", ""), "location": (j.get("location") or {}).get("name", "") or "",
                      "url": j.get("absolute_url", ""), "job_type": None,
                      "published": _epoch_or_iso(j.get("updated_at")),
-                     "experience": extract_experience_from_jd(content)})
+                     "experience": extract_experience_from_jd(content),
+                     "role_evidence_raw": content,
+                     "role_evidence_source": "greenhouse_description"})
     return name, jobs, new_etag
 
 def fetch_lever(slug, etag=None):
@@ -157,11 +159,28 @@ def fetch_lever(slug, etag=None):
         return None
     jobs = []
     for j in d:
-        desc = j.get("descriptionPlain") or ""
+        # Lever stores the substantive duties in `lists` on most boards; using only
+        # descriptionPlain left almost every listing without occupational evidence.
+        # Preserve the list heading so the deterministic extractor can distinguish
+        # responsibilities from qualifications and benefits.
+        list_sections = []
+        for section in j.get("lists") or []:
+            if not isinstance(section, dict):
+                continue
+            heading = str(section.get("text") or "").strip()
+            content = section.get("content") or ""
+            if heading or str(content).strip():
+                list_sections.append(f"{heading}\n{content}".strip())
+        desc = "\n".join(
+            part for part in [j.get("descriptionPlain") or "", *list_sections]
+            if str(part).strip()
+        )
         jobs.append({"title": j.get("text", ""), "location": (j.get("categories") or {}).get("location", "") or "",
                      "url": j.get("hostedUrl", ""), "job_type": (j.get("categories") or {}).get("commitment"),
                      "published": _epoch_or_iso(j.get("createdAt")),
-                     "experience": extract_experience_from_jd(desc)})
+                     "experience": extract_experience_from_jd(desc),
+                     "role_evidence_raw": desc,
+                     "role_evidence_source": "lever_description"})
     return _slug_to_name(slug), jobs, new_etag
 
 def fetch_ashby(slug, etag=None):
@@ -184,7 +203,9 @@ def fetch_ashby(slug, etag=None):
                      "url": j.get("jobUrl") or j.get("applicationUrl") or "",
                      "job_type": j.get("employmentType"),
                      "published": _epoch_or_iso(j.get("publishedAt") or j.get("publishedDate")),
-                     "experience": extract_experience_from_jd(desc)})
+                     "experience": extract_experience_from_jd(desc),
+                     "role_evidence_raw": desc,
+                     "role_evidence_source": "ashby_description"})
     return _slug_to_name(slug), jobs, new_etag
 
 def fetch_smartrecruiters(slug, etag=None):
@@ -249,7 +270,7 @@ def fetch_smartrecruiters(slug, etag=None):
     # Pagination raised the India yield per board from ~3 to ~170, so the budget below is
     # what stops that serial+sleep loop from dominating the run; over-budget postings keep
     # their structured experienceLevel and simply lose the JD fallback.
-    from src.pipeline.categorize import is_india, classify_category
+    from src.pipeline.categorize import is_india
     detail_budget = max(0, getattr(Config, "ATS_SR_MAX_DETAIL_FETCHES", 40))
     jobs = []
     for j in content:
@@ -260,9 +281,10 @@ def fetch_smartrecruiters(slug, etag=None):
         post_id = j.get("id")
         jd_text = ""
         # Fall back to the JD only when the structured level didn't resolve, and only for a
-        # posting that passes the India + tech gate the adapter will apply anyway.
-        if (post_id and detail_budget > 0 and smartrecruiters_exp(exp_level) is None
-                and is_india(loc_str) and classify_category(title) is not None):
+        # posting that passes the India gate the adapter will apply anyway. (There was a tech
+        # gate here too; it went with the classifier on 2026-09-04. `detail_budget` is what
+        # bounds this loop, not the gate.)
+        if post_id and detail_budget > 0 and is_india(loc_str):
             detail_budget -= 1
             try:
                 detail = _get_json(f"https://api.smartrecruiters.com/v1/companies/{slug}/postings/{post_id}")
@@ -285,7 +307,9 @@ def fetch_smartrecruiters(slug, etag=None):
                      "url": f"https://jobs.smartrecruiters.com/{slug}/{j.get('id')}" if j.get("id") else "",
                      "job_type": (j.get("typeOfEmployment") or {}).get("label"),
                      "published": _epoch_or_iso(j.get("releasedDate")),
-                     "experience": exp})
+                     "experience": exp,
+                     "role_evidence_raw": jd_text,
+                     "role_evidence_source": "smartrecruiters_description"})
     return _slug_to_name(slug), jobs, new_etag
 
 def fetch_workable(slug, etag=None):
@@ -301,7 +325,9 @@ def fetch_workable(slug, etag=None):
                      "location": ", ".join(x for x in [j.get("city"), j.get("country")] if x),
                      "url": j.get("url") or j.get("application_url") or "",
                      "job_type": j.get("employment_type"), "published": _epoch_or_iso(j.get("published_on")),
-                     "experience": extract_experience_from_jd(desc)})
+                     "experience": extract_experience_from_jd(desc),
+                     "role_evidence_raw": desc,
+                     "role_evidence_source": "workable_description"})
     return name, jobs, None
 
 def _bz_part(v):
@@ -332,7 +358,9 @@ def fetch_breezy(slug, etag=None):
                                       lambda i: f"https://{slug}.breezy.hr/p/{i}"),
                      "job_type": jt.get("name") if isinstance(jt, dict) else jt,
                      "published": _epoch_or_iso(j.get("published_date")),
-                     "experience": extract_experience_from_jd(desc)})
+                     "experience": extract_experience_from_jd(desc),
+                     "role_evidence_raw": desc,
+                     "role_evidence_source": "breezy_description"})
     return _slug_to_name(slug), jobs, new_etag
 
 _KEKA_GUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -505,7 +533,7 @@ def fetch_zappyhire(slug, etag=None):
             sort = h.get("sort") or []
             raw_sort = sort[0] if sort and isinstance(sort[0], (int, float)) else None
             pub = _epoch_or_iso(raw_sort) if raw_sort is not None and raw_sort > _ES_NULL_SORT else None
-            jobs.append({"title": src.get("title", ""), "location": src.get("location") or "India",
+            jobs.append({"title": src.get("title", ""), "location": src.get("location") or "",
                          "url": _uniq_url(None, jid,
                                           lambda i: f"https://recruitcareers.zappyhire.com/{slug}?job={i}"),
                          "job_type": src.get("job_type"), "published": pub})

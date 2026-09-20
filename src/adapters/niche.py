@@ -39,17 +39,12 @@ def _cfg(name, default):
 class NicheAdapter:
     name = "niche"
     needs_enrichment = False
-    # NOT source-scoped. Each job carries its platform's own skill / work-function text in
-    # RawJob.extra, so `classify_category` can judge it on real signal. A blanket
-    # `source_scoped = True` asserts the whole batch is already tech-filtered, which is simply
-    # untrue for Unstop -- its API has no category filter (category=, specialization= and
-    # course= are all ignored) and the fetcher applies none. Measured on a live run, 30% of
-    # intake was telecalling, telesales, personal-assistant and patent-filing roles.
-    source_scoped = False
-    # Unstop/Cutshort/Internshala `extra` is a STRUCTURED field -- a work-function or a
-    # skills list -- so a non-tech word in it really does describe the job and is allowed
-    # to veto. That is the opposite of jobspy's free JD prose.
-    extra_is_prose = False
+    # These platforms carry no category filter of their own -- Unstop's API ignores
+    # category=, specialization= and course=, and the fetcher applies none -- so intake is
+    # mixed by construction. That used to matter because a classifier had to judge each row;
+    # it no longer does. Mixed intake is now the point: the bot targets on the user's
+    # ideal-role vector, so a telecalling or personal-assistant role is supply for somebody
+    # rather than noise to drop.
 
     def __init__(self, sources: Optional[list] = None, fresh: bool = True,
                  max_targets: Optional[int] = None, detail_budget: Optional[int] = None):
@@ -72,10 +67,14 @@ class NicheAdapter:
         from src.registry import listings
         from src.sources import niche as ns
 
-        # Idempotent: INSERT OR IGNORE, so it costs nothing on a warm queue and picks up any
-        # slug added since the last boot without touching live polling state.
-        if listings.count_targets("unstop") + listings.count_targets("internshala") == 0:
-            listings.seed_targets(ns.seed_specs())
+        # Versioned warm-registry reconciliation: add new probes, retire removed vocabulary,
+        # and preserve live pacing/yield history for every unchanged target.
+        specs = ns.seed_specs()
+        from src.sources.query_vocabulary import QUERY_VOCABULARY_VERSION
+        reconciliation = listings.reconcile_targets(
+            "niche", specs, QUERY_VOCABULARY_VERSION, min_expected=20)
+        logger.info("Niche target vocabulary reconciled", extra={
+            "event": "niche_targets_reconciled", "service": "Niche", **reconciliation})
 
         # ALWAYS filtered to this adapter's own platforms. `listing_targets` is shared with
         # JobSpy (and, later, the browser sources), and an unfiltered drain takes whatever is
@@ -83,7 +82,15 @@ class NicheAdapter:
         # `ValueError: unknown listing source: 'jobspy'`, with 23 jobspy rows backed off by an
         # adapter that cannot fetch them. Latent in production only because no jobspy targets
         # were seeded there yet.
-        due = listings.get_due_targets(self.max_targets, source=self.sources)
+        due = listings.get_due_targets(
+            self.max_targets, source=self.sources,
+            # This is one adapter but three independent vendors. A Cutshort outage must not
+            # consume all eight bounded slots and hide healthy Unstop/Internshala supply.
+            fair_by_source=True,
+            # Never consume the adapter's only slot with discovery. Production has eight;
+            # one-slot diagnostic/test ticks retain an established-work lane.
+            probe_reserve=min(int(_cfg("NICHE_PROBE_TARGETS_PER_TICK", 1)),
+                              max(0, self.max_targets - 1)))
         session = ns._session()
         out, attempted, ok_count = [], 0, 0
         per_source = {}
@@ -215,10 +222,15 @@ class NicheAdapter:
         # See the same guard in adapters/jobspy.py: the India-native tier is exempt from the
         # positive `is_india` gate, so it needs the negative one.
         from src.pipeline.categorize import is_foreign
-        loc = r.get("location") or "India"
+        loc = r.get("location") or ""
         if is_foreign(loc):
             metrics.errors_total.labels("NicheAdapter", "foreign_location").inc()
             return None
+        # `extra` is a discovery/search hint (Internshala and Cutshort populate it
+        # with skill tags).  Skills are not evidence of day-to-day duties and made
+        # unrelated occupations look applicable, so only source text explicitly
+        # identified as role evidence may enter the occupation-card pipeline.
+        evidence_raw = r.get("role_evidence_raw") or ""
         return RawJob(
             title=title,
             url=url,
@@ -227,7 +239,7 @@ class NicheAdapter:
             # A fetcher may KNOW the employment type from context the title does not carry --
             # everything under Internshala's /internships/ tree is an internship even when the
             # title reads "Android App Development".
-            job_type=r.get("job_type") or "Full-time",
+            job_type=r.get("job_type"),
             published=_pub(r.get("published")),
             experience=r.get("exp"),
             # A niche board states the requirement on the card itself (Internshala's chip,
@@ -236,6 +248,16 @@ class NicheAdapter:
             source=SRC_DOMAIN.get(tag, tag),
             source_tag=f"niche:{tag}",
             extra=(r.get("extra") or "")[:400],
+            role_evidence_raw=str(evidence_raw)[:8000],
+            role_evidence_kind=(r.get("role_evidence_kind") or "description"),
+            role_evidence_source=(r.get("role_evidence_source") or
+                                  (f"{tag}_description" if evidence_raw else None)),
+            raw_title=title, raw_location=r.get("location"), location_source="source",
+            retrieval_target_id=r.get("_retrieval_target_id"),
+            retrieval_query=r.get("_retrieval_query"),
+            retrieval_query_kind=r.get("_retrieval_query_kind"),
+            retrieval_vocabulary_version=r.get("_retrieval_vocabulary_version"),
+            retrieval_role_id=r.get("_retrieval_role_id"),
         )
 
     # ------------------------------------------------------------------ commit

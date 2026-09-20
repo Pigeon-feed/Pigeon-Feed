@@ -196,15 +196,11 @@ class Config:
     # Global kill switch for the delivery worker, the single component that pushes to the bot.
     DELIVERY_ENABLED = _flag("DELIVERY_ENABLED")
 
-    # Groq fallback for titles the category rules cannot place. OFF to spare shared quota.
-    CATEGORY_LLM = _flag("CATEGORY_LLM")
-
     # When a job's TITLE says nothing technical, require its job-description PROSE to NAME a
     # technology before the job is kept. OFF by default and shadow-counted first: `extra` is
     # only the first 400 chars of the description, so the honest drop rate has to be observed
     # in `pipeline_ingest_complete` (`prose_only_keeps` vs `prose_only_no_tech_name`) before
     # this is flipped. Applies to prose sources only (Indeed / LinkedIn / Naukri).
-    CATEGORY_PROSE_STRICT = _flag("CATEGORY_PROSE_STRICT")
 
     # Atlas storage projection alert (admin-only).
     CAPACITY_ALERT_ENABLED = _flag("CAPACITY_ALERT_ENABLED", "1")
@@ -246,10 +242,16 @@ class Config:
     WORKDAY_TICK_MINUTES = 10.0
     WORKDAY_MAX_BOARDS_PER_RUN = 8
     WORKDAY_FETCH_WORKERS = 4
+    # Completeness rail, not a target depth. Workday pagination stops at the reported total or
+    # an empty/short page; this only protects against a broken tenant that paginates forever.
+    WORKDAY_MAX_PAGES_PER_BOARD = 50
 
     # niche: ~370 listing pages tiered between 1h and 24h works out to ~4,000 requests/day.
     NICHE_TICK_MINUTES = 2.0
     NICHE_MAX_TARGETS_PER_TICK = 8
+    # One request per tick is reserved for a candidate query so a mature queue cannot starve
+    # coverage discovery. This limits source requests only; it never caps matched jobs.
+    NICHE_PROBE_TARGETS_PER_TICK = 1
     # Cutshort's date lives on each job's own page, so it costs one GET per job.
     NICHE_CUTSHORT_DETAIL_PER_TICK = 3
 
@@ -276,7 +278,8 @@ class Config:
     # which is 60 more Indeed targets -- 588 in all, past what 18/tick could serve at 1h. The
     # terms are shared by design and depth on Indeed is free, so the headroom is bought rather
     # than the coverage cut: 20 calls is 32s of a 120s tick.
-    JOBSPY_MAX_TARGETS_PER_TICK = 20         # non-proxied (indeed)
+    JOBSPY_MAX_TARGETS_PER_TICK = 21         # non-proxied (Indeed; 630 hot targets/hour)
+    JOBSPY_PROBE_TARGETS_PER_TICK = 2
     # A CEILING for the throttle to discover, not a target. Measured capacity through one phone
     # was ~2 calls/min serial, so this is well above what a single device sustains -- deliberately,
     # because the ceiling has to be high enough to be worth discovering once the second phone is
@@ -448,27 +451,6 @@ class Config:
     # There is no NAUKRI_DETAIL_* setting and there never will be: the search row already
     # carries the description, the experience range and an exact posting timestamp, so this
     # source has no second stage to budget.
-
-    # --- Embedding (src/pipeline/embed.py) ---
-    # THE SINGLE SOURCE OF TRUTH FOR THE MODEL, and it is deliberately here rather than in the
-    # module that uses it.
-    #
-    # Job vectors are written by the feed; the user's `interest_vector` is written by the BOT.
-    # They are compared by cosine similarity, so they must come from the SAME model -- two
-    # models means two different vector spaces and a similarity number that looks perfectly
-    # valid while meaning nothing. That is not hypothetical: the feed moved to bge-small on
-    # 2026-08-09 while the bot was still on MiniLM, and semantic matching (40% of the score)
-    # was silently comparing across spaces until it was caught.
-    #
-    # The bot mirrors these three values in its own config, and a re-embedding tool reads them
-    # from here rather than carrying its own copy. Change the model in ONE place, in BOTH repos,
-    # and re-run the tool -- never inline a model name at a call site.
-    EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
-    EMBEDDING_DIM = 384
-    # BGE is ASYMMETRIC. A job posting is a PASSAGE and is embedded bare. The thing doing the
-    # searching -- a user's profile, a typed query -- carries this prefix. Getting it wrong does
-    # not raise; it returns a valid-looking vector that simply matches worse.
-    EMBEDDING_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 
     # --- Second-chance detail enrichment (src/pipeline/enrich_detail.py) ---
     # LinkedIn publishes the experience only in the job description, one extra request per job.

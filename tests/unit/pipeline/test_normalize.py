@@ -167,9 +167,9 @@ class TestCanonicalJobTypes:
         ("parttime", ["part_time"]),
         ("Contract", ["contract"]),
         ("Fixed term", ["contract"]),
-        (None, ["full_time"]),
-        ("", ["full_time"]),
-        ("2", ["full_time"]),                        # Keka-style numeric enum code
+        (None, ["unknown"]),
+        ("", ["unknown"]),
+        ("2", ["unknown"]),                         # unmapped Keka-style enum
         ("fulltime, internship", ["full_time", "internship"]),
         ("parttime, fulltime", ["full_time", "part_time"]),
         ("Contract Full time", ["full_time", "contract"]),

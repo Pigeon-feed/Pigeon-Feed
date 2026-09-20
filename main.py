@@ -110,16 +110,6 @@ def run_capacity_check():
             pct_now = 100 * used_mb / limit_mb
             pct_proj = 100 * projected_mb / limit_mb
 
-            # Rows with no vector. Nothing walks the collection on a schedule since the
-            # embedding sweep was removed, and this job already does a periodic count, so the
-            # gauge lives here. Any non-zero value is a defect, not a queue draining.
-            try:
-                from src.metrics import embedding_backlog
-                embedding_backlog.set(db.jobs.count_documents(
-                    {"embedding_status": {"$in": ["pending", "failed"]}}))
-            except Exception:
-                pass
-
             logger.info("Capacity check", extra={
                 "event": "capacity_check", "service": "Capacity", "event_category": "maintenance",
                 "used_mb": round(used_mb, 1), "pct_now": round(pct_now, 1),
@@ -144,7 +134,7 @@ def run_capacity_check():
 
 
 async def run_continuous_enrichment_loop():
-    """Continuous RSS-enrichment processor: pending -> Jina+Groq+embed -> processed.
+    """Continuous RSS-enrichment processor: pending -> extraction -> processed.
     Does NOT push (the delivery worker does). Pauses when the queue is empty."""
     logger.info("Starting continuous enrichment loop...",
                 extra={"service": "EnrichmentWorker", "event_category": "initialization"})
@@ -310,16 +300,6 @@ async def main():
     # tick. For a source with no per-item poll state the tick IS the fetch, so a dropped tick
     # silently loses that window. Grace = one full cadence: start late if we must, never skip.
     #
-    # --- Load the embedding model BEFORE any source tick can run. ---
-    #
-    # Embedding is on the ingest path and has no sweep behind it, so the model failing to load is
-    # the one embedding failure that would affect every job at once. Doing it here turns that into
-    # a single loud line at boot instead of a quiet failure inside whichever source ticked first
-    # -- where it reads as "that source is broken". It also keeps the ~0.4 s ONNX load out of a
-    # tick's budget. Never fatal: a feed that cannot embed must still fetch and deliver.
-    from src.pipeline.embed import preload as _embed_preload
-    _embed_ready = _embed_preload()
-
     # `start_date` staggers the sources and `jitter` keeps them from re-converging. Without
     # both, ats and niche (each on a 2-minute interval) would fire on the same second forever
     # and rebuild in miniature exactly the simultaneous burst this design removes.
@@ -388,8 +368,7 @@ async def main():
     print(f"  scheduled : {[s.name for s in SOURCES if s.enabled] or 'no sources enabled'}"
           f" · delivery tick every 15 min")
     print(f"  delivery  : PUSH on ingest · retry sweep every {_retry_min:g} min")
-    print(f"  embedding : INLINE in the pipeline (no sweep) · model "
-          f"{'ready' if _embed_ready else 'UNAVAILABLE - jobs will ship with no vector'}")
+    print("  matching  : hosted job-centric matcher on bot (Groq + Voyage)")
     print("=" * 62)
 
     try:

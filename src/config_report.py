@@ -46,8 +46,6 @@ SOURCE_SWITCHES: Tuple[Tuple[str, str], ...] = (
 OTHER_SWITCHES: Tuple[str, ...] = (
     "RSS_ENABLED",
     "DELIVERY_ENABLED",
-    "CATEGORY_LLM",
-    "CATEGORY_PROSE_STRICT",
     "CAPACITY_ALERT_ENABLED",
     "FRESH_MODE",
     # NAUKRI_HEADLESS was removed 2026-08-08 with the headed-browser Naukri source. There is no

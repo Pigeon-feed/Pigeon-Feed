@@ -32,11 +32,9 @@ def _thread_session():
 class WorkdayAdapter:
     name = "workday"
     needs_enrichment = False
-    source_scoped = False   # Workday boards are mixed -> classify strictly
-    extra_is_prose = False  # Workday RawJobs carry no `extra` at all
     applies_gate = True     # global boards -> filters India + tech itself, owns raw_items_seen
 
-    def __init__(self, max_boards: Optional[int] = None, pages: int = 3):
+    def __init__(self, max_boards: Optional[int] = None, pages: Optional[int] = None):
         self.max_boards = max_boards
         self.pages = pages
 
@@ -44,7 +42,7 @@ class WorkdayAdapter:
         from src.config import Config, in_current_context, logger
         from src.registry import boards as registry
         from src.sources.workday import _fetch
-        from src.pipeline.categorize import is_india, classify_category
+        from src.pipeline.categorize import is_india
         from src.pipeline.ghost import parse_relative_date
 
         # `is not None`, not `or`: max_boards=0 means "fetch no boards", not "use the default".
@@ -104,7 +102,7 @@ class WorkdayAdapter:
             # Gate accounting mirrors the ATS adapter: these two filters run BEFORE the
             # pipeline, so without counting them here the funnel starts half-way through.
             passing = []
-            n_seen = n_not_india = n_not_tech = 0
+            n_seen = n_not_india = 0
             for j in jobs:
                 url = j.get("url")
                 title = str(j.get("title") or "").strip()
@@ -114,9 +112,6 @@ class WorkdayAdapter:
                 n_seen += 1
                 if not is_india(loc):
                     n_not_india += 1
-                    continue
-                if classify_category(title) is None:
-                    n_not_tech += 1
                     continue
                 seen.add(url)
                 tech_count += 1
@@ -134,7 +129,7 @@ class WorkdayAdapter:
                                 "_externalPath": j.get("_externalPath", "")})
 
             metrics.record_gate("workday", "myworkdayjobs.com",
-                                seen=n_seen, not_india=n_not_india, not_tech=n_not_tech)
+                                seen=n_seen, not_india=n_not_india)
 
             # Fetch JDs for passing jobs (concurrent, batched with jitter)
             if passing:
@@ -155,9 +150,16 @@ class WorkdayAdapter:
             for p in passing:
                 raws.append(RawJob(
                     title=p["title"], url=p["url"], company=b.get("company_name", ""),
-                    location=p["loc"] or "India", job_type="Full-time",
+                    location=p["loc"] or "", job_type=None,
                     published=p["pub"], experience=p.get("experience"),
                     source="myworkdayjobs.com", source_tag=b.get("host", "workday"),
+                    role_evidence_raw=(p.get("role_evidence_raw") or "")[:8000],
+                    role_evidence_source=p.get("role_evidence_source"),
+                    raw_title=p["title"], raw_location=p["loc"], location_source="source",
+                    retrieval_target_id=str(b.get("id") or
+                                            f"{b.get('host')}:{b.get('tenant')}:{b.get('site')}"),
+                    retrieval_query="India", retrieval_query_kind="board_feed",
+                    retrieval_vocabulary_version="workday-board-catalog/v1",
                 ))
 
             # Tech-heavy heuristic (same as ATS adapter)

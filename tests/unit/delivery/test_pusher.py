@@ -102,7 +102,16 @@ class TestTheBatchReachesTheBotAsOneRequest:
     def test_one_post_for_the_whole_batch(self):
         """Not one POST per job. The bot ran ~19 Mongo round trips PER JOB, so 901 jobs was
         ~17,000 round trips on its event loop."""
-        client = _FakeClient(body={"matched": 3, "enqueued": 3, "failed": 0})
+        client = _FakeClient(body={
+            "intake_protocol": 2,
+            "accepted_ids": [f"j{i}" for i in range(50)],
+            "accepted_async": 50,
+            "matching_status": "queued_async",
+            "deferred_ids": [],
+            "matched": 3,
+            "enqueued": 3,
+            "failed": 0,
+        })
         p = DeliveryPusher(client=client, db=_FakeDB())
         p.start()
         try:
@@ -112,10 +121,24 @@ class TestTheBatchReachesTheBotAsOneRequest:
             p.stop()
         assert len(client.batches) == 1
         assert len(client.batches[0]) == 50
+        assert p.stats() == {
+            "batches": 1,
+            "posted": 50,
+            "accepted": 50,
+            "accepted_async": 50,
+            "deferred": 0,
+            "matched": 3,
+            "enqueued": 3,
+            "bot_failed": 0,
+            "not_accepted": 0,
+        }
 
     def test_delivered_is_flipped_only_on_a_confirmed_200(self):
         db = _FakeDB()
-        p = DeliveryPusher(client=_FakeClient(ok=True), db=db)
+        p = DeliveryPusher(client=_FakeClient(ok=True, body={
+            "intake_protocol": 2, "accepted_ids": ["a", "b"],
+            "deferred_ids": [],
+        }), db=db)
         p.start()
         try:
             p.submit([_doc("a"), _doc("b")])
@@ -126,6 +149,42 @@ class TestTheBatchReachesTheBotAsOneRequest:
         flt, upd = db.jobs.updates[0]
         assert set(flt["_id"]["$in"]) == {"a", "b"}
         assert upd["$set"]["delivered"] is True
+
+    def test_a_deferred_job_stays_undelivered_for_the_retry_sweep(self):
+        db = _FakeDB()
+        p = DeliveryPusher(client=_FakeClient(ok=True, body={
+            "intake_protocol": 2,
+            "accepted_ids": ["a"],
+            "deferred_ids": ["b"],
+            "failed_ids": [],
+        }), db=db)
+        p.start()
+        try:
+            p.submit([_doc("a"), _doc("b")])
+            assert _drain(p)
+        finally:
+            p.stop()
+        assert len(db.jobs.updates) == 1
+        assert db.jobs.updates[0][0]["_id"]["$in"] == ["a"]
+        assert p.stats()["accepted"] == 1
+        assert p.stats()["deferred"] == 1
+        assert p.stats()["not_accepted"] == 1
+
+    def test_a_legacy_200_without_explicit_accepted_ids_fails_closed(self):
+        """A deploy-order mismatch may delay jobs, but it must never lose them."""
+        db = _FakeDB()
+        p = DeliveryPusher(client=_FakeClient(ok=True, body={
+            "accepted": 2, "matched": 0, "failed_ids": [],
+        }), db=db)
+        p.start()
+        try:
+            p.submit([_doc("a"), _doc("b")])
+            assert _drain(p)
+        finally:
+            p.stop()
+        assert db.jobs.updates == []
+        assert p.stats()["accepted"] == 0
+        assert p.stats()["not_accepted"] == 2
 
     def test_a_failed_post_leaves_the_rows_undelivered(self):
         """The retry sweep reads `delivered=false`. Flipping it on a failure would lose those
@@ -139,6 +198,7 @@ class TestTheBatchReachesTheBotAsOneRequest:
         finally:
             p.stop()
         assert db.jobs.updates == [], "delivered was flipped despite the POST failing"
+        assert p.stats()["not_accepted"] == 1
 
     def test_a_client_that_raises_does_not_kill_the_thread(self):
         class _Boom:
@@ -176,15 +236,11 @@ class TestTheQueueIsBounded:
 
 
 class TestThePayloadCarriesWhatTheBotNeeded:
-    def test_the_vector_is_included(self):
-        """The bot re-read every job from Mongo purely to get its embedding -- one extra round
-        trip per job."""
+    def test_the_retired_local_vector_is_not_transported(self):
         from bson.binary import Binary, BinaryVectorDtype
         vec = Binary.from_vector([0.1] * 384, BinaryVectorDtype.FLOAT32)
         out = job_payload({**_doc(), "embedding": vec})
-        assert out["embedding_b64"]
-        import base64
-        assert base64.b64decode(out["embedding_b64"]) == bytes(vec)
+        assert "embedding_b64" not in out
 
     def test_source_and_quality_tier_are_included(self):
         out = job_payload({**_doc(), "quality_tier": "verified_ats"})

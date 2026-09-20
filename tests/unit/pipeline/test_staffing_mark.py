@@ -20,7 +20,7 @@ def _raw(**kw):
 
 def test_staffing_shell_company_is_marked_not_dropped():
     raw = _raw(company="Tech Consulting Services")
-    schema = pipeline.to_schema(raw, "software", status="processed",
+    schema = pipeline.to_schema(raw, status="processed",
                                 expire_at=NOW, now=NOW)
     assert schema.staffing_shell is True
     # marked, not cleaned: the doc still ingests with its real fields
@@ -28,13 +28,13 @@ def test_staffing_shell_company_is_marked_not_dropped():
 
 
 def test_clean_company_is_not_marked():
-    schema = pipeline.to_schema(_raw(company="Acme Corp"), "software",
+    schema = pipeline.to_schema(_raw(company="Acme Corp"),
                                 status="processed", expire_at=NOW, now=NOW)
     assert schema.staffing_shell is False
 
 
 def test_blank_company_is_not_marked():
-    schema = pipeline.to_schema(_raw(company=None), "software",
+    schema = pipeline.to_schema(_raw(company=None),
                                 status="processed", expire_at=NOW, now=NOW)
     assert schema.staffing_shell is False
 
@@ -43,6 +43,6 @@ def test_mark_survives_ingest():
     from tests.unit.pipeline.test_pipeline import _FakeDB
     db = _FakeDB()
     stats = pipeline.ingest([_raw(company="Manpower Staffing Solutions")],
-                            source_scoped=False, db=db, now=NOW)
+                            db=db, now=NOW)
     assert stats["written"] == 1
     assert db.added[0].staffing_shell is True

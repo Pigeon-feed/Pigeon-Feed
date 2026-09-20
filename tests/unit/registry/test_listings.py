@@ -66,6 +66,36 @@ class TestSeeding:
         assert L.get_due_targets(100, now=NOW) == [], "and none of them is due instantly"
 
 
+class TestVocabularyReconciliation:
+    def test_warm_registry_adds_new_and_retires_removed_targets(self, L):
+        old = [_spec(slug="keep"), _spec(slug="remove")]
+        assert L.reconcile_targets("niche-test", old, "v1", now=NOW)["added"] == 2
+        new = [_spec(slug="keep"), _spec(slug="add")]
+        stats = L.reconcile_targets("niche-test", new, "v2", now=NOW + 1)
+        assert stats == {"added": 1, "retired": 1, "unchanged": 1, "total": 2}
+        due = L.get_due_targets(10, now=NOW + 10 ** 6)
+        assert {t["slug"] for t in due} == {"keep", "add"}
+
+    def test_same_version_cannot_silently_change_its_fingerprint(self, L):
+        L.reconcile_targets("jobspy-test", [_spec(slug="a")], "v1", now=NOW)
+        with pytest.raises(ValueError, match="version bump"):
+            L.reconcile_targets("jobspy-test", [_spec(slug="b")], "v1", now=NOW + 1)
+
+    def test_reconcile_persists_query_metadata(self, L):
+        spec = {**_spec(slug="sales|India"), "state": "probe",
+                "query_kind": "keyword", "canonical_role_id": "query.sales"}
+        L.reconcile_targets("meta-test", [spec], "queries/v3", now=NOW)
+        row = L.get_due_targets(1, now=NOW + 10 ** 6)[0]
+        assert row["target_state"] == "probe"
+        assert row["query_kind"] == "keyword"
+        assert row["canonical_role_id"] == "query.sales"
+        assert row["vocabulary_version"] == "queries/v3"
+
+    def test_truncated_snapshot_is_rejected_before_any_retirement(self, L):
+        with pytest.raises(ValueError, match="truncated"):
+            L.reconcile_targets("guard-test", [_spec()], "v1", min_expected=2)
+
+
 class TestDueSelection:
     def test_only_due_targets_come_back(self, L):
         L.seed_targets([_spec(slug="a"), _spec(slug="b")], now=NOW)
@@ -76,10 +106,44 @@ class TestDueSelection:
         L.seed_targets([_spec(slug=f"s{i}") for i in range(20)], now=NOW)
         assert len(L.get_due_targets(3, now=NOW + 10 ** 6)) == 3
 
+    def test_probe_reserve_samples_discovery_without_taking_over_tick(self, L):
+        established = [_spec(slug=f"normal-{i}") for i in range(8)]
+        probes = [{**_spec(slug=f"probe-{i}"), "state": "probe"} for i in range(8)]
+        L.seed_targets(established + probes, now=NOW)
+        due = L.get_due_targets(5, now=NOW + 10 ** 6, probe_reserve=2)
+        assert len(due) == 5
+        assert sum(t["target_state"] == "probe" for t in due) == 2
+
+    def test_unused_regular_capacity_can_be_filled_by_probes(self, L):
+        L.seed_targets([_spec(slug="normal")] + [
+            {**_spec(slug=f"probe-{i}"), "state": "probe"} for i in range(5)
+        ], now=NOW)
+        due = L.get_due_targets(4, now=NOW + 10 ** 6, probe_reserve=1)
+        assert len(due) == 4
+        assert sum(t["target_state"] == "probe" for t in due) == 3
+
     def test_soonest_due_first(self, L):
         L.seed_targets([_spec(slug=f"s{i}") for i in range(10)], now=NOW)
         due = L.get_due_targets(10, now=NOW + 10 ** 6)
         assert [t["next_poll_at"] for t in due] == sorted(t["next_poll_at"] for t in due)
+
+    def test_multi_vendor_fairness_prevents_one_backlog_taking_the_tick(self, L):
+        specs = [
+            _spec(source="cutshort", slug=f"cutshort-{index}") for index in range(8)
+        ] + [
+            _spec(source="internshala", slug="internshala"),
+            _spec(source="unstop", slug="unstop"),
+        ]
+        L.seed_targets(specs, now=NOW)
+
+        due = L.get_due_targets(
+            3, now=NOW + 10 ** 6,
+            source=["cutshort", "internshala", "unstop"], fair_by_source=True,
+        )
+
+        assert {target["source"] for target in due} == {
+            "cutshort", "internshala", "unstop",
+        }
 
     def test_inactive_targets_are_skipped(self, L):
         L.seed_targets([_spec()], now=NOW)

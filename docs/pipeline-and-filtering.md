@@ -1,5 +1,10 @@
 # Pipeline & filtering
 
+> **Current-state correction (2026-09-05):** the job-category classifier and the non-tech
+> category drop were deleted on 2026-09-04. The current corpus is multi-domain. The long
+> categorization material later on this page is retained only as a historical failure analysis;
+> it is not the active pipeline or the planned matching design.
+
 The ingest pipeline ([`src/pipeline/pipeline.py`](../src/pipeline/pipeline.py)) is the
 **single writer** of the `jobs` collection. It consumes `[RawJob]` from any structured adapter
 and runs a uniform gauntlet, then hands off to the delivery worker via `jobs.status`. It never
@@ -8,7 +13,7 @@ pushes to the bot.
 > **Two ingestion paths of different rigor.** Structured adapters (ATS/Workday/JobSpy/…) go
 > through `pipeline.ingest()` — the full gauntlet below. The **RSS path does NOT**: the RSS
 > discoverer writes `status="pending"` jobs straight to Mongo via `db.add_jobs`, and the
-> enrichment worker later fills them in (Jina + Groq + embed) and flips them to `processed`
+> enrichment worker later fills them in (Jina + Groq structured fields) and flips them to `processed`
 > without ever calling `pipeline.ingest()`. See [architecture](./architecture.md#the-rss--enrichment-path).
 
 ---
@@ -19,32 +24,35 @@ For each `RawJob`, in order:
 
 1. **Skip empties / within-batch URL dupes.** No URL or no title → skipped; a URL already
    seen this batch → skipped.
-2. **Classify** (`categorize.classify_category`). Returns one of 8 tech categories, or `None`
-   to **drop as non-tech** (counted `dropped.nontech`). See [Categorization](#categorization).
-3. **Scam reject** (`ghost.hard_reject`). The **only hard drop** — outright scams (fees /
+2. **Scam reject** (`ghost.hard_reject`). The **only content hard drop** — outright scams (fees /
    deposits / WhatsApp-only / MLM / "selected without interview" / paid "typing" jobs). Counted
    `dropped.scam`.
-4. **Quality tier** (`quality.quality_tier`). A source-trust *label* only: `verified_ats` (came
+3. **Quality tier** (`quality.quality_tier`). A source-trust *label* only: `verified_ats` (came
    straight from a company ATS) or `likely_real` (everything else). Not a filter — nothing is
    dropped here.
-5. **Build `JobSchema`** (`to_schema`). Normalizes location/experience, sets `status`
+4. **Build `JobSchema`** (`to_schema`). Normalizes location/experience, sets `status`
    (`pending` if the source needs enrichment, else `processed`), `expireAt` (now + 10 days),
    `delivered` (`True` when the source is ingest-only, so the delivery worker skips it), and
    `dedup_key`.
-6. **Gap-aware ledger dedup** (`db.dedup_and_ledger`). Collapses cross-posts and drops
+5. **Gap-aware ledger dedup** (`db.dedup_and_ledger`). Collapses cross-posts and drops
    continuous reposts. See [Dedup](#dedup--the-gap-aware-ledger).
-7. **Bulk write** the survivors (`db.add_jobs`, `$setOnInsert` upsert by `_id`).
+6. **Extract bounded role evidence.** Deterministically retain at most 1,600 characters of
+   role-neutral duties/responsibilities with status, route, hash, and version. No model runs here.
+7. **Bulk write** the survivors (`db.add_jobs`, `$setOnInsert` upsert by `_id`) and submit them to
+   the one batched pusher.
 
-It returns and logs a canonical `pipeline_ingest_complete` event: `fetched`, `candidates`,
-`deduped`, `written`, `reposts`, `dropped_nontech`, `dropped_scam`, `per_category`,
-`per_experience`.
+It returns and logs a canonical `pipeline_ingest_complete` event including `fetched`,
+`candidates`, `deduped`, `written`, `reposts`, `dropped_scam`, embedding counts, and
+`per_experience`. Category and embedding counters belong only to historical logs.
 
 ### The filtering philosophy
 
-- **Corpus = recall-maximal; delivery = precision-maximal.** The pipeline keeps almost
-  everything tech (a vague or unknown role is *kept and ranked later*, not rejected). The only
-  thing thrown away at write time is a scam. Precision — which jobs a given user actually sees —
-  is the bot's job (per-user category/quality/volume matching).
+- **Corpus = recall-maximal; delivery = precision-maximal.** The pipeline keeps legitimate jobs
+  from every domain. A vague or unknown role is kept for later evaluation, not silently forced
+  into a category. Role relevance and user applicability are the bot's job.
+- **Precision is not a quota.** The bot may reject an irrelevant or inapplicable job, but once a
+  job passes those gates it must be delivered. There is no daily cap, top-K, percentile quota,
+  or diminishing bar.
 - **Scam is the only hard drop.** The 12-signal ghost filter and the
   `verified/likely/low/ghost` scheme were **deleted** as brittle (see
   [decisions-log](./decisions-log.md)). Repost/age-laundering moved to the `seen_jobs` ledger;
@@ -52,7 +60,13 @@ It returns and logs a canonical `pipeline_ingest_complete` event: `fetched`, `ca
 
 ---
 
-## Categorization
+## Historical categorization — deleted 2026-09-04
+
+> Everything in this section records the old technology-only classifier, its production audit,
+> and why it was removed. Do not use these category rules for ingestion, matching, query design,
+> or evaluation. The accepted replacement is described in
+> [multi-domain source expansion](multi-domain-source-expansion-plan.md) and the bot's
+> [personalization implementation plan](../../bot/docs/personalization-implementation-plan.md).
 
 [`src/pipeline/categorize.py`](../src/pipeline/categorize.py). `classify_category(title, extra,
 source_scoped)` is **fail-safe toward keeping tech**, in strict order:
@@ -177,9 +191,8 @@ a prose-only job — and so does the only real user feedback in the data: apply-
 **869 jobs (2.21%) newly dropped, 84% of them confirmed non-software** by the independent
 lexicon; 28 re-bucketed; 28 newly kept; hand-reviewed false drops ≈ 10 titles. Replayed over
 the real deliveries that is **1,019 fewer pushes** and **45% of the visible noise** removed.
-All 2,290 tests pass; the pinned cases are in
-[`tests/unit/pipeline/test_category_prod_audit.py`](../tests/unit/pipeline/test_category_prod_audit.py),
-every title in it a real production row.
+At that historical point all 2,290 tests passed and the production cases were pinned in a
+category audit test. That test was removed with the classifier on 2026-09-04.
 
 Cause 4 ships **behind `CATEGORY_PROSE_STRICT`, default OFF**, because it cannot be measured
 offline: `extra` is only the first 400 characters of the description, which is often company
@@ -335,7 +348,12 @@ forgotten and its next appearance counts as new. See [data-model](./data-model.m
 
 ---
 
-## Embedding
+## Historical local embedding design (retired 2026-09-10)
+
+Everything in this section through the retry-sweep discussion is retained only as the measurement
+record for the removed BGE path. `src/pipeline/embed.py`, fastembed/ONNX dependencies, model
+preload/cache, vector schema fields, and inline calls no longer exist. The active pipeline is the
+seven-stage gauntlet above and the bot owns hosted semantic inference.
 
 Jobs are embedded **inline, on the ingest path, before the Mongo write**
 ([`embed_schemas_inline`](../src/pipeline/embed.py)). `pipeline.ingest` runs it between the

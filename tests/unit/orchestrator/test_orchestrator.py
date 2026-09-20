@@ -6,7 +6,6 @@ from src.orchestrator import SourceSpec, run_source, run_all, enabled_sources
 
 
 class _FakeAdapter:
-    source_scoped = True
     needs_enrichment = False
 
     def __init__(self, raws=None, exc=None):
@@ -37,7 +36,6 @@ def test_run_source_runs_pipeline_and_records_ok(mocker):
     assert stats["written"] == 3
     orchestrator.pipeline.ingest.assert_called_once()
     # pipeline got the adapter's flags
-    assert orchestrator.pipeline.ingest.call_args.kwargs["source_scoped"] is True
     assert orchestrator.pipeline.ingest.call_args.kwargs["needs_enrichment"] is False
     assert "deliverable" in orchestrator.pipeline.ingest.call_args.kwargs
     db.record_source_health.assert_called_once()

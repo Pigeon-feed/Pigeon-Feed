@@ -16,10 +16,10 @@ not a stream of narration:
 - Every significant operation emits a single log with a stable **snake_case `event`** field (the
   canonical discriminator) plus its counts: `source_run_complete`, `source_run_failed`,
   `source_skipped_cooldown`, `source_zero_fetch`, `pipeline_ingest_complete`,
-  `delivery_run_complete`, `embedding_sweep_complete`, `rss_discovery_complete`,
+  `delivery_run_complete`, `rss_discovery_complete`,
   `enrichment_cycle_complete`, `reconcile_failed`, `metrics_server_failed`, …
 - **Per-item logs are DEBUG or a summary counter — never standalone INFO.** A run of 800 boards
-  produces one `source_run_complete` with `per_platform`/`per_category`/`per_experience` maps,
+  produces one `source_run_complete` with `per_platform`/`per_experience` maps,
   not 800 info lines. (Set `LOG_LEVEL=DEBUG` to see per-item detail.)
 - **`run_id` is auto-injected.** `run_id` + `job_kind` are contextvars set by `run_context`, and
   a logging `Filter` stamps them on every record — so one run's logs (across await + thread
@@ -36,7 +36,6 @@ runs. Metrics hang off the **same stats dict the pipeline already logs** (`recor
 
 **Counters:** `feed_jobs_fetched_total{source,platform}`, `feed_jobs_deduped_total{source}`,
 `feed_jobs_dropped_total{source,reason}`, `feed_jobs_written_total{source,platform}`,
-`feed_jobs_written_category_total{source,category}`,
 `feed_jobs_written_experience_total{source,experience_band}`, `feed_reposts_total{source}`,
 `feed_source_runs_total{source,status}`, `feed_jobs_delivered_total{status}`,
 `feed_errors_total{service,kind}`, `feed_raw_items_seen_total{source,platform}`,
@@ -95,15 +94,15 @@ means the inline path is failing, not that a sweep is catching up),
 > of the batch about to be pushed, which is capped at `DELIVERY_MAX_PER_RUN` — so the one gauge
 > whose job was to reveal a backlog saturated at 200 and never could.
 
-### The supply funnel, and why it used to start half-way
+### The supply funnel
 
-The **India gate and the tech-category gate run inside the adapter**, before `pipeline.ingest()`
-sees a row. So `feed_jobs_fetched_total` counts only the survivors, and everything the two biggest
-filters in the system rejected was counted nowhere. `feed_raw_items_seen_total` and
-`feed_gate_rejected_total{gate}` close that: the funnel now reads
+The **India gate runs inside ATS and Workday**, before `pipeline.ingest()` sees a row. So
+`feed_jobs_fetched_total` counts only its survivors. `feed_raw_items_seen_total` and
+`feed_gate_rejected_total{gate="not_india"}` expose that boundary. The category gate and its
+`not_tech` reason were deleted on 2026-09-04. The current funnel reads
 
 ```
-raw_items_seen → gate_rejected{not_india|not_tech} → jobs_fetched → jobs_deduped → jobs_written
+raw_items_seen → gate_rejected{not_india} → jobs_fetched → jobs_deduped → jobs_written
               → jobs_deliverability{fresh|too_old|no_date} → jobs_delivered
 ```
 
@@ -115,7 +114,7 @@ metric with two possible values could never show.
 
 ### The cardinality law
 
-> **Label only BOUNDED enums** — `source`, `category`, `experience_band`, `reason`, `status`,
+> **Label only BOUNDED enums** — `source`, `platform`, `experience_band`, `reason`, `status`,
 > `stage`, `service`, `kind`. **Never** label `job_id`, `url`, `company`, `title`, or `user_id`.
 
 An unbounded label explodes the time-series count (and, in Loki, the stream count). This law is

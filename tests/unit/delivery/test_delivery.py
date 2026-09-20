@@ -19,7 +19,11 @@ def _fake_db(docs):
 def test_job_payload_maps_fields():
     p = job_payload({"_id": "j1", "title": "SE", "job_url": "u", "company": "Acme",
                      "category": "software", "tech_stack_must_have": ["python"],
-                     "published_time": NOW, "staffing_shell": True})
+                     "published_time": NOW, "staffing_shell": True,
+                     "retrieval_target_id": "jobspy:indeed:backend|India:1",
+                     "retrieval_query": "backend|India", "retrieval_query_kind": "keyword",
+                     "retrieval_vocabulary_version": "queries/v1",
+                     "retrieval_role_id": "query.backend"})
     assert p["id"] == "j1"
     assert p["title"] == "SE"
     assert p["tech_stack_must_have"] == ["python"]
@@ -30,6 +34,11 @@ def test_job_payload_maps_fields():
     # the run was killed at about 4%. Fixed 2026-08-14, which is what surfaced this.
     assert p["published_time"] == NOW.isoformat()
     assert p["staffing_shell"] is True
+    assert p["retrieval_target_id"] == "jobspy:indeed:backend|India:1"
+    assert p["retrieval_query"] == "backend|India"
+    assert p["retrieval_query_kind"] == "keyword"
+    assert p["retrieval_vocabulary_version"] == "queries/v1"
+    assert p["retrieval_role_id"] == "query.backend"
 
 
 def test_a_naive_published_time_still_serialises():
@@ -113,6 +122,22 @@ def test_query_targets_fresh_processed_undelivered(mocker):
     assert filt["status"] == "processed"
     assert filt["delivered"] == {"$ne": True}
     assert "$gte" in filt["published_time"]
+    assert "embedding_status" not in filt
+    assert "embedding_model" not in filt
+
+
+def test_payload_carries_job_type_provenance_but_no_legacy_vector_contract():
+    doc = {"_id": "j1", "job_type_raw": "2", "job_type_source": None,
+           "job_type_confidence": "unknown", "embedding_status": "done",
+           "embedding_model": "retired-local-model",
+           "embedding_version": "retired-local-vector/v1",
+           "embedded_text_version": "retired-title/v1"}
+    payload = job_payload(doc)
+    for field in ("job_type_raw", "job_type_source", "job_type_confidence"):
+        assert payload[field] == doc[field]
+    for field in ("embedding_status", "embedding_model", "embedding_version",
+                  "embedded_text_version", "embedding_b64"):
+        assert field not in payload
 
 
 def test_run_delivery_gated_off(mocker):

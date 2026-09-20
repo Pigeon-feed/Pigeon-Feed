@@ -1,7 +1,13 @@
 # Sources & adapters
 
+> **Multi-domain plan (accepted, not implemented):** all four live adapter families must
+> contribute to the bot's calibration corpus. “No role filter” is not the same as complete
+> coverage, and naive role × location multiplication exceeds current proxy capacity. See
+> [multi-domain-source-expansion-plan](multi-domain-source-expansion-plan.md) for source-specific
+> widening, reconciliation, provenance, metrics, and exit gates.
+
 Every job enters the feed through an **adapter**. Adapters are **fetch-only**: they pull jobs
-from a platform and return `[RawJob]`. They never touch the DB, never classify/dedup, and never
+from a platform and return `[RawJob]`. They never touch the DB, never deduplicate, and never
 push to the bot — all of that is the [pipeline](./pipeline-and-filtering.md)'s job. This is what
 makes sources swappable: turning one off can't affect the others.
 
@@ -9,7 +15,7 @@ Two layers:
 
 - [`src/adapters/*`](../src/adapters/) — the contract-facing layer. Each defines a class
   implementing the `SourceAdapter` Protocol, maps raw source data into `RawJob`s, applies the
-  India + tech filter for global sources, and (for ATS/Workday) owns the fetch-pool concurrency
+  India location filter for global sources, and (for ATS/Workday) owns the fetch-pool concurrency
   and registry bookkeeping.
 - [`src/sources/*`](../src/sources/) — the per-source transport layer: the actual HTTP/browser
   code, per-platform JSON/HTML parsing, date helpers, and session builders. Returns plain dicts
@@ -24,12 +30,13 @@ Two layers:
 
 `RawJob` (a dataclass): required `title`, `url`; optional `company`, `location` (default
 `"India"`), `job_type`, `published` (real `datetime` **or `None`**), `experience`, `source`
-(job domain), `source_tag` (provenance, e.g. `ats:greenhouse`), `extra` (description/dept text
-to strengthen classification).
+(job domain), `source_tag` (provenance, e.g. `ats:greenhouse`), and `extra`
+(description/department evidence used by normalization and scam checks).
 
 `SourceAdapter` (a `@runtime_checkable` Protocol): attributes `name`, `needs_enrichment`
-(False = structured → lands `processed`; True = RSS → lands `pending`), `source_scoped` (True
-when the source already scoped to tech), and the single method `fetch() -> List[RawJob]`.
+(False = structured → lands `processed`; True = RSS → lands `pending`), the legacy
+`source_scoped` marker, and the single method `fetch() -> List[RawJob]`. `source_scoped` must not
+be interpreted as role truth in the multi-domain system.
 
 **Dates are the adapter's responsibility.** Each source has its own date format, so each adapter
 normalizes to a real `datetime` or `None` — **never a `now()` guess**. A fake `now()` would
@@ -45,11 +52,11 @@ The orchestrator ([`src/orchestrator.py`](../src/orchestrator.py)) holds the `SO
 ## The India gate (global adapters only)
 
 The two **global** adapters — ATS and Workday — apply `is_india(loc)` (from
-[`categorize.py`](../src/pipeline/categorize.py)) **at job level inside `_fetch_board`**, along
-with `classify_category(title)`:
+[`categorize.py`](../src/pipeline/categorize.py)) **at job level inside `_fetch_board`**. The old
+technology category gate was removed:
 
 ```python
-if not url or not title or url in seen or not is_india(loc) or classify_category(title) is None:
+if not url or not title or url in seen or not is_india(loc):
     continue
 ```
 
@@ -106,7 +113,7 @@ registry in **one batched transaction**.
   just advances `next_poll_at` without re-classifying. Workable/Keka/Zoho/greytHR/Zappyhire have
   no ETag support (always full fetch).
 - **SmartRecruiters N+1 avoidance:** a per-posting detail GET is spent **only** when the
-  structured `experienceLevel` didn't resolve **and** the posting passes India **and** tech —
+  structured `experienceLevel` didn't resolve **and** the posting passes the India gate —
   paced serially with jitter (`0.2–0.6s`), and bounded by `ATS_SR_MAX_DETAIL_FETCHES=40` per
   board. This avoids a detail GET for every posting (incl. non-India/non-tech) and the
   IP-throttle that would follow.
@@ -134,7 +141,7 @@ Transport is `curl_cffi` with Chrome impersonation. Boards from the registry; ou
 - **Thread-local curl_cffi sessions:** curl_cffi sessions are **not thread-safe**, so each pool
   thread gets its own via `threading.local()` (sharing one across threads was the original bug
   here).
-- **Serial JD fetch with jitter:** after India+tech filtering, the short surviving list gets JD
+- **Serial JD fetch with jitter:** after India filtering, the short surviving list gets JD
   detail GETs run **serially on the caller's own thread and session** (`0.3–1.0s` jitter) —
   deliberately *not* a nested pool. All detail GETs hit the same throttling host, so serial +
   jitter is gentler; cross-board concurrency is the outer pool's job. Dates come from the
@@ -189,9 +196,9 @@ because Naukri only sorts a result set it can hold: a city feed (~13k) is strict
 freshness, the country feed (669k) is not. An earlier attempt used the unfiltered country feed and
 produced a figure that had to be thrown away.
 
-Reading the 8 misses matters more than the number: every one is our classifier keeping a non-tech
-job ("Assistant Highway Engineer", "Graduate Engineer" at a construction firm, "Inside B2B Sales
-Executive"). Of the real tech jobs in that sample, **182 of 182** were found.
+This 95.8% figure was a historical **technology-query coverage** measurement, not a claim about
+multi-domain coverage. The eight apparent misses were old-classifier false positives. It is
+retained as transport evidence only and must not be reused to calibrate the new matcher.
 
 **Coverage comes from two paths.** Naukri publishes its own department taxonomy
 (`functionAreaIdGid`), so a `dept:tech` target asks for "all fresh jobs in the four tech
@@ -214,7 +221,7 @@ the `__NEXT_DATA__` Apollo state, and dates from the `liveStartAt` epoch. OFF by
 ### Niche ([`adapters/niche.py`](../src/adapters/niche.py) + [`sources/niche.py`](../src/sources/niche.py))
 
 Unstop (public JSON), Cutshort (Next.js `__NEXT_DATA__` blob), Internshala (server-rendered
-HTML, iterated per tech-category slug). India-native, HTTP-only (one shared curl_cffi session,
+HTML, currently iterated over technology-oriented slugs). India-native, HTTP-only (one shared curl_cffi session,
 no browser/proxy). `_pub` handles Unstop's `GMT+0530` stamp, ISO (naive = UTC), then
 relative-date, else `None`.
 
@@ -228,15 +235,26 @@ relative-date, else `None`.
 - **Cutshort dates cost a detail GET.** The listing carries no date field; the date lives on each
   job's page as JSON-LD `datePosted`. Bounded by `NICHE_CUTSHORT_DETAIL_BUDGET` and rotated per
   run so successive runs sweep the corpus.
-- **`source_scoped = False`.** Each job carries its platform's skills in `RawJob.extra` so the
-  classifier judges it on real signal — Unstop's API has no category filter, so batch-level trust
-  would relabel every non-tech title it fetches.
+- **`source_scoped = False`.** This legacy field remains false. Each job carries the platform's
+  skills in `RawJob.extra`; the query or slug that found a job is provenance, not a role label.
 
 > **Full detail: [niche-adapter.md](./niche-adapter.md).**
 
 ---
 
 ## Design decisions & rationale
+
+- **All adapters feed one matcher.** Adapters normalize and preserve provenance; they do not own
+  role-specific matching logic. The bot evaluates every source through the same calibrated role
+  contract.
+- **A query is a discovery hint, never a role label.** A job found by an HR query may still be
+  unrelated, and a job found by a generic board feed may be a perfect HR match. Store the target ID
+  for measurement without turning it into a gate.
+- **Unknown stays unknown.** Planned normalization preserves unknown job type and field confidence;
+  it must not invent full-time where source evidence is absent.
+- **Vectorless is not rules-only.** A failed embedding may be retained for retry/audit, but the
+  bot's personalized path will fail closed until valid current semantics or a validated fallback
+  exists.
 
 - **Tiered structured ingestion, not a browser/VLM agent.** The differentiation is fetching from
   **structured public JSON APIs** (Greenhouse/Lever/Ashby/SmartRecruiters/Workable/Breezy/
@@ -256,8 +274,8 @@ relative-date, else `None`.
   the fetch boundary — not in the pipeline — is what keeps both foreign-remote-eligible and
   small-Indian-company jobs.
 - **N+1 avoidance and gentle pacing.** Detail GETs (SmartRecruiters experience, Workday JDs) are
-  spent only on postings that already passed India+tech, and paced serially with jitter against
+  spent only on postings that already passed the India gate, and paced serially with jitter against
   the same host — precisely to avoid the N+1 blowup and IP throttling.
-- **Word-bounded regex, never substring.** `is_india`, `classify_category`, and the intern/
-  fresher patterns are all boundary-anchored (the airport-code removal above is the canonical
-  example). An agent must not relax these to substring matches.
+- **Word-bounded regex, never substring.** `is_india` and the intern/fresher patterns are
+  boundary-anchored (the airport-code removal above is the canonical example). An agent must not
+  relax these to substring matches.

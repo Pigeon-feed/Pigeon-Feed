@@ -29,6 +29,13 @@ class RawJob:
     source: str = ""        # job domain, e.g. "greenhouse.io", "naukri.com"
     source_tag: str = ""    # provenance, e.g. "ats:greenhouse", "jobspy:indeed:India"
     extra: str = ""         # extra text (description/dept) to strengthen classification
+    # Role-neutral source evidence for the open-vocabulary matcher.  This is deliberately
+    # separate from `extra`: `extra` is a short legacy hygiene signal, while this field may
+    # carry enough of a source JD for the pipeline to select a bounded duties excerpt.
+    role_evidence_raw: str = ""
+    role_evidence_kind: str = "description"  # description | structured_role_signal
+    role_evidence_source: Optional[str] = None
+    role_evidence_pending: bool = False
     # WHERE `experience` came from, so a stored number can be traced back to its evidence:
     #   "jd"          read out of the job description text
     #   "structured"  a numeric range the board publishes (Naukri's minimum/maximumExperience)
@@ -45,6 +52,16 @@ class RawJob:
     # sent to freshers and seniors alike. Nothing ever revisits it, because the structured
     # sources set needs_enrichment=False. The flag is what lets a later sweep finish the job.
     detail_pending: bool = False
+    # Discovery provenance. These explain how the job was found; matching must never treat them
+    # as the job's semantic label.
+    raw_title: Optional[str] = None
+    raw_location: Optional[str] = None
+    location_source: Optional[str] = None
+    retrieval_target_id: Optional[str] = None
+    retrieval_query: Optional[str] = None
+    retrieval_query_kind: Optional[str] = None
+    retrieval_vocabulary_version: Optional[str] = None
+    retrieval_role_id: Optional[str] = None
 
 
 @runtime_checkable
@@ -52,11 +69,8 @@ class SourceAdapter(Protocol):
     """Structural type every source adapter satisfies."""
     name: str               # stable id, e.g. "jobspy", "naukri", "ats"
     needs_enrichment: bool  # False = structured (lands processed); True = RSS (pending)
-    source_scoped: bool     # True when the source already scoped to tech -> trust it
     # True when `RawJob.extra` is free job-description PROSE rather than a structured field
     # (a work-function, a skills list). The classifier trusts the two very differently -- see
-    # classify_category. Optional: adapters that do not set it are treated as structured.
-    extra_is_prose: bool
 
     def fetch(self) -> List[RawJob]:
         ...

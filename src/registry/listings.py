@@ -10,6 +10,8 @@ RLock in `registry.db` serializes ALL access, reads included. That is cheap here
 tick does two DB touches (claim the due targets, write their results) around network I/O
 that happens outside the lock.
 """
+import hashlib
+import json
 import time
 
 from src.config import Config, logger
@@ -21,7 +23,8 @@ SEEN = "seen_listings"
 
 _COLS = ("id", "source", "kind", "slug", "page", "poll_tier", "floor_tier", "next_poll_at",
          "last_checked_at", "last_status", "consecutive_failures", "is_active",
-         "rows_seen", "new_rows", "total_new", "visits", "added_at")
+         "rows_seen", "new_rows", "total_new", "visits", "added_at",
+         "vocabulary_version", "target_state", "query_kind", "canonical_role_id")
 
 
 def _now():
@@ -34,7 +37,7 @@ def target_id(source, kind, slug, page):
 
 # ---------------------------------------------------------------- targets: reads
 
-def get_due_targets(limit, now=None, source=None):
+def get_due_targets(limit, now=None, source=None, probe_reserve=0, fair_by_source=False):
     """Active targets whose next_poll_at has arrived, soonest-due first, capped at `limit`.
 
     The cap is what bounds a tick's wall-clock, memory and outbound request rate — it is the
@@ -48,17 +51,62 @@ def get_due_targets(limit, now=None, source=None):
     'jobspy'`, backing off 23 jobspy rows it should never have touched.
     """
     now = now if now is not None else _now()
-    sql = (f"SELECT * FROM {TABLE} WHERE is_active=1 AND next_poll_at<=?")
+    limit = max(0, int(limit))
+    probe_reserve = min(limit, max(0, int(probe_reserve)))
+    where = "is_active=1 AND next_poll_at<=?"
     args = [now]
+    names = []
     if source:
         names = [source] if isinstance(source, str) else [s for s in source if s]
         if names:
-            sql += f" AND source IN ({','.join('?' * len(names))})"
+            where += f" AND source IN ({','.join('?' * len(names))})"
             args.extend(names)
-    sql += " ORDER BY next_poll_at ASC LIMIT ?"
-    args.append(int(limit))
     with rdb._lock:
-        return [dict(r) for r in rdb.connect().execute(sql, args).fetchall()]
+        conn = rdb.connect()
+
+        def select(extra_where, extra_args, selection_limit):
+            conditions = where + extra_where
+            query_args = args + extra_args
+            if fair_by_source and len(names) > 1:
+                # A bounded multi-vendor adapter must sample every healthy vendor. Otherwise
+                # one vendor's old backlog can fill the tick, make the whole adapter appear
+                # failed, and delay broad country feeds even while they are due. ROW_NUMBER
+                # keeps the oldest work *within* each vendor, then interleaves vendors by rank.
+                columns = ", ".join(_COLS)
+                query = (
+                    f"SELECT {columns} FROM ("
+                    f"SELECT {columns}, ROW_NUMBER() OVER ("
+                    f"PARTITION BY source ORDER BY next_poll_at ASC, id ASC) AS fair_rank "
+                    f"FROM {TABLE} WHERE {conditions}) "
+                    "ORDER BY fair_rank ASC, next_poll_at ASC, source ASC, id ASC LIMIT ?"
+                )
+            else:
+                query = (f"SELECT * FROM {TABLE} WHERE {conditions} "
+                         "ORDER BY next_poll_at ASC LIMIT ?")
+            return [dict(row) for row in conn.execute(
+                query, query_args + [selection_limit]
+            ).fetchall()]
+
+        if not probe_reserve:
+            return select("", [], limit)
+
+        # Keep a small, explicit discovery lane. Without it a large established backlog can
+        # keep newly-added cross-domain probes due forever, so the system never learns whether
+        # those queries produce useful supply. This is a FETCH reservation, not a delivery
+        # quota: every admitted job is still delivered and no user volume is targeted or capped.
+        probes = select(" AND target_state='probe'", [], probe_reserve)
+        regular_limit = limit - len(probes)
+        regular = select(
+            " AND COALESCE(target_state,'established')!='probe'", [], regular_limit,
+        )
+        # If fewer established rows are due, use the otherwise-idle capacity for more probes.
+        remaining = limit - len(probes) - len(regular)
+        if remaining:
+            used = {r["id"] for r in probes}
+            extra = [row for row in select(" AND target_state='probe'", [], limit)
+                     if row["id"] not in used][:remaining]
+            probes.extend(extra)
+        return sorted(probes + regular, key=lambda r: r["next_poll_at"])
 
 
 def count_targets(source=None, active_only=False):
@@ -102,15 +150,18 @@ def seed_targets(specs, now=None):
         tid = target_id(s["source"], s["kind"], s.get("slug", ""), int(s.get("page", 1)))
         rows.append((tid, s["source"], s["kind"], s.get("slug", ""), int(s.get("page", 1)),
                      s.get("poll_tier", "fast"), s.get("floor_tier", "floor"),
-                     seed_next_poll_at(tid, now), now))
+                     seed_next_poll_at(tid, now), now, s.get("vocabulary_version"),
+                     s.get("state", "established"), s.get("query_kind"),
+                     s.get("canonical_role_id")))
     if not rows:
         return 0
     with rdb._lock:
         conn = rdb.connect()
         cur = conn.executemany(
             f"INSERT OR IGNORE INTO {TABLE} "
-            f"(id, source, kind, slug, page, poll_tier, floor_tier, next_poll_at, added_at) "
-            f"VALUES (?,?,?,?,?,?,?,?,?)", rows)
+            f"(id, source, kind, slug, page, poll_tier, floor_tier, next_poll_at, added_at, "
+            f"vocabulary_version, target_state, query_kind, canonical_role_id) "
+            f"VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
         inserted = cur.rowcount or 0
         # Re-adding a slug that was previously removed must bring it back. INSERT OR IGNORE
         # alone cannot: the row already exists with is_active=0, so the insert is skipped and
@@ -127,6 +178,53 @@ def seed_targets(specs, now=None):
                 [now] + chunk)
         conn.commit()
         return inserted
+
+
+def reconcile_targets(scope: str, specs, vocabulary_version: str, now=None, min_expected=1):
+    """Versioned add/update/retire for a warm listing registry.
+
+    The same vocabulary version must always describe the same target fingerprint. This catches a
+    truncated or partially written code snapshot before it retires healthy targets. An intentional
+    vocabulary change therefore requires an explicit version bump.
+    """
+    specs = list(specs or [])
+    if len(specs) < int(min_expected):
+        raise ValueError(f"{scope}: refusing truncated vocabulary ({len(specs)} < {min_expected})")
+    if any(not s.get("source") or not s.get("kind") for s in specs):
+        raise ValueError(f"{scope}: malformed target spec")
+    ids = sorted(target_id(s["source"], s["kind"], s.get("slug", ""),
+                           int(s.get("page", 1))) for s in specs)
+    if len(ids) != len(set(ids)):
+        raise ValueError(f"{scope}: duplicate target ids")
+    fingerprint = hashlib.sha256("\n".join(ids).encode()).hexdigest()
+    meta_key = f"listing_vocabulary:{scope}"
+    now = now if now is not None else _now()
+    with rdb._lock:
+        conn = rdb.connect()
+        row = conn.execute("SELECT value FROM registry_meta WHERE key=?", (meta_key,)).fetchone()
+        prior = json.loads(row[0]) if row and row[0] else None
+    if prior and prior.get("version") == vocabulary_version \
+            and prior.get("fingerprint") != fingerprint:
+        raise ValueError(f"{scope}: vocabulary changed without a version bump")
+
+    enriched = [{**s, "vocabulary_version": vocabulary_version} for s in specs]
+    added = seed_targets(enriched, now=now)
+    retired = retire_unlisted_targets(enriched, now=now)
+    with rdb._lock:
+        conn = rdb.connect()
+        for s in enriched:
+            tid = target_id(s["source"], s["kind"], s.get("slug", ""), int(s.get("page", 1)))
+            conn.execute(
+                f"UPDATE {TABLE} SET vocabulary_version=?, target_state=?, query_kind=?, "
+                "canonical_role_id=? WHERE id=?",
+                (vocabulary_version, s.get("state", "established"), s.get("query_kind"),
+                 s.get("canonical_role_id"), tid))
+        conn.execute("INSERT OR REPLACE INTO registry_meta(key,value) VALUES (?,?)",
+                     (meta_key, json.dumps({"version": vocabulary_version,
+                                            "count": len(ids), "fingerprint": fingerprint})))
+        conn.commit()
+    return {"added": int(added), "retired": int(retired),
+            "unchanged": max(0, len(ids) - int(added)), "total": len(ids)}
 
 
 def retire_unlisted_targets(specs, now=None):
@@ -187,11 +285,14 @@ def ensure_next_page(target, max_pages, now=None):
         conn = rdb.connect()
         cur = conn.execute(
             f"INSERT OR IGNORE INTO {TABLE} "
-            f"(id, source, kind, slug, page, poll_tier, floor_tier, next_poll_at, added_at) "
-            f"VALUES (?,?,?,?,?,?,?,?,?)",
+            f"(id, source, kind, slug, page, poll_tier, floor_tier, next_poll_at, added_at, "
+            f"vocabulary_version, target_state, query_kind, canonical_role_id) "
+            f"VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (tid, target["source"], target["kind"], target.get("slug", ""), nxt,
              target.get("poll_tier", "fast"), target.get("floor_tier", "floor"),
-             now, now))
+             now, now, target.get("vocabulary_version"),
+             target.get("target_state", target.get("state", "established")),
+             target.get("query_kind"), target.get("canonical_role_id")))
         inserted = bool(cur.rowcount)
         if not inserted:
             conn.execute(

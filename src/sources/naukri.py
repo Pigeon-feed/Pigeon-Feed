@@ -53,7 +53,7 @@ search row already carries everything:
 
   | field | LinkedIn | Naukri |
   |---|---|---|
-  | posting time | relative text, parsed | `createdDate`, exact epoch millis |
+  | posting time | relative text, parsed | job-ID DDMMYY date + precise `createdDate` on same-day rows |
   | experience | a SECOND request per job | `experienceText` / `minimumExperience` inline |
   | description | a SECOND request per job | `jobDescription` inline |
   | rows per request | 10 | **100** |
@@ -110,9 +110,10 @@ why an early coverage measurement built on that feed was thrown away.
 import base64
 import hashlib
 import html as _htmllib
+import math
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from src.config import Config, logger
 # These are the tier's HTTP contract rather than anything LinkedIn-specific: TransportError is a
@@ -152,6 +153,24 @@ DEPARTMENTS = {
     15: "UX, Design & Architecture",
 }
 
+# Every department ID exposed by Naukri's own facet response in the 2026-09-05 live probe.
+# ``dept:all`` is comparator-only for now; production still seeds only ``dept:tech``.
+ALL_DEPARTMENTS = {
+    1: "BFSI", 2: "Customer Success, Service & Operations", 3: "Data Science & Analytics",
+    4: "Engineering - Hardware & Networks", 5: "Engineering - Software & QA",
+    6: "Finance & Accounting", 7: "Human Resources", 8: "IT & Information Security",
+    9: "Marketing & Communication", 10: "Product Management",
+    11: "Production, Manufacturing & Engineering", 12: "Project & Program Management",
+    13: "Quality Assurance", 14: "Sales & Business Development",
+    15: "UX, Design & Architecture", 16: "Administration & Facilities",
+    18: "Construction & Site Engineering", 19: "Consulting", 20: "Content & Editorial",
+    23: "Environment, Health & Safety", 24: "Food, Beverage & Hospitality",
+    25: "Healthcare & Life Sciences", 26: "Legal & Regulatory", 27: "Media Production",
+    28: "Merchandising, Retail & eCommerce", 29: "Procurement & Supply Chain",
+    30: "Research & Development", 32: "Security Services", 36: "Teaching & Training",
+    37: "Other",
+}
+
 # A queue slug whose term begins with this asks for a DEPARTMENT sweep rather than a keyword
 # search. It rides the existing (term x location) target model instead of adding a second one.
 DEPARTMENT_PREFIX = "dept:"
@@ -163,6 +182,7 @@ _REFUSAL_STATUSES = {403, 429, 503}
 
 _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
+_INDIA_TZ = timezone(timedelta(hours=5, minutes=30))
 
 
 def _cfg(name, default):
@@ -298,11 +318,11 @@ def _placeholders(row):
 
 
 def _published(row, now=None):
-    """`createdDate` is epoch MILLIS and exact. Returns (datetime_utc, raw_label).
+    """Parse raw ``createdDate`` epoch millis -> ``(datetime_utc, raw_label)``.
 
-    This is the field the whole product is built on, and Naukri simply hands it over -- no
-    relative-text parsing, no `--new` class to miss, no 98% loss. `footerPlaceholderLabel`
-    ("Just Now", "3 Days Ago") is kept only as the human-readable raw, never parsed.
+    This is the precise created/refreshed clock. ``_publication_clocks`` decides whether it is
+    also the original posting clock by comparing it with the stable job-ID date.
+    ``footerPlaceholderLabel`` is kept only as human-readable provenance, never parsed.
     """
     cd = row.get("createdDate")
     label = row.get("footerPlaceholderLabel") or ""
@@ -319,6 +339,32 @@ def _published(row, now=None):
         return datetime.fromtimestamp(ms, tz=timezone.utc), label
     except (OverflowError, OSError, ValueError):
         return None, label
+
+
+def _publication_clocks(row):
+    """Return ``(original_published, source_refreshed_at)``.
+
+    Live validation on 2026-09-05 disproved the earlier assumption that ``createdDate`` is
+    always the original posting clock. Naukri returned IDs beginning ``260526`` and ``141125``
+    with a current ``createdDate``. The ID's first six digits are DDMMYY (also true for every
+    current listing: ``050926...`` on 2026-09-05), while ``createdDate`` is bumped when an old
+    listing is refreshed or promoted.
+
+    Keep the precise timestamp when both clocks name the same Indian calendar day. If the ID
+    names an earlier day, use midnight India time as a conservative original publication clock
+    and retain ``createdDate`` separately as the refresh clock.
+    """
+    created, _label = _published(row)
+    jid = str(row.get("jobId") or "")
+    if created is None or len(jid) < 6 or not jid[:6].isdigit():
+        return created, None
+    try:
+        id_day = datetime.strptime(jid[:6], "%d%m%y").replace(tzinfo=_INDIA_TZ)
+    except ValueError:
+        return created, None
+    if id_day.date() < created.astimezone(_INDIA_TZ).date():
+        return id_day.astimezone(timezone.utc), created
+    return created, None
 
 
 def _experience(row):
@@ -347,7 +393,8 @@ def _row(raw, location, now=None):
         return None
     url = (BASE + jd_url) if jd_url.startswith("/") else jd_url
     url = url.split("?")[0]
-    published, posted_text = _published(raw, now=now)
+    published, source_refreshed_at = _publication_clocks(raw)
+    _created, posted_text = _published(raw, now=now)
     ph = _placeholders(raw)
     return {
         "id": jid,
@@ -355,17 +402,18 @@ def _row(raw, location, now=None):
         "url": url,
         "company": (raw.get("companyName") or "").strip(),
         # Naukri states the city itself, including "Hybrid - Kochi, Thiruvananthapuram".
-        "location": ph.get("location") or "India",
+        "location": ph.get("location") or "",
         "published": published,
         "posted_text": posted_text,
-        # Naukri has no second "refreshed" clock, so there is nothing honest to put here.
-        "source_refreshed_at": None,
+        "source_refreshed_at": source_refreshed_at,
         "job_type": "Full-time",     # Internship is decided, word-bounded, by the pipeline
         "experience": _experience(raw),
         # Naukri publishes `experienceText` / `minimumExperience` as structured fields, so this
         # is the board's own number, not something read out of prose.
         "experience_source": ("structured" if _experience(raw) else None),
         "extra": _clean(raw.get("jobDescription"))[:400],
+        "role_evidence_raw": _clean(raw.get("jobDescription"))[:8000],
+        "role_evidence_source": "naukri_inline_description",
         "skills": (raw.get("tagsAndSkills") or "").strip(),
         "salary": ph.get("salary"),
         # Nothing is ever owed here: the search row is already complete. Set explicitly so the
@@ -383,9 +431,11 @@ def is_department_target(term):
 
 
 def _department_gids(term):
-    """`dept:5` -> [5]; `dept:tech` -> every tech department."""
+    """`dept:5` -> [5]; `dept:tech` -> tech; `dept:all` -> every published department."""
     body = (term or "")[len(DEPARTMENT_PREFIX):].strip()
-    if body in ("", "tech", "all"):
+    if body == "all":
+        return list(ALL_DEPARTMENTS)
+    if body in ("", "tech"):
         return list(DEPARTMENTS)
     out = []
     for part in body.split(","):
@@ -421,13 +471,10 @@ def _params(term, location, page):
 
 
 def _age_hours(row, now_ms):
-    cd = row.get("createdDate")
-    if cd is None:
+    published, _refreshed = _publication_clocks(row)
+    if published is None:
         return None
-    try:
-        return (now_ms - float(cd)) / 3.6e6
-    except (TypeError, ValueError):
-        return None
+    return (now_ms / 1000.0 - published.timestamp()) / 3600.0
 
 
 # ---------------------------------------------------------------- fetch
@@ -472,11 +519,17 @@ def _fetch(filter_new, http, want, hours, term, location, now):
             "pages": 0, "detail_calls": 0}
     now_ms = (now.timestamp() * 1000) if now is not None else time.time() * 1000
     collected, seen_ids = [], set()
+    # The combined department feed is mostly date-sorted but includes promoted/republished
+    # rows out of order.  One old card must not terminate the whole walk.  Keyword and tech
+    # department searches were measured strictly monotonic and retain the cheaper early stop.
+    broad_departments = term == "dept:all"
+    max_pages = max(1, math.ceil(want / PAGE_SIZE) + (2 if broad_departments else 0))
+    consecutive_old_pages = 0
     page = 1
     try:
-        while len(collected) < want:
-            status, body = http(SEARCH_URL, _params(term, location, page))
+        while len(collected) < want and page <= max_pages:
             meta["pages"] += 1
+            status, body = http(SEARCH_URL, _params(term, location, page))
             bad = _verdict_for_status(status)
             if bad:
                 reason = f"HTTP {status} on search"
@@ -525,7 +578,11 @@ def _fetch(filter_new, http, want, hours, term, location, now):
                     continue
                 collected.append(raw)
                 fresh_on_page += 1
-            if stop or fresh_on_page == 0:
+            if broad_departments:
+                consecutive_old_pages = consecutive_old_pages + 1 if fresh_on_page == 0 else 0
+                if consecutive_old_pages >= 2:
+                    break
+            elif stop or fresh_on_page == 0:
                 break
             if len(batch) < PAGE_SIZE:
                 break                      # short page: the feed is exhausted

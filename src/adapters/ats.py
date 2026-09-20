@@ -44,8 +44,6 @@ def _log_backlog(kind, registry, batch, taken, logger):
 class AtsAdapter:
     name = "ats"
     needs_enrichment = False
-    source_scoped = False   # ATS boards are mixed (all roles) -> classify strictly
-    extra_is_prose = False  # ATS RawJobs carry no `extra` at all
     # ATS boards are GLOBAL, so this adapter filters to India + tech ITSELF, before the
     # pipeline. It therefore owns its own `raw_items_seen` accounting (see record_gate below);
     # the orchestrator must not also count `fetched` as "read", or the two would double.
@@ -58,7 +56,7 @@ class AtsAdapter:
         from src.config import Config, in_current_context, logger
         from src.registry import boards as registry
         from src.sources.ats import FETCHERS, ATS_SOURCE
-        from src.pipeline.categorize import is_india, classify_category
+        from src.pipeline.categorize import is_india
 
         # `is not None`, not `or`: max_boards=0 means "fetch no boards" but fell through to
         # the full 800 -- the opposite of what the caller asked for.
@@ -105,12 +103,17 @@ class AtsAdapter:
 
             raws, seen, tech_count = [], set(), 0
             newest_pub = None
-            # Gate accounting. These two filters reject the overwhelming majority of every
-            # board (a US-heavy Greenhouse board can be 100% not_india) and used to be counted
-            # nowhere -- `fetched` starts AFTER them, so the funnel began mid-way. Order
-            # matters for attribution: India is tested first, so `not_tech` means "an India
-            # role that isn't tech", not "any non-tech role".
-            n_seen = n_not_india = n_not_tech = 0
+            # Gate accounting. `is_india` rejects the overwhelming majority of every board
+            # (a US-heavy Greenhouse board can be 100% not_india) and used to be counted
+            # nowhere -- `fetched` starts AFTER it, so the funnel began mid-way.
+            #
+            # There WAS a second gate here, `classify_category`, dropping any India role that
+            # was not one of eight tech buckets. Measured 2026-09-03 it was rejecting 367,113
+            # India roles -- 58% of every India role these boards post. Company boards carry
+            # sales, HR, finance and operations alongside engineering, and the bot now targets
+            # on the user's ideal-role vector, so filtering them out here was deleting the
+            # supply that makes non-tech users servable at all. Removed 2026-09-04.
+            n_seen = n_not_india = 0
             for j in jobs:
                 url = j.get("url")
                 title = str(j.get("title") or "").strip()
@@ -120,9 +123,6 @@ class AtsAdapter:
                 n_seen += 1
                 if not is_india(loc):
                     n_not_india += 1
-                    continue
-                if classify_category(title) is None:
-                    n_not_tech += 1
                     continue
                 seen.add(url)
                 tech_count += 1
@@ -139,16 +139,22 @@ class AtsAdapter:
                 raws.append(RawJob(
                     title=title, url=url,
                     company=company or b.get("company_name") or "",
-                    location=loc or "India", job_type=j.get("job_type"),
+                    location=loc, job_type=j.get("job_type"),
                     published=pub,   # real date or None (fetchers never fake now())
                     experience=j.get("experience"),
                     source=ATS_SOURCE.get(code, code),
                     source_tag=b.get("board_url") or f"ats:{code}",
+                    role_evidence_raw=(j.get("role_evidence_raw") or "")[:8000],
+                    role_evidence_source=j.get("role_evidence_source"),
+                    raw_title=title, raw_location=loc, location_source="source",
+                    retrieval_target_id=str(b.get("id") or f"{code}:{b.get('slug', '')}"),
+                    retrieval_query=b.get("slug"), retrieval_query_kind="board_feed",
+                    retrieval_vocabulary_version="ats-board-catalog/v1",
                 ))
 
             # Fail-open (guardrail #2): metrics must never cost a board its jobs.
             metrics.record_gate("ats", ATS_SOURCE.get(code, code),
-                                seen=n_seen, not_india=n_not_india, not_tech=n_not_tech)
+                                seen=n_seen, not_india=n_not_india)
 
             # Tech-heavy heuristic: ≥30% of board's jobs are tech AND ≥5 tech jobs
             total_jobs = len(jobs)

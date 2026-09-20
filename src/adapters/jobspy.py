@@ -56,17 +56,15 @@ class JobSpyAdapter:
     # NOT source-scoped. The search terms are tech terms, but a board search for "software
     # engineer" still returns recruiter and sales roles, and asserting otherwise tells the
     # classifier to keep anything it cannot place -- the same mistake the niche tier made.
-    source_scoped = False
     # `extra` here is free job-description prose, not a structured work-function or skills list.
     # Measured on 2,879 live Indeed jobs: treating it as structured dropped 80 real tech jobs on
     # one incidental word ("Jr. Software Dev Engineer" on *compliance*) and mis-filed 113 more.
-    extra_is_prose = True
 
     def __init__(self, max_targets: Optional[int] = None, proxied_per_tick: Optional[int] = None,
                  hours_old: Optional[int] = None, results_per_query: Optional[int] = None,
                  proxy_concurrency: Optional[int] = None):
         self.max_targets = int(max_targets if max_targets is not None
-                               else _cfg("JOBSPY_MAX_TARGETS_PER_TICK", 20))
+                               else _cfg("JOBSPY_MAX_TARGETS_PER_TICK", 21))
         self.proxied_per_tick = int(proxied_per_tick if proxied_per_tick is not None
                                     else _cfg("JOBSPY_PROXIED_PER_TICK", 34))
         self.proxy_concurrency = int(proxy_concurrency if proxy_concurrency is not None
@@ -86,8 +84,11 @@ class JobSpyAdapter:
         from src.sources.proxy_pool import get_throttle
 
         specs = js.seed_specs()
-        if listings.count_targets("jobspy") == 0:
-            listings.seed_targets(specs)
+        from src.sources.query_vocabulary import QUERY_VOCABULARY_VERSION
+        reconciliation = listings.reconcile_targets(
+            "jobspy", specs, QUERY_VOCABULARY_VERSION, min_expected=100)
+        logger.info("JobSpy target vocabulary reconciled", extra={
+            "event": "jobspy_targets_reconciled", "service": "JobSpy", **reconciliation})
         pool, throttle = get_pool(), get_throttle()
 
         due = self._claim(listings, js, pool, throttle)
@@ -140,7 +141,7 @@ class JobSpyAdapter:
                 self._note_site_broken(site, meta)
 
             for r in rows:
-                job = self._to_raw(r)
+                job = self._to_raw(r, target)
                 if job is not None:
                     out.append(job)
                     fresh_rows.append(r)
@@ -207,7 +208,9 @@ class JobSpyAdapter:
         rate is.
         """
         want = (self.max_targets + self.proxied_per_tick) * 4     # over-fetch, then split
-        due = listings.get_due_targets(want, source="jobspy")
+        due = listings.get_due_targets(
+            want, source="jobspy",
+            probe_reserve=int(_cfg("JOBSPY_PROBE_TARGETS_PER_TICK", 2)))
         free_budget = self.max_targets
         prox_budget = throttle.budget(self.proxied_per_tick)
         # JOBSPY_ALLOW_DIRECT is off in prod, so no usable phone means the proxied boards simply
@@ -472,7 +475,7 @@ class JobSpyAdapter:
             try_admin_alert(lambda c: c.send_scraper_broken_alert(
                 site, meta.get("blocked_reason", "")))
 
-    def _to_raw(self, r) -> Optional[RawJob]:
+    def _to_raw(self, r, target=None) -> Optional[RawJob]:
         from src.sources.jobspy import SITE_SOURCE, _pub
         url, title = (r.get("url") or "").strip(), (r.get("title") or "").strip()
         if not url or not title:
@@ -494,7 +497,7 @@ class JobSpyAdapter:
             title=title, url=url,
             company=(r.get("company") or "").strip(),
             location=loc,
-            job_type=r.get("job_type") or "Full-time",
+            job_type=r.get("job_type"),
             published=_pub(r.get("published")),
             # Read from the FULL description at fetch time, before it was truncated. Indeed
             # publishes no structured experience field, so without this 64% of its jobs would
@@ -504,8 +507,18 @@ class JobSpyAdapter:
             source=SITE_SOURCE.get(site, site),
             source_tag=r.get("source_tag") or f"jobspy:{site}",
             extra=(r.get("extra") or "")[:400],
+            role_evidence_raw=(r.get("role_evidence_raw") or "")[:8000],
+            role_evidence_kind=r.get("role_evidence_kind") or "description",
+            role_evidence_source=r.get("role_evidence_source") or f"{site}_source",
+            role_evidence_pending=bool(r.get("role_evidence_pending")),
             # Owed a job description. The re-enrich sweep picks these up.
             detail_pending=bool(r.get("detail_pending")),
+            raw_title=title, raw_location=r.get("location"), location_source="source",
+            retrieval_target_id=(target or {}).get("id"),
+            retrieval_query=((target or {}).get("slug") or "").partition("|")[0] or None,
+            retrieval_query_kind=(target or {}).get("query_kind"),
+            retrieval_vocabulary_version=(target or {}).get("vocabulary_version"),
+            retrieval_role_id=(target or {}).get("canonical_role_id"),
         )
 
     # ------------------------------------------------------------------ commit

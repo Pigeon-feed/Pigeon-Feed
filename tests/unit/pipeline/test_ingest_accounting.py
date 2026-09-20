@@ -48,7 +48,7 @@ def _raw(**kw):
 
 
 def _ingest(rows, db=None):
-    return ingest(rows, source_scoped=False, db=db or _FakeDB(), now=NOW, deliverable=False)
+    return ingest(rows, db=db or _FakeDB(), now=NOW, deliverable=False)
 
 
 def test_the_funnel_reconciles_exactly():
@@ -59,7 +59,7 @@ def test_the_funnel_reconciles_exactly():
         _raw(url="", title="No URL"),                   # blank
         _raw(url="https://x/3", title=""),              # blank
         _raw(url="https://x/1"),                        # duplicate url within the batch
-        _raw(url="https://x/4", title="Plumber"),       # non-tech
+        _raw(url="https://x/4", title="Plumber"),       # kept since 2026-09-04
     ]
     s = _ingest(rows)
 
@@ -67,8 +67,8 @@ def test_the_funnel_reconciles_exactly():
     assert s["candidates"] + sum(s["dropped"].values()) == s["fetched"]
     assert s["dropped"]["blank"] == 2
     assert s["dropped"]["dupe_url"] == 1
-    assert s["dropped"]["nontech"] == 1
-    assert s["candidates"] == 2
+    assert "nontech" not in s["dropped"]      # the category gate is gone
+    assert s["candidates"] == 3               # the plumber is supply now, not noise
 
 
 def test_blank_and_duplicate_are_counted_separately():

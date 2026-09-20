@@ -1,5 +1,12 @@
 # Niche adapter (Unstop / Cutshort / Internshala)
 
+> **Discovery update (2026-09-05, implemented locally; not promoted):** the delivery-disabled
+> comparator can now measure Internshala's generic jobs/internships roots, Cutshort's limited
+> generic root, and Unstop's existing full feeds against established tech slugs. Production seeds
+> are unchanged until repeated overlap, freshness, and request-cost evidence passes. Query origin
+> remains provenance, not a job-role label. See
+> [multi-domain-source-expansion-plan](multi-domain-source-expansion-plan.md).
+
 The **niche** tier is the India-native, fresher/campus-heavy complement to the ATS tier
 (differentiation) and the JobSpy tier (Indeed/LinkedIn volume). Three platforms, all HTTP-only —
 no browser, no proxy, one shared `curl_cffi` session with Chrome impersonation.

@@ -308,8 +308,8 @@ def canonical_job_types(raw_type, title: str = "") -> list:
         "fulltime, internship" -> both);
       - a token that maps to nothing contributes nothing; if NOTHING maps the value is
         "unknown" -- the gate must FAIL OPEN on "unknown", never guess;
-      - None / blank / a numeric enum code (Keka etc.) -> ["full_time"], mirroring the display
-        default "Full-time".
+      - None / blank / a numeric enum code (Keka etc.) -> ["unknown"]. Missing evidence is
+        preserved as missing; it is never rewritten into a fact the source did not provide.
 
     Output is sorted in CANONICAL_JOB_TYPE_ORDER and every member is from that vocabulary.
     """
@@ -318,7 +318,7 @@ def canonical_job_types(raw_type, title: str = "") -> list:
     s = raw_type if isinstance(raw_type, str) else ""
     s = s.strip()
     if not s or s.isdigit():
-        return ["full_time"]
+        return ["unknown"]
     found = []
     for token in re.split(r"[,|/]+", s):
         for t in _classify_jobtype_part(token.strip().lower()):
@@ -328,7 +328,7 @@ def canonical_job_types(raw_type, title: str = "") -> list:
     return found or ["unknown"]
 
 
-def normalize_job_type(raw_type, title: str = "") -> str:
+def normalize_job_type(raw_type, title: str = ""):
     """Clean an employment-type value to a display-safe STRING.
 
     Several ATS APIs (notably Keka's `jobType`, and some other Indian HRMS boards) return
@@ -337,8 +337,9 @@ def normalize_job_type(raw_type, title: str = "") -> str:
     here failed JobSchema's strict `str` validation and aborted the whole source run. So:
       - an "intern" in the title always wins (keeps the old to_schema behaviour);
       - a real text value is kept (trimmed);
-      - anything else (numeric code, None, blank) falls back to the "Full-time" default.
-    job_type is a cosmetic display field, so the default is the safe, honest choice; if a
+      - anything else (numeric code, None, blank) stays None.
+    job_type is a cosmetic display field; inventing "Full-time" makes an unknown source value
+    look authoritative to both the reader and later training data. If a
     per-board code table is ever needed (e.g. Keka 1/2/3 -> Full/Part/Intern) map it here.
     """
     if title and _JOBTYPE_INTERN_RE.search(title):
@@ -347,7 +348,7 @@ def normalize_job_type(raw_type, title: str = "") -> str:
         s = raw_type.strip()
         if s:
             return s[:40]
-    return "Full-time"
+    return None
 
 
 def experience_band(exp_str) -> str:

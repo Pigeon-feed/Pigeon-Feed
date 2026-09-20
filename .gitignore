@@ -26,3 +26,5 @@ soak_*.csv
 # local scratch: audit scripts + production data dumps. Never commit -- the dumps hold
 # real job titles, company names and delivery events read out of the prod cluster.
 temp_files/
+tests/.generated/
+.test-tmp/

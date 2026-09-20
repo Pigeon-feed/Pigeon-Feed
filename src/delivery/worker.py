@@ -3,8 +3,8 @@
 Polls {status: processed, delivered: false} that are still FRESH (posted within
 MAX_DELIVER_AGE_HOURS), posts each once via BotClient, marks delivered, paced.
 Stale/unknown-date jobs are never delivered (the freshness filter excludes them; they
-are cleaned by the TTL later). Per-user cap + fingerprint dedup live on the BOT side
-(Stage H). Gated by DELIVERY_ENABLED (default OFF).
+are cleaned by the TTL later). Role semantics run asynchronously on the bot through cached
+hosted providers. Gated by DELIVERY_ENABLED (default OFF).
 """
 import time
 from datetime import datetime, timezone, timedelta

@@ -21,10 +21,10 @@ from src import metrics
 from src.config import Config, logger
 from src.database.db import Database
 from src.database.schemas import JobSchema, _RETENTION_DAYS
-from src.pipeline.categorize import classify_category, _is_blocked, take_prose_counters
-from src.pipeline.embed import embed_schemas_inline
+from src.pipeline.categorize import _is_blocked
 from src.pipeline.ghost import hard_reject, dedup_key
 from src.pipeline.quality import quality_tier as compute_quality_tier
+from src.pipeline.role_evidence import extract_role_evidence
 from src.pipeline.normalize import (normalize_location, normalize_experience,
                                     experience_band, normalize_job_type,
                                     canonical_job_types)
@@ -34,13 +34,9 @@ def _job_id(url: str) -> str:
     return hashlib.md5((url or "").encode("utf-8")).hexdigest()
 
 
-def _summary(category: str, company: str) -> str:
-    return f"{category.title()} role at {company}." if company else f"{category.title()} role."
-
-
-def to_schema(raw, category: str, *, status: str, expire_at: datetime,
+def to_schema(raw, *, status: str, expire_at: datetime,
               now: datetime, delivered: bool = False, quality: str = "likely_real") -> JobSchema:
-    """Build a JobSchema from a RawJob + the pipeline's classify/quality verdicts."""
+    """Build a JobSchema from a RawJob + the pipeline's quality verdict."""
     title = raw.title.strip()
     loc = normalize_location(raw.location)
     # Parsed ONCE. It used to be called twice -- for the field and again for the detail_status
@@ -54,17 +50,34 @@ def to_schema(raw, category: str, *, status: str, expire_at: datetime,
     exp_source = getattr(raw, "experience_source", None)
     if exp_norm and not exp_source:
         exp_source = "jd" if (raw.experience or "").strip() else "title"
+    raw_job_type = raw.job_type
+    inferred_from_title = bool(title and canonical_job_types(None, title) == ["internship"])
+    has_reported_type = isinstance(raw_job_type, str) and bool(raw_job_type.strip()) \
+        and not raw_job_type.strip().isdigit()
+    role_evidence = extract_role_evidence(
+        getattr(raw, "role_evidence_raw", ""),
+        source=getattr(raw, "role_evidence_source", None) or getattr(raw, "source", None),
+        kind=getattr(raw, "role_evidence_kind", "description"),
+        pending=bool(getattr(raw, "role_evidence_pending", False)),
+    )
     return JobSchema(
         _id=_job_id(raw.url),
         title=title[:200],
+        raw_title=(getattr(raw, "raw_title", None) or raw.title)[:300],
         company=(raw.company or "")[:120],
         location=loc[:120],
+        raw_location=(getattr(raw, "raw_location", None) or raw.location or "")[:200] or None,
+        location_source=getattr(raw, "location_source", None) or "source",
         job_type=normalize_job_type(raw.job_type, title),
         job_types=canonical_job_types(raw.job_type, title),
+        job_type_raw=(str(raw_job_type)[:120] if raw_job_type is not None else None),
+        job_type_source=("title" if inferred_from_title else
+                         "source" if has_reported_type else None),
+        job_type_confidence=("inferred" if inferred_from_title else
+                             "reported" if has_reported_type else "unknown"),
         job_url=raw.url,
         source_url=raw.source_tag or raw.source,
         source=raw.source,
-        category=category,
         published_time=raw.published,
         experience_required=exp_norm,
         experience_source=exp_source,
@@ -75,7 +88,11 @@ def to_schema(raw, category: str, *, status: str, expire_at: datetime,
         # placeholder, not an answer.
         detail_status=("pending" if getattr(raw, "detail_pending", False)
                        and exp_source in (None, "title") else None),
-        job_summary=_summary(category, raw.company),
+        role_evidence_text=role_evidence.text,
+        role_evidence_status=role_evidence.status,
+        role_evidence_route=role_evidence.extraction_route,
+        role_evidence_hash=role_evidence.content_hash,
+        role_evidence_version=role_evidence.version,
         status=status,
         updated_at=now,
         delivered=delivered,
@@ -87,11 +104,16 @@ def to_schema(raw, category: str, *, status: str, expire_at: datetime,
         dedup_key=dedup_key(title, raw.company, loc, experience=exp_norm),
         quality_tier=quality,
         staffing_shell=_is_blocked(raw.company),
+        retrieval_target_id=getattr(raw, "retrieval_target_id", None),
+        retrieval_query=getattr(raw, "retrieval_query", None),
+        retrieval_query_kind=getattr(raw, "retrieval_query_kind", None),
+        retrieval_vocabulary_version=getattr(raw, "retrieval_vocabulary_version", None),
+        retrieval_role_id=getattr(raw, "retrieval_role_id", None),
         first_seen=now,
     )
 
 
-def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
+def ingest(raws: List, *, needs_enrichment: bool = False,
            deliverable: bool = True, db=None, now: Optional[datetime] = None,
            # ONE definition of retention. This used to be a literal 10 here while
            # `schemas._RETENTION_DAYS` held its own 10, and the two are read by different
@@ -100,8 +122,15 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
            # other stale, and nothing would have caught it -- the alert would simply have been
            # wrong about when Atlas fills up. The orchestrator never passes this argument, so
            # the default IS the production value.
-           retention_days: int = _RETENTION_DAYS, extra_is_prose: bool = False) -> Dict:
-    """Run RawJobs through classify -> scam -> build -> ledger-dedup -> write. Returns stats.
+           retention_days: int = _RETENTION_DAYS) -> Dict:
+    """Run RawJobs through scam -> build -> ledger-dedup -> write. Returns stats.
+
+    THERE IS NO CLASSIFY STAGE ANY MORE (2026-09-04). It dropped every job it could not file
+    into one of eight tech buckets -- 41% of everything reaching it, ~2,954 jobs a day, and they
+    were real: sales, HR, finance, civil and mechanical engineering. The bot targets on the
+    user's ideal-role vector now, so a coarse eight-bucket filter upstream of a 384-dimensional
+    one was the blunt instrument overruling the sharp one. `is_india` and the scam check are
+    untouched -- this removed the CATEGORY gate, not the quality gates.
 
     status is 'pending' when needs_enrichment (RSS -> enrichment worker) else 'processed'.
     When `deliverable` is False the job is written with delivered=True so the delivery
@@ -120,7 +149,7 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
     # difference was invisible. Measured on one real niche run: 619 fetched, 357 candidates,
     # 83 counted as dropped -- 179 rows (28.9%) unaccounted for. A source that suddenly starts
     # emitting blank titles looked identical to a source that had gone quiet.
-    dropped = {"nontech": 0, "scam": 0, "malformed": 0, "blank": 0, "dupe_url": 0}
+    dropped = {"scam": 0, "malformed": 0, "blank": 0, "dupe_url": 0}
     malformed_logged = 0
 
     _t_classify = time.perf_counter()
@@ -134,18 +163,13 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
             if url in seen:
                 dropped["dupe_url"] += 1
                 continue
-            category = classify_category(title, extra=r.extra, source_scoped=source_scoped,
-                                         extra_is_prose=extra_is_prose)
-            if not category:
-                dropped["nontech"] += 1
-                continue
             if hard_reject(f"{title} {r.extra} {r.company}"):
                 dropped["scam"] += 1
                 continue
             # scam is the ONLY hard drop now (ghost heuristics retired). quality_tier is a
             # source-trust label; repost/age-laundering is the gap-aware ledger (dedup_and_ledger).
             q_tier = compute_quality_tier(getattr(r, "source", ""))
-            schema = to_schema(r, category, status=status, expire_at=expire_at,
+            schema = to_schema(r, status=status, expire_at=expire_at,
                                now=now, delivered=delivered_flag, quality=q_tier)
         except Exception as e:
             # A single malformed job (e.g. a source returning a non-string field like Keka's
@@ -166,54 +190,47 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
 
     metrics.pipeline_stage_seconds.labels("classify").observe(time.perf_counter() - _t_classify)
 
-    # Shadow numbers for CATEGORY_PROSE_STRICT (off by default). `prose_only_keeps` counts rows
-    # whose TITLE said nothing technical, so the ONLY thing that kept them was their job
-    # description; `prose_only_no_tech_name` is the subset whose description does not name any
-    # technology either -- i.e. exactly what the switch would drop. Reset per run, so these are
-    # this run's numbers and they add up across runs.
-    prose_only_keeps, prose_only_no_tech_name = take_prose_counters()
-
     candidates = len(schemas)
     # gap-aware ledger dedup: collapse within-batch (prefer ATS), drop a key seen RECENTLY
     # (a continuous repost), keep a key unseen or last seen long ago (new / new-cycle fresh).
     with metrics.pipeline_stage_seconds.labels("dedup").time():
-        survivors, reposts = db.dedup_and_ledger(schemas, now=now)
+        # Read the ledger now, but advance it only AFTER add_jobs returns. Advancing first makes
+        # a transient Mongo write failure permanently suppress its own retry as a repost.
+        try:
+            survivors, reposts = db.dedup_and_ledger(schemas, now=now, record=False)
+        except TypeError:
+            # Narrow compatibility for small test fakes implementing the older two-argument API.
+            survivors, reposts = db.dedup_and_ledger(schemas, now=now)
     deduped = candidates - len(survivors)
-
-    # Embed BEFORE the write, so a row reaches Mongo already carrying its vector.
-    #
-    # This used to be a 3-minute sweep running after the write. Nothing ordered that sweep before
-    # delivery, so a job could be pushed to the bot with no vector and be scored with the semantic
-    # signal -- 40% of the match score -- silently absent. Doing it here makes the ordering
-    # structural rather than a race, and it costs ~25 s on the largest burst ever recorded (901
-    # rows in one minute) against the 3 minutes it removes.
-    #
-    # Best-effort by contract: a row whose vector could not be built is marked
-    # `embedding_status: "failed"` and written anyway. Losing a vector is recoverable; losing
-    # the job is not.
-    #
-    # NOTE, and this is the whole cost of the design: NOTHING revisits a failed row. The
-    # embedding sweep was deleted on 2026-08-10 and no re-embed query replaced it, so a failure
-    # here is permanent for that job. (An earlier version of this comment claimed the rows stay
-    # `pending` and "the retry sweep settles them" -- neither half was true.) The safety net is
-    # the `embedding_backlog` gauge in the capacity check: it counts pending+failed rows and
-    # should always read zero. It currently does, on both clusters.
-    with metrics.pipeline_stage_seconds.labels("embed").time():
-        emb = embed_schemas_inline(survivors)
 
     # `per_platform_written` is filled in by add_jobs with rows ACTUALLY INSERTED, not
     # survivors. A survivor whose _id already exists is a `$setOnInsert` no-op, so the two
     # differ -- measured 278 vs 216 on one real run, i.e. the Grafana "written" panel was 29%
     # high. add_jobs tolerates a DB that does not support the kwarg (the test fakes).
     per_platform_written = {}
+    inserted_ids = set()
     with metrics.pipeline_stage_seconds.labels("write").time():
         try:
-            written = db.add_jobs(survivors, per_platform=per_platform_written)
+            written = db.add_jobs(
+                survivors, per_platform=per_platform_written, inserted_ids=inserted_ids
+            )
         except TypeError:
-            written = db.add_jobs(survivors)
+            try:
+                written = db.add_jobs(survivors, per_platform=per_platform_written)
+            except TypeError:
+                written = db.add_jobs(survivors)
+            # Test/compatibility databases exposing the old API cannot identify individual
+            # inserts. Only treat all survivors as inserted when their reported count agrees.
+            if written == len(survivors):
+                inserted_ids = {str(s.id) for s in survivors}
+    record_seen = getattr(db, "record_seen_jobs", None)
+    if callable(record_seen):
+        # Record every candidate observed in this committed ingest, including rows rejected as
+        # recent reposts. Stale/unknown-date rows update observation only; see Database.
+        record_seen(schemas, now=now)
 
-    # per-category / per-experience breakdown of what we actually wrote (survivors)
-    per_category, per_experience = {}, {}
+    # per-experience breakdown of what we actually wrote (survivors)
+    per_experience = {}
     # Per-VENDOR splits. `RawJob.source` / `JobSchema.source` is the board domain
     # (greenhouse.io, lever.co, ...) -- a bounded ~11-value enum, so it is label-safe.
     per_platform = {}
@@ -233,7 +250,6 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
     deliverability = {}
     pushable = []          # rows this run may deliver AND that are still inside the window
     for s in survivors:
-        per_category[s.category] = per_category.get(s.category, 0) + 1
         band = experience_band(s.experience_required)
         per_experience[band] = per_experience.get(band, 0) + 1
         # This row's vendor. Must be recomputed here: the `per_platform` loop above walks
@@ -252,7 +268,8 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
             # source_health document for no reason.
             metrics.job_age_at_write_seconds.labels(p).observe(max(0.0, age))
             verdict = "too_old" if age > max_age_h * 3600 else "fresh"
-            if verdict == "fresh" and deliverable:
+            if (verdict == "fresh" and deliverable and str(s.id) in inserted_ids
+                    and getattr(s, "detail_status", None) != "pending"):
                 # Collected HERE rather than recomputed: this loop already decides freshness by
                 # the same rule the delivery sweep applies, and two copies of that rule would
                 # eventually disagree about which jobs are sendable.
@@ -277,39 +294,31 @@ def ingest(raws: List, *, source_scoped: bool, needs_enrichment: bool = False,
         "written": written,
         "reposts": reposts,
         "dropped": dropped,
-        "per_category": per_category,
         "per_experience": per_experience,
         "per_platform": per_platform,
         "per_platform_written": per_platform_written,
         "deliverability": deliverability,
-        "embedded": emb["embedded"],
-        "embed_failed": emb["failed"],
         # Rows handed to the delivery pusher: fresh, and from a source allowed to deliver.
         # Distinct from `written`, which includes ingest-only sources and rows already too old.
         "pushed": len(pushable),
-        "prose_only_keeps": prose_only_keeps,
-        "prose_only_no_tech_name": prose_only_no_tech_name,
     }
     logger.info("Pipeline ingest complete", extra={
         "event": "pipeline_ingest_complete", "service": "Pipeline",
         "fetched": len(raws), "candidates": candidates, "unique": len(survivors),
         "deduped": deduped, "written": written, "reposts": reposts,
-        "dropped_nontech": dropped["nontech"], "dropped_scam": dropped["scam"],
+        "dropped_scam": dropped["scam"],
         "dropped_malformed": dropped["malformed"], "dropped_blank": dropped["blank"],
         "dropped_dupe_url": dropped["dupe_url"],
         # fetched MINUS everything accounted for. Should always be 0; a non-zero value means a
         # row left the funnel through a path with no counter.
         "unaccounted": len(raws) - candidates - sum(dropped.values()),
-        "per_category": per_category,
         "per_experience": per_experience, "status": status,
-        "embedded": emb["embedded"], "embed_failed": emb["failed"],
         "pushed": len(pushable),
-        "prose_only_keeps": prose_only_keeps,
-        "prose_only_no_tech_name": prose_only_no_tech_name,
+
     })
 
     # Hand the fresh, deliverable rows straight to the pusher. THIS is what removes the
-    # 15-minute wait: they are written, embedded and inside the window, so nothing about them
+    # 15-minute wait: they are written and inside the window, so nothing about them
     # justifies holding them any longer.
     #
     # It does not POST here. `submit` drops the batch on a queue and returns immediately,

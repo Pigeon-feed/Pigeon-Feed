@@ -10,7 +10,6 @@ def _spec(fetch_side_effect=None, factory_probe=None):
             factory_probe.append(1)
         adapter = MagicMock()
         adapter.fetch = MagicMock(side_effect=fetch_side_effect) if fetch_side_effect else MagicMock(return_value=[])
-        adapter.source_scoped = False
         adapter.needs_enrichment = False
         return adapter
     return SourceSpec("ats", lambda _b=None: factory(), tick_minutes=2, batch=80,

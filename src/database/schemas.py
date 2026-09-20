@@ -34,8 +34,11 @@ class JobSchema(BaseModel):
         ..., alias="_id", description="A unique ID, e.g., hash of the job_url"
     )
     title: str = Field(..., description="Clean job title")
+    raw_title: Optional[str] = None
     company: Optional[str] = Field(None, description="Clean company name (AI-enhanced)")
     location: Optional[str] = Field(None, description="Job location (AI-enhanced)")
+    raw_location: Optional[str] = None
+    location_source: Optional[str] = None
     job_type: Optional[str] = Field(
         None, description="e.g., Full-time, Contract (AI-enhanced)"
     )
@@ -44,16 +47,17 @@ class JobSchema(BaseModel):
         description="Canonical employment-type set for gating, e.g. "
                     "['full_time', 'internship']; see normalize.canonical_job_types",
     )
+    job_type_raw: Optional[str] = Field(
+        None, description="Unmodified source value, stringified only for storage")
+    job_type_source: Optional[str] = Field(None, description="source | title | None")
+    job_type_confidence: str = Field(
+        default="unknown", description="reported | inferred | unknown")
 
     job_url: str = Field(..., description="The direct, clean URL to the job posting")
     source_url: str = Field(
         ..., description="The original URL from the RSS feed (for debugging)"
     )
     source: str = Field(..., description="The domain of the job, e.g., 'naukri.com'")
-    category: Optional[str] = Field(
-        None,
-        description="Category detected from the source RSS feed, e.g., 'Development'",
-    )
 
     published_time: Optional[datetime] = Field(
         None, description="Real posted date (None if the source doesn't expose one)"
@@ -119,18 +123,26 @@ class JobSchema(BaseModel):
                     "(categorize._is_blocked). Marked, never silently cleaned: the job "
                     "still ingests and delivers; modes read the mark later.",
     )
-    embedding: Optional[bytes] = Field(
-        None, description="384-dim bge-small vector as BinData float32; written inline pre-insert"
-    )
-    embedding_status: str = Field(
-        default="pending", description="pending | done | failed (universal-embedding sweep state)"
-    )
+    retrieval_target_id: Optional[str] = None
+    retrieval_query: Optional[str] = None
+    retrieval_query_kind: Optional[str] = None
+    retrieval_vocabulary_version: Optional[str] = None
+    retrieval_role_id: Optional[str] = None
     detail_status: Optional[str] = Field(
         None,
         description=("pending | done | unavailable. Set when a source could not fetch the job "
                      "description it needed to place the experience, so a later sweep can. "
                      "None means nothing was owed."),
     )
+    role_evidence_text: Optional[str] = Field(
+        None, description="At most 1,600 role-neutral source characters describing duties"
+    )
+    role_evidence_status: str = Field(
+        default="unavailable", description="pending | available | unavailable"
+    )
+    role_evidence_route: Optional[str] = None
+    role_evidence_hash: Optional[str] = None
+    role_evidence_version: Optional[str] = None
 
     # --- Phase 1 delivery / retention ---
     delivered: bool = Field(

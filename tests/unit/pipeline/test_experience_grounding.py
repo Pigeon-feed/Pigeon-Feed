@@ -122,7 +122,7 @@ class TestExperienceProvenanceIsRecorded:
         now = datetime.now(timezone.utc)
         raw = RawJob(title=kw.pop("title", "Software Engineer"),
                      url="https://example.com/1", company="X", **kw)
-        return to_schema(raw, "software engineering and development",
+        return to_schema(raw,
                          status="processed", expire_at=now, now=now)
 
     def test_a_jd_derived_value_is_marked_jd(self):

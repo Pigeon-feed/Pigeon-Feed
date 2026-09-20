@@ -45,6 +45,12 @@ def _fetch(sess, pages=3):
 
 
 class TestTotalSurvivesPagination:
+    def test_default_reads_to_reported_end_not_a_fixed_first_sixty(self):
+        s = FakeSession(total=83)
+        jobs, total = workday._fetch(s, "h.myworkdayjobs.com", "t", "s")
+        assert len(jobs) == total == 83
+        assert s.calls == [0, 20, 40, 60, 80]
+
     def test_all_requested_pages_are_fetched(self):
         s = FakeSession(total=183)
         jobs, total = _fetch(s, pages=3)
@@ -94,3 +100,10 @@ class TestTotalSurvivesPagination:
         s = FakeSession(total=100, status=500)
         with pytest.raises(workday.BoardUnreachable):
             _fetch(s, pages=3)
+
+    def test_configured_rail_bounds_a_broken_huge_total(self, monkeypatch):
+        monkeypatch.setattr(workday.Config, "WORKDAY_MAX_PAGES_PER_BOARD", 2)
+        s = FakeSession(total=10_000)
+        jobs, total = workday._fetch(s, "h.myworkdayjobs.com", "t", "s")
+        assert len(jobs) == 40 and total == 10_000
+        assert s.calls == [0, 20]

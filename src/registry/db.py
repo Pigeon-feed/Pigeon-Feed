@@ -125,7 +125,11 @@ CREATE TABLE IF NOT EXISTS listing_targets (
   new_rows      INTEGER DEFAULT 0,
   total_new     INTEGER DEFAULT 0,
   visits        INTEGER DEFAULT 0,
-  added_at      INTEGER
+  added_at      INTEGER,
+  vocabulary_version TEXT,
+  target_state  TEXT NOT NULL DEFAULT 'established',
+  query_kind    TEXT,
+  canonical_role_id TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_listing_due ON listing_targets (is_active, next_poll_at);
 CREATE INDEX IF NOT EXISTS ix_listing_src ON listing_targets (source, kind, slug, page);
@@ -212,6 +216,15 @@ def bootstrap_schema(conn=None):
         conn.execute("ALTER TABLE seen_listings ADD COLUMN attempts INTEGER DEFAULT 0")
     except sqlite3.OperationalError:
         pass  # column already exists
+    for column, ddl in (
+            ("vocabulary_version", "TEXT"),
+            ("target_state", "TEXT NOT NULL DEFAULT 'established'"),
+            ("query_kind", "TEXT"),
+            ("canonical_role_id", "TEXT")):
+        try:
+            conn.execute(f"ALTER TABLE listing_targets ADD COLUMN {column} {ddl}")
+        except sqlite3.OperationalError:
+            pass
     conn.commit()
 
 

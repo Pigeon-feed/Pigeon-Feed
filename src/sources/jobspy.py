@@ -39,6 +39,8 @@ from datetime import datetime, timezone
 from src.config import Config, logger
 from src.pipeline.experience import extract_experience_from_jd
 from src.sources import indeed_raw
+from src.sources.query_vocabulary import (QUERY_VOCABULARY_VERSION, SITE_ROLE_PROBES,
+                                          role_id_for_query)
 
 SITE_SOURCE = {"indeed": "indeed.com", "naukri": "naukri.com", "linkedin": "linkedin.com",
                "glassdoor": "glassdoor.com", "google": "google.com"}
@@ -235,7 +237,8 @@ EXTRA_TERMS["naukri"] = EXTRA_TERMS["linkedin"]
 
 def terms_for(site):
     """The query list for one board: the shared base plus anything measured on that board."""
-    return CATEGORY_TERMS + EXTRA_TERMS.get(site, [])
+    return list(dict.fromkeys(CATEGORY_TERMS + EXTRA_TERMS.get(site, [])
+                              + SITE_ROLE_PROBES.get(site, [])))
 
 
 # Naukri publishes its OWN department taxonomy and lets us filter on it, which no other board in
@@ -257,7 +260,10 @@ def department_specs(site, locations):
         for loc in locations:
             out.append({"source": "jobspy", "kind": site, "slug": make_slug(term, loc),
                         "page": 1, "floor_tier": floor_tier_for(site),
-                        "poll_tier": floor_tier_for(site)})
+                        "poll_tier": floor_tier_for(site),
+                        "vocabulary_version": QUERY_VOCABULARY_VERSION,
+                        "state": "established", "query_kind": "department",
+                        "canonical_role_id": role_id_for_query(term)})
     return out
 
 # Indian tech hubs. Each city returned mostly-different jobs from the country-wide query
@@ -573,6 +579,8 @@ def _row_to_dict(r, site, location):
         # The whole JD used to go through the classifier and the scam regex for every row.
         # Truncated like the niche tier: the first 400 characters carry the signal.
         "extra": desc[:400],
+        "role_evidence_raw": desc[:8000],
+        "role_evidence_source": f"{site}_description",
         "src": site,
         "source_tag": f"jobspy:{site}:{location}",
     }
@@ -603,6 +611,12 @@ def native_fetcher_for(site):
     if site == "linkedin":
         from src.sources import linkedin
         return linkedin.fetch_target
+    if site == "indeed":
+        # Taken 2026-09-05 so keyword-less discovery can request DATE ordering.  JobSpy's
+        # hardcoded RELEVANCE ordering fills Indeed's finite result window with older rows and
+        # cannot support a coverage comparator.
+        from src.sources import indeed
+        return indeed.fetch_target
     if site == "naukri":
         # Taken 2026-08-08. jobspy could NEVER reach Naukri -- it sends a hardcoded `Nkparam`
         # from 2024 and every request came back `406 recaptcha required`, from every IP, which
@@ -616,7 +630,7 @@ def native_fetcher_for(site):
 
 
 def fetch_target(target, filter_new, proxy_url=None, scrape=None, results=None, hours=None,
-                 pace_fn=None):
+                 pace_fn=None, detail_budget=None):
     """Fetch ONE (term x location x site) -> (rows, meta).
 
     `filter_new(url_hashes) -> set of hashes not processed before` is injected, so this module
@@ -634,7 +648,7 @@ def fetch_target(target, filter_new, proxy_url=None, scrape=None, results=None, 
         native = native_fetcher_for(site)
         if native is not None:
             return native(target, filter_new, proxy_url=proxy_url, results=results, hours=hours,
-                          pace_fn=pace_fn)
+                          pace_fn=pace_fn, detail_budget=detail_budget)
     term, location = _split_slug(target.get("slug", ""))
     results = int(results if results is not None else results_for(site))
     hours = int(hours if hours is not None else _cfg("JOBSPY_HOURS_OLD", 6))
@@ -767,13 +781,11 @@ def max_pages_for(site):
 
 
 def seed_specs(terms=None, locations=None, sites=None):
-    """One target per (term x location x site). Proxied sites get the shorter location list.
+    """Build versioned site-specific search targets.
 
-    Sizing, at the configured defaults:
-      indeed   22 terms x 12 locations       = 264 targets, 2h floor -> ~3,200 fetches/day
-      proxied  22 terms x  6 locations x 2   = 264 targets, 4h floor -> ~1,600 fetches/day
-    against per-tick budgets of 5 and 3 on a 2-minute tick (3,600 and 2,160/day). Both fit with
-    headroom, which is what keeps the queue drainable instead of permanently behind.
+    Established terms retain their measured location matrix. New cross-domain probes begin at
+    country level, so city multiplication is a recorded promotion decision rather than an
+    assumption that silently overruns source capacity.
     """
     sites = sites if sites is not None else DEFAULT_SITES
     out = []
@@ -782,11 +794,23 @@ def seed_specs(terms=None, locations=None, sites=None):
         # LinkedIn probe was not run against Indeed. See EXTRA_TERMS.
         site_terms = terms if terms is not None else terms_for(site)
         locs = locations if locations is not None else locations_for(site)
+        # Established evidence wins when a later cross-domain list happens to repeat a term.
+        # Without this subtraction, e.g. LinkedIn's already-measured ``program manager`` and
+        # ``quality engineer`` silently collapsed from the 12-city matrix to one India probe.
+        established = set(CATEGORY_TERMS) | set(EXTRA_TERMS.get(site, []))
+        probes = (set(SITE_ROLE_PROBES.get(site, [])) - established) if terms is None else set()
         for t in site_terms:
-            for loc in locs:
+            # New cross-domain probes start country-wide. City multiplication is earned only
+            # after it demonstrates incremental unique yield on this site.
+            term_locs = ["India"] if t in probes else locs
+            for loc in term_locs:
                 out.append({"source": "jobspy", "kind": site, "slug": make_slug(t, loc),
                             "page": 1, "floor_tier": floor_tier_for(site),
-                            "poll_tier": floor_tier_for(site)})
+                            "poll_tier": "floor" if t in probes else floor_tier_for(site),
+                            "vocabulary_version": QUERY_VOCABULARY_VERSION,
+                            "state": "probe" if t in probes else "established",
+                            "query_kind": "keyword",
+                            "canonical_role_id": role_id_for_query(t)})
         # Only Naukri has these. They are added when the caller did not pin an explicit term
         # list, because a caller passing `terms=` is asking for exactly those queries.
         if terms is None:

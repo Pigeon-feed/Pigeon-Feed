@@ -4,6 +4,10 @@ The feed polls tens of thousands of ATS/Workday boards. It does this without ham
 shared M0 Atlas cluster and without a thundering-herd of due boards, via a **two-store model**
 plus a **Hybrid Priority Scheduler (HPS)**.
 
+This page describes the ATS/Workday board registry that exists today. The accepted multi-domain
+work extends the same principles to JobSpy/niche query targets without forcing all schedulers into
+one table. See [multi-domain-source-expansion-plan](multi-domain-source-expansion-plan.md).
+
 Files: [`src/registry/db.py`](../src/registry/db.py) (SQLite connection + schema),
 [`src/registry/boards.py`](../src/registry/boards.py) (operations: due reads, batched writes,
 bootstrap, reconcile), [`src/registry/tiering.py`](../src/registry/tiering.py) (the pure HPS
@@ -193,3 +197,9 @@ refresh** (which updates Mongo from a laptop) reach the running server with **no
   synchronized poll spike. md5-keyed determinism means the spread survives process restarts.
 - **Fingerprint-gated reconcile.** Diffing the whole catalog every 6h would be wasteful when it
   changes ~quarterly. The version stamp makes the common case a no-op.
+- **Query vocabularies need the same warm-state guarantee.** JobSpy currently seeds only an empty
+  target table, so code additions do not reach a warm registry and removals never retire. The next
+  implementation adds idempotent add/preserve/retire reconciliation with vocabulary fingerprints.
+- **Capacity is part of coverage correctness.** A role query that remains overdue beyond the
+  freshness SLA is not real coverage. Query scheduling will measure marginal unique yield, role
+  supply gaps, request/proxy cost, and queue lag rather than instantiate every role × city pair.

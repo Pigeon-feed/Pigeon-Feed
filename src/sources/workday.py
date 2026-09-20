@@ -13,6 +13,7 @@ import time
 import random
 
 from src.database.db import Database
+from src.config import Config, logger
 from src.pipeline.experience import extract_experience_from_jd
 
 
@@ -38,15 +39,18 @@ def _wd_col():
     return Database().db["workday_boards"]
 
 
-def _fetch(session, host, tenant, site, pages=3, search="India"):
+def _fetch(session, host, tenant, site, pages=None, search="India"):
     """Page a board's India-matching postings. Returns (jobs, total).
 
     Raises BoardUnreachable if NOT ONE page came back — that is a health signal the caller
     cannot reconstruct from an empty list. A later page failing is fine: we keep what we got.
     """
+    max_pages = int(pages if pages is not None else
+                    getattr(Config, "WORKDAY_MAX_PAGES_PER_BOARD", 50))
     out, offset, total = [], 0, None
     reached = False
-    for _ in range(pages):
+    pages_read = 0
+    for _ in range(max_pages):
         try:
             r = session.post(f"https://{host}/wday/cxs/{tenant}/{site}/jobs",
                              json={"appliedFacets": {}, "limit": 20, "offset": offset, "searchText": search},
@@ -57,6 +61,7 @@ def _fetch(session, host, tenant, site, pages=3, search="India"):
         except Exception:
             break
         reached = True          # a page arrived and parsed -> the board is alive
+        pages_read += 1
         jp = d.get("jobPostings") or []
         # Workday returns the real `total` on the FIRST page ONLY -- every later page sends
         # total=0 (verified: amat offset=0 -> 183, offset=20 -> 0, offset=40 -> 0). Assigning
@@ -83,16 +88,21 @@ def _fetch(session, host, tenant, site, pages=3, search="India"):
         offset += 20
         if total and offset >= total:   # `total` falsy = unknown, NOT "zero results left"
             break
+        if len(jp) < 20:         # authoritative end when a tenant omits/zeros `total`
+            break
     if not reached:
         raise BoardUnreachable(f"{host}/{tenant}/{site}: no page could be fetched")
+    if total and offset < total and pages_read >= max_pages:
+        logger.warning("Workday pagination safety rail reached before reported total", extra={
+            "event": "workday_pagination_rail", "service": "Workday",
+            "host": host, "tenant": tenant, "site": site, "pages": pages_read,
+            "rows": len(out), "reported_total": total,
+            "jobs_not_fetched": max(0, int(total) - len(out))})
     return out, (total or 0)
 
 
-def fetch_workday_jd(session, host, tenant, site, external_path, timeout=12):
-    """Fetch a single Workday job's detail page and extract experience from the JD.
-
-    Returns an experience string like "3-5 years" or None.
-    """
+def fetch_workday_jd_detail(session, host, tenant, site, external_path, timeout=12):
+    """Fetch one Workday detail document without throwing away its role evidence."""
     try:
         # Listing externalPath is "/job/<path>"; the CXS detail endpoint already
         # carries "/job", so strip a leading "/job" to avoid ".../job/job/..." (404).
@@ -109,16 +119,27 @@ def fetch_workday_jd(session, host, tenant, site, external_path, timeout=12):
         url = f"https://{host}/wday/cxs/{tenant}/{site}/job{ep}"
         r = session.get(url, timeout=timeout)
         if r.status_code != 200:
-            return None
+            return {}
         detail = r.json()
         # Workday detail has jobPostingInfo.jobDescription (HTML)
         info = detail.get("jobPostingInfo") or detail
         jd = info.get("jobDescription") or info.get("description") or ""
         if not jd:
-            return None
-        return extract_experience_from_jd(jd)
+            return {}
+        return {
+            "experience": extract_experience_from_jd(jd),
+            "role_evidence_raw": str(jd)[:8000],
+            "role_evidence_source": "workday_description",
+        }
     except Exception:
-        return None
+        return {}
+
+
+def fetch_workday_jd(session, host, tenant, site, external_path, timeout=12):
+    """Backward-compatible experience-only view used by callers and operator scripts."""
+    return fetch_workday_jd_detail(
+        session, host, tenant, site, external_path, timeout=timeout
+    ).get("experience")
 
 
 def fetch_workday_jds(session, host, tenant, site, jobs, jitter=(0.3, 1.0)):
@@ -131,15 +152,20 @@ def fetch_workday_jds(session, host, tenant, site, jobs, jitter=(0.3, 1.0)):
       2. Every one of these detail GETs hits the SAME Workday host, which throttles hard.
          Serial + jitter is gentler than N-wide concurrency to a single host, and it's the
          steady, spike-free pace the scheduler is designed around.
-      3. The caller already filtered to India + tech jobs, so this list is short.
+      3. The caller filters to India, but does not role-filter. A broad employer can therefore
+         produce hundreds of detail requests; that latency is tracked as an operational issue and
+         should eventually move to a resumable enrichment queue rather than a per-host burst.
     Concurrency across DIFFERENT boards/hosts is provided by the outer per-board pool in
     adapters/workday.py — that's where parallelism belongs (distinct hosts, own sessions).
     """
     paths = [(i, j.get("_externalPath", "")) for i, j in enumerate(jobs) if j.get("_externalPath")]
     for k, (idx, path) in enumerate(paths):
-        exp = fetch_workday_jd(session, host, tenant, site, path)
-        if exp:
-            jobs[idx]["experience"] = exp
+        detail = fetch_workday_jd_detail(session, host, tenant, site, path)
+        if detail.get("experience"):
+            jobs[idx]["experience"] = detail["experience"]
+        if detail.get("role_evidence_raw"):
+            jobs[idx]["role_evidence_raw"] = detail["role_evidence_raw"]
+            jobs[idx]["role_evidence_source"] = detail["role_evidence_source"]
         if k + 1 < len(paths):
             time.sleep(random.uniform(*jitter))   # one JD at a time, same host
 

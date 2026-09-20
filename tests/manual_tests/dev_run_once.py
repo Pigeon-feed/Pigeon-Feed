@@ -1,8 +1,8 @@
 """Fast-tracked END-TO-END dev harness (one shot, no scheduler wait).
 
 Runs the SELECTED source(s) through the REAL production path -- fetch -> pipeline
-(normalize / classify / scam / malformed-guard / dedup / write) -> embed -> deliver -> the
-LIVE bot (which matches your subscribed user and sends to Telegram). Flip the RUN toggles
+(normalize / scam / malformed-guard / dedup / write / bounded role evidence) -> deliver -> the
+LIVE bot (which asynchronously matches your subscribed user and sends to Telegram). Flip the RUN toggles
 below (or pass sources on the CLI) to run only the source you're working on.
 
 Why this exists: running the whole app normally makes you wait on the 30-min source tick,
@@ -17,7 +17,9 @@ Prereqs
   Telegram). In a second terminal:
       cd ../bot && DEVELOPMENT_MODE=1 ./.venv/Scripts/python.exe main.py
   The harness pings {BOT_SERVICE_URL}/health first and ABORTS if the bot isn't up.
-* You are subscribed to the dev Telegram bot with categories + experience chosen.
+* You are subscribed to the dev Telegram bot with a current, versioned role profile,
+  calibration, location policy, job-type preferences, and experience chosen. A legacy or
+  role-less test user is intentionally held inactive by the matching-readiness contract.
 
 Run FROM the feed/ dir (so `src` imports and data/registry.db resolve):
     ./.venv/Scripts/python.exe tests/manual_tests/dev_run_once.py [sources] [boards]
@@ -41,24 +43,34 @@ RUN = {
     "wellfound": False,   # WIP - headed browser, not finished
 }
 BOARDS_PER_SOURCE   = 5      # registry sources: India boards to force-due (ATS = N per kind)
+WORKDAY_PROD_CATALOG = os.getenv("DEV_WORKDAY_PROD_CATALOG", "0") == "1"
+WORKDAY_START_BATCH = int(os.getenv("DEV_WORKDAY_START_BATCH", "1"))
+# A full production board catalog is useful for breadth validation, but fetching up to 50
+# listing pages and then every JD on every one of 76 boards can turn a manual smoke test into
+# an hours-long deep crawl.  This is deliberately a harness-only override: production keeps its
+# configured depth, while a catalog-wide comparator can sample every board shallowly.
+WORKDAY_PAGES = int(os.getenv("DEV_WORKDAY_PAGES", "50"))
 
 # --- Niche: it is QUEUE-backed, so one tick deliberately drains only a few listing pages.
 # For an end-to-end run we want full coverage in one shot, so the harness loops the tick until
 # the queue is empty. Page discovery GROWS that queue as full slates are found (page 1 of a
 # slug spawns page 2, and so on), so the target count climbs during the run before it settles.
 NICHE_DRAIN_ALL     = False  # single tick only for quick E2E delivery test
-NICHE_PER_TICK      = 25     # targets per tick (prod default is 8; bigger just finishes sooner)
-NICHE_DETAIL_TICK   = 25     # Cutshort detail GETs per tick -- without these its jobs stay
+NICHE_PER_TICK      = int(os.getenv("DEV_NICHE_PER_TICK", "25"))
+                             # targets per tick (prod default is 8; bigger just finishes sooner)
+NICHE_DETAIL_TICK   = int(os.getenv("DEV_NICHE_DETAIL_TICK", "25"))
+                             # Cutshort detail GETs per tick -- without these its jobs stay
                              # unresolved and are never emitted (its listing carries no date)
 NICHE_MAX_TICKS     = 400    # safety rail on the drain loop
 # The seen-URL cache is DURABLE, which is the whole point of it -- so a second harness run
 # would correctly find nothing new and deliver nothing. Clear it so each E2E run starts cold.
-NICHE_RESET_CACHE   = True
+NICHE_RESET_CACHE   = os.getenv("DEV_RESET_CACHES", "0") == "1"
 
 # --- JobSpy: also QUEUE-backed, but a full sweep is ~1,000 targets x seconds each, so it is NOT
 # drained. It runs a fixed number of ticks with a bigger budget, which is enough to prove the
 # chain end to end and to sample every site.
-JOBSPY_TICKS        = 2      # ticks to run (keep small for E2E test)
+JOBSPY_TICKS        = int(os.getenv("DEV_JOBSPY_TICKS", "2"))
+                             # override only for deliberate multi-tick coverage validation
 JOBSPY_PER_TICK     = 3      # non-proxied (indeed) targets per tick
 JOBSPY_PROXIED_TICK = 4      # linkedin + naukri targets per tick
 JOBSPY_HOURS        = 72     # widen the recency filter (prod is 6h) so a dev run finds rows
@@ -71,16 +83,18 @@ JOBSPY_HOURS        = 72     # widen the recency filter (prod is 6h) so a dev ru
 # has a dynamic IP, so a flag there costs nothing. Leave it False whenever a proxy is up, so the
 # run tests the path production actually uses. Never set it on the server: that IP is fixed.
 JOBSPY_ALLOW_DIRECT = False
-JOBSPY_RESET_CACHE  = True   # durable by design; clear it so each E2E run starts cold
+JOBSPY_RESET_CACHE  = os.getenv("DEV_RESET_CACHES", "0") == "1"
 # Restrict the run to some boards. Three at once is hard to read when only one is being worked
 # on, and Indeed needs no proxy so it can be finished independently of the phones.
 # None = all of them. e.g. ["indeed"]
 JOBSPY_ONLY_SITES   = None      # all sites: indeed needs no phone, naukri/linkedin do
-EMBED               = True   # run the embedding sweep after ingest
-# deliver to the LIVE bot (needs the bot running -- pre-checked). Set DEV_NO_DELIVER=1 to
-# validate the ingest half (fetch -> pipeline -> write -> embed) without starting the bot.
-DELIVER             = os.getenv("DEV_NO_DELIVER", "0") != "1"
-DELIVER_LIMIT       = 15     # cap deliveries so your Telegram gets a handful, not a flood
+# Delivery is explicit opt-in. A source validation run should never send Telegram messages just
+# because the operator forgot an opt-out variable. Set DEV_DELIVER=1 only for the final E2E pass.
+DELIVER             = os.getenv("DEV_DELIVER", "0") == "1"
+DELIVER_LIMIT       = int(os.getenv("DEV_DELIVER_LIMIT", "15"))
+# Harness transport bound only: it limits how many source payloads this manual command submits.
+# It is not a matcher or per-user notification limit. Every relevant/applicable user for every
+# submitted job is evaluated, and production's ordinary delivery worker has no such test bound.
 # The delivery gate for this run, in hours. NOT a "make everything eligible" knob -- it decides
 # WHICH jobs get the DELIVER_LIMIT slots, and getting it wrong silently tests nothing.
 #
@@ -93,7 +107,7 @@ DELIVER_LIMIT       = 15     # cap deliveries so your Telegram gets a handful, n
 #
 # 6h matches JOBSPY_HOURS_OLD, so only jobs this run actually just found are eligible.
 DEV_FRESHNESS_HOURS = 6
-RESET_DELIVERED     = True   # re-mark fresh processed jobs undelivered so re-runs re-deliver
+RESET_DELIVERED     = os.getenv("DEV_RESET_DELIVERED", "0") == "1"
 # ATS: force N boards for EACH of these platform kinds, so every fetcher is exercised --
 # incl. Keka ('ke'), the source behind the job_type=2 bug. Set to None to force N TOTAL.
 ATS_KINDS = ["gh", "lv", "wk", "as", "sr", "bz", "zr", "ke", "gt", "zp"]
@@ -118,7 +132,13 @@ if not SELECTED:
     sys.exit(1)
 
 # --- SWITCHES are env, and must be set BEFORE importing Config (it reads env at import) ---
-os.environ.setdefault("DEVELOPMENT_MODE", "1")
+# Refuse an explicitly non-dev process before any database/client import. ``setdefault`` was not
+# enough: DEVELOPMENT_MODE=0 survived it and could make this mutation-heavy harness read prod
+# credentials from the environment.
+if os.getenv("DEVELOPMENT_MODE") not in (None, "1"):
+    print("Refusing to run: dev_run_once.py requires DEVELOPMENT_MODE=1.")
+    sys.exit(2)
+os.environ["DEVELOPMENT_MODE"] = "1"
 os.environ["DELIVERY_ENABLED"] = "1" if DELIVER else "0"
 _ENABLE_FLAG = {"ats": "ATS_INGESTER_ENABLED", "workday": "WORKDAY_ENABLED",
                 "jobspy": "JOBSPY_ENABLED", "niche": "NICHE_ENABLED",
@@ -128,7 +148,9 @@ _DELIVER_FLAG = {"ats": "ATS_DELIVER", "workday": "WORKDAY_DELIVER",
                  "wellfound": "WELLFOUND_DELIVER"}
 for _name in SELECTED:
     os.environ[_ENABLE_FLAG[_name]] = "1"     # enable the source
-    os.environ[_DELIVER_FLAG[_name]] = "1"    # mark its jobs deliverable (pipeline `deliverable`)
+    # In ingest-only mode, also mark new documents non-deliverable so a later worker cannot push
+    # this experimental batch merely because the global switch is turned on afterwards.
+    os.environ[_DELIVER_FLAG[_name]] = "1" if DELIVER else "0"
 
 # Allow running from the manual_tests folder (append the feed/ root for `src` imports).
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -141,6 +163,7 @@ from src.config import Config
 # at module-import time. Setting the old env vars here would now do nothing at all. ---
 Config.NICHE_MAX_TARGETS_PER_TICK = NICHE_PER_TICK
 Config.NICHE_CUTSHORT_DETAIL_PER_TICK = NICHE_DETAIL_TICK
+Config.WORKDAY_MAX_PAGES_PER_BOARD = WORKDAY_PAGES
 Config.MAX_DELIVER_AGE_HOURS = DEV_FRESHNESS_HOURS
 Config.JOBSPY_MAX_TARGETS_PER_TICK = JOBSPY_PER_TICK
 Config.JOBSPY_PROXIED_PER_TICK = JOBSPY_PROXIED_TICK
@@ -155,9 +178,90 @@ from src.registry import boards as registry, db as rdb
 from src.orchestrator import run_source, SOURCES_BY_NAME
 from src.delivery.worker import deliver_pending
 from src.delivery.pusher import get_pusher
+from src.reporting.workday_snapshot import endpoint_batches, normalize_catalog_rows
 
 REGISTRY_SOURCES = {"ats", "workday"}     # the rest fetch directly (no board registry)
 _TABLE = {"ats": "ats_boards", "workday": "workday_boards"}
+
+
+def _production_workday_snapshot():
+    """Read active Workday board identities from production; never construct a prod Database.
+
+    ``Database`` creates indexes at startup, so this deliberately uses a plain Mongo client and a
+    projected ``find``.  The returned identities are copied only into the local SQLite registry;
+    fetched jobs still flow to the development database selected by ``DEVELOPMENT_MODE=1``.
+    """
+    if DELIVER:
+        raise RuntimeError("production-catalog validation requires delivery disabled")
+    uri = (os.getenv("MONGO_URI") or "").strip()
+    if not uri:
+        raise RuntimeError("MONGO_URI is required to read the production Workday catalog")
+    from pymongo import MongoClient
+    client = MongoClient(uri, serverSelectionTimeoutMS=5000)
+    try:
+        col = client["content_pipeline"]["workday_boards"]
+        docs = list(col.find(
+            {"is_active": {"$ne": False}},
+            {"host": 1, "tenant": 1, "site": 1, "company_name": 1, "has_india": 1},
+        ))
+    finally:
+        client.close()
+    rows = normalize_catalog_rows(docs)
+    if not rows:
+        raise RuntimeError("production Workday catalog is empty")
+    return rows
+
+
+def _run_production_workday_snapshot(db):
+    """Drain one immutable production-catalog snapshot in production-sized local ticks."""
+    import hashlib
+    import json
+    from pathlib import Path
+
+    rows = _production_workday_snapshot()
+    seeded = registry.upsert_seed("workday", rows)
+    batch_size = int(SOURCES_BY_NAME["workday"].batch or 8)
+    batches = endpoint_batches(rows, batch_size)
+    if not 1 <= WORKDAY_START_BATCH <= len(batches):
+        raise RuntimeError(
+            f"DEV_WORKDAY_START_BATCH must be between 1 and {len(batches)}"
+        )
+    snapshot_text = "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows)
+    snapshot_sha = hashlib.sha256(snapshot_text.encode("utf-8")).hexdigest()
+    out = Path("temp_files/workday-production-board-snapshot-2026-09-08-test-only.jsonl")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(snapshot_text, encoding="utf-8")
+    print(f"[registry] workday: production snapshot rows={len(rows)}, "
+          f"unique_endpoints={len({tuple((r[k] or '').lower() for k in ('host','tenant','site')) for r in rows})}, "
+          f"batches={len(batches)}, sha256={snapshot_sha}")
+    print(f"[registry] workday: local seed new={seeded['new']} updated={seeded['updated']}")
+
+    conn = rdb.connect()
+    now = int(time.time())
+    conn.execute(f"UPDATE {_TABLE['workday']} SET next_poll_at=? WHERE is_active=1",
+                 (now + 30 * 86400,))
+    conn.commit()
+
+    runs = []
+    if WORKDAY_START_BATCH > 1:
+        print(f"[workday snapshot] resuming at batch {WORKDAY_START_BATCH}/{len(batches)}")
+    for index, batch in enumerate(batches[WORKDAY_START_BATCH - 1:], WORKDAY_START_BATCH):
+        batch_now = int(time.time())
+        conn.executemany(
+            f"UPDATE {_TABLE['workday']} SET next_poll_at=?, etag=NULL WHERE id=?",
+            [(batch_now - 1, row["id"]) for row in batch],
+        )
+        conn.commit()
+        print(f"[workday snapshot] batch {index}/{len(batches)}: {len(batch)} catalog row(s)")
+        stats = run_source(SOURCES_BY_NAME["workday"], db=db)
+        if stats:
+            runs.append(stats)
+        remaining = registry.count_due_boards("workday")
+        if remaining:
+            raise RuntimeError(
+                f"Workday snapshot batch {index} left {remaining} selected row(s) due"
+            )
+    return runs
 
 
 def _bot_alive(url, timeout=5):
@@ -256,16 +360,26 @@ def _force_due_niche():
     if retired:
         print(f"[niche] retired {retired} target(s) whose slug left the seed list")
     conn = rdb.connect()
+    niche_sources = tuple(ns.SRC_DOMAIN)
+    placeholders = ",".join("?" * len(niche_sources))
     if NICHE_RESET_CACHE:
-        wiped = conn.execute("DELETE FROM seen_listings").rowcount
-        conn.execute("UPDATE listing_targets SET rows_seen=0, new_rows=0, total_new=0, visits=0")
+        wiped = conn.execute(
+            f"DELETE FROM seen_listings WHERE source IN ({placeholders})", niche_sources,
+        ).rowcount
+        conn.execute(
+            "UPDATE listing_targets SET rows_seen=0, new_rows=0, total_new=0, visits=0 "
+            f"WHERE source IN ({placeholders})", niche_sources,
+        )
         print(f"[niche] cleared {wiped} seen-URL cache row(s) so this run starts cold")
     # Only the ACTIVE targets are forced due. Setting is_active=1 across the board would undo
     # the retirement that just ran (bringing every dropped slug's pages back) and would also
     # resurrect pages already proven to be past the end of their listing.
-    conn.execute("UPDATE listing_targets SET next_poll_at=0 WHERE is_active=1")
+    conn.execute(
+        f"UPDATE listing_targets SET next_poll_at=0 WHERE is_active=1 "
+        f"AND source IN ({placeholders})", niche_sources,
+    )
     conn.commit()
-    total = listings.count_targets()
+    total = sum(listings.count_targets(source=name) for name in niche_sources)
     print(f"[niche] queue: seeded {seeded} new, {total} target(s) total, all forced due now")
     return total
 
@@ -302,13 +416,15 @@ def _force_due_jobspy():
     # broken by insertion order, _claim's over-fetch window sees nothing but Indeed, and a short
     # run would report LinkedIn and Naukri as "not due" rather than as tested. Ranking each site
     # separately (1st indeed, 1st linkedin, 1st naukri, 2nd indeed, ...) samples all three.
-    # Country-wide targets first. Ordering by id alone starts the run at the alphabetically
-    # first slug -- "android developer|Ahmedabad, India" -- and a handful of those in a row is a
-    # genuinely near-empty corner of the matrix, so the run looks broken when it is working. The
-    # "|India" queries are the highest-yield ones and prove the chain much faster.
+    # Country-wide targets first, and established tech residuals before cross-domain probes.
+    # Ordering by id alone starts at whichever alphabetic probe happens to lead (currently
+    # account-manager/auditor) and cannot collect the backend/full-stack evidence this deliberate
+    # tech-first validation run needs. Production remains paced by next_poll_at and is untouched.
     rows = conn.execute(
         "SELECT id, kind, slug FROM listing_targets WHERE source='jobspy' AND is_active=1 "
-        "ORDER BY CASE WHEN slug LIKE '%|India' THEN 0 ELSE 1 END, id").fetchall()
+        "ORDER BY CASE WHEN slug LIKE '%|India' THEN 0 ELSE 1 END, "
+        "CASE WHEN COALESCE(target_state,'established')='probe' THEN 1 ELSE 0 END, id"
+    ).fetchall()
     by_site, ranked = {}, {}
     for tid, kind, _slug in rows:
         ranked[tid] = by_site[kind] = by_site.get(kind, 0) + 1
@@ -352,10 +468,12 @@ def _drain_niche(db):
     ingest, the commit hook and the tier updates all go through the production path.
     """
     from src.registry import listings
+    from src.sources.niche import SRC_DOMAIN
     spec = SOURCES_BY_NAME["niche"]
+    niche_sources = list(SRC_DOMAIN)
     all_stats, ticks = [], 0
     while ticks < NICHE_MAX_TICKS:
-        if not listings.get_due_targets(1):
+        if not listings.get_due_targets(1, source=niche_sources):
             break
         ticks += 1
         stats = run_source(spec, db=db)
@@ -363,7 +481,7 @@ def _drain_niche(db):
             all_stats.append(stats)
         if ticks % 5 == 0 or not stats:
             pending = listings.count_targets(active_only=True)
-            due = len(listings.get_due_targets(NICHE_MAX_TICKS))
+            due = len(listings.get_due_targets(NICHE_MAX_TICKS, source=niche_sources))
             seen = listings.seen_stats()
             print(f"  [niche tick {ticks:3}] due={due:4} active={pending:4} "
                   f"cached={seen['total']:5} unresolved={seen['unresolved']:4} "
@@ -378,8 +496,17 @@ def _drain_niche(db):
 
 def main():
     print("=" * 64)
+
+    if not DELIVER:
+        print("[safety] delivery disabled (set DEV_DELIVER=1 for the final Telegram E2E pass)")
+    if NICHE_RESET_CACHE or JOBSPY_RESET_CACHE:
+        print("[safety] DEV_RESET_CACHES=1: local dev seen-cache reset is enabled")
+    if RESET_DELIVERED:
+        print("[safety] DEV_RESET_DELIVERED=1: fresh dev jobs may be sent again")
+    if WORKDAY_PROD_CATALOG:
+        print("[safety] production Workday catalog is READ-ONLY; jobs write to dev; delivery off")
     print(f"DEV E2E harness | sources={SELECTED} | boards/kind={BOARDS_PER_SOURCE} | "
-          f"embed={EMBED} deliver={DELIVER}")
+          f"matcher=hosted deliver={DELIVER} workday_pages={WORKDAY_PAGES}")
     print("=" * 64)
 
     db = Database()
@@ -413,11 +540,15 @@ def main():
 
     # --- Run each selected source ONCE through the real pipeline ---
     funnel = {"fetched": 0, "candidates": 0, "deduped": 0, "written": 0,
-              "nontech": 0, "scam": 0, "malformed": 0, "embedded": 0, "pushed": 0}
-    per_category, per_experience = {}, {}
+              "scam": 0, "malformed": 0, "embedded": 0, "pushed": 0}
+    per_experience = {}
 
     for name in SELECTED:
-        if name in REGISTRY_SOURCES:
+        use_prod_workday_snapshot = name == "workday" and WORKDAY_PROD_CATALOG
+        if use_prod_workday_snapshot:
+            if DELIVER:
+                raise RuntimeError("DEV_WORKDAY_PROD_CATALOG requires DEV_DELIVER=0")
+        elif name in REGISTRY_SOURCES:
             forced = _force_due_registry(name, BOARDS_PER_SOURCE,
                                          kinds=ATS_KINDS if name == "ats" else None)
             if forced == 0:
@@ -433,7 +564,9 @@ def main():
         t0 = time.time()
         # Niche is queue-backed: one tick is a bounded slice, so drain the whole queue to get
         # the equivalent of the old walk-everything run.
-        if name == "niche":
+        if use_prod_workday_snapshot:
+            runs = _run_production_workday_snapshot(db)
+        elif name == "niche":
             runs = _drain_niche(db)
         elif name == "jobspy":
             runs = _run_jobspy(db)
@@ -446,15 +579,13 @@ def main():
             continue
 
         agg = {"fetched": 0, "candidates": 0, "deduped": 0, "written": 0, "embedded": 0, "pushed": 0}
-        dd = {"nontech": 0, "scam": 0, "malformed": 0}
+        dd = {"scam": 0, "malformed": 0}
         for stats in runs:
             d = stats.get("dropped") or {}
             for k in agg:
                 agg[k] += stats.get(k, 0) or 0
             for k in dd:
                 dd[k] += d.get(k, 0) or 0
-            for c, k in (stats.get("per_category") or {}).items():
-                per_category[c] = per_category.get(c, 0) + k
             for e, k in (stats.get("per_experience") or {}).items():
                 per_experience[e] = per_experience.get(e, 0) + k
         for k in agg:
@@ -467,6 +598,7 @@ def main():
     # --- Flush the inline pusher before the explicit deliver_pending sweep ---
     # The pusher thread drains asynchronously; give it a moment to finish sending what the
     # source ticks already queued before the harness's own sweep runs.
+    inline_push = {}
     if DELIVER:
         pusher = get_pusher()
         print("[pusher] waiting for inline push queue to drain...")
@@ -477,22 +609,12 @@ def main():
             time.sleep(0.5)
         print(f"[pusher] queue drained (remaining={pusher.qsize()})")
         pusher.stop(timeout=5)
-
-    # --- Embed note ---
-    # Embedding is now INLINE inside pipeline.ingest (embed_schemas_inline is called before
-    # the Mongo write). The old standalone embed sweep no longer exists. The 'embedded' count
-    # in each source's log line is the authoritative number; nothing to do here.
-    embedded = sum(
-        s.get("embedded", 0) or 0
-        for runs_list in [  # gather across all sources' run lists
-            [r for r in ([] if name not in ("ats","niche","jobspy","workday") else [])]
-            for name in SELECTED
-        ]
-        for s in runs_list
-    )
-    # Simpler: just sum from funnel (already accumulated above)
-    embedded = funnel.get("embedded", 0)
-    print(f"\n[embed] embedding is inline -- jobs embedded during ingest: {embedded}")
+        inline_push = pusher.stats()
+        print("[pusher] outcome: "
+              f"posted={inline_push['posted']} accepted={inline_push['accepted']} "
+              f"matched={inline_push['matched']} enqueued={inline_push['enqueued']} "
+              f"bot_failed={inline_push['bot_failed']} "
+              f"not_accepted={inline_push['not_accepted']}")
 
     # --- Deliver to the live bot ---
     delivered = failed = considered = null_pub = old_pub = 0
@@ -527,23 +649,25 @@ def main():
     print(f"  sources run       : {', '.join(SELECTED)}")
     print(f"  fetched (raw)     : {funnel['fetched']}")
     print(f"  cleaned/parsed    : {funnel['candidates']}   (dropped: "
-          f"nontech={funnel['nontech']}, scam={funnel['scam']}, malformed={funnel['malformed']})")
+          f"scam={funnel['scam']}, malformed={funnel['malformed']})")
     print(f"  deduped (repost)  : {funnel['deduped']}")
     print(f"  written to Mongo  : {funnel['written']}")
-    print(f"  embedded          : {embedded}")
+    print("  semantic handoff  : bounded evidence (hosted matcher runs on bot)")
     if DELIVER:
-        print(f"  delivered to bot  : {delivered}   (considered {considered}, failed {failed})")
-    if per_category:
-        print("  per category      :")
-        for c, k in sorted(per_category.items(), key=lambda x: -x[1]):
-            print(f"      {k:4d}  {c}")
+        print(f"  inline bot intake : {inline_push.get('accepted', 0)} accepted / "
+              f"{inline_push.get('posted', 0)} posted")
+        print(f"  personalized      : {inline_push.get('matched', 0)} matched / "
+              f"{inline_push.get('enqueued', 0)} enqueued")
+        print(f"  retry sweep       : {delivered} accepted   "
+              f"(considered {considered}, failed {failed})")
     if per_experience:
         print("  per experience    : " + ", ".join(
             f"{e}={k}" for e, k in sorted(per_experience.items(), key=lambda x: -x[1])))
     if DELIVER:
         print("\n  -> Now check your Telegram. The BOT applies its own filtering next: it")
-        print("     matches your categories + experience, applies the hourly cap + fingerprint")
-        print("     dedup, and sends what fits. Watch the bot's logs to see match/skip counts")
+        print("     runs the durable Groq/Voyage matcher + experience + job type + location,")
+        print("     applies pushed-event dedup, and sends every relevant/applicable match.")
+        print("     Watch the bot logs for async matcher completion and delivery counts.")
         print("     (that is how many of the delivered jobs actually reach your feed).")
 
 

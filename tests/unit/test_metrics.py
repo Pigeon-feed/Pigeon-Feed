@@ -28,7 +28,6 @@ def test_record_ingest_maps_stats_to_counters():
     lose a source just because that adapter doesn't report a vendor."""
     stats = {"fetched": 10, "deduped": 3, "written": 5, "reposts": 2,
              "dropped": {"nontech": 4, "scam": 1},
-             "per_category": {"software engineering and development": 3, "data science and ai": 2},
              "per_experience": {"entry": 4, "unknown": 1}}
     metrics.record_ingest("srcA", stats)
     assert _v("feed_jobs_fetched_total", {"source": "srcA", "platform": "?"}) == 10
@@ -36,8 +35,6 @@ def test_record_ingest_maps_stats_to_counters():
     assert _v("feed_jobs_written_total", {"source": "srcA", "platform": "?"}) == 5
     assert _v("feed_jobs_dropped_total", {"source": "srcA", "reason": "nontech"}) == 4
     assert _v("feed_jobs_dropped_total", {"source": "srcA", "reason": "scam"}) == 1
-    assert _v("feed_jobs_written_category_total",
-              {"source": "srcA", "category": "software engineering and development"}) == 3
     assert _v("feed_jobs_written_experience_total", {"source": "srcA", "experience_band": "entry"}) == 4
     assert _v("feed_reposts_total", {"source": "srcA"}) == 2
 
@@ -66,22 +63,21 @@ def test_record_ingest_splits_by_platform():
 
 
 def test_record_gate_counts_prepipeline_rejections():
-    """The India + tech gates run inside the adapter, so `fetched` starts AFTER them. Without
-    these two counters the funnel begins half-way through and the biggest filters are unseen."""
+    """The India gate runs inside the adapter, so `fetched` starts AFTER it. Without these
+    counters the funnel begins half-way through and the biggest filter is unseen. (The `not_tech`
+    gate went with the classifier on 2026-09-04.)"""
     ke = {"source": "ats", "platform": "keka.com"}
     seen0 = _v("feed_raw_items_seen_total", ke) or 0
     ind0 = _v("feed_gate_rejected_total", dict(ke, gate="not_india")) or 0
-    tec0 = _v("feed_gate_rejected_total", dict(ke, gate="not_tech")) or 0
 
-    metrics.record_gate("ats", "keka.com", seen=100, not_india=80, not_tech=15)
+    metrics.record_gate("ats", "keka.com", seen=100, not_india=80)
 
     assert (_v("feed_raw_items_seen_total", ke) or 0) == seen0 + 100
     assert (_v("feed_gate_rejected_total", dict(ke, gate="not_india")) or 0) == ind0 + 80
-    assert (_v("feed_gate_rejected_total", dict(ke, gate="not_tech")) or 0) == tec0 + 15
 
 
 def test_record_gate_is_fail_open():
-    metrics.record_gate("ats", None, seen=1, not_india=1, not_tech=0)   # must not raise
+    metrics.record_gate("ats", None, seen=1, not_india=1)   # must not raise
 
 
 def test_ungated_sources_still_report_what_they_read():

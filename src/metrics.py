@@ -4,7 +4,7 @@ feed is a LONG-LIVED process (apscheduler + an infinite enrichment loop), so we 
 pull endpoint with prometheus_client.start_http_server(9109); the host-native Grafana Alloy
 scrapes it (NOT pushgateway — that's for jobs too short-lived to be scraped, which feed is
 not). Metrics hang off the SAME canonical stats dict the pipeline already logs, so there's
-no recomputation. Cardinality rule: label only BOUNDED enums (source, category,
+no recomputation. Cardinality rule: label only BOUNDED enums (source,
 experience_band, reason, status, stage) — NEVER job_id/url/company/user_id.
 
 Degrades gracefully: if prometheus_client is missing the whole module becomes no-ops so
@@ -48,7 +48,6 @@ jobs_fetched = Counter("feed_jobs_fetched_total", "Raw items fetched pre-pipelin
 jobs_deduped = Counter("feed_jobs_deduped_total", "Items dropped as DB duplicates", ["source"])
 jobs_dropped = Counter("feed_jobs_dropped_total", "Items dropped in the gauntlet", ["source", "reason"])
 jobs_written = Counter("feed_jobs_written_total", "Jobs written to Mongo", ["source", "platform"])
-jobs_written_category = Counter("feed_jobs_written_category_total", "Jobs written by category", ["source", "category"])
 jobs_written_experience = Counter("feed_jobs_written_experience_total", "Jobs written by experience band", ["source", "experience_band"])
 reposts_total = Counter("feed_reposts_total", "Repost (age-laundering) hits", ["source"])
 # ONE TICK of one source, recorded by the orchestrator. `source` is the adapter name and
@@ -87,7 +86,7 @@ jobs_delivered = Counter("feed_jobs_delivered_total", "Delivery outcomes", ["sta
 errors_total = Counter("feed_errors_total", "Errors by component", ["service", "kind"])
 
 # --- The supply funnel above the pipeline -----------------------------------
-# The India gate and the tech-category gate run INSIDE the ATS and Workday adapters, before
+# The India gate runs INSIDE the ATS and Workday adapters, before
 # pipeline.ingest() ever sees a row. That means `jobs_fetched` already counts only the
 # survivors, and the two biggest filters in the system were invisible: you could see 76 fetched
 # and 1 written but never that 3,000 postings were read to get there.
@@ -103,7 +102,7 @@ raw_items_seen = Counter(
     ["source", "platform"])
 gate_rejected = Counter(
     "feed_gate_rejected_total", "Raw postings rejected by a pre-pipeline gate",
-    ["source", "platform", "gate"])          # gate: not_india | not_tech
+    ["source", "platform", "gate"])          # gate: not_india
 
 # --- Deliverability: can a written job ever reach a user? -------------------
 # Delivery is gated on published_time being within MAX_DELIVER_AGE_HOURS. A job written with
@@ -407,9 +406,6 @@ def record_ingest(source: str, stats: dict) -> None:
             if n:
                 jobs_deliverability.labels(source, str(plat), str(verdict)).inc(n)
 
-    for cat, n in (stats.get("per_category") or {}).items():
-        if n:
-            jobs_written_category.labels(source, cat).inc(n)
     for band, n in (stats.get("per_experience") or {}).items():
         if n:
             jobs_written_experience.labels(source, band).inc(n)
@@ -454,7 +450,7 @@ def record_listing_rows(source: str, platform: str, rows: int, new: int) -> None
         pass
 
 
-def record_gate(source: str, platform: str, seen: int, not_india: int, not_tech: int) -> None:
+def record_gate(source: str, platform: str, seen: int, not_india: int) -> None:
     """Record the pre-pipeline gate outcome for ONE board. Called from the adapter, which is
     the only place that still holds the rejected rows -- by the time the pipeline runs they
     are gone. Fail-open: a metrics error must never cost a board's jobs."""
@@ -463,8 +459,6 @@ def record_gate(source: str, platform: str, seen: int, not_india: int, not_tech:
             raw_items_seen.labels(source, platform).inc(seen)
         if not_india:
             gate_rejected.labels(source, platform, "not_india").inc(not_india)
-        if not_tech:
-            gate_rejected.labels(source, platform, "not_tech").inc(not_tech)
     except Exception:
         pass
 

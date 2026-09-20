@@ -46,6 +46,27 @@ def _meta(**kw):
     return m
 
 
+def test_skill_tags_are_not_promoted_to_role_evidence():
+    adapter = NicheAdapter(max_targets=1, detail_budget=0)
+    job = adapter._to_raw(_row(src="internshala", extra="UI Design, UX Design"),
+                          "internshala")
+    assert job.extra == "UI Design, UX Design"
+    assert job.role_evidence_raw == ""
+    assert job.role_evidence_source is None
+
+
+def test_explicit_niche_description_remains_role_evidence():
+    adapter = NicheAdapter(max_targets=1, detail_budget=0)
+    job = adapter._to_raw(_row(
+        src="internshala",
+        extra="UI Design",
+        role_evidence_raw="Responsibilities: Build Android services.",
+        role_evidence_source="internshala_description",
+    ), "internshala")
+    assert "Build Android services" in job.role_evidence_raw
+    assert job.role_evidence_source == "internshala_description"
+
+
 def _seed_all_due():
     """Seed the queue and make every target due NOW.
 
@@ -255,9 +276,9 @@ class TestRawJobMapping:
         _a, out = _drain([([_row(1, job_type="Internship")], [], _meta())], max_targets=1)
         assert out[0].job_type == "Internship"
 
-    def test_job_type_defaults_to_full_time(self):
+    def test_missing_job_type_stays_unknown(self):
         _a, out = _drain([([_row(1)], [], _meta())], max_targets=1)
-        assert out[0].job_type == "Full-time"
+        assert out[0].job_type is None
 
     def test_rows_missing_title_or_url_are_skipped(self):
         _a, out = _drain([([_row(1), _row(2, title=""), _row(3, url="")], [],
@@ -265,32 +286,12 @@ class TestRawJobMapping:
         assert len(out) == 1
 
 
-class TestClassificationOutcome:
-    """The point of dropping source_scoped: the classifier must judge on real signal."""
+class TestMixedIntakeIsKept:
+    """These platforms have no category filter of their own, so intake is mixed. That used to
+    need a classifier to judge each row; since 2026-09-04 mixed intake IS the point -- a
+    telecalling or personal-assistant role is supply for somebody, not noise to drop."""
 
-    def test_non_tech_title_is_dropped_without_the_blanket_trust(self):
-        from src.pipeline.categorize import classify_category
-        assert classify_category("Telecalling Executive", extra="Customer Support",
-                                 source_scoped=False) is None
-
-    def test_telecalling_now_drops_even_under_the_blanket_trust(self):
-        """This title used to be KEPT and relabelled software engineering whenever the source
-        was trusted, because neither "telecalling" (NON_TECH_RE only had "telecaller") nor
-        "customer support" was in the vocabulary."""
-        from src.pipeline.categorize import classify_category
-        assert classify_category("Telecalling Executive", extra="Customer Support",
-                                 source_scoped=True) is None
-
-    def test_blanket_trust_still_keeps_junk_the_vocabulary_cannot_name(self):
-        """...which is why source_scoped had to go rather than just growing the blocklist."""
-        from src.pipeline.categorize import classify_category
-        title, extra = "Personal Assistant", "Scheduling Calendar Management"
-        assert classify_category(title, extra=extra, source_scoped=False) is None
-        assert classify_category(title, extra=extra,
-                                 source_scoped=True) == "software engineering and development"
-
-    def test_extra_rescues_a_real_tech_job_the_title_alone_would_lose(self):
-        from src.pipeline.categorize import classify_category
-        assert classify_category("Application Development Internship",
-                                 extra="Software Development Debugging",
-                                 source_scoped=False) is not None
+    def test_the_adapter_no_longer_classifies_anything(self):
+        import src.adapters.niche as niche
+        assert not hasattr(niche.NicheAdapter, "source_scoped")
+        assert not hasattr(niche.NicheAdapter, "extra_is_prose")

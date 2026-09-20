@@ -7,11 +7,10 @@ Mongo collections ([`src/database/schemas.py`](../src/database/schemas.py),
 [`src/database/db.py`](../src/database/db.py)) and the SQLite tables
 ([`src/registry/db.py`](../src/registry/db.py)).
 
-> **Premise correction (important).** The registry is *not* the strain on the free-tier M0
-> Atlas cluster — it is a ~25 MB SQLite file that never touches Atlas. The pressure on M0 is
-> the **`jobs`** collection: every job carries a 384-dim embedding (~1.5 KB BinData) and is
-> held for the TTL window. That is why `jobs` has a short 10-day TTL and the registry lives
-> off-cluster.
+> **Current storage boundary (2026-09-10).** The registry is a local SQLite file and never touches
+> Atlas. The feed no longer creates or stores local job embeddings. Mongo `jobs` holds normalized
+> job facts plus at most 1,600 characters of bounded responsibility evidence; the bot owns cached
+> hosted occupation cards, Voyage vectors, reranks, and durable matcher state.
 
 ---
 
@@ -31,13 +30,14 @@ The pipeline is the **single writer** of this collection. Key fields:
 | `job_url` | str | Direct apply link. |
 | `source_url` | str | Original source tag (debugging). |
 | `source` | str | Origin domain/platform, e.g. `greenhouse`, `naukri.com`. Drives `quality_tier`. |
-| `category` | str | One of the 8 tech categories (see [pipeline-and-filtering](./pipeline-and-filtering.md)). |
 | `published_time` | datetime \| **None** | **Real posted date or `None`** — never `now()` as a guess. Drives the freshness gate. |
 | `experience_required` | str \| None | Normalized band. |
 | `dedup_key` | str | Fuzzy `company + normalized-title + location` key (location included so multi-location roles stay separate). |
 | `quality_tier` | str | Source-trust label: `verified_ats` \| `likely_real`. |
-| `embedding` | bytes \| None | 384-dim `bge-small-en-v1.5` vector as BSON BinData float32. Written INLINE by the pipeline, before the row is inserted. |
-| `embedding_status` | str | `pending` \| `done` \| `failed`. Normally `done` on insert; `pending` only when inline embedding failed, for the retry sweep. |
+| `role_evidence_text` | str \| None | At most 1,600 cleaned, role-neutral source characters selected from duties/responsibilities or structured work-function evidence. Never tailored to a user or role. |
+| `role_evidence_status` | str | `pending` \| `available` \| `unavailable`; an empty value never impersonates completed extraction. |
+| `role_evidence_route` | str \| None | Source and deterministic extraction route, for example `workday_description:responsibility_section`. |
+| `role_evidence_hash`, `role_evidence_version` | str \| None | Content-addressed identity and extractor version for hosted embedding/verifier caches. |
 | `status` | str | `pending` → `processing` → `processed` → (`failed`). Drives the pipeline handoff. |
 | `delivered` | bool | `True` once the delivery worker has pushed it (or `True` at write time if the source is ingest-only). |
 | `first_seen` | datetime | Earliest ingest of this role. |
@@ -45,10 +45,14 @@ The pipeline is the **single writer** of this collection. Key fields:
 | `expireAt` | datetime | TTL anchor: created + 10 days (`_RETENTION_DAYS`). |
 
 **Indexes** (`_create_indexes`): `(status, published_time)`, `(status, processing_started_at)`,
-`(status, location, job_type)` sparse, `(status, category)`, `(dedup_key)` sparse,
-`(status, delivered)` (delivery poll), and the **TTL index** `(expireAt)` with
+`(status, location, job_type)` sparse, `(dedup_key)` sparse, `(status, delivered)` (delivery
+poll), and the **TTL index** `(expireAt)` with
 `expireAfterSeconds=0` — Mongo deletes each job when `now > expireAt`. This TTL replaced the
 old `clear_expired_jobs` janitor cron (that method survives but is superseded).
+
+`category` may exist on legacy rows, but it is no longer written or used as role truth. Search
+query, platform slug, and source metadata are retrieval provenance only; the bot independently
+decides role relevance from job evidence.
 
 ### `seen_jobs` — the gap-aware repost ledger
 
@@ -151,9 +155,10 @@ catalog fingerprint.
 - **TTL on the doc, not a cron.** `expireAt` + a Mongo TTL index makes retention self-managing
   and removes a moving part. Retention was cut 14 → 10 days because repost memory moved to the
   longer-lived `seen_jobs` ledger, so the `jobs` docs don't need to live as long.
-- **Embeddings as BinData, local model.** float32 BinData is ~3× smaller than a raw array, and
-  a local `bge-small-en-v1.5` (fastembed ONNX) keeps the 1 GB ARM box under budget with no vector-DB
-  dependency — matching is in-app cosine on the bot side. See [pipeline-and-filtering](./pipeline-and-filtering.md).
+- **No semantic model on the feed.** The local BGE/ONNX dependency and job-vector fields were
+  removed in the hosted matcher cutover. The feed stores deterministic bounded role evidence;
+  the bot owns cached Groq/Voyage semantics. See
+  [the matcher feed contract](./job-centric-matcher-feed-contract-2026-09-09.md).
 - **`quality_tier` is source-trust only.** The old `verified/likely/low/ghost` scheme and its
   brittle ghost heuristics were retired; the field now carries just `verified_ats` /
   `likely_real`. See [decisions-log](./decisions-log.md).

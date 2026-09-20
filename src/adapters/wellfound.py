@@ -8,8 +8,6 @@ from src.adapters.base import RawJob
 class WellfoundAdapter:
     name = "wellfound"
     needs_enrichment = False
-    source_scoped = True   # /role/l/{role}/india pages are tech-scoped by construction
-    extra_is_prose = False
 
     def __init__(self, roles: Optional[list] = None):
         self.roles = roles
@@ -27,7 +25,7 @@ class WellfoundAdapter:
                 title=title,
                 url=url,
                 company="",
-                location=r.get("location") or "India",
+                location=r.get("location") or "",
                 job_type=r.get("job_type") or "Full-time",
                 published=r.get("published"),   # already epoch->datetime in the fetcher
                 source="wellfound.com",

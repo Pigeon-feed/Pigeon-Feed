@@ -160,6 +160,30 @@ class TestZohoDateOrder:
         assert ats._zoho_date(None) is None
 
 
+# --------------------------------------------------------------- SmartRecruiters duties
+def test_smartrecruiters_fetches_duties_even_when_board_experience_is_present(monkeypatch):
+    from src.config import Config
+    monkeypatch.setattr(Config, "ATS_SR_MAX_DETAIL_FETCHES", 1, raising=False)
+    monkeypatch.setattr(ats.time, "sleep", lambda *_: None)
+    summary = {
+        "content": [{
+            "id": "p1", "name": "Backend Engineer",
+            "location": {"city": "Pune", "country": "in"},
+            "experienceLevel": {"label": "Entry-level"},
+        }],
+        "totalFound": 1,
+    }
+    monkeypatch.setattr(ats, "_get_text_with_etag",
+                        lambda *a, **k: (summary, None))
+    monkeypatch.setattr(ats, "_get_json", lambda *a, **k: {
+        "jobAd": {"sections": {"jobDescription": {
+            "text": "Responsibilities: Build payment APIs."
+        }}}
+    })
+    _name, jobs, _etag = ats.fetch_smartrecruiters("acme")
+    assert "Build payment APIs" in jobs[0]["role_evidence_raw"]
+
+
 # --------------------------------------------------------------- pagination
 class TestSmartRecruitersPagination:
     """limit=100 with no offset loop truncated 62 of 97 India boards (85% of postings)."""
@@ -176,6 +200,8 @@ class TestSmartRecruitersPagination:
     @pytest.fixture(autouse=True)
     def _no_detail_gets(self, monkeypatch):
         monkeypatch.setattr(ats, "smartrecruiters_exp", lambda *a, **k: "3+ years")
+        from src.config import Config
+        monkeypatch.setattr(Config, "ATS_SR_MAX_DETAIL_FETCHES", 0, raising=False)
 
     def test_fetches_past_the_first_page(self, monkeypatch):
         route = self._paged(250)
@@ -260,9 +286,28 @@ class TestNeverFakesNow:
 
     def test_ashby_reads_publishedat(self, stub_http):
         stub_http({"ashbyhq.com": {"jobs": [
-            {"title": "Engineer", "jobUrl": "https://x/1", "publishedAt": "2026-07-01T00:00:00Z"}]}})
+            {"title": "Engineer", "jobUrl": "https://x/1",
+             "descriptionPlain": "Responsibilities: Build APIs.",
+             "publishedAt": "2026-07-01T00:00:00Z"}]}})
         _n, jobs, _e = ats.fetch_ashby("acme")
         assert jobs[0]["published"] == datetime(2026, 7, 1, tzinfo=timezone.utc)
+        assert jobs[0]["role_evidence_raw"] == "Responsibilities: Build APIs."
+        assert jobs[0]["role_evidence_source"] == "ashby_description"
+
+    def test_lever_includes_duties_from_list_sections(self, stub_http):
+        stub_http({"lever.co": [{
+            "text": "Backend Engineer",
+            "hostedUrl": "https://jobs.lever.co/acme/1",
+            "createdAt": 1788211200000,
+            "descriptionPlain": "Join our engineering team.",
+            "lists": [
+                {"text": "What you'll do", "content": "<ul><li>Build payment APIs.</li></ul>"},
+                {"text": "Qualifications", "content": "<ul><li>Five years experience.</li></ul>"},
+            ],
+        }]})
+        _n, jobs, _e = ats.fetch_lever("acme")
+        assert "What you'll do" in jobs[0]["role_evidence_raw"]
+        assert "Build payment APIs" in jobs[0]["role_evidence_raw"]
 
     def test_missing_date_is_none_not_now(self, stub_http):
         stub_http({"ashbyhq.com": {"jobs": [{"title": "Engineer", "jobUrl": "https://x/1"}]}})

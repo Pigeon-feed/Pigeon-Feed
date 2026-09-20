@@ -376,13 +376,11 @@ class TestTheSeam:
         from src.sources import jobspy as js
         assert js.native_fetcher_for("linkedin") is li.fetch_target
 
-    def test_indeed_stays_on_jobspy(self):
-        """Indeed is the one board jobspy still serves, and that is deliberate -- its scraper
-        reads a GraphQL endpoint that returns a full page at a time and it has been tested
-        rigorously. Naukri left for its own client 2026-08-08 (see test_naukri_source.py); the
-        seam is per-site precisely so one board can move without the others."""
+    def test_indeed_and_naukri_each_have_a_native_client(self):
+        """Indeed moved to a DATE-sorted native path for broad discovery; Naukri has its own
+        token-aware path.  The seam remains per-site."""
         from src.sources import jobspy as js
-        assert js.native_fetcher_for("indeed") is None
+        assert js.native_fetcher_for("indeed") is not None
         assert js.native_fetcher_for("naukri") is not None
 
     def test_there_is_no_fallback_to_jobspy_for_linkedin(self):
@@ -494,10 +492,13 @@ class TestTheSweepMeetsTheFreshnessTarget:
     TARGET_HOURS = 3.0           # the outer edge of what the product tolerates
 
     def _targets(self):
-        """LinkedIn's OWN term list. It is wider than the shared base: 27 terms were measured
-        on this board (and only this board) in the second probe round, all 27 paying."""
+        """The actual target matrix, including country-only cross-domain probes.
+
+        Multiplying every term by every city overstates the queue now that unproven terms start
+        at India-only and earn city expansion from measured incremental yield.
+        """
         from src.sources import jobspy as js
-        return len(js.terms_for("linkedin")) * len(js.DEFAULT_LOCATIONS)
+        return len(js.seed_specs(sites=["linkedin"]))
 
     def _sweep_hours(self, latency, concurrency, budget):
         from src.config import Config

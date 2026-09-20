@@ -4,7 +4,6 @@ Replaces the two divergent paths (notifier/bot_api_client.send_processed_job_ale
 job_worker.send_job_alert_to_bot). Synchronous (the delivery worker runs on a
 scheduler thread), posts a processed job to the bot's /api/v1/job-alert endpoint.
 """
-import base64
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
@@ -21,9 +20,8 @@ def _dt_to_str(v):
 def job_payload(doc: Dict) -> Dict:
     """Map a job document to the bot's job-alert payload.
 
-    `embedding`, `source` and `quality_tier` are included because the bot re-read every job from
-    Mongo purely to get them -- one extra round trip per job, so ~901 on a big tick. The vector
-    is base64 of the raw BinData bytes; the bot re-attaches the BSON subtype on the other side.
+    The bounded responsibility evidence is included so the bot can build one cached, target-free
+    occupation card before comparing it with user intents.
     """
     payload = {
         "id": doc.get("_id"),
@@ -31,10 +29,12 @@ def job_payload(doc: Dict) -> Dict:
         "title": doc.get("title"),
         "job_url": doc.get("job_url"),
         "company": doc.get("company"),
-        "category": doc.get("category"),
         "location": doc.get("location"),
         "job_type": doc.get("job_type"),
         "job_types": doc.get("job_types") or [],
+        "job_type_raw": doc.get("job_type_raw"),
+        "job_type_source": doc.get("job_type_source"),
+        "job_type_confidence": doc.get("job_type_confidence"),
         "experience_required": doc.get("experience_required"),
         # HOW that number was obtained: 'jd' | 'structured' | 'board_label' | 'title' | None.
         # The bot gates delivery on experience, and the gate is only allowed to drop a job
@@ -51,16 +51,17 @@ def job_payload(doc: Dict) -> Dict:
         "quality_tier": doc.get("quality_tier"),
         "published_time": _dt_to_str(doc.get("published_time")),
         "staffing_shell": bool(doc.get("staffing_shell")),
+        "retrieval_target_id": doc.get("retrieval_target_id"),
+        "retrieval_query": doc.get("retrieval_query"),
+        "retrieval_query_kind": doc.get("retrieval_query_kind"),
+        "retrieval_vocabulary_version": doc.get("retrieval_vocabulary_version"),
+        "retrieval_role_id": doc.get("retrieval_role_id"),
+        "role_evidence_text": doc.get("role_evidence_text"),
+        "role_evidence_status": doc.get("role_evidence_status"),
+        "role_evidence_route": doc.get("role_evidence_route"),
+        "role_evidence_hash": doc.get("role_evidence_hash"),
+        "role_evidence_version": doc.get("role_evidence_version"),
     }
-    vec = doc.get("embedding")
-    if vec is not None:
-        try:
-            payload["embedding_b64"] = base64.b64encode(bytes(vec)).decode("ascii")
-        except Exception:
-            # A job without its vector still matches on experience and location. Losing the
-            # whole delivery over an encoding problem would be far worse.
-            logger.warning("Could not encode a job vector for delivery", extra={
-                "service": "Delivery", "job_id": doc.get("_id")})
     return payload
 
 

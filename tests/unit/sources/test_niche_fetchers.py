@@ -267,6 +267,11 @@ def _cs_job(i=1, **kw):
 
 
 class TestCutshortTarget:
+    def test_blank_skill_is_the_generic_jobs_feed(self):
+        s = _Session([("cutshort.io", _Resp(text=_cutshort_html([])))])
+        niche.fetch_target(s, _target("cutshort", "skill", ""), all_new)
+        assert s.calls[-1] == "https://cutshort.io/jobs"
+
     def test_listing_rows_are_deferred_not_emitted(self):
         """Cutshort's listing carries no date at all, and a job with no date can never pass the
         delivery gate. It is held unresolved rather than ingested, because `add_jobs` upserts
@@ -443,6 +448,11 @@ class TestInternshalaTarget:
         s = _Session([("internshala.com", _Resp(text=_cards(1)))])
         niche.fetch_target(s, _target("internshala", "jobs", "it-jobs", page=1), all_new)
         assert s.calls[-1] == "https://internshala.com/jobs/it-jobs/"
+
+    def test_blank_slug_is_the_generic_country_feed_without_a_double_slash(self):
+        s = _Session([("internshala.com", _Resp(text=_cards(1)))])
+        niche.fetch_target(s, _target("internshala", "jobs", "", page=2), all_new)
+        assert s.calls[-1] == "https://internshala.com/jobs/page-2/"
 
 
 # --------------------------------------------------------------------------- seeding / policy

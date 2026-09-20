@@ -50,6 +50,18 @@ class DeliveryPusher:
         self._db = db
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
+        self._stats_lock = threading.Lock()
+        self._stats = {
+            "batches": 0,
+            "posted": 0,
+            "accepted": 0,
+            "accepted_async": 0,
+            "deferred": 0,
+            "matched": 0,
+            "enqueued": 0,
+            "bot_failed": 0,
+            "not_accepted": 0,
+        }
 
     # --- producer side (called from the ingest path) ---
 
@@ -100,6 +112,10 @@ class DeliveryPusher:
             try:
                 self._deliver(client, db, payloads)
             except Exception:
+                with self._stats_lock:
+                    self._stats["batches"] += 1
+                    self._stats["posted"] += len(payloads)
+                    self._stats["not_accepted"] += len(payloads)
                 logger.exception("Delivery push failed", extra={
                     "event": "push_failed", "service": "Delivery"})
             finally:
@@ -110,15 +126,25 @@ class DeliveryPusher:
             ok, body = client.post_job_alerts(payloads)
             ids = [p["id"] for p in payloads if p.get("id")]
             accepted = []
+            deferred = []
             if ok and ids and db is not None:
-                # Flip `delivered` only on a confirmed 200. On any failure the rows stay
-                # False and the retry sweep re-sends them -- the whole reason the sweep
-                # survives. AUDIT #10 (2026-08-12): the bot now returns the ids it failed to
-                # accept (`failed_ids`), so exactly the accepted jobs are marked delivered.
-                # An old bot build omits the field: on a 200 the whole batch is accepted
-                # (the historical behaviour). A rejected job stays undelivered -> retried.
-                failed_ids = set((body or {}).get("failed_ids") or [])
-                accepted = [j for j in ids if j not in failed_ids]
+                # HTTP 200 only says the endpoint answered.  Intake protocol v2 names the
+                # jobs whose matching decision actually completed.  Never infer acceptance
+                # as "everything except failed": an asynchronous matcher can legitimately
+                # defer a job, and marking that row delivered would permanently remove it
+                # from the retry sweep before any user decision existed.
+                body = body or {}
+                declared = body.get("accepted_ids")
+                if body.get("intake_protocol") == 2 and isinstance(declared, list):
+                    accepted_set = {str(j) for j in declared if j is not None}
+                    accepted = [j for j in ids if str(j) in accepted_set]
+                    deferred_set = {str(j) for j in (body.get("deferred_ids") or [])
+                                    if j is not None}
+                    deferred = [j for j in ids if str(j) in deferred_set]
+                else:
+                    logger.warning("Bot response lacked explicit intake acknowledgement", extra={
+                        "event": "intake_protocol_missing", "service": "Delivery",
+                        "jobs": len(payloads)})
                 if accepted:
                     from datetime import datetime, timezone
                     db.jobs.update_many({"_id": {"$in": accepted}},
@@ -131,6 +157,17 @@ class DeliveryPusher:
             # `accepted` is empty when we never got far enough to compute it (no ids in the
             # batch, or no db handle). In that case a 200 still means the bot took the batch.
             n_ok = len(accepted) if accepted else (len(payloads) if ok and not ids else 0)
+            body = body or {}
+            with self._stats_lock:
+                self._stats["batches"] += 1
+                self._stats["posted"] += len(payloads)
+                self._stats["accepted"] += n_ok
+                self._stats["accepted_async"] += int(body.get("accepted_async") or 0)
+                self._stats["deferred"] += len(deferred)
+                self._stats["matched"] += int(body.get("matched") or 0)
+                self._stats["enqueued"] += int(body.get("enqueued") or 0)
+                self._stats["bot_failed"] += int(body.get("failed") or 0)
+                self._stats["not_accepted"] += len(payloads) - n_ok
             if n_ok:
                 metrics.jobs_delivered.labels("delivered").inc(n_ok)
             if len(payloads) - n_ok:
@@ -142,12 +179,20 @@ class DeliveryPusher:
                 # "we sent it and got a 200" (B9: the delivered count was ~9x optimistic).
                 "matched": (body or {}).get("matched"),
                 "enqueued": (body or {}).get("enqueued"),
+                "accepted_async": (body or {}).get("accepted_async"),
+                "matching_status": (body or {}).get("matching_status"),
+                "deferred": len(deferred),
                 "bot_failed": (body or {}).get("failed")})
 
     # --- introspection ---
 
     def qsize(self) -> int:
         return self._q.qsize()
+
+    def stats(self) -> dict:
+        """Process-lifetime delivery outcome counters for diagnostics and manual E2E runs."""
+        with self._stats_lock:
+            return dict(self._stats)
 
 
 # Process-wide instance. The pipeline hands batches to this; main.py starts the thread.

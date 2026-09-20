@@ -274,7 +274,7 @@ def _card_row(card, location, now=None):
         "company": _text(card.find("h4", class_="base-search-card__subtitle")),
         # Measured 91.7% "City, State, India" over 60 fresh jobs -- LinkedIn states the city
         # itself, so none of Indeed's query-city reconstruction is needed here.
-        "location": _text(card.find("span", class_="job-search-card__location")) or "India",
+        "location": _text(card.find("span", class_="job-search-card__location")) or "",
         "published": published,
         "posted_text": posted_text,
         # LinkedIn has no second "refreshed" clock the way Indeed does, so there is nothing
@@ -327,6 +327,8 @@ def _apply_detail(row, detail):
         if from_jd:
             row["experience"], row["experience_source"] = from_jd, "jd"
         row["extra"] = desc[:400]
+        row["role_evidence_raw"] = desc[:8000]
+        row["role_evidence_source"] = "linkedin_description"
     sen = (detail.get("seniority") or "").strip()
     if not row.get("experience") and sen:
         # A weaker signal than the JD, so it is only consulted when the JD said nothing -- and
@@ -452,8 +454,8 @@ def _fetch(filter_new, http, want, hours, budget, term, location, now):
                       "sortBy": "DD"}
             if hours > 0:
                 params["f_TPR"] = f"r{hours * 3600}"
-            status, body = http(SEARCH_URL, params)
             meta["pages"] += 1
+            status, body = http(SEARCH_URL, params)
             bad = _verdict_for_status(status)
             if bad:
                 meta.update(verdict=bad, blocked_reason=f"HTTP {status} on search")

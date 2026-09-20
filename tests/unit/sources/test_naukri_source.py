@@ -113,7 +113,7 @@ class TestParsing:
         assert row["src"] == "naukri"
 
     def test_published_is_exact_not_relative(self):
-        """`createdDate` is epoch millis. This is the field the whole product is built on."""
+        """The raw created/refreshed clock preserves exact epoch milliseconds."""
         when, label = nk._published(ROWS[0])
         assert when is not None and when.tzinfo is timezone.utc
         assert when == datetime.fromtimestamp(ROWS[0]["createdDate"] / 1000, tz=timezone.utc)
@@ -122,6 +122,20 @@ class TestParsing:
     def test_every_fixture_row_has_a_date(self):
         """LinkedIn loses the date on ~98% of fresh jobs. Naukri must lose none."""
         assert all(nk._published(r)[0] is not None for r in ROWS)
+
+    def test_refreshed_old_job_uses_id_day_as_original_publication(self):
+        raw = dict(ROWS[0], jobId="141125032257",
+                   createdDate=datetime(2026, 8, 8, 10, tzinfo=timezone.utc).timestamp() * 1000)
+        published, refreshed = nk._publication_clocks(raw)
+        assert published == datetime(2025, 11, 13, 18, 30, tzinfo=timezone.utc)
+        assert refreshed == datetime(2026, 8, 8, 10, tzinfo=timezone.utc)
+
+    def test_same_day_id_keeps_the_precise_created_timestamp(self):
+        raw = dict(ROWS[0], jobId="080826012390",
+                   createdDate=datetime(2026, 8, 8, 10, tzinfo=timezone.utc).timestamp() * 1000)
+        published, refreshed = nk._publication_clocks(raw)
+        assert published == datetime(2026, 8, 8, 10, tzinfo=timezone.utc)
+        assert refreshed is None
 
     def test_missing_created_date_is_none_not_a_guess(self):
         when, label = nk._published({"footerPlaceholderLabel": "3 Days Ago"})
@@ -368,6 +382,25 @@ class TestFetch:
         gids = [v for k, v in http.calls[0]["params"] if k == "functionAreaIdGid"]
         assert sorted(gids) == sorted(nk.DEPARTMENTS)
 
+    def test_all_department_discovery_does_not_stop_on_one_promoted_old_row(self):
+        newest = max(r["createdDate"] for r in ROWS)
+        fresh = dict(ROWS[0], createdDate=newest, jobId="fresh-1", jdURL="/fresh-1")
+        old = dict(ROWS[0], createdDate=newest - 48 * 3.6e6,
+                   jobId="old-promoted", jdURL="/old-promoted")
+        second = dict(ROWS[0], createdDate=newest, jobId="fresh-2", jdURL="/fresh-2")
+        first_page = json.dumps({"jobDetails": [old, fresh] + [dict(fresh, jobId=f"x{i}",
+                                                                    jdURL=f"/x{i}")
+                                                              for i in range(98)]})
+        second_page = json.dumps({"jobDetails": [second]})
+        http = http_returning((200, first_page), (200, second_page))
+        rows, meta = nk.fetch_target({"slug": make_slug("dept:all", "India")}, keep_all,
+                                     http=http, hours=6, results=101,
+                                     now=datetime.fromtimestamp(newest / 1000,
+                                                                tz=timezone.utc))
+        assert len(http.calls) == 2
+        assert any(r["id"] == "fresh-2" for r in rows)
+        assert meta["pages"] == 2
+
     def test_rows_carry_the_source_tag_for_the_location(self):
         rows, _ = nk.fetch_target({"slug": make_slug("x", "Pune, India")}, keep_all,
                                   http=http_returning((200, SEARCH_JSON)),
@@ -402,6 +435,10 @@ class TestWiring:
         from src.sources.jobspy import results_for
         assert results_for("naukri") == 100
 
-    def test_naukri_runs_the_full_term_matrix(self):
+    def test_naukri_keeps_the_established_matrix_and_uses_site_specific_probes(self):
         from src.sources.jobspy import terms_for
-        assert len(terms_for("naukri")) == len(terms_for("linkedin")) == 146
+        from src.sources.query_vocabulary import SITE_ROLE_PROBES
+        established = set(terms_for("naukri")) - set(SITE_ROLE_PROBES["naukri"])
+        assert established <= set(terms_for("linkedin"))
+        assert set(SITE_ROLE_PROBES["naukri"]) <= set(terms_for("naukri"))
+        assert terms_for("naukri") != terms_for("linkedin"), "queries are site-specific"

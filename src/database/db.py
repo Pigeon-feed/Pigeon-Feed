@@ -111,34 +111,19 @@ class Database:
             [("status", ASCENDING), ("location", ASCENDING), ("job_type", ASCENDING)],
             sparse=True
         )
-        self.jobs.create_index([("status", ASCENDING), ("category", ASCENDING)])
         self.jobs.create_index([("dedup_key", ASCENDING)], sparse=True)
         # Phase 1 delivery poll: {status: processed, delivered: false}. The `delivered`
         # field and the `expireAt` TTL index land in Stage G / Stage I; this index is
         # prepared here so the delivery worker's poll is covered from day one.
         self.jobs.create_index([("status", ASCENDING), ("delivered", ASCENDING)])
-        # Rows with NO vector. There is no embedding sweep any more (removed 2026-08-10 --
-        # embedding is inline in pipeline.ingest), so this is no longer a queue that drains:
-        # it is the "which rows are broken" lookup, and it should always return nothing.
-        # Covers `failed` as well as `pending`, because a failed row is now the common case of
-        # the two and an index that missed it would send that count to a collection scan.
-        # PARTIAL, so it stays tiny as the jobs collection grows.
-        #
-        # EXPLICITLY NAMED, and this matters. The old index was auto-named `embedding_status_1`
-        # with `partialFilterExpression: {embedding_status: "pending"}`. Mongo refuses to
-        # recreate an existing index NAME with a different filter (IndexKeySpecsConflict, code
-        # 86) -- and because `_create_indexes` runs unguarded inside `Database.__new__`, that
-        # error does not degrade anything, it makes the whole service fail to construct a
-        # Database. Caught for real when this change first ran against the dev cluster.
-        # A new name sidesteps the conflict; the legacy index is then dropped separately so a
-        # failure to drop it costs a little disk and nothing else.
-        self.jobs.create_index(
-            [("embedding_status", ASCENDING)], name="embedding_status_novector",
-            partialFilterExpression={"embedding_status": {"$in": ["pending", "failed"]}})
+        # Dead since 2026-09-04: `category` no longer exists on a job, so this compound index
+        # can never be used and costs a write on every insert plus its share of the M0 index
+        # budget. Dropped best-effort, same as the one below -- a failure to drop costs a little
+        # disk and nothing else.
         try:
-            self.jobs.drop_index("embedding_status_1")
+            self.jobs.drop_index("status_1_category_1")
         except Exception:
-            pass        # already gone, or a fresh cluster that never had it
+            pass
         # The `detail_status: pending` sweep runs every DETAIL_ENRICH_MINUTES (4) -- 360 times a
         # day -- and had no index at all, so each run was a full collection scan. Partial, so it
         # indexes only the rows the sweep is looking for.
@@ -250,7 +235,8 @@ class Database:
         )
 
     # ------------------------------------------------------------------ Jobs
-    def add_jobs(self, jobs: List[JobSchema], per_platform: Optional[dict] = None) -> int:
+    def add_jobs(self, jobs: List[JobSchema], per_platform: Optional[dict] = None,
+                 inserted_ids: Optional[set] = None) -> int:
         """Bulk insert new jobs if they don't already exist (based on job_url).
 
         `per_platform`, when given, is filled in with the count of rows ACTUALLY INSERTED per
@@ -295,26 +281,53 @@ class Database:
                         # already succeeded.
                         logger.warning("Could not attribute inserts per platform", extra={
                             "service": "Database", "operation": "add_jobs"})
+                if inserted_ids is not None:
+                    for idx in (result.upserted_ids or {}):
+                        inserted_ids.add(str(batch[int(idx)].id))
 
         return total_inserted
 
-    def dedup_and_ledger(self, schemas, now=None, gap_days: Optional[int] = None):
+    def dedup_and_ledger(self, schemas, now=None, gap_days: Optional[int] = None, *,
+                         record: bool = True):
         """Gap-aware ledger dedup (replaces the old jobs-collection dedup + record_reposts).
 
         For each schema (needs .dedup_key + .source):
           - collapse WITHIN-batch by key, preferring an ATS-sourced member on a collision;
-          - a key last seen in the `seen_jobs` ledger within `gap_days` -> DROP (a recent /
-            continuous repost we already delivered);
-          - a key unseen, or last seen >= gap_days ago -> SURVIVOR (new, or a new-cycle repost
-            after a real gap -> treated as fresh, NOT demoted).
-        Records the ledger (first_seen/last_seen/repost_count) for EVERY key seen this run.
+          - a key with a delivery-eligible sighting within `gap_days` -> DROP (a recent /
+            continuous repost that entered the delivery pipeline);
+          - a key with no such sighting, or one older than `gap_days` -> SURVIVOR.
+
+        Observation and delivery suppression are deliberately separate. An ATS can expose a job
+        for months and may first be discovered after its 24-hour delivery window. That stale
+        sighting updates ``last_seen`` for diagnostics, but MUST NOT suppress a later fresh
+        LinkedIn/Indeed copy of the same opening. The old implementation used ``last_seen`` for
+        both facts, so every stale ATS poll renewed the suppression clock forever.
+
+        Records first/last observation for every key. ``last_delivery_eligible_at`` advances only
+        for a row whose real publish time is still inside the delivery window.
         Returns (survivors, reposts_dropped). Ledger write is best-effort.
         """
         now = now or datetime.now(timezone.utc)
         gap_days = gap_days if gap_days is not None else getattr(Config, "LEDGER_GAP_DAYS", 21)
         from src.pipeline.quality import is_ats_source
 
-        # within-batch collapse, ATS preferred on collision; keyless kept as-is
+        max_age = timedelta(hours=float(getattr(Config, "MAX_DELIVER_AGE_HOURS", 24)))
+
+        def _delivery_eligible(schema):
+            # ``delivered=True`` is also how ingest-only sources are represented before write.
+            if bool(getattr(schema, "delivered", False)):
+                return False
+            published = getattr(schema, "published_time", None)
+            if published is None:
+                return False
+            if published.tzinfo is None:
+                published = published.replace(tzinfo=timezone.utc)
+            age = now - published
+            return timedelta(0) <= age <= max_age
+
+        # Within-batch collapse. A fresh delivery-eligible copy beats a stale one; ATS source
+        # quality is only the tie-breaker. Otherwise a stale ATS row can hide a fresh aggregator
+        # row in the very batch where the latter should be rescued.
         within, keyless = {}, []
         for s in schemas:
             k = getattr(s, "dedup_key", None)
@@ -324,20 +337,32 @@ class Database:
             cur = within.get(k)
             if cur is None:
                 within[k] = s
-            elif is_ats_source(getattr(s, "source", "")) and not is_ats_source(getattr(cur, "source", "")):
-                within[k] = s
+            else:
+                candidate_fresh = _delivery_eligible(s)
+                current_fresh = _delivery_eligible(cur)
+                if candidate_fresh and not current_fresh:
+                    within[k] = s
+                elif (candidate_fresh == current_fresh
+                      and is_ats_source(getattr(s, "source", ""))
+                      and not is_ats_source(getattr(cur, "source", ""))):
+                    within[k] = s
         keys = list(within.keys())
 
-        # ledger lookup: last_seen per key
-        last_seen = {}
+        # Only prior delivery-eligible sightings suppress cross-source copies. Do not fall back to
+        # legacy ``last_seen``: that field is contaminated by stale polls, which is the defect
+        # this migration fixes. The trade-off is one possible duplicate immediately after deploy,
+        # which is safer than up to 21 days of silent recall loss.
+        last_delivery_eligible = {}
         for i in range(0, len(keys), 500):
-            for d in self.seen_jobs.find({"_id": {"$in": keys[i:i + 500]}}, {"last_seen": 1}):
-                last_seen[d["_id"]] = d.get("last_seen")
+            for d in self.seen_jobs.find(
+                    {"_id": {"$in": keys[i:i + 500]}},
+                    {"last_delivery_eligible_at": 1}):
+                last_delivery_eligible[d["_id"]] = d.get("last_delivery_eligible_at")
 
         cutoff = now - timedelta(days=gap_days)
         survivors, reposts = list(keyless), 0
         for k in keys:
-            ls = last_seen.get(k)
+            ls = last_delivery_eligible.get(k)
             if ls is not None and ls.tzinfo is None:
                 ls = ls.replace(tzinfo=timezone.utc)
             if ls is not None and ls >= cutoff:
@@ -345,24 +370,58 @@ class Database:
             else:
                 survivors.append(within[k])  # new, or a new-cycle repost after a gap -> fresh
 
-        # record the ledger for every key seen this run (survivors + reposts)
-        if keys:
-            def _uop(k):
-                return ({"_id": k},
-                        {"$set": {"last_seen": now}, "$inc": {"repost_count": 1},
-                         "$setOnInsert": {"first_seen": now}})
-            try:
-                self.seen_jobs.bulk_write(
-                    [UpdateOne(f, u, upsert=True) for f, u in map(_uop, keys)], ordered=False)
-            except Exception:
-                # mongomock's older bulk builder rejects pymongo's UpdateOne(sort=...) kwarg;
-                # fall back to per-doc upserts (still best-effort — never break ingest).
-                try:
-                    for f, u in map(_uop, keys):
-                        self.seen_jobs.update_one(f, u, upsert=True)
-                except Exception:
-                    logger.exception("seen_jobs ledger write failed", extra={"service": "Database"})
+        if record:
+            self.record_seen_jobs(list(within.values()), now=now)
         return survivors, reposts
+
+    def record_seen_jobs(self, schemas, *, now=None) -> None:
+        """Record observations only after the corresponding job write succeeded.
+
+        Dedup must inspect the ledger before writing jobs, but advancing the ledger before the
+        jobs write creates a loss window: a failed insert is treated as a repost on retry. The
+        pipeline therefore calls ``dedup_and_ledger(record=False)``, commits jobs, then invokes
+        this method. Direct/test callers keep the historical atomic-looking API via
+        ``record=True``.
+        """
+        now = now or datetime.now(timezone.utc)
+        max_age = timedelta(hours=float(getattr(Config, "MAX_DELIVER_AGE_HOURS", 24)))
+        by_key = {}
+        for schema in schemas:
+            key = getattr(schema, "dedup_key", None)
+            if key:
+                by_key[str(key)] = schema
+        if not by_key:
+            return
+
+        def _delivery_eligible(schema):
+            if bool(getattr(schema, "delivered", False)):
+                return False
+            published = getattr(schema, "published_time", None)
+            if published is None:
+                return False
+            if published.tzinfo is None:
+                published = published.replace(tzinfo=timezone.utc)
+            return timedelta(0) <= now - published <= max_age
+
+        def _uop(item):
+            key, schema = item
+            update = {"$set": {"last_seen": now}, "$inc": {"repost_count": 1},
+                      "$setOnInsert": {"first_seen": now}}
+            if _delivery_eligible(schema):
+                update["$set"]["last_delivery_eligible_at"] = now
+            return ({"_id": key}, update)
+
+        items = list(by_key.items())
+        try:
+            self.seen_jobs.bulk_write(
+                [UpdateOne(f, u, upsert=True) for f, u in map(_uop, items)], ordered=False)
+        except Exception:
+            # mongomock's older bulk builder rejects pymongo's UpdateOne(sort=...) kwarg.
+            try:
+                for f, u in map(_uop, items):
+                    self.seen_jobs.update_one(f, u, upsert=True)
+            except Exception:
+                logger.exception("seen_jobs ledger write failed", extra={"service": "Database"})
 
     def update_job_status(self, job_id: str, new_status: str, error_message: Optional[str] = None):
         """
@@ -460,12 +519,6 @@ class Database:
         ]
         SENSITIVE_PLATFORMS = ["indeed", "icims"]
 
-        HIGH_COMPETITION_CATEGORIES = [
-            "Software Engineering & Development",
-            "Data Science & AI",
-            "Product & Project Management"
-        ]
-
         now = datetime.now(timezone.utc)
         max_age_cutoff_time = now - timedelta(hours=MAX_AGE_THRESHOLD_HOURS)
 
@@ -501,14 +554,6 @@ class Database:
             # 3. Assign Scores
             {
                 "$addFields": {
-                    # Category Modifier
-                    "category_score": {
-                        "$cond": {
-                            "if": { "$in": ["$category", HIGH_COMPETITION_CATEGORIES] },
-                            "then": 10,
-                            "else": 0
-                        }
-                    },
                     # A. Time Score (Base Priority)
                     "time_score": {
                         "$switch": {
@@ -554,7 +599,7 @@ class Database:
             {
                 "$addFields": {
                     "final_priority_score": {
-                        "$add": ["$time_score", "$platform_modifier", "$consecutive_penalty", "$entropy", "$category_score"]
+                        "$add": ["$time_score", "$platform_modifier", "$consecutive_penalty", "$entropy"]
                     }
                 }
             },

@@ -1,5 +1,12 @@
 # JobSpy adapter — design
 
+> **Discovery update (2026-09-05, implemented locally; not promoted):** warm reconciliation and
+> source-specific probes now exist, along with a delivery-disabled broad-vs-residual comparator.
+> Broad targets remain outside production seeding. Established technology queries are the first
+> residual set; non-tech residuals must earn their cost from measured broad misses. Do not add one
+> shared all-role × all-city matrix. Full contract and rollout gates:
+> [multi-domain-source-expansion-plan](multi-domain-source-expansion-plan.md).
+
 **Status: built 2026-08-04, not yet enabled in production** (`JOBSPY_ENABLED=0`). This is the
 design and every measurement it rests on. Read it before touching `src/adapters/jobspy.py` —
 most of the non-obvious decisions came from probing the live boards, and re-deriving them costs
@@ -11,7 +18,8 @@ an afternoon.
 > fresh LinkedIn jobs, skips whole ranges of results while paging, and costs 10× per row. See
 > **[linkedin-adapter](./linkedin-adapter.md)**. Everything in *this* document about the queue,
 > the proxy pool, the throttle, the verdicts, the budgets and the alerting is unchanged and
-> still applies to all three sites. **Only Indeed still calls the library** -- LinkedIn took
+> still applies to all three sites. **Indeed now also owns its GraphQL fetch path** so discovery
+> can use DATE rather than the library's hardcoded RELEVANCE ordering -- LinkedIn took
 > the seam 2026-08-06 and Naukri 2026-08-08.
 
 Where the pieces live:

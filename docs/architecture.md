@@ -1,7 +1,13 @@
 # Architecture
 
-The feed is a long-lived worker process ([`main.py`](../main.py)) that ingests jobs from many
-sources, filters them to India-relevant tech roles, and hands them to the bot. Everything runs
+> **Planning status (2026-09-05):** the pipeline topology remains valid. The accepted work to
+> widen ATS, Workday, niche, and JobSpy before matching calibration is documented in
+> [multi-domain-source-expansion-plan](multi-domain-source-expansion-plan.md). It is not deployed.
+> Categories remain deleted; query targets are retrieval provenance, never job labels.
+
+The feed is a long-lived worker process ([`main.py`](../main.py)) that ingests India-relevant
+jobs from many domains, rejects scams and duplicates, embeds them, and hands them to the bot.
+Everything runs
 under one APScheduler `AsyncIOScheduler` with a **bounded blocking thread pool**
 (`ThreadPoolExecutor(max_workers=5)`) for the CPU/IO-bound jobs, plus one foreground async task.
 
@@ -21,13 +27,14 @@ under one APScheduler `AsyncIOScheduler` with a **bounded blocking thread pool**
 1. **Fetch** — a [source adapter](./sources-and-adapters.md) pulls `[RawJob]` from a platform.
    Fetch-only: no DB, no push.
 2. **Ingest** — [`pipeline.ingest`](./pipeline-and-filtering.md) runs the gauntlet
-   (normalize → classify → scam-reject → dedup → **embed** → write) and is the **single writer**
-   of `jobs`. Embedding happens before the write, so a row never reaches Mongo without a vector.
+   (normalize → scam-reject → dedup → **embed** → write) and is the **single writer** of `jobs`.
+   Embedding is attempted before the write. Today a failed vector is stored explicitly and may
+   still reach delivery; quarantine/retry before personalized delivery is accepted Phase 1 work.
    Structured jobs land `status="processed"`.
 3. **Enrich** — only the RSS path uses this. The discoverer writes `status="pending"` jobs; the
    [enrichment worker](#the-rss--enrichment-path) fills them in (Jina + Groq + embed) and flips
-   them to `processed`. (Structured jobs are embedded INLINE by the pipeline, before the write;
-   a 15-minute sweep only retries rows whose inline embedding failed.)
+   them to `processed`. Structured jobs are embedded inline by the pipeline; there is currently
+   no embedding retry sweep.
 4. **Deliver** — the [delivery worker](./delivery.md) is the **single pusher**: it polls
    `processed + undelivered + fresh` jobs and POSTs them to the bot, paced.
 
@@ -47,7 +54,6 @@ the delivery worker pushes).
 | Structured sources (one per enabled adapter) | interval `cadence_h` | blocking pool | per-source `*_ENABLED` |
 | RSS discoverer | every 20 min | async | `RSS_ENABLED` (default on) |
 | Enrichment loop | foreground async | — | `RSS_ENABLED` |
-| Embedding retry sweep | every 15 min | blocking pool | always (idle when healthy) |
 | Delivery worker | every 15 min | blocking pool | `DELIVERY_ENABLED` |
 | Registry reconcile | `REGISTRY_RECONCILE_H` | blocking pool | ATS/Workday enabled |
 | Janitor | every 24h | blocking pool | always |
@@ -78,8 +84,8 @@ loop and retried). If RSS is off (structured-only run), the process idles on
   write failure must not break the run that triggered it.
 
 On success it records health, fans the pipeline stats out to [metrics](./observability.md), and
-logs the canonical `source_run_complete` event (fetched, per_platform, unique, duplicates,
-per_category, per_experience, fetch_ms, pipeline_ms).
+logs the canonical `source_run_complete` event (fetched, per-platform counts, uniqueness,
+duplicates, per-experience counts, and timings). Category counters refer only to historical logs.
 
 ---
 
@@ -137,7 +143,7 @@ gauntlet:
                           │ shared Mongo `jobs`      │ HTTP POST /api/v1/job-alert
                           ▼                          ▼
    ┌───────────────── BOT (Render) ────────────────────────────┐
-   │  per-user matching · hourly cap · fingerprint dedup ·      │
+   │  durable hosted matching · pushed-event dedup · Telegram   │
    │  Telegram delivery                                         │
    └───────────────────────────────────────────────────────────┘
 ```
@@ -147,7 +153,7 @@ gauntlet:
   The swap is what makes 1 GB workable, and it changes which failure to watch for. With swap the box does not usually OOM-kill; it slows down. On a single core that shows up as ticks taking longer and the scheduler falling behind, not as a crash — so **memory pressure here presents as a latency problem**, and the thing to read is tick duration and queue lag rather than any kill counter.
 - They share the **MongoDB `jobs`** collection and communicate over **HTTP**
   (`POST {BOT_SERVICE_URL}/api/v1/job-alert`, bearer `WORKER_API_KEY`).
-- The feed **delivers**; the bot **matches, caps, and dedups per user**. See
+- The feed **delivers**; the bot **matches, orders, and dedups per user without a count cap**. See
   [delivery](./delivery.md).
 
 ---
@@ -176,6 +182,6 @@ gauntlet:
   sweep for ~64s of its 240s, both spending over 90% of that waiting out a per-request pace they
   owe to LinkedIn's rate limit, not to this box. Measured duty cycle across every scheduled job
   is ~150% of one slot — fine on average, and not at the peak, where those two overlap and leave
-  a single slot for ats, niche and the embed sweep. A sleeping thread costs a stack; the thing
+  a single slot for ATS, niche and another scheduled source. A sleeping thread costs a stack; the thing
   that would actually hurt this shape is concurrent WORK, and that stays bounded by the
   per-source fetch pools, the proxy pacer and the per-tick batches.

@@ -34,6 +34,10 @@ from datetime import datetime, timezone
 
 from src.config import Config, logger
 from src.pipeline.ghost import parse_relative_date
+from src.sources.query_vocabulary import (
+    CUTSHORT_ROLE_PROBES, INTERNSHALA_INTERNSHIP_PROBES, INTERNSHALA_JOB_PROBES,
+    QUERY_VOCABULARY_VERSION, role_id_for_query,
+)
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 SRC_DOMAIN = {"unstop": "unstop.com", "internshala": "internshala.com", "cutshort": "cutshort.io"}
@@ -131,11 +135,15 @@ def _unstop_row(j, opp):
     # of them (worst drift 144 days), which would launder a stale posting straight through the
     # 24h freshness gate. Prefer the true go-live date; fall back only when it is absent.
     published = j.get("approved_date") or j.get("updated_at") or j.get("posting_date")
+    evidence_raw = (j.get("details") or jd.get("description") or "")
     return {"title": j.get("title", ""),
             "company": (j.get("organisation") or {}).get("name", ""),
             "location": loc,
             "url": j.get("seo_url") or j.get("public_url", ""),
-            "exp": exp, "published": published, "extra": _unstop_extra(j), "src": "unstop"}
+            "exp": exp, "published": published, "extra": _unstop_extra(j),
+            "role_evidence_raw": str(evidence_raw)[:8000],
+            "role_evidence_source": "unstop_listing_details",
+            "src": "unstop"}
 
 
 def _unstop_page(session, opp, page, per_page=30):
@@ -256,7 +264,8 @@ def _cutshort_page(session, skill, page=1):
     Cutshort's `?page=N` does not paginate — SSR always renders page 1 — so a skill slug is a
     single target and `full_slate` is always False. Breadth comes from the slug list.
     """
-    r = _get(session, f"https://cutshort.io/jobs/{skill}-jobs", timeout=25)
+    url = f"https://cutshort.io/jobs/{skill}-jobs" if skill else "https://cutshort.io/jobs"
+    r = _get(session, url, timeout=25)
     if r is None:
         return [], {"ok": False, "exhausted": False, "full_slate": False}
     items = [j for j in (_cutshort_jobs(r.text) or []) if isinstance(j, dict)]
@@ -267,7 +276,7 @@ def _cutshort_row(j):
     cd = j.get("companyDetails") or {}
     return {"title": j.get("headline", ""),
             "company": cd.get("name") or cd.get("companyName") or "",
-            "location": ", ".join(str(l) for l in (j.get("locations") or [])) or "India",
+            "location": ", ".join(str(l) for l in (j.get("locations") or [])),
             "url": j.get("publicUrl", ""), "exp": _cutshort_exp(j.get("expRange")),
             "published": None, "job_type": None,
             "extra": " ".join(j.get("allSkills") or [])[:400], "src": "cutshort"}
@@ -451,7 +460,7 @@ def _internshala_card(c, internship=False):
     skills = " ".join(_txt(x) for x in c.select(".job_skills .job_skill, .job_skills span"))
     return {"title": title,
             "company": _txt(c.select_one(".company-name")),
-            "location": _txt(c.select_one(".row-1-item.locations")) or "India",
+            "location": _txt(c.select_one(".row-1-item.locations")) or "",
             "url": url,
             "exp": "Entry-level" if internship else _internshala_exp(c),
             "job_type": "Internship" if internship else None,
@@ -478,8 +487,10 @@ def _internshala_url(card):
 def _internshala_page(session, tree, slug, page):
     """ONE Internshala listing page -> (cards, meta). Cards are un-parsed soup elements."""
     from bs4 import BeautifulSoup
-    url = (f"https://internshala.com/{tree}/{slug}/" if page == 1
-           else f"https://internshala.com/{tree}/{slug}/page-{page}/")
+    stem = f"https://internshala.com/{tree}/"
+    if slug:
+        stem += f"{slug}/"
+    url = stem if page == 1 else f"{stem}page-{page}/"
     r = _get(session, url)
     if r is None:
         return [], {"ok": False, "exhausted": False, "full_slate": False}
@@ -544,19 +555,31 @@ def seed_specs():
     that drifts — five Internshala job categories end by page ~12 while `it-jobs` runs past 160.
     """
     specs = []
+    def spec(source, kind, slug, *, tier="fast", state="established"):
+        return {"source": source, "kind": kind, "slug": slug, "page": 1,
+                "floor_tier": floor_tier_for(source, kind, 1), "poll_tier": tier,
+                "vocabulary_version": QUERY_VOCABULARY_VERSION, "state": state,
+                "query_kind": "country_feed" if source == "unstop" else "slug",
+                "canonical_role_id": role_id_for_query(slug) if slug else None}
+
     for opp in ("jobs", "internships"):
-        specs.append({"source": "unstop", "kind": opp, "slug": "", "page": 1,
-                      "floor_tier": floor_tier_for("unstop", opp, 1), "poll_tier": "fast"})
+        specs.append(spec("unstop", opp, ""))
     for sk in CUTSHORT_SKILLS:
-        specs.append({"source": "cutshort", "kind": "skill", "slug": sk, "page": 1,
-                      "floor_tier": floor_tier_for("cutshort", "skill", 1), "poll_tier": "fast"})
+        specs.append(spec("cutshort", "skill", sk))
+    for sk in CUTSHORT_ROLE_PROBES:
+        if sk not in CUTSHORT_SKILLS:
+            specs.append(spec("cutshort", "skill", sk, tier="floor", state="probe"))
     for cat in INTERNSHALA_CATS:
-        specs.append({"source": "internshala", "kind": "jobs", "slug": cat, "page": 1,
-                      "floor_tier": floor_tier_for("internshala", "jobs", 1), "poll_tier": "fast"})
+        specs.append(spec("internshala", "jobs", cat))
+    for cat in INTERNSHALA_JOB_PROBES:
+        if cat not in INTERNSHALA_CATS:
+            specs.append(spec("internshala", "jobs", cat, tier="floor", state="probe"))
     for cat in INTERNSHALA_INTERNSHIP_CATS:
-        specs.append({"source": "internshala", "kind": "internships", "slug": cat, "page": 1,
-                      "floor_tier": floor_tier_for("internshala", "internships", 1),
-                      "poll_tier": "hot"})
+        specs.append(spec("internshala", "internships", cat, tier="hot"))
+    for cat in INTERNSHALA_INTERNSHIP_PROBES:
+        if cat not in INTERNSHALA_INTERNSHIP_CATS:
+            specs.append(spec("internshala", "internships", cat,
+                              tier="floor", state="probe"))
     return specs
 
 
@@ -615,6 +638,11 @@ def fetch_target(session, target, filter_new):
             # can emit it complete rather than re-fetching this listing.
             row = _cutshort_row(it)
             row["url_hash"] = h
+            row.update({"_retrieval_target_id": target.get("id"),
+                        "_retrieval_query": slug,
+                        "_retrieval_query_kind": target.get("query_kind"),
+                        "_retrieval_vocabulary_version": target.get("vocabulary_version"),
+                        "_retrieval_role_id": target.get("canonical_role_id")})
             deferred.append((h, u, json.dumps(row)))
             continue
         else:
@@ -622,5 +650,10 @@ def fetch_target(session, target, filter_new):
         if not row or not row.get("url") or not row.get("title"):
             continue        # unparseable card: left UNSEEN so a markup fix can recover it
         row["url_hash"] = h
+        row.update({"_retrieval_target_id": target.get("id"),
+                    "_retrieval_query": slug or kind,
+                    "_retrieval_query_kind": target.get("query_kind"),
+                    "_retrieval_vocabulary_version": target.get("vocabulary_version"),
+                    "_retrieval_role_id": target.get("canonical_role_id")})
         rows.append(row)
     return rows, deferred, meta

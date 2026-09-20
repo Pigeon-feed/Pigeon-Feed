@@ -39,7 +39,7 @@ class TestWellfoundAdapter:
 
     def test_contract(self):
         a = WellfoundAdapter()
-        assert (a.name, a.needs_enrichment, a.source_scoped) == ("wellfound", False, True)
+        assert (a.name, a.needs_enrichment) == ("wellfound", False)
 
 
 # NaukriAdapter was DELETED 2026-08-08. Naukri was its own headed-browser source that had never
