@@ -159,7 +159,14 @@ def apply_result(target, *, result=None, ok=None, rows_seen=0, new_rows=0,
                 "rows_seen": 0, "new_rows": 0,
                 "next_poll_at": now + jitter(tid, tier_interval_seconds("floor"))}
 
-    tier = next_tier(target.get("poll_tier"), floor_tier, new_rows)
+    # Shadow/residual/probe work is a bounded comparator, not an auto-promoting production
+    # lane. Promotion requires an explicit measured catalog decision; otherwise one productive
+    # residual silently grows into the request matrix A01-A04/A29 removed.
+    if (target.get("target_state") in {"shadow", "residual", "probe"} or
+            target.get("delivery_enabled") in {0, False}):
+        tier = floor_tier
+    else:
+        tier = next_tier(target.get("poll_tier"), floor_tier, new_rows)
     return {"consecutive_failures": 0, "is_active": 1,
             "last_checked_at": now,
             "last_status": "ok" if new_rows else "no_new",

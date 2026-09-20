@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 import pytest
 from unittest.mock import patch
 
+from src.config import Config
 from src.sources import niche
 
 
@@ -184,6 +185,16 @@ class TestSeenCacheGate:
 # --------------------------------------------------------------------------- unstop
 
 class TestUnstopTarget:
+    def test_page_size_stays_at_30_until_a29_equivalence_gate(self, monkeypatch):
+        monkeypatch.setattr(Config, "NICHE_UNSTOP_PAGE_SIZE", 30, raising=False)
+        s = _Session([("per_page=30", _unstop_page([]))])
+        niche._unstop_page(s, "jobs", 1)
+
+    def test_page_size_100_is_an_explicit_post_gate_setting(self, monkeypatch):
+        monkeypatch.setattr(Config, "NICHE_UNSTOP_PAGE_SIZE", 100, raising=False)
+        s = _Session([("per_page=100", _unstop_page([]))])
+        niche._unstop_page(s, "jobs", 1)
+
     def test_rows_are_mapped(self):
         s = _Session([("unstop.com", _unstop_page([_unstop_row(1)], last_page=3))])
         rows, _d, meta = niche.fetch_target(s, _target("unstop", "jobs"), all_new)
@@ -301,6 +312,13 @@ class TestCutshortTarget:
         s = _Session([("cutshort.io", None)])
         _r, _d, meta = niche.fetch_target(s, _target("cutshort", "skill", "python"), all_new)
         assert meta["ok"] is False and meta["exhausted"] is False
+
+    def test_catalog_target_400_is_a_failure_not_healthy_exhaustion(self):
+        s = _Session([("cutshort.io", _Resp(status=400))])
+        _r, _d, meta = niche.fetch_target(
+            s, _target("cutshort", "skill", "python"), all_new)
+        assert meta["ok"] is False and meta["exhausted"] is False
+        assert meta["outcome"] == "terminal_400"
 
 
 class TestCutshortDateResolution:
@@ -493,16 +511,36 @@ class TestSeedingAndOrdering:
         assert niche.max_pages_for("cutshort", "skill") == 80
 
     def test_cutshort_catalog_reader_requires_and_returns_the_complete_official_index(self):
+        broad = list(niche.CUTSHORT_BROAD_SLUGS)
+
         def response(url):
             page = int(url.split("page=")[1].split("&")[0])
-            rows = [{"slug": f"family-{page}-{i}-jobs"} for i in range(18)]
+            values = broad + [f"family-{i}-jobs" for i in range(18)]
+            rows = [{"slug": value} for value in values[(page - 1) * 18:page * 18]]
             return _Resp({"data": rows, "pageCount": 2})
 
         session = _Session([("backend-api/webpage/jobs", response)])
-        slugs, fingerprint = niche.fetch_cutshort_catalog(session, page_size=18)
+        slugs, fingerprint = niche.fetch_cutshort_catalog(
+            session, page_size=18, minimum=18)
         assert len(slugs) == 36 and len(session.calls) == 2
         assert all(slug.endswith("-jobs") for slug in slugs)
         assert len(fingerprint) == 64
+
+    def test_cutshort_catalog_accepts_the_official_mainlink_field(self):
+        payload = {"rows": [
+            {"mainlink": "https://cutshort.io/jobs/python-jobs?ref=catalog"},
+            {"mainlink": "/jobs/legal-jobs/"},
+        ]}
+        assert set(niche._cutshort_catalog_rows(payload)) == {"python-jobs", "legal-jobs"}
+
+    def test_cutshort_seed_filters_residuals_to_last_known_good_catalog(self):
+        catalog = list(niche.CUTSHORT_BROAD_SLUGS) + ["python-jobs"]
+        rows = [row for row in niche.seed_specs(cutshort_catalog=catalog)
+                if row["source"] == "cutshort"]
+        assert {row["slug"] for row in rows if row["query_kind"] == "broad_backbone"} == \
+            set(niche.CUTSHORT_BROAD_SLUGS)
+        assert {row["slug"] for row in rows if row["query_kind"] == "residual_control"} == \
+            {"python"}
 
 
 class TestNoFallbackSlugsAreShipped:

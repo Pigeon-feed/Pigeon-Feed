@@ -151,12 +151,20 @@ class TestLatencyWeightedSelection:
     def _virtual_clock(self, monkeypatch):
         """`pace()` really sleeps, so 40 handouts would take a minute of wall clock. A virtual
         clock keeps the SEMANTICS -- a phone is unavailable until its interval elapses -- while
-        costing nothing."""
+        costing nothing.  Replace this module's clock object rather than mutating functions on
+        Python's process-global ``time`` module: dispatcher threads from other tests may still be
+        shutting down, and must not advance this fixture's virtual clock."""
         from src.sources import proxy_pool
         self.t = [1_000_000.0]
-        monkeypatch.setattr(proxy_pool.time, "time", lambda: self.t[0])
-        monkeypatch.setattr(proxy_pool.time, "sleep",
-                            lambda s: self.t.__setitem__(0, self.t[0] + s))
+
+        class _Clock:
+            def time(clock_self):
+                return self.t[0]
+
+            def sleep(clock_self, seconds):
+                self.t[0] += seconds
+
+        monkeypatch.setattr(proxy_pool, "time", _Clock())
 
     def _pool(self, n=3):
         from src.sources.proxy_pool import ProxyPool

@@ -267,6 +267,7 @@ and `DISPATCHER_ENABLED=0` rollback.
 | `ATS_SR_MAX_DETAIL_FETCHES` | `0` | Legacy compatibility only; SmartRecruiters now uses the shared ATS detail ledger. |
 | `JOBSPY_HOURS_OLD` | `48` | JobSpy's own recency filter. |
 | `NICHE_UNSTOP_MAX_PAGES` | `40` | Page-discovery rails. Not coverage settings — the tier policy keeps deep pages cheap; these only stop discovery growing without bound. |
+| `NICHE_UNSTOP_PAGE_SIZE` | `30` | Code-owned A29 contract. Promote to 100 only after the bounded live equivalence gate passes; it is not an environment override. |
 | `NICHE_INTERNSHALA_MAX_PAGES` | `100` | |
 | `NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES` | `20` | |
 | `NICHE_CUTSHORT_MAX_PAGES` | `80` | Safety rail for official Cutshort JSON pagination. |
@@ -275,7 +276,7 @@ and `DISPATCHER_ENABLED=0` rollback.
 
 | Name | Value | Meaning |
 |---|---|---|
-| `LEDGER_GAP_DAYS` | `21` | A key seen again within this gap is a continuous repost and is dropped. Seen after a longer gap, it is a new hiring cycle and is delivered as fresh. |
+| `LEDGER_GAP_DAYS` | `45` | A key seen again within this gap is a continuous repost and is dropped. Seen after a longer gap, it is a new hiring cycle and is delivered as fresh. |
 | `SEEN_TTL_DAYS` | `60` | Forget a key not seen for this long. |
 
 ## 10. Reliability and capacity
@@ -290,8 +291,9 @@ and `DISPATCHER_ENABLED=0` rollback.
 | `CAPACITY_CHECK_H` | `24` | Once a day is plenty. |
 
 Maintenance intervals are persisted in SQLite rather than counted from process start. The fixed
-`registry_snapshot` task is due every 60 seconds; the catalog reconciliation is due every six
-hours; janitor and listing-cache prune are due daily. `REGISTRY_RECONCILE_H` and
+`registry_snapshot` task is due every 60 seconds; local catalog reconciliation is due every six
+hours; remote Cutshort and Wellfound catalogs refresh weekly; janitor and listing-cache prune are
+due daily. `REGISTRY_RECONCILE_H` and
 `CAPACITY_CHECK_H` supply the two configurable durable intervals above. One 30-second
 `maintenance_lane` only pumps due work and never owns the schedule, so a deploy cannot reset or
 repeat these clocks. See

@@ -125,15 +125,18 @@ class NicheAdapter:
                 continue
 
             if not meta.get("ok"):
+                failure_kind = ("schema" if meta.get("outcome") in {
+                    "schema", "terminal_400"} else "capacity" if
+                    meta.get("outcome") == "response_too_large" else "transient")
                 if target.get("_scan_work_id"):
                     from src.registry import scans
                     scans.retry(target["_scan_work_id"], owner=self.claim_owner,
                                 error="provider_fetch_failed",
-                                failure_kind=str(meta.get("failure_kind") or "transient"),
+                                failure_kind=failure_kind,
                                 retry_after_at=meta.get("retry_after_at"))
                 else:
                     self._pending_results.append({"target": target, "outcome": "failed",
-                                                  "failure_kind": "transient"})
+                                                  "failure_kind": failure_kind})
                 metrics.record_target_poll("niche", SRC_DOMAIN.get(src, src), "error")
                 continue
             ok_count += 1

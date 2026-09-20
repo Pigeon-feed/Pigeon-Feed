@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from collections import defaultdict
 
-from src.config import logger
+from src.config import Config, logger
+from src.registry import db as rdb
 from src.registry import listings
 
 # These are lower safety bounds for the accepted pre-A coverage catalogs, not desired coverage
@@ -27,12 +28,103 @@ _REQUIRED_KINDS = {
     "wellfound": {"broad"},
 }
 
+_SCANS_PER_DAY = {"hot": 24.0, "fast": 12.0, "medium": 6.0,
+                  "slow": 3.0, "floor": 1.0}
+# Conservative replay-derived page/detail request equivalents per logical root scan.  These
+# values are capacity admission rails, not runtime page limits; provider terminal rules still
+# decide the real number of continuations.
+_REQUESTS_PER_SCAN = {"indeed": 4.0, "linkedin": 7.0, "naukri": 1.0,
+                      "internshala": 4.0, "cutshort": 2.0, "wellfound": 5.0}
+
+
+def _requests_per_scan(provider):
+    if provider == "unstop":
+        # Recorded complete traversals: 54 requests for two roots at 30 rows, 17 at 100.
+        return 27.0 if int(Config.NICHE_UNSTOP_PAGE_SIZE) == 30 else 9.0
+    return _REQUESTS_PER_SCAN.get(provider, 1.0)
+
+
+def _provider_daily_requests(provider, specs):
+    total = 0.0
+    for spec in specs:
+        if int(spec.get("page") or 1) != 1:
+            continue
+        bounded = (spec.get("state") in {"shadow", "residual", "probe"} or
+                   spec.get("target_state") in {"shadow", "residual", "probe"} or
+                   spec.get("delivery_enabled") in {0, False})
+        tier = (spec.get("floor_tier") or spec.get("poll_tier") or "floor") \
+            if bounded else "hot"
+        total += _SCANS_PER_DAY.get(tier, 24.0) * _requests_per_scan(provider)
+    return total
+
+
+def validate_manifest_capacity(provider, specs):
+    """Reject an aggregator generation that cannot fit the frozen A22 route envelopes."""
+    provider = str(provider)
+    combined = defaultdict(list)
+    with rdb._lock:
+        rows = rdb.connect().execute(
+            "SELECT * FROM listing_targets WHERE is_active=1 AND page=1 AND provider<>?",
+            (provider,),
+        ).fetchall()
+    for row in rows:
+        item = dict(row)
+        combined[item["provider"]].append(item)
+    combined[provider] = list(specs)
+    daily = {name: _provider_daily_requests(name, rows)
+             for name, rows in combined.items()}
+
+    phone = daily.get("linkedin", 0.0) + daily.get("naukri", 0.0)
+    phone_cap = 2.0 * float(Config.DISPATCH_PHONE_REQUESTS_PER_HOUR) * 24.0
+    if phone > phone_cap:
+        raise ValueError(
+            f"{provider}: manifest phone forecast {phone:.0f}/day exceeds {phone_cap:.0f}/day")
+
+    direct = sum(value for name, value in daily.items()
+                 if name not in {"linkedin", "naukri"})
+    # The approved replay reserved the non-aggregator ATS/Workday/detail baseline separately.
+    fixed_direct = 2.85 * 86400.0
+    direct_cap = float(Config.DISPATCH_DIRECT_REQUESTS_PER_SECOND) * 86400.0
+    if fixed_direct + direct > direct_cap:
+        raise ValueError(
+            f"{provider}: combined direct forecast {fixed_direct + direct:.0f}/day exceeds "
+            f"{direct_cap:.0f}/day")
+
+    wellfound = daily.get("wellfound", 0.0)
+    wellfound_cap = 86400.0 / max(float(Config.WELLFOUND_START_GAP_S), 0.001)
+    if wellfound > wellfound_cap:
+        raise ValueError(
+            f"{provider}: Wellfound forecast {wellfound:.0f}/day exceeds "
+            f"{wellfound_cap:.0f}/day")
+    return {"daily_requests": daily, "phone_daily": phone,
+            "phone_capacity": phone_cap, "direct_daily": fixed_direct + direct,
+            "direct_capacity": direct_cap}
+
+
+def reconcile_provider_candidate(provider, specs, version, *, now=None,
+                                 min_expected=1, required_kinds=(), metadata_updates=None):
+    forecast = validate_manifest_capacity(provider, specs)
+    result = listings.reconcile_provider_manifest(
+        provider, specs, version, now=now, min_expected=min_expected,
+        required_kinds=required_kinds, metadata_updates=metadata_updates,
+    )
+    return dict(result, capacity_forecast=forecast)
+
 
 def _group(specs):
     grouped = defaultdict(list)
     for spec in specs:
         grouped[listings.provider_for(spec)].append(spec)
     return grouped
+
+
+def _active_catalog(provider):
+    with rdb._lock:
+        row = rdb.connect().execute(
+            "SELECT * FROM provider_catalogs WHERE provider=? AND status='active'",
+            (str(provider),),
+        ).fetchone()
+    return dict(row) if row else None
 
 
 def reconcile_code_catalogs(*, include_niche: bool, include_jobspy: bool,
@@ -42,9 +134,25 @@ def reconcile_code_catalogs(*, include_niche: bool, include_jobspy: bool,
 
     candidates = {}
     versions = {}
+    retained = {}
     if include_niche:
-        from src.sources.niche import seed_specs
-        candidates.update(_group(seed_specs()))
+        from src.registry import source_catalogs
+        from src.sources import niche
+
+        cached_cutshort = source_catalogs.load("cutshort_categories")
+        cutshort_values = (cached_cutshort or {}).get("values") or None
+        niche_candidates = _group(niche.seed_specs(cutshort_catalog=cutshort_values))
+        if cached_cutshort is None and _active_catalog("cutshort"):
+            prior = _active_catalog("cutshort")
+            niche_candidates.pop("cutshort", None)
+            retained["cutshort"] = {
+                "provider": "cutshort", "changed": False, "status": "retained_lkg",
+                "total": int(prior["target_count"]), "generation": int(prior["generation"]),
+                "added": 0, "retired": 0,
+            }
+        candidates.update(niche_candidates)
+        versions["cutshort"] = ((cached_cutshort or {}).get("version") or
+                                f"{COVERAGE_CATALOG_VERSION}:cutshort:static-lkg")
     if include_jobspy:
         from src.sources.jobspy import seed_specs
         candidates.update(_group(seed_specs()))
@@ -53,30 +161,23 @@ def reconcile_code_catalogs(*, include_niche: bool, include_jobspy: bool,
         from src.sources import wellfound
 
         cached = source_catalogs.load("wellfound_roles")
-        try:
-            roles, fingerprint = wellfound.fetch_role_catalog()
-            cached = source_catalogs.adopt(
-                "wellfound_roles", roles, minimum=400,
-                version=f"{COVERAGE_CATALOG_VERSION}:wellfound:{fingerprint[:12]}", now=now,
-            )
-        except Exception as exc:
-            # A partial/blocked refresh cannot erase a previously complete taxonomy. On a
-            # fresh install the broad India ring remains usable while residual coverage is
-            # explicitly incomplete until this fetch succeeds.
-            logger.warning("Wellfound role catalog refresh failed; retaining last-known-good",
-                           extra={"event": "source_catalog_refresh_failed",
-                                  "service": "Registry", "provider": "wellfound",
-                                  "error_type": type(exc).__name__,
-                                  "cached_count": int((cached or {}).get("count") or 0)})
-        roles = (cached or {}).get("values") or []
-        candidates.update(_group(wellfound.seed_specs(roles)))
-        versions["wellfound"] = ((cached or {}).get("version") or
-                                 f"{COVERAGE_CATALOG_VERSION}:wellfound:broad-only")
+        if cached is None and _active_catalog("wellfound"):
+            prior = _active_catalog("wellfound")
+            retained["wellfound"] = {
+                "provider": "wellfound", "changed": False, "status": "retained_lkg",
+                "total": int(prior["target_count"]), "generation": int(prior["generation"]),
+                "added": 0, "retired": 0,
+            }
+        else:
+            roles = (cached or {}).get("values") or []
+            candidates.update(_group(wellfound.seed_specs(roles)))
+            versions["wellfound"] = ((cached or {}).get("version") or
+                                     f"{COVERAGE_CATALOG_VERSION}:wellfound:broad-only")
 
-    results = {}
+    results = dict(retained)
     for provider, specs in sorted(candidates.items()):
         try:
-            result = listings.reconcile_provider_manifest(
+            result = reconcile_provider_candidate(
                 provider,
                 specs,
                 versions.get(provider, f"{COVERAGE_CATALOG_VERSION}:{provider}"),
@@ -103,3 +204,54 @@ def reconcile_code_catalogs(*, include_niche: bool, include_jobspy: bool,
             "total": result["total"], "generation": result["generation"],
         })
     return results
+
+
+def refresh_wellfound_catalog(*, now=None):
+    """Fetch and atomically adopt Wellfound roles outside process startup."""
+    from src.registry import source_catalogs
+    from src.sources import wellfound
+    from src.sources.coverage_catalogs import COVERAGE_CATALOG_VERSION
+
+    roles, fingerprint = wellfound.fetch_role_catalog()
+    accepted = source_catalogs.candidate(
+        "wellfound_roles", roles, minimum=400,
+        version=f"{COVERAGE_CATALOG_VERSION}:wellfound:{fingerprint[:12]}", now=now,
+    )
+    specs = wellfound.seed_specs(accepted["values"])
+    result = reconcile_provider_candidate(
+        "wellfound", specs, accepted["version"], now=now,
+        min_expected=401, required_kinds=_REQUIRED_KINDS["wellfound"],
+        metadata_updates={
+            "source_catalog:wellfound_roles": source_catalogs.encode(accepted),
+        },
+    )
+    return {"catalog": accepted, "manifest": result}
+
+
+def refresh_cutshort_catalog(*, now=None):
+    """Fetch and atomically adopt Cutshort's complete index, then reconcile its manifest.
+
+    This is a separate durable maintenance unit rather than startup work.  The official index
+    takes many pages and a slow/blocked provider must not delay process readiness.  Adoption
+    happens only after the complete catalog passes its lower bound and required broad roots;
+    any exception leaves the prior snapshot and manifest untouched for the maintenance retry.
+    """
+    from src.registry import source_catalogs
+    from src.sources import niche
+    from src.sources.coverage_catalogs import COVERAGE_CATALOG_VERSION
+
+    slugs, fingerprint = niche.fetch_cutshort_catalog()
+    accepted = source_catalogs.candidate(
+        "cutshort_categories", slugs, minimum=3000,
+        version=f"{COVERAGE_CATALOG_VERSION}:cutshort:{fingerprint[:12]}", now=now,
+    )
+    specs = niche.seed_specs(cutshort_catalog=accepted["values"])
+    result = reconcile_provider_candidate(
+        "cutshort", [spec for spec in specs if listings.provider_for(spec) == "cutshort"],
+        accepted["version"], now=now, min_expected=_MINIMUMS["cutshort"],
+        required_kinds=_REQUIRED_KINDS["cutshort"],
+        metadata_updates={
+            "source_catalog:cutshort_categories": source_catalogs.encode(accepted),
+        },
+    )
+    return {"catalog": accepted, "manifest": result}

@@ -289,7 +289,7 @@ def reconcile_targets(scope: str, specs, vocabulary_version: str, now=None, min_
 
 
 def reconcile_provider_manifest(provider: str, specs, vocabulary_version: str, *, now=None,
-                                min_expected=1, required_kinds=()):
+                                min_expected=1, required_kinds=(), metadata_updates=None):
     """Validate and atomically adopt one provider's last-known-good generation."""
     provider = str(provider or "").strip()
     specs = [{**s, "provider": provider, "vocabulary_version": vocabulary_version}
@@ -309,6 +309,7 @@ def reconcile_provider_manifest(provider: str, specs, vocabulary_version: str, *
         raise ValueError(f"{provider}: duplicate target ids")
     fingerprint = hashlib.sha256("\n".join(ids).encode()).hexdigest()
     now = now if now is not None else _now()
+    metadata_updates = dict(metadata_updates or {})
 
     with rdb._lock:
         conn = rdb.connect()
@@ -318,6 +319,19 @@ def reconcile_provider_manifest(provider: str, specs, vocabulary_version: str, *
         if prior and prior["version"] == vocabulary_version:
             if prior["fingerprint"] != fingerprint:
                 raise ValueError(f"{provider}: catalog changed without a version bump")
+            if metadata_updates:
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    for key, value in metadata_updates.items():
+                        conn.execute(
+                            "INSERT INTO registry_meta(key,value) VALUES(?,?) "
+                            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                            (str(key), str(value)),
+                        )
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
             return {"provider": provider, "changed": False, "added": 0, "retired": 0,
                     "unchanged": len(ids), "total": len(ids),
                     "generation": int(prior["generation"])}
@@ -386,6 +400,12 @@ def reconcile_provider_manifest(provider: str, specs, vocabulary_version: str, *
                      status='active', rejection_reason=NULL, updated_at=excluded.updated_at""",
                 (provider, vocabulary_version, fingerprint, len(ids), generation, now),
             )
+            for key, value in metadata_updates.items():
+                conn.execute(
+                    "INSERT INTO registry_meta(key,value) VALUES(?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (str(key), str(value)),
+                )
             conn.commit()
         except Exception:
             conn.rollback()

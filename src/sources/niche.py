@@ -153,13 +153,20 @@ def _unstop_row(j, opp):
             "work_mode": "remote" if jd.get("type") == "wfh" else None}
 
 
-def _unstop_page(session, opp, page, per_page=100):
+def _unstop_page(session, opp, page, per_page=None):
     """ONE Unstop listing page -> (items, meta). `items` are raw API dicts.
 
     The API is not ordered by recency (page 5 held rows four days older than page 17) and
     exposes no sort parameter, so no page is more valuable than another and every one of them
     has to be swept at the freshness target — see `floor_tier` in listing_tiers.py.
     """
+    # The 100-row layout is materially cheaper, but A29 requires a multi-window fresh-ID
+    # equivalence gate before production promotion.  Keep the proven 30-row contract until
+    # that external gate is recorded; the setting makes the eventual promotion explicit.
+    per_page = int(per_page if per_page is not None else
+                   _cfg("NICHE_UNSTOP_PAGE_SIZE", 30))
+    if per_page not in {30, 100}:
+        raise ValueError("NICHE_UNSTOP_PAGE_SIZE must be 30 or 100")
     r = _get(session, _UNSTOP_URL.format(opp=opp, per_page=per_page, page=page))
     if r is None:
         return [], {"ok": False, "exhausted": False, "full_slate": False}
@@ -306,8 +313,10 @@ def _cutshort_page(session, skill, page=1, *, now=None):
 
     The old SSR route ignored ``page=N`` and carried neither a trustworthy original clock nor
     duties.  This endpoint returns native IDs, both clocks, duties, and disjoint pages.  A 400 is
-    a terminal page only after the catalog/lifecycle phase validates the slug; here it is exposed
-    as ``terminal_400`` so registry policy can keep that distinction from transport/schema errors.
+    never a healthy empty page for a production target: active targets were already validated by
+    the last-known-good catalog.  A 400 therefore means either that the catalog changed or the
+    endpoint contract moved.  Catalog reconciliation owns retirement; the fetch path only reports
+    the typed failure.
     """
     slug = str(skill or "startup-jobs").strip("/")
     if not slug.endswith("-jobs"):
@@ -325,7 +334,7 @@ def _cutshort_page(session, skill, page=1, *, now=None):
         r = None
     status = int(getattr(r, "status_code", 0) or 0) if r is not None else 0
     if status == 400:
-        return [], {"ok": True, "exhausted": True, "full_slate": False,
+        return [], {"ok": False, "exhausted": False, "full_slate": False,
                     "outcome": "terminal_400", "cache_slot": slot}
     if r is None or status != 200:
         return [], {"ok": False, "exhausted": False, "full_slate": False,
@@ -359,9 +368,11 @@ def _cutshort_catalog_rows(value):
     """Extract canonical country/category slugs without binding to one wrapper name."""
     out = []
     if isinstance(value, dict):
-        raw = value.get("slug") or value.get("urlSlug") or value.get("seoSlug")
+        raw = (value.get("slug") or value.get("urlSlug") or value.get("seoSlug") or
+               value.get("mainlink"))
         if raw:
-            slug = str(raw).strip().strip("/").split("/")[-1]
+            slug = str(raw).strip().split("?", 1)[0].split("#", 1)[0]
+            slug = slug.rstrip("/").split("/")[-1]
             if slug.endswith("-jobs"):
                 out.append(slug)
         for item in value.values():
@@ -372,7 +383,7 @@ def _cutshort_catalog_rows(value):
     return out
 
 
-def fetch_cutshort_catalog(session=None, *, page_size=250):
+def fetch_cutshort_catalog(session=None, *, page_size=250, minimum=3000):
     """Read the complete official Cutshort category index or fail without a partial result."""
     owned = session is None
     session = session or _session()
@@ -382,6 +393,8 @@ def fetch_cutshort_catalog(session=None, *, page_size=250):
             url = ("https://cutshort.io/backend-api/webpage/jobs"
                    f"?page={page}&pageSize={int(page_size)}")
             try:
+                from src.dispatch.request_gate import before_request
+                before_request()
                 response = session.get(url, timeout=25)
                 ensure_bounded(response)
                 if int(getattr(response, "status_code", 0) or 0) != 200:
@@ -406,8 +419,12 @@ def fetch_cutshort_catalog(session=None, *, page_size=250):
                 break
         if expected_pages is not None and page < expected_pages:
             raise RuntimeError(f"truncated Cutshort catalog ({page}/{expected_pages} pages)")
-        if len(collected) < len(CUTSHORT_BROAD_SLUGS):
+        if len(collected) < max(len(CUTSHORT_BROAD_SLUGS), int(minimum)):
             raise RuntimeError(f"truncated Cutshort catalog ({len(collected)} slugs)")
+        missing_broad = sorted(set(CUTSHORT_BROAD_SLUGS) - collected)
+        if missing_broad:
+            raise RuntimeError("Cutshort catalog lost required broad roots: " +
+                               ", ".join(missing_broad))
         fingerprint = hashlib.sha256("\n".join(sorted(collected)).encode()).hexdigest()
         return sorted(collected), fingerprint
     finally:
@@ -712,9 +729,12 @@ def max_pages_for(source, kind):
     return int(_cfg("NICHE_INTERNSHALA_MAX_PAGES", 100))
 
 
-def seed_specs():
+def seed_specs(*, cutshort_catalog=None):
     """Versioned source-native roots plus bounded delivery-disabled controls."""
     specs = []
+    official_cutshort = ({str(value).strip().strip("/").split("/")[-1]
+                          for value in cutshort_catalog}
+                         if cutshort_catalog else None)
     def spec(source, kind, slug, *, tier="fast", state="established",
              query_kind=None, delivery_enabled=True):
         return {"source": source, "kind": kind, "slug": slug, "page": 1,
@@ -729,6 +749,8 @@ def seed_specs():
         specs.append(spec("unstop", opp, "", state="backbone"))
 
     for slug in CUTSHORT_BROAD_SLUGS:
+        if official_cutshort is not None and slug not in official_cutshort:
+            continue
         specs.append(spec("cutshort", "skill", slug,
                           tier="hot" if slug == "startup-jobs" else "fast",
                           state="backbone", query_kind="broad_backbone"))
@@ -738,6 +760,8 @@ def seed_specs():
                   for value in CUTSHORT_BROAD_SLUGS}
     for slug in dict.fromkeys(corrected):
         if slug in broad_keys or f"{slug}-jobs" in CUTSHORT_BROAD_SLUGS:
+            continue
+        if official_cutshort is not None and f"{slug}-jobs" not in official_cutshort:
             continue
         specs.append(spec("cutshort", "skill", slug, tier="floor", state="shadow",
                           query_kind="residual_control", delivery_enabled=False))

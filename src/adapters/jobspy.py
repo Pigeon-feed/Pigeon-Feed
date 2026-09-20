@@ -18,6 +18,7 @@ Three failure rules:
     that need none, rather than going silent.
   * **Nothing is skipped.** A failed query is a queue target, so it backs off and stays queued.
 """
+import hashlib
 import time
 from datetime import datetime, timezone
 from typing import List, Optional
@@ -109,6 +110,7 @@ class JobSpyAdapter:
         blocked_any = False
         prox_attempts = prox_errors = 0
         fresh_rows = []
+        linkedin_detail_candidates = []
         # Each target is one durable dispatcher unit.  There is no private executor or
         # whole-source deadline: a unit finishes independently or its lease expires.
         results = []
@@ -150,21 +152,8 @@ class JobSpyAdapter:
 
             for r in rows:
                 if site == "linkedin" and r.get("detail_pending"):
-                    from src.registry import detail_work
-                    listing_key = str(r.get("id") or r.get("url_hash") or r.get("url"))
-                    fingerprint = str(r.get("source_activity_version") or
-                                      r.get("published") or listing_key)
-                    detail_work.enqueue(
-                        "linkedin", listing_key, fingerprint,
-                        {"job": r, "target": {
-                            "id": target.get("id"), "slug": target.get("slug"),
-                            "kind": target.get("kind"),
-                            "vocabulary_version": target.get("vocabulary_version"),
-                            "query_kind": target.get("query_kind"),
-                            "canonical_role_id": target.get("canonical_role_id"),
-                            "delivery_enabled": target.get("delivery_enabled", 1),
-                        }},
-                    )
+                    self._prepare_linkedin_detail(r, target, out,
+                                                  linkedin_detail_candidates)
                     continue
                 job = self._to_raw(r, target)
                 if job is not None:
@@ -215,6 +204,8 @@ class JobSpyAdapter:
             # graph rather than a log line you have to go looking for.
             metrics.record_target_poll("jobspy", SITE_SOURCE.get(site, site), verdict)
 
+        self._enqueue_linkedin_details(linkedin_detail_candidates)
+
         for site, agg in per_site.items():
             metrics.record_listing_rows("jobspy", SITE_SOURCE.get(site, site),
                                         agg["rows"], agg["new"])
@@ -244,6 +235,73 @@ class JobSpyAdapter:
         else:
             self.run_outcome = "success"
         return out
+
+    def _prepare_linkedin_detail(self, row, target, out, candidates):
+        """Apply free truth gates before one paid/durable LinkedIn detail request."""
+        from src.pipeline.freshness import evaluate as evaluate_freshness
+        from src.pipeline.identity import native_key
+        from src.pipeline.location_contract import parse_location
+
+        raw = self._to_raw(row, target)
+        if raw is None:
+            return
+        freshness = evaluate_freshness(raw)
+        location = parse_location(
+            raw.raw_location, structured_places=raw.structured_places,
+            work_mode=raw.work_mode, remote_scope=raw.remote_scope,
+            india_context=raw.india_context, location_source=raw.location_source,
+        )
+        listing_id = str(row.get("id") or "").strip()
+        listing_key = native_key("linkedin.com", "linkedin", listing_id) if listing_id else None
+        if (freshness.decision != "fresh" or location.india_eligibility != "eligible" or
+                not listing_key):
+            # Let the common pipeline persist the exact rejection reason/observation. No detail
+            # request is useful for a row that cannot become deliverable.
+            out.append(raw)
+            self._pending_seen.append((row["url_hash"], row["url"]))
+            return
+        fingerprint = hashlib.sha256(
+            repr((row.get("title"), row.get("location"), row.get("job_type"),
+                  row.get("work_mode"), row.get("published"),
+                  row.get("source_activity_version"), row.get("url"))).encode("utf-8")
+        ).hexdigest()
+        payload = {"job": row, "deliverable_until": freshness.deliverable_until.isoformat(),
+                   "target": {
+                       "id": target.get("id"), "slug": target.get("slug"),
+                       "kind": target.get("kind"),
+                       "vocabulary_version": target.get("vocabulary_version"),
+                       "query_kind": target.get("query_kind"),
+                       "canonical_role_id": target.get("canonical_role_id"),
+                       "delivery_enabled": target.get("delivery_enabled", 1),
+                   }}
+        candidates.append({
+            "source_listing_key": listing_key, "source": "linkedin.com",
+            "source_account_id": "linkedin", "source_listing_id": listing_id,
+            "raw_title": row.get("title"), "raw_location": row.get("location"),
+            "raw_job_type": row.get("job_type"), "work_mode": row.get("work_mode"),
+            "source_posted_value": row.get("published"), "raw_url": row.get("url"),
+            "fingerprint": fingerprint, "payload": payload, "row": row,
+        })
+
+    def _enqueue_linkedin_details(self, candidates):
+        if not candidates:
+            return
+        from src.database.db import Database
+        from src.registry import detail_work
+
+        try:
+            needed = Database().filter_detail_candidates(candidates)
+        except Exception:
+            logger.exception("LinkedIn detail novelty lookup failed open", extra={
+                "event": "linkedin_detail_novelty_failed", "service": "JobSpy"})
+            needed = {item["source_listing_key"] for item in candidates}
+        for item in candidates:
+            if item["source_listing_key"] in needed:
+                detail_work.enqueue("linkedin", item["source_listing_key"],
+                                    item["fingerprint"], item["payload"])
+            else:
+                row = item["row"]
+                self._pending_seen.append((row["url_hash"], row["url"]))
 
     # ------------------------------------------------------------------ helpers
 

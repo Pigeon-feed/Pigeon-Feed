@@ -8,8 +8,9 @@ recent success, or make one provider disappear behind a healthy parent adapter.
 
 [`src/registry/maintenance.py`](../src/registry/maintenance.py) stores one bounded row per task in
 `maintenance_tasks`. The manifest is assembled in [`src/maintenance.py`](../src/maintenance.py).
-Known tasks are the exact registry snapshot, catalog reconciliation, board reconciliation, stuck-job
-janitor, seen-cache prune, and capacity check (only when their owning feature is configured).
+Known tasks are the exact registry snapshot, local catalog reconciliation, weekly Cutshort and
+Wellfound remote-catalog refreshes, board reconciliation, stuck-job janitor, seen-cache prune, and
+capacity check (only when their owning feature is configured).
 
 On first migration a task starts due. A claim atomically checks the durable boundary and acquires a
 short owner/token lease. Completion is fenced by that token. A crash leaves the same boundary due;
@@ -27,12 +28,14 @@ This coalesces missed periods without cadence drift. Failure never advances the 
 success. It records a typed outcome and bounded retry time. Removed tasks become disabled rather
 than remaining executable through stale metadata.
 
-Due catalog adoption and the first exact snapshot run during boot after registry migration and
-before the dispatcher starts. Prometheus is process-local, so a restart also republishes the exact
-snapshot when its durable minute boundary is not yet due; that read-only boot publication does not
-move the durable schedule. All overdue work is serviced one at a time through the shared
-`maintenance_lane` APScheduler entry every 30 seconds. The scheduler tick is only a pump: losing it
-does not lose the durable due state.
+Boot performs only local last-known-good catalog reconciliation and the first exact snapshot after
+registry migration and before the dispatcher starts. It never waits for a remote provider taxonomy.
+Remote Cutshort and Wellfound refreshes are durable weekly maintenance units; every catalog HTTP
+request uses the same direct-host, dispatcher-direct, global-start and decoded-byte gates as normal
+work. Prometheus is process-local, so a restart also republishes the exact snapshot when its durable
+minute boundary is not yet due; that read-only boot publication does not move the durable schedule.
+All overdue work is serviced one at a time through the shared `maintenance_lane` APScheduler entry
+every 30 seconds. The scheduler tick is only a pump: losing it does not lose the durable due state.
 
 ## Exact provider/work-lane snapshot
 

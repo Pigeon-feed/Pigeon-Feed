@@ -285,6 +285,11 @@ class Config:
     # detail calls are therefore zero; this legacy knob remains accepted but unused.
     NICHE_CUTSHORT_DETAIL_PER_TICK = 0
     NICHE_CUTSHORT_MAX_PAGES = 80
+    # A29: 100 stays opt-in until the recorded multi-window fresh-ID equivalence gate passes.
+    # A29: keep the measured production contract at 30 until the bounded live
+    # 30-vs-100 equivalence gate is passed.  This is deliberately code-owned,
+    # not an environment knob that can bypass the admission review.
+    NICHE_UNSTOP_PAGE_SIZE = 30
 
     # Legacy/manual JobSpy batch settings. Production claims Indeed independently from the two
     # phone providers and schedules each page/detail as one durable dispatcher work unit.

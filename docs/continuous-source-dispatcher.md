@@ -116,6 +116,13 @@ official-role residual work. Its page-count range grows immediately but requires
 matching generations before it shrinks. Fetch-only mode completes the same durable work while
 skipping pipeline ingestion, which is the production-host transport gate before shadow ingestion.
 
+Catalog reconciliation cannot silently overfill these lanes. A candidate provider manifest is
+evaluated together with every already-active provider against the direct, phone and Wellfound
+request envelopes before it becomes active. Rejection leaves the last-known-good manifest and its
+schedules unchanged. Delivery-disabled residual/control targets also keep their configured floor
+tier regardless of fresh yield; promotion is an explicit repeated-evidence catalog decision, not a
+runtime side effect.
+
 ## Compatibility boundary
 
 `DISPATCHER_ENABLED=0` preserves the older tick-based adapters for manual diagnosis and rollback.

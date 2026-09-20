@@ -640,8 +640,12 @@ class ContinuousDispatcher:
         wall_used = max(0.0, time.perf_counter() - wall_started)
         required_wall = cpu_used / duty
         delay = required_wall - wall_used
-        if delay > 0:
-            self.stop_event.wait(min(delay, 60.0))
+        deadline = time.monotonic() + max(0.0, delay)
+        while not self.stop_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self.stop_event.wait(min(remaining, 60.0))
 
     def _process(self, fetched):
         unit = fetched.unit

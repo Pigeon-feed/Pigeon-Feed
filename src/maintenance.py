@@ -45,6 +45,49 @@ def run_catalog_reconcile():
     return True
 
 
+def run_cutshort_catalog_refresh():
+    from src.registry.catalogs import refresh_cutshort_catalog
+    with _catalog_request_scope("listing:cutshort", 0.25):
+        refresh_cutshort_catalog()
+    return True
+
+
+def run_wellfound_catalog_refresh():
+    from src.registry.catalogs import refresh_wellfound_catalog
+    with _catalog_request_scope("listing:wellfound", float(Config.WELLFOUND_START_GAP_S)):
+        refresh_wellfound_catalog()
+    return True
+
+
+def _catalog_request_scope(route_key, host_gap):
+    """Put slow catalog HTTP through the same persisted direct/global start contracts."""
+    from src.dispatch.request_gate import request_scope
+    from src.registry import health
+
+    def wait_for_start():
+        direct_rate = float(Config.DISPATCH_DIRECT_REQUESTS_PER_SECOND)
+        global_gap = float(Config.DISPATCH_GLOBAL_START_GAP_S)
+        claims = [
+            {"scope_type": "direct_host", "scope_id": route_key, "capacity": 1,
+             "refill_per_second": 1.0 / max(float(host_gap), 0.001),
+             "min_start_gap_seconds": float(host_gap)},
+            {"scope_type": "contract", "scope_id": "dispatcher:direct", "capacity": 1,
+             "refill_per_second": direct_rate,
+             "min_start_gap_seconds": 1.0 / direct_rate},
+            {"scope_type": "contract", "scope_id": "dispatcher:global-start", "capacity": 1,
+             "refill_per_second": 1.0 / max(global_gap, 0.001),
+             "min_start_gap_seconds": global_gap},
+        ]
+        while True:
+            allowed, wait = health.claim_rate_bundle(claims)
+            if allowed:
+                return
+            time.sleep(max(0.01, min(float(wait or 0.01), 60.0)))
+
+    return request_scope(wait_for_start, first_already_admitted=False,
+                         decoded_limit=32 * 1024 * 1024)
+
+
 def run_listing_prune():
     from src.registry import listings
     listings.prune_seen()
@@ -134,6 +177,14 @@ def task_definitions():
         tasks.append({"task_name": "catalog_reconcile", "schedule_version": "v1",
                       "interval_seconds": 21600, "priority": 10,
                       "lease_seconds": 900, "handler": run_catalog_reconcile})
+    if Config.NICHE_ENABLED:
+        tasks.append({"task_name": "cutshort_catalog_refresh", "schedule_version": "v2",
+                      "interval_seconds": 7 * 86400, "priority": 11,
+                      "lease_seconds": 900, "handler": run_cutshort_catalog_refresh})
+    if Config.WELLFOUND_ENABLED or Config.WELLFOUND_FETCH_ONLY:
+        tasks.append({"task_name": "wellfound_catalog_refresh", "schedule_version": "v1",
+                      "interval_seconds": 7 * 86400, "priority": 12,
+                      "lease_seconds": 900, "handler": run_wellfound_catalog_refresh})
     if Config.NICHE_ENABLED or Config.JOBSPY_ENABLED:
         tasks.append({"task_name": "listing_seen_prune", "schedule_version": "v1",
                       "interval_seconds": 86400, "priority": 110,

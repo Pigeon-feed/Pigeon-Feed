@@ -85,6 +85,21 @@ units.
 when a retry is scheduled. Work that cannot finish inside its delivery window becomes
 `freshness_expired` without buying another request.
 
+### LinkedIn
+
+LinkedIn search rows cross the same cheap boundary before a paid phone detail request. The adapter
+first applies central freshness and India eligibility, resolves the native listing identity, and
+then performs one bulk Mongo novelty check for the retained page. Explicitly foreign, stale,
+unknown-location, identity-unresolved, and unchanged listings do not buy a detail request. They
+still follow the common ingestion/rejection path where required so their bounded rejection reason
+remains observable.
+
+An eligible detail unit carries the search row's `deliverable_until` deadline. The detail adapter
+checks it immediately before phone HTTP; older legacy queue rows derive the same boundary from
+their stored source clock and expire closed when it cannot be proven. The content fingerprint
+includes title, location, work mode, job type, source clock, and target URL, so a material listing
+revision can create new work while an unchanged listing remains suppressed.
+
 ## Response-memory rules
 
 The dispatcher has a cumulative 32 MiB decoded-data budget. An ordinary buffered response has a

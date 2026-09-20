@@ -19,7 +19,7 @@ An incomplete or malformed refresh keeps that provider's last-known-good generat
 | LinkedIn | blank-keyword searches over 36 Indian state/UT shards | nationwide and named-role controls, delivery-disabled |
 | Internshala | complete native jobs and internships navigation taxonomies | retained validated narrow roots, delivery-disabled |
 | Cutshort | all 18 official broad/tag roots from the pageable catalog | narrow historical skill roots, delivery-disabled |
-| Unstop | native jobs and internships roots, 100 results per page | none required for initial backbone |
+| Unstop | native jobs and internships roots, 30 results per page | none required for initial backbone |
 
 LinkedIn is geographically sharded because its blank nationwide surface truncates before it
 represents the whole country. This is retrieval partitioning, not a location preference. Naukri's
@@ -48,3 +48,22 @@ and relevance, all 200 remain eligible for delivery.
 Scheduling and leases are documented in
 [continuous-source-dispatcher](continuous-source-dispatcher.md); provider parsing remains in
 [sources and adapters](sources-and-adapters.md).
+
+## Catalog adoption and capacity
+
+Cutshort and Wellfound have provider-owned remote taxonomies, but boot never waits on those remote
+services. Startup validates and reconciles only the cached last-known-good catalog. A malformed or
+missing cache cannot shrink an already-active provider manifest. Separate weekly maintenance units
+fetch the remote catalog through the same persisted request-rate gates as ordinary work, validate
+the whole candidate, and atomically commit both the cache and provider manifest. A failed fetch,
+undersized taxonomy, changed same-version payload, or capacity rejection leaves both old records
+untouched.
+
+Every manifest candidate is checked against the combined active workload before activation. The
+check includes direct-request demand, LinkedIn/Naukri phone demand, Wellfound's 30-second route, and
+the fixed ATS/Workday/detail reserve. A catalog that does not fit the approved A22 envelopes is
+rejected rather than creating an impossible schedule.
+
+Unstop remains at the proven 30-row page contract. The source supports 100-row pages, but that
+setting may be promoted in code only after the A29 multi-window, fresh-native-ID equivalence gate
+passes. The two traversals are not run permanently in parallel.

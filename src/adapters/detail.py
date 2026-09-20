@@ -146,10 +146,22 @@ class DetailAdapter:
 
     def _fetch_linkedin(self):
         from src.adapters.jobspy import JobSpyAdapter
+        from src.sources.ats import _epoch_or_iso
         from src.sources.proxy_pool import get_pool
         from src.sources.linkedin import fetch_detail
 
         payload = self.work["payload"]
+        boundary = _epoch_or_iso(payload.get("deliverable_until"))
+        if boundary is None:
+            preliminary = JobSpyAdapter()._to_raw(
+                dict(payload.get("job") or {}), payload.get("target") or {})
+            facts = evaluate_freshness(preliminary) if preliminary is not None else None
+            boundary = facts.deliverable_until if facts and facts.decision == "fresh" else None
+        if boundary is None or datetime.now(timezone.utc) > boundary:
+            detail_work.settle(self.work["work_key"], "freshness_expired")
+            self._settle_linkedin_seen(payload)
+            self.work = None
+            return []
         row, status = fetch_detail(
             dict(payload.get("job") or {}),
             proxy_url=(self.proxy_choice or (None, None))[1],

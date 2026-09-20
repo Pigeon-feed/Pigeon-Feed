@@ -281,6 +281,9 @@ def _card_row(card, location, now=None):
         # honest to put here. Left None rather than copied from `published`, which would make
         # the freshness sample look like a measurement it is not.
         "source_refreshed_at": None,
+        # Every configured LinkedIn retrieval shard is inside India. This context admits a
+        # bare "Remote" card while explicit foreign-only place evidence still fails closed.
+        "india_context": True,
         "job_type": "Full-time",     # Internship is decided, word-bounded, by the pipeline
         "experience": None,
         "extra": "",

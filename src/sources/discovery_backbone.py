@@ -1,8 +1,8 @@
-"""Experimental source-native discovery targets and tech-first residual targets.
+"""Delivery-disabled comparator views of the production discovery backbones.
 
-These targets are intentionally *not* added to either production ``seed_specs`` function.
-They can only be consumed by the delivery-disabled manual comparator.  Promotion into a live
-adapter is a later, evidence-backed decision.
+The source-native backbones are now production-seeded by ``jobspy.seed_specs`` and
+``niche.seed_specs``. This module deliberately returns shadow copies for the manual comparator,
+plus bounded residual controls, so a coverage measurement can never ingest or deliver a job.
 """
 from src.sources import jobspy, niche
 from src.sources.query_vocabulary import (CUTSHORT_ROLE_PROBES,

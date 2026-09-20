@@ -19,21 +19,29 @@ def load(name):
         return None
 
 
-def adopt(name, values, *, minimum, version, now=None):
+def candidate(name, values, *, minimum, version, now=None):
+    """Build and validate a catalog snapshot without changing the registry."""
     values = sorted({str(value).strip() for value in values if str(value).strip()})
     if len(values) < int(minimum):
         raise ValueError(f"{name}: truncated catalog ({len(values)} < {minimum})")
     fingerprint = hashlib.sha256("\n".join(values).encode()).hexdigest()
-    payload = {"name": name, "version": str(version), "fingerprint": fingerprint,
-               "count": len(values), "values": values,
-               "updated_at": int(now if now is not None else time.time())}
-    encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    return {"name": name, "version": str(version), "fingerprint": fingerprint,
+            "count": len(values), "values": values,
+            "updated_at": int(now if now is not None else time.time())}
+
+
+def encode(payload):
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True)
+
+
+def adopt(name, values, *, minimum, version, now=None):
+    payload = candidate(name, values, minimum=minimum, version=version, now=now)
     with rdb._lock:
         conn = rdb.connect()
         conn.execute(
             "INSERT INTO registry_meta(key,value) VALUES(?,?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (f"source_catalog:{name}", encoded),
+            (f"source_catalog:{name}", encode(payload)),
         )
         conn.commit()
     return payload
