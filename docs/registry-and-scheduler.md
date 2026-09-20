@@ -21,9 +21,9 @@ logic), [`src/registry/outcomes.py`](../src/registry/outcomes.py) (typed result 
 
 | | Mongo catalog (`ats_boards` / `workday_boards`) | SQLite engine (`data/registry.db`) |
 |---|---|---|
-| Role | Durable **identity** + `has_india` signal | Hot **poll state** (`next_poll_at`, tier, failures, etag) |
+| Role | Durable **identity** + catalog membership | Hot board/listing/detail/scan/maintenance state and leases |
 | Survives box wipe? | Yes | No (re-bootstraps from catalog) |
-| Written by | BigQuery / Common Crawl tools, from a laptop | The scheduler's board ticks only |
+| Written by | BigQuery / Common Crawl tools, from a laptop | Continuous dispatcher, registry reconciliation, and durable maintenance |
 | On the Atlas connection cap? | Yes (rarely touched) | **No** — off-cluster entirely |
 | Direction | Read-only *input* to the registry | Never writes back to Mongo |
 
@@ -36,12 +36,12 @@ thousands of `next_poll_at` updates per hour off the free-tier cluster.
 > redeploy without it wipes the schedule; the box then re-bootstraps from the catalog (safe,
 > but re-warms the whole poll schedule). See [ci-cd-and-deploy](./ci-cd-and-deploy.md).
 
-**Concurrency model.** SQLite is single-writer, so a process-wide `RLock` serializes *all*
-registry access (reads included). This is contention-free because the registry is touched only
-by the scheduler's board ticks — `get_due_boards` before a fetch pool, `record_board_results`
-after. The fetch-pool threads do network I/O only, never touch the DB. Timestamps are Unix
-epoch seconds so the due query `WHERE is_active=1 AND next_poll_at <= :now` is a single indexed
-comparison (`ix_ats_due` / `ix_wd_due`).
+**Concurrency model.** SQLite is single-writer, so a process-wide `RLock` serializes registry
+transactions. The continuous dispatcher makes short atomic claims before network I/O and short
+completion/retry writes afterwards; workers never hold the SQLite lock across a request. Detail,
+scan-generation, provider-health, rate-token, and maintenance leases use the same rule. Timestamps
+are Unix epoch seconds so a due query such as
+`WHERE is_active=1 AND next_poll_at <= :now` remains one indexed comparison.
 
 ---
 
@@ -161,8 +161,9 @@ non-empty catalog raises `cold_registry_detected` unless the one-shot
 `REGISTRY_ALLOW_COLD_RECOVERY=1` authorization is present. Authorized recovery streams catalog
 rows into SQLite in batches of 500, treats legacy negative `has_india` as unknown, preserves
 catalog-inactive rows, clears old validators, and releases active first visits deterministically
-at 1,800/hour. The ATS recovery lane uses at most 60 of an 80-board tick, leaving 20 slots for
-productive/retry work. At 43,201 active ATS boards the projected first sweep exceeds 24 hours and
+at 1,800/hour. Each bounded ATS board claim reserves at least 25% of its slots for ordinary
+productive/retry work rather than allowing recovery to monopolize the lane. At 43,201 active ATS
+boards the projected first sweep exceeds 24 hours and
 recovery fails visibly instead of stretching the freshness promise. An `in_progress` marker makes
 an interrupted bootstrap resumable.
 
@@ -192,7 +193,8 @@ refresh** (which updates Mongo from a laptop) reach the running server with **no
 
 ### Code-defined provider manifests
 
-Niche and JobSpy query catalogs are reconciled once at startup, before any target is claimed.
+Niche, JobSpy, and Wellfound catalogs are adopted before their first target is claimed and then
+reconciled on a durable six-hour boundary.
 Each real provider has its own minimum size, required query kinds, version, fingerprint, and
 generation in `provider_catalogs`. Adoption is atomic. An unchanged version is a zero-write
 no-op; the same version with different contents is rejected; an invalid candidate retains that
@@ -228,10 +230,10 @@ boot-critical. Full contract: [durable maintenance and provider observability](d
 
 ## Design decisions & rationale
 
-- **Two stores because M0 is the constraint.** The hot poll loop would blow the free-tier Atlas
+- **Two stores because M0 is the constraint.** The hot work loop would blow the free-tier Atlas
   connection cap; SQLite absorbs it locally. Mongo keeps only durable identity, so a box wipe
   loses nothing that can't be re-bootstrapped. The registry is ~25 MB — *not* the M0 strain (the
-  `jobs` embeddings × TTL are — see [data-model](./data-model.md)).
+  retained job documents and their indexes are — see [data-model](./data-model.md)).
 - **One `next_poll_at`, one due-query.** Collapsing both scheduling axes into a single indexed
   epoch keeps the scheduler dumb and cheap — no in-memory priority structures to get out of sync
   ("strong seams, dumb fillings").

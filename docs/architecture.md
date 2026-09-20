@@ -165,7 +165,7 @@ gauntlet:
 
 - The feed runs on an **OCI 1 GB ARM** box (1 OCPU, 1 GB RAM, **2 GB swap**); the bot runs on **Render**.
 
-  The swap is what makes 1 GB workable, and it changes which failure to watch for. With swap the box does not usually OOM-kill; it slows down. On a single core that shows up as ticks taking longer and the scheduler falling behind, not as a crash — so **memory pressure here presents as a latency problem**, and the thing to read is tick duration and queue lag rather than any kill counter.
+  The swap is what makes 1 GB workable, and it changes which failure to watch for. With swap the box does not usually OOM-kill; it slows down. On a single core that shows up as work units taking longer and durable due age increasing, not as a crash — so **memory pressure here presents as a latency problem**, and the things to read are work-unit duration and queue due age rather than only a kill counter.
 - They share the **MongoDB `jobs`** collection and communicate over **HTTP**
   (`POST {BOT_SERVICE_URL}/api/v1/job-alert`, bearer `WORKER_API_KEY`).
 - The feed **delivers**; the bot **matches, orders, and dedups per user without a count cap**. See
