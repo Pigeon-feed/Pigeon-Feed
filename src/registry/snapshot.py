@@ -203,6 +203,27 @@ def build(*, now=None):
             "GROUP BY 1,2,3", (now,)):
         add_queue(row["provider"], row["lane"], row["state"], row["n"], row["due_at"])
 
+    # Large ATS/Workday boards use a separate generation because their terminal commit also
+    # publishes board ETag, tiering and a complete snapshot.  Keep both page debt and the
+    # logical generation visible; otherwise a 40-page tenant looks like one ordinary board.
+    for row in conn.execute(
+            "SELECT g.provider,'listing_page' lane,"
+            "CASE WHEN w.state IN ('complete','dead') THEN 'terminal' "
+            "WHEN COALESCE(w.lease_until,0)>:now THEN 'leased' "
+            "WHEN w.state='retry_wait' AND w.next_attempt_at>:now THEN 'retry_wait' "
+            "WHEN w.next_attempt_at>:now THEN 'not_due' ELSE 'runnable' END state,COUNT(*) n,"
+            "MIN(CASE WHEN w.next_attempt_at<=:now AND w.state NOT IN ('complete','dead') "
+            "THEN w.next_attempt_at END) due_at "
+            "FROM board_page_work w JOIN board_scan_generations g ON g.scan_id=w.scan_id "
+            "GROUP BY 1,2,3", {"now": now}):
+        add_queue(row["provider"], row["lane"], row["state"], row["n"], row["due_at"])
+
+    for row in conn.execute(
+            "SELECT provider,'board_generation' lane,state,COUNT(*) n,"
+            "MIN(CASE WHEN state='active' AND deadline_at<=? THEN deadline_at END) due_at "
+            "FROM board_scan_generations GROUP BY 1,2,3", (now,)):
+        add_queue(row["provider"], row["lane"], row["state"], row["n"], row["due_at"])
+
     maintenance = {}
     for row in conn.execute("SELECT * FROM maintenance_tasks"):
         item = dict(row)

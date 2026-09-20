@@ -316,6 +316,52 @@ CREATE INDEX IF NOT EXISTS ix_scan_work_due
   ON scan_work(provider,state,next_attempt_at,created_at);
 """
 
+_BOARD_SCAN_DDL = """
+CREATE TABLE IF NOT EXISTS board_scan_generations (
+  scan_id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  board_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  board_payload TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'active',
+  scheduled_at INTEGER NOT NULL,
+  deadline_at INTEGER NOT NULL,
+  pages_completed INTEGER NOT NULL DEFAULT 0,
+  rows_seen INTEGER NOT NULL DEFAULT 0,
+  india_count INTEGER NOT NULL DEFAULT 0,
+  total_reported INTEGER NOT NULL DEFAULT 0,
+  newest_published INTEGER,
+  snapshot_xor TEXT NOT NULL DEFAULT '0',
+  terminal_reason TEXT,
+  terminal_result TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_board_scan_active
+  ON board_scan_generations(kind,board_id) WHERE state='active';
+CREATE INDEX IF NOT EXISTS ix_board_scan_state
+  ON board_scan_generations(kind,state,deadline_at);
+
+CREATE TABLE IF NOT EXISTS board_page_work (
+  work_id TEXT PRIMARY KEY,
+  scan_id TEXT NOT NULL,
+  page_index INTEGER NOT NULL,
+  continuation TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at INTEGER NOT NULL,
+  lease_owner TEXT,
+  lease_until INTEGER,
+  last_outcome TEXT,
+  last_error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(scan_id,page_index)
+);
+CREATE INDEX IF NOT EXISTS ix_board_page_due
+  ON board_page_work(state,next_attempt_at,created_at);
+"""
+
 # One row per job URL we have already processed. Keyed on md5(url) -- the SAME hash the
 # pipeline uses for the Mongo `_id`, so the two agree by construction. URLs were verified
 # stable across repeated fetches on all three platforms (identical sets, no query params,
@@ -387,7 +433,7 @@ def bootstrap_schema(conn=None):
     conn = conn or connect()
     conn.executescript(_ATS_DDL + _WORKDAY_DDL + _META_DDL + _MAINTENANCE_DDL
                        + _LISTING_TARGETS_DDL + _SEEN_LISTINGS_DDL + _HEALTH_DDL
-                       + _DETAIL_WORK_DDL + _SCAN_DDL)
+                       + _DETAIL_WORK_DDL + _SCAN_DDL + _BOARD_SCAN_DDL)
     for table in (ATS_TABLE, WORKDAY_TABLE):
         for column, ddl in (
                 ("etag", "TEXT DEFAULT NULL"),
@@ -403,6 +449,10 @@ def bootstrap_schema(conn=None):
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
             except sqlite3.OperationalError:
                 pass  # column already exists
+    try:
+        conn.execute("ALTER TABLE board_scan_generations ADD COLUMN terminal_result TEXT")
+    except sqlite3.OperationalError:
+        pass
         for column, ddl in (("recovery_pending", "INTEGER NOT NULL DEFAULT 0"),
                             ("first_observed_at", "INTEGER"),
                             ("lease_owner", "TEXT"),

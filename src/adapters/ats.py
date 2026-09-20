@@ -51,11 +51,13 @@ class AtsAdapter:
     applies_gate = True
 
     def __init__(self, max_boards: Optional[int] = None, *, claimed_boards=None,
-                 claim_owner: Optional[str] = None, drain_details: bool = True):
+                 claim_owner: Optional[str] = None, drain_details: bool = True,
+                 claimed_scan_work=None):
         self.max_boards = max_boards
         self.claimed_boards = list(claimed_boards) if claimed_boards is not None else None
         self.claim_owner = claim_owner
         self.drain_details = bool(drain_details)
+        self.claimed_scan_work = claimed_scan_work
         self._pending_results = []
 
     def fetch(self) -> List[RawJob]:
@@ -103,7 +105,8 @@ class AtsAdapter:
         # the full 800 -- the opposite of what the caller asked for.
         limit = (self.max_boards if self.max_boards is not None
                  else getattr(Config, "ATS_MAX_BOARDS_PER_RUN", 80))
-        due = (self.claimed_boards if self.claimed_boards is not None else
+        due = ([self.claimed_scan_work["board"]] if self.claimed_scan_work is not None else
+               self.claimed_boards if self.claimed_boards is not None else
                registry.claim_due_boards("ats", limit=limit, owner=self.claim_owner)
                if self.claim_owner else registry.get_due_boards("ats", limit=limit))
         _log_backlog("ats", registry, limit, len(due), logger)
@@ -151,7 +154,21 @@ class AtsAdapter:
                 return True
 
             try:
-                if code in {"le", "as"}:
+                if self.claimed_scan_work is not None and code == "le":
+                    continuation = self.claimed_scan_work.get("continuation") or {}
+                    res = fetcher(
+                        b["slug"], etag=continuation.get("etag") or old_etag,
+                        retain=_retain_streamed,
+                        start_offset=int(continuation.get("offset") or 0),
+                        page_size=continuation.get("page_size"), max_pages=1)
+                elif self.claimed_scan_work is not None and code == "sr":
+                    continuation = self.claimed_scan_work.get("continuation") or {}
+                    res = fetcher(
+                        b["slug"], etag=continuation.get("etag") or old_etag,
+                        start_offset=int(continuation.get("offset") or 0),
+                        max_pages_override=1,
+                        known_total=continuation.get("reported_total"))
+                elif code in {"le", "as"}:
                     res = fetcher(b["slug"], etag=old_etag, retain=_retain_streamed)
                 else:
                     res = fetcher(b["slug"], etag=old_etag)
@@ -199,7 +216,7 @@ class AtsAdapter:
             # Non-conditional vendors still get a cheap dormant probe: after downloading the
             # list, an unchanged stable-ID fingerprint skips job normalization/pipeline work.
             # Conditional vendors normally take the earlier 304 path.
-            if (b.get("poll_tier") == "dormant" and
+            if (self.claimed_scan_work is None and b.get("poll_tier") == "dormant" and
                     b.get("snapshot_fingerprint") == snapshot_fingerprint and
                     b.get("classification_version") == classification_version):
                 return {"board": b, "raws": [],
@@ -290,6 +307,33 @@ class AtsAdapter:
                     "etag": new_etag, "validator_scope": validator_scope,
                     "classification_version": classification_version,
                     "snapshot_fingerprint": snapshot_fingerprint}
+            if self.claimed_scan_work is not None:
+                result["page_rows"] = int(source_metadata.get("visited_rows") or len(jobs))
+                result["snapshot_members"] = [
+                    job.get("url") or job.get("id") for job in jobs
+                    if job.get("url") or job.get("id")]
+                reported_total = int(source_metadata.get("reported_total") or 0)
+                if code == "sr":
+                    result["total"] = reported_total
+                else:
+                    # Lever does not publish a total.  A zero here tells the generation
+                    # finalizer to use its accumulated rows_seen instead of one page's size.
+                    result["total"] = 0
+                next_offset = source_metadata.get("next_offset")
+                if next_offset is not None:
+                    result["next_continuation"] = {
+                        "offset": int(next_offset),
+                        "etag": (source_metadata.get("etag") or new_etag or
+                                 (self.claimed_scan_work.get("continuation") or {}).get("etag")),
+                    }
+                    if code == "le":
+                        result["next_continuation"]["page_size"] = int(
+                            source_metadata.get("next_page_size") or 250)
+                    if code == "sr":
+                        result["next_continuation"]["reported_total"] = reported_total
+                carried_etag = ((self.claimed_scan_work.get("continuation") or {}).get("etag")
+                                if self.claimed_scan_work else None)
+                result["etag"] = new_etag or carried_etag
             if source_metadata.get("frontier_complete"):
                 result["zappy_frontier_ms"] = source_metadata.get("zappy_frontier_ms")
                 result["zappy_frontier_id"] = source_metadata.get("zappy_frontier_id")
@@ -301,6 +345,9 @@ class AtsAdapter:
         # The process-wide dispatcher owns network concurrency.  Creating another pool here
         # multiplies the configured ceiling and makes one slow batch hold unrelated work.
         results = [in_current_context(_fetch_board)(board) for board in due]
+        self.run_outcome = ("degraded" if any(
+            result.get("outcome") in {"failed", "partial"} for result in results)
+            else "success")
 
         from src.registry import detail_work
         from src.database.db import Database
@@ -374,7 +421,7 @@ class AtsAdapter:
                                "complete" if (update or {}).get("role_evidence_raw")
                                else "complete_empty")
         # one batched write back to the registry (tiering/backoff) -- never per-thread.
-        if self.claim_owner or self.claimed_boards is not None:
+        if self.claim_owner or self.claimed_boards is not None or self.claimed_scan_work is not None:
             self._pending_results.extend(results)
         else:
             registry.record_board_results("ats", results)
@@ -383,7 +430,19 @@ class AtsAdapter:
     def commit(self, stats=None):
         from src.registry import boards as registry
         try:
-            if self._pending_results:
+            if self.claimed_scan_work is not None and self._pending_results:
+                from src.registry import board_scans
+                result = self._pending_results[0]
+                if result.get("outcome") in {"failed", "partial"}:
+                    board_scans.retry(
+                        self.claimed_scan_work["work_id"], owner=self.claim_owner,
+                        failure_kind=result.get("failure_kind") or "transient")
+                else:
+                    board_scans.complete(
+                        self.claimed_scan_work["work_id"], owner=self.claim_owner,
+                        result=result,
+                        next_continuation=result.get("next_continuation"))
+            elif self._pending_results:
                 registry.record_board_results("ats", self._pending_results)
         finally:
             self._pending_results = []

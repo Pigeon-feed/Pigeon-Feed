@@ -45,6 +45,14 @@ def _fetch(sess, pages=3):
 
 
 class TestTotalSurvivesPagination:
+    def test_single_page_exposes_restart_safe_continuation(self):
+        s = FakeSession(total=45)
+        page = workday.fetch_workday_page(
+            s, "h.myworkdayjobs.com", "t", "s", offset=20)
+        assert len(page.jobs) == 20 and page.page_rows == 20
+        assert page.next_offset == 40 and page.terminal is False
+        assert s.calls == [20]
+
     def test_default_reads_to_reported_end_not_a_fixed_first_sixty(self):
         s = FakeSession(total=83)
         jobs, total = workday._fetch(s, "h.myworkdayjobs.com", "t", "s")

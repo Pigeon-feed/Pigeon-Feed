@@ -72,6 +72,15 @@ cheap list facts pass. Lever and Ashby already carry usable duties in their list
 do not need this second request. Workday's relative list label is only an early rejection hint;
 the final stored publication time is the detail response's `startDate`.
 
+Large listing chains are durable too. [`registry/board_scans.py`](../src/registry/board_scans.py)
+owns one page at a time for Workday, Lever, and SmartRecruiters. Each successful page commits its
+accepted rows and creates exactly one next offset; a restart resumes that offset rather than
+re-reading page one. The board's ETag, counts, and complete snapshot are updated only after the
+terminal page. A failed or expired page makes the generation incomplete and cannot publish a
+partial snapshot as complete. This is a scheduling boundary, not a depth cap: a 4,056-row Lever
+board is 17 normal 250-row units, and a 534-row SmartRecruiters board is six 100-row-or-smaller
+units.
+
 `deliverable_until` travels with every detail debt. It is checked both immediately before HTTP and
 when a retry is scheduled. Work that cannot finish inside its delivery window becomes
 `freshness_expired` without buying another request.

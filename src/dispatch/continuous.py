@@ -25,7 +25,7 @@ from src.config import Config, logger, run_context
 from src.database.db import Database
 from src.notifier.admin_alerts import try_admin_alert
 from src.pipeline import pipeline
-from src.registry import boards, detail_work, health, listings, scans
+from src.registry import board_scans, boards, detail_work, health, listings, scans
 
 
 @dataclass
@@ -198,12 +198,79 @@ class ContinuousDispatcher:
         )
 
     def _claim_board(self, kind):
+        page_rows = board_scans.claim(kind, 1, owner=self.owner, lease_seconds=300)
+        if page_rows:
+            page = page_rows[0]
+            row = page["board"]
+            if kind == "ats":
+                code = str(row.get("ats") or row.get("id") or "ats").split(":", 1)[0]
+                route_key = f"ats:{code.lower()}"
+                adapter = AtsAdapter(
+                    claim_owner=self.owner, drain_details=False,
+                    claimed_scan_work=page)
+                deliver = bool(Config.ATS_DELIVER)
+                from src.sources.ats import ATS_NAME
+                provider = ATS_NAME.get(str(row.get("ats") or code), code)
+            else:
+                host = str(row.get("host") or "workday").lower()
+                tenant = str(row.get("tenant") or row["id"]).lower()
+                route_key = f"workday:{host}:{tenant}"
+                adapter = WorkdayAdapter(
+                    claim_owner=self.owner, drain_details=False,
+                    claimed_scan_work=page)
+                deliver = bool(Config.WORKDAY_DELIVER)
+                provider = "workday"
+            return Unit(
+                kind, kind, adapter, deliver, "direct", route_key,
+                lambda: board_scans.release(page["work_id"], owner=self.owner),
+                deadline_at=float(page.get("deadline_at") or time.time()),
+                estimated_seconds=2.0,
+                estimated_bytes=4 * 1024 * 1024,
+                provider=provider)
+
         rows = boards.claim_due_boards(kind, 1, owner=self.owner, lease_seconds=300)
         if not rows:
             return None
         row = rows[0]
+        code = (str(row.get("ats") or row.get("id") or "ats").split(":", 1)[0]
+                if kind == "ats" else None)
+        if kind == "workday" or code.lower() in {"le", "sr"}:
+            if kind == "ats":
+                from src.sources.ats import ATS_NAME
+                provider = ATS_NAME.get(code, code)
+            else:
+                provider = "workday"
+            board_scans.start(kind, row, provider=provider)
+            page_rows = board_scans.claim(kind, 1, owner=self.owner, lease_seconds=300)
+            if not page_rows:
+                return None
+            page = page_rows[0]
+            if kind == "ats":
+                route_key = f"ats:{code.lower()}"
+                adapter = AtsAdapter(
+                    claim_owner=self.owner, drain_details=False,
+                    claimed_scan_work=page)
+                deliver = bool(Config.ATS_DELIVER)
+                from src.sources.ats import ATS_NAME
+                provider = ATS_NAME.get(str(row.get("ats") or code), code)
+            else:
+                host = str(row.get("host") or "workday").lower()
+                tenant = str(row.get("tenant") or row["id"]).lower()
+                route_key = f"workday:{host}:{tenant}"
+                adapter = WorkdayAdapter(
+                    claim_owner=self.owner, drain_details=False,
+                    claimed_scan_work=page)
+                deliver = bool(Config.WORKDAY_DELIVER)
+                provider = "workday"
+            return Unit(
+                kind, kind, adapter, deliver, "direct", route_key,
+                lambda: board_scans.release(page["work_id"], owner=self.owner),
+                deadline_at=float(page.get("deadline_at") or time.time()),
+                estimated_seconds=2.0,
+                estimated_bytes=4 * 1024 * 1024,
+                provider=provider)
+
         if kind == "ats":
-            code = str(row.get("ats") or row.get("id") or "ats").split(":", 1)[0]
             # Every tenant of one ATS vendor reaches the same public API host.  Company-slug
             # keys would accidentally multiply the vendor's four-request allowance.
             route_key = f"ats:{code.lower()}"

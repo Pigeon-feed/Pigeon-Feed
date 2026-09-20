@@ -81,6 +81,21 @@ def test_wellfound_scan_work_is_split_by_broad_and_role_roots(reg):
     assert data["queue"][("wellfound", "generation_role", "active")] == 1
 
 
+def test_large_board_page_and_generation_debt_are_visible(reg):
+    from src.registry import board_scans
+    reg.execute(
+        "INSERT INTO ats_boards(id,ats,slug,next_poll_at,source) "
+        "VALUES('sr:large','sr','large',700,'test')")
+    reg.commit()
+    board = dict(reg.execute(
+        "SELECT * FROM ats_boards WHERE id='sr:large'").fetchone())
+    board_scans.start("ats", board, provider="smartrecruiters", now=1000)
+    data = snapshot.build(now=1000)
+    assert data["queue"][("smartrecruiters", "listing_page", "runnable")] == 1
+    assert data["queue"][("smartrecruiters", "board_generation", "active")] == 1
+    assert data["enabled"][("smartrecruiters", "listing_page")] == 1
+
+
 def test_enabled_flags_are_independent_across_provider_families(reg, monkeypatch):
     monkeypatch.setattr(Config, "ATS_INGESTER_ENABLED", False)
     monkeypatch.setattr(Config, "WORKDAY_ENABLED", False)

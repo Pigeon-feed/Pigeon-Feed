@@ -12,7 +12,9 @@ requests. The entry point is [`ContinuousDispatcher`](../src/dispatch/continuous
 
 The dispatcher admits one durable unit at a time:
 
-- one ATS or Workday board visit from [`registry/boards.py`](../src/registry/boards.py);
+- one small ATS board visit from [`registry/boards.py`](../src/registry/boards.py), or one durable
+  Workday/Lever/SmartRecruiters listing page from
+  [`registry/board_scans.py`](../src/registry/board_scans.py);
 - one aggregator page/cursor continuation from [`registry/scans.py`](../src/registry/scans.py);
 - one mandatory listing detail from [`registry/detail_work.py`](../src/registry/detail_work.py).
 
@@ -96,14 +98,18 @@ active.
 
 ## Continuation lifecycle
 
-The shared generation contract is used by LinkedIn, Indeed, Naukri, Internshala, Unstop, Cutshort,
-and Wellfound. A successful full page creates exactly one next continuation. A short/empty terminal page
-closes the generation. A retryable failure backs off the current unit, but never beyond the
-generation's useful deadline. Expired work closes as incomplete with its reason preserved. Only a
-complete generation advances the root coverage watermark; the next JobSpy generation widens its
-search window back to that watermark (bounded at 14 days), so a transient gap is actually
-recovered. Legacy independently scheduled deep-page rows are retired once during dispatcher
-startup.
+The generation contract is used by LinkedIn, Indeed, Naukri, Internshala, Unstop, Cutshort, and
+Wellfound through [`registry/scans.py`](../src/registry/scans.py). Workday, Lever, and
+SmartRecruiters use the board-specific equivalent in
+[`registry/board_scans.py`](../src/registry/board_scans.py), because their terminal generation must
+also atomically publish board tiering, ETag, aggregate counts, and the complete listing snapshot.
+A successful full page creates exactly one next continuation. A short/empty terminal page closes
+the generation. A retryable failure backs off the current unit, but never beyond the generation's
+useful deadline. Expired work closes as incomplete with its reason preserved. Only a complete
+generation advances the root coverage watermark or board snapshot; the next JobSpy generation
+widens its search window back to that watermark (bounded at 14 days), so a transient gap is
+actually recovered. Legacy independently scheduled deep-page rows are retired once during
+dispatcher startup.
 
 Wellfound has two dispatcher lanes over the same route: five-weight broad India work and one-weight
 official-role residual work. Its page-count range grows immediately but requires two complete,

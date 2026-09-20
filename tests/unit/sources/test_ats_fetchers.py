@@ -14,10 +14,50 @@ production, because neither raises and neither shows up in a job count you'd eye
 Every fetcher is driven through a stubbed HTTP layer; no network is touched.
 """
 import pytest
+from urllib.parse import parse_qs, urlparse
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 
 from src.sources import ats
+
+
+def test_lever_walks_4056_rows_as_17_bounded_pages(monkeypatch):
+    calls = []
+
+    def page(url, etag=None):
+        query = parse_qs(urlparse(url).query)
+        limit = int(query["limit"][0])
+        offset = int(query["skip"][0])
+        calls.append((offset, limit))
+        size = max(0, min(limit, 4056 - offset))
+        rows = [{"id": f"j{offset + i}", "text": f"Job {offset + i}",
+                 "hostedUrl": f"https://jobs/{offset + i}",
+                 "categories": {"location": "India"}, "createdAt": 1}
+                for i in range(size)]
+        return rows, "etag-new", "changed", None, None
+
+    monkeypatch.setattr(ats, "_get_text_with_etag", page)
+    result = ats.fetch_lever("large")
+    assert len(result.jobs) == 4056
+    assert result.metadata["page_count"] == 17
+    assert calls[0] == (0, 250) and calls[-1] == (4000, 250)
+    assert result.metadata["terminal"] is True
+
+
+def test_smartrecruiters_one_page_returns_a_continuation_not_capacity_partial(monkeypatch):
+    def page(url, etag=None):
+        offset = int(parse_qs(urlparse(url).query)["offset"][0])
+        rows = [{"id": f"p{offset + i}", "name": "Engineer",
+                 "location": {"country": "in"}, "releasedDate": "2026-09-20"}
+                for i in range(100)]
+        return {"content": rows, "totalFound": 534}, "v2", "changed", None, None
+
+    monkeypatch.setattr(ats, "_get_text_with_etag", page)
+    result = ats.fetch_smartrecruiters(
+        "large", start_offset=200, max_pages_override=1, known_total=534)
+    assert len(result.jobs) == 100 and result.outcome == "changed"
+    assert result.metadata["next_offset"] == 300
+    assert result.metadata["reported_total"] == 534
 
 
 class _ChunkedResponse:

@@ -129,6 +129,32 @@ def test_every_hidden_board_request_returns_to_the_broker(monkeypatch):
     assert admitted == [unit, unit], "the outer admission pays only for request one"
 
 
+@pytest.mark.parametrize("kind,insert_sql,expected_adapter", [
+    ("ats", "INSERT INTO ats_boards(id,ats,slug,next_poll_at,source) "
+            "VALUES('sr:acme','sr','acme',0,'test')", "AtsAdapter"),
+    ("workday", "INSERT INTO workday_boards(id,host,tenant,site,next_poll_at,source) "
+                "VALUES('acme/external','acme.wd1.myworkdayjobs.com','acme',"
+                "'external',0,'test')", "WorkdayAdapter"),
+])
+def test_large_board_provider_is_claimed_as_one_durable_page(
+        monkeypatch, kind, insert_sql, expected_adapter):
+    from src.registry import db as rdb
+    conn = rdb.connect()
+    conn.execute(insert_sql)
+    conn.commit()
+    dispatch = _dispatcher()
+    dispatch.owner = "page-worker"
+
+    unit = dispatch._claim_board(kind)
+    assert unit is not None
+    assert type(unit.adapter).__name__ == expected_adapter
+    assert unit.adapter.claimed_scan_work["continuation"] == {"offset": 0}
+    assert conn.execute(
+        "SELECT COUNT(*) FROM board_scan_generations WHERE kind=? AND state='active'",
+        (kind,)).fetchone()[0] == 1
+    unit.release()
+
+
 def test_jobspy_without_healthy_phone_releases_work_and_throttles_no_attempt(monkeypatch):
     dispatch = _dispatcher()
     dispatch.owner = "dispatcher-test"

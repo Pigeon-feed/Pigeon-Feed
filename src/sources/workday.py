@@ -37,6 +37,9 @@ class WorkdayFetchResult:
     total: int
     outcome: str = "changed"
     failure_kind: str | None = None
+    next_offset: int | None = None
+    terminal: bool = True
+    page_rows: int = 0
 
     def __iter__(self):
         yield self.jobs
@@ -77,6 +80,43 @@ def _wd_col():
     return Database().db["workday_boards"]
 
 
+def fetch_workday_page(session, host, tenant, site, *, offset=0, search="India"):
+    """Fetch exactly one governed listing page; callers persist the continuation."""
+    try:
+        from src.dispatch.request_gate import before_request
+        before_request()
+        status, data = _json_request(
+            session, "post", f"https://{host}/wday/cxs/{tenant}/{site}/jobs",
+            json={"appliedFacets": {}, "limit": 20, "offset": int(offset),
+                  "searchText": search}, timeout=25)
+    except Exception:
+        return WorkdayFetchResult([], 0, "failed", "transient", int(offset), False, 0)
+    if status != 200:
+        failure = ("rate_limited" if status == 429 else
+                   "policy" if status in {401, 403, 407} else "transient")
+        return WorkdayFetchResult([], 0, "failed", failure, int(offset), False, 0)
+    if not isinstance(data, dict) or "jobPostings" not in data:
+        return WorkdayFetchResult([], 0, "failed", "schema", int(offset), False, 0)
+    postings = data.get("jobPostings") or []
+    total = int(data.get("total") or 0)
+    jobs = []
+    for posting in postings:
+        if not isinstance(posting, dict):
+            continue
+        path = posting.get("externalPath") or ""
+        jobs.append({
+            "title": posting.get("title", ""),
+            "location": posting.get("locationsText") or "",
+            "url": f"https://{host}/{site}{path}" if path else "",
+            "posted": posting.get("postedOn") or posting.get("postedOnDate"),
+            "_externalPath": path,
+        })
+    next_offset = int(offset) + len(postings)
+    terminal = (not postings or len(postings) < 20 or (total > 0 and next_offset >= total))
+    return WorkdayFetchResult(jobs, total, "changed", None,
+                              None if terminal else next_offset, terminal, len(postings))
+
+
 def _fetch(session, host, tenant, site, pages=None, search="India"):
     """Page a board's India-matching postings. Returns (jobs, total).
 
@@ -91,26 +131,15 @@ def _fetch(session, host, tenant, site, pages=None, search="India"):
     partial = False
     failure_kind = None
     for _ in range(max_pages):
-        try:
-            from src.dispatch.request_gate import before_request
-            before_request()
-            status, d = _json_request(
-                session, "post", f"https://{host}/wday/cxs/{tenant}/{site}/jobs",
-                json={"appliedFacets": {}, "limit": 20, "offset": offset,
-                      "searchText": search}, timeout=25)
-            if status != 200:
-                if reached:
-                    partial, failure_kind = True, (
-                        "rate_limited" if status == 429 else
-                        "policy" if status in {401, 403, 407} else "transient")
-                break
-        except Exception:
+        page = fetch_workday_page(
+            session, host, tenant, site, offset=offset, search=search)
+        if page.outcome == "failed":
             if reached:
-                partial, failure_kind = True, "transient"
+                partial, failure_kind = True, page.failure_kind
             break
         reached = True          # a page arrived and parsed -> the board is alive
         pages_read += 1
-        jp = d.get("jobPostings") or []
+        jp = page.jobs
         # Workday returns the real `total` on the FIRST page ONLY -- every later page sends
         # total=0 (verified: amat offset=0 -> 183, offset=20 -> 0, offset=40 -> 0). Assigning
         # it every iteration therefore clobbered the real count with 0, which then (a) made
@@ -119,24 +148,16 @@ def _fetch(session, host, tenant, site, pages=None, search="India"):
         # persisted as total_count=0, which makes the registry's tech_heavy signal
         # (total >= 5 and tech/total >= 0.30) impossible to satisfy -- so every multi-page
         # board scored 1 HPS point low and was polled less often than it earned.
-        t = d.get("total")
+        t = page.total
         if total is None and t:
             total = t
         if not jp:
             break
-        for j in jp:
-            if not isinstance(j, dict):
-                continue      # a null/garbage element used to AttributeError out of the whole
-                              # board, recording a healthy board as a failed fetch
-            path = j.get("externalPath") or ""
-            out.append({"title": j.get("title", ""), "location": j.get("locationsText") or "",
-                        "url": f"https://{host}/{site}{path}" if path else "",
-                        "posted": j.get("postedOn") or j.get("postedOnDate"),
-                        "_externalPath": path})
-        offset += 20
-        if total and offset >= total:   # `total` falsy = unknown, NOT "zero results left"
+        out.extend(jp)
+        offset = page.next_offset if page.next_offset is not None else offset + page.page_rows
+        if page.terminal:
             break
-        if len(jp) < 20:         # authoritative end when a tenant omits/zeros `total`
+        if total and offset >= total:   # `total` falsy = unknown, NOT "zero results left"
             break
     if not reached:
         raise BoardUnreachable(f"{host}/{tenant}/{site}: no page could be fetched")

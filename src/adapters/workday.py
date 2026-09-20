@@ -37,25 +37,27 @@ class WorkdayAdapter:
 
     def __init__(self, max_boards: Optional[int] = None, pages: Optional[int] = None, *,
                  claimed_boards=None, claim_owner: Optional[str] = None,
-                 drain_details: bool = True):
+                 drain_details: bool = True, claimed_scan_work=None):
         self.max_boards = max_boards
         self.pages = pages
         self.claimed_boards = list(claimed_boards) if claimed_boards is not None else None
         self.claim_owner = claim_owner
         self.drain_details = bool(drain_details)
+        self.claimed_scan_work = claimed_scan_work
         self._pending_results = []
 
     def fetch(self) -> List[RawJob]:
         from src.config import Config, in_current_context, logger
         from src.registry import boards as registry
-        from src.sources.workday import _fetch
+        from src.sources.workday import _fetch, fetch_workday_page
         from src.pipeline.location_contract import parse_location
         from src.pipeline.ghost import parse_relative_date
 
         # `is not None`, not `or`: max_boards=0 means "fetch no boards", not "use the default".
         limit = (self.max_boards if self.max_boards is not None
                  else getattr(Config, "WORKDAY_MAX_BOARDS_PER_RUN", 8))
-        due = (self.claimed_boards if self.claimed_boards is not None else
+        due = ([self.claimed_scan_work["board"]] if self.claimed_scan_work is not None else
+               self.claimed_boards if self.claimed_boards is not None else
                registry.claim_due_boards("workday", limit=limit, owner=self.claim_owner)
                if self.claim_owner else registry.get_due_boards("workday", limit=limit))
         from src.adapters.ats import _log_backlog
@@ -102,9 +104,20 @@ class WorkdayAdapter:
 
         def _fetch_board_inner(b):
             try:
-                fetched = _fetch(_thread_session(), b["host"], b["tenant"], b["site"],
-                                 pages=self.pages)
+                if self.claimed_scan_work is not None:
+                    continuation = self.claimed_scan_work.get("continuation") or {}
+                    fetched = fetch_workday_page(
+                        _thread_session(), b["host"], b["tenant"], b["site"],
+                        offset=int(continuation.get("offset") or 0))
+                else:
+                    fetched = _fetch(_thread_session(), b["host"], b["tenant"], b["site"],
+                                     pages=self.pages)
                 jobs, total = fetched
+                if getattr(fetched, "outcome", "changed") == "failed":
+                    return {"board": b, "raws": [], "india_count": 0, "total": 0,
+                            "outcome": "failed",
+                            "failure_kind": getattr(fetched, "failure_kind", None) or "transient",
+                            "ok": False}
             except Exception:
                 return {"board": b, "raws": [], "india_count": 0, "total": 0,
                         "outcome": "failed", "failure_kind": "transient", "ok": False}
@@ -140,7 +153,7 @@ class WorkdayAdapter:
             snapshot_fingerprint = hashlib.sha256(
                 "\n".join(sorted(str(p["url"]) for p in passing)).encode("utf-8")
             ).hexdigest()
-            if (b.get("poll_tier") == "dormant" and
+            if (self.claimed_scan_work is None and b.get("poll_tier") == "dormant" and
                     b.get("snapshot_fingerprint") == snapshot_fingerprint and
                     b.get("classification_version") == INDIA_CLASSIFICATION_VERSION):
                 return {"board": b, "raws": [],
@@ -188,7 +201,9 @@ class WorkdayAdapter:
 
             final_outcome = ("partial" if getattr(fetched, "outcome", "changed") == "partial"
                              else "empty" if not total else "changed")
-            return {"board": b, "raws": raws, "detail_debts": detail_debts,
+            if self.claimed_scan_work is not None and getattr(fetched, "outcome", "changed") == "changed":
+                final_outcome = "changed"
+            result = {"board": b, "raws": raws, "detail_debts": detail_debts,
                     "india_count": len(passing), "total": total,
                     "ok": final_outcome != "partial", "outcome": final_outcome,
                     "partial": final_outcome == "partial",
@@ -199,9 +214,21 @@ class WorkdayAdapter:
                     "validator_scope": "workday:india-listing:v1",
                     "classification_version": INDIA_CLASSIFICATION_VERSION,
                     "snapshot_fingerprint": snapshot_fingerprint}
+            if self.claimed_scan_work is not None:
+                result["page_rows"] = int(getattr(fetched, "page_rows", len(jobs)))
+                result["snapshot_members"] = [
+                    j.get("url") or j.get("_externalPath") for j in jobs
+                    if j.get("url") or j.get("_externalPath")]
+                if not getattr(fetched, "terminal", True):
+                    result["next_continuation"] = {
+                        "offset": int(getattr(fetched, "next_offset", 0) or 0)}
+            return result
 
         # Fallback matches Config (was 24, the pre-redesign value; unreachable but misleading).
         rep_results = [in_current_context(_fetch_board)(board) for board in reps]
+        self.run_outcome = ("degraded" if any(
+            result.get("outcome") in {"failed", "partial"} for result in rep_results)
+            else "success")
 
         # Every row still needs its polling state recorded, or the ones we skipped would stay
         # permanently due. Share the representative's outcome (counts/tier signals) but hand
@@ -307,7 +334,7 @@ class WorkdayAdapter:
             out.append(raw)
             detail_work.settle(work["work_key"],
                                "complete" if raw.role_evidence_raw else "complete_empty")
-        if self.claim_owner or self.claimed_boards is not None:
+        if self.claim_owner or self.claimed_boards is not None or self.claimed_scan_work is not None:
             self._pending_results.extend(results)
         else:
             registry.record_board_results("workday", results)
@@ -316,7 +343,19 @@ class WorkdayAdapter:
     def commit(self, stats=None):
         from src.registry import boards as registry
         try:
-            if self._pending_results:
+            if self.claimed_scan_work is not None and self._pending_results:
+                from src.registry import board_scans
+                result = self._pending_results[0]
+                if result.get("outcome") in {"failed", "partial"}:
+                    board_scans.retry(
+                        self.claimed_scan_work["work_id"], owner=self.claim_owner,
+                        failure_kind=result.get("failure_kind") or "transient")
+                else:
+                    board_scans.complete(
+                        self.claimed_scan_work["work_id"], owner=self.claim_owner,
+                        result=result,
+                        next_continuation=result.get("next_continuation"))
+            elif self._pending_results:
                 registry.record_board_results("workday", self._pending_results)
         finally:
             self._pending_results = []

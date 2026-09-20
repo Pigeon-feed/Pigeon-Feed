@@ -4,6 +4,7 @@ from unittest.mock import patch
 from datetime import datetime, timezone
 
 from src.adapters.workday import WorkdayAdapter
+from src.sources.workday import WorkdayFetchResult
 
 
 @pytest.fixture(autouse=True)
@@ -128,3 +129,46 @@ class TestCaseVariantCollapse:
                   _board(1, host="b.x.com", tenant="b", site="external")]
         out, results, fetched = self._run(boards)
         assert len(fetched) == 2 and len(results) == 2 and len(out) == 6
+
+
+def test_scan_adapter_fetches_one_page_and_persists_the_next_offset(monkeypatch):
+    import time
+    from src.registry import board_scans
+    from src.registry import db as rdb
+
+    board = _board(0)
+    conn = rdb.connect()
+    conn.execute(
+        "INSERT INTO workday_boards(id,host,tenant,site,company_name,next_poll_at,source) "
+        "VALUES(?,?,?,?,?,0,'test')",
+        (board["id"], board["host"], board["tenant"], board["site"],
+         board["company_name"]))
+    conn.commit()
+    board = dict(conn.execute(
+        "SELECT * FROM workday_boards WHERE id=?", (board["id"],)).fetchone())
+    now = int(time.time())
+    board_scans.start("workday", board, provider="workday", now=now)
+    work = board_scans.claim("workday", 1, owner="worker", now=now)[0]
+    calls = []
+
+    def one_page(session, host, tenant, site, *, offset=0, search="India"):
+        calls.append(offset)
+        return WorkdayFetchResult(
+            _jobs(20), 45, "changed", None, next_offset=20,
+            terminal=False, page_rows=20)
+
+    monkeypatch.setattr("src.sources.workday.fetch_workday_page", one_page)
+    monkeypatch.setattr("src.adapters.workday._thread_session", lambda: None)
+    monkeypatch.setattr(
+        "src.database.db.Database.filter_detail_candidates", lambda self, rows: set())
+
+    adapter = WorkdayAdapter(
+        claimed_scan_work=work, claim_owner="worker", drain_details=False)
+    assert adapter.fetch() == []
+    adapter.commit({})
+    assert calls == [0]
+    next_work = board_scans.claim("workday", 1, owner="next", now=now + 1)[0]
+    assert next_work["continuation"] == {"offset": 20}
+    assert conn.execute(
+        "SELECT pages_completed FROM board_scan_generations WHERE scan_id=?",
+        (work["scan_id"],)).fetchone()[0] == 1

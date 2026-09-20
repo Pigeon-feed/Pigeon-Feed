@@ -291,17 +291,21 @@ def fetch_greenhouse(slug, etag=None):
                                       "id": j.get("id")}})
     return AtsFetchResult(name, jobs, new_etag)
 
-def fetch_lever(slug, etag=None, retain=None):
+def fetch_lever(slug, etag=None, retain=None, *, start_offset=0, page_size=None,
+                max_pages=None):
     initial_page_size = 250
     min_page_size = 25
     base = f"https://api.lever.co/v0/postings/{slug}?mode=json"
-    rows, new_etag, offset, page_count, fallbacks, visited_rows = [], etag, 0, 0, 0, 0
-    page_size, partial, partial_failure = initial_page_size, False, None
+    rows, new_etag = [], etag
+    offset, page_count, fallbacks, visited_rows = int(start_offset or 0), 0, 0, 0
+    page_size = int(page_size or initial_page_size)
+    page_limit = 400 if max_pages is None else max(1, int(max_pages))
+    partial, partial_failure, terminal = False, None, False
     # Lever supports limit/skip.  Keeping each response at 250 prevents one large tenant from
     # monopolising the 32 MiB buffered-response budget; process one page before requesting the
     # next.  A page replay is treated as partial rather than looping forever.
     seen_page_ids = set()
-    for _ in range(400):
+    for _ in range(page_limit):
         current_size = page_size
         while True:
             d, validator, page_outcome, page_failure, retry_after_at = _get_text_with_etag(
@@ -343,13 +347,20 @@ def fetch_lever(slug, etag=None, retain=None):
                              if isinstance(j, dict) and j.get("id"))
         offset += len(d)
         if len(d) < current_size:
+            terminal = True
             break
         page_size = current_size
+    if not terminal and not partial and max_pages is None:
+        partial, partial_failure = True, "capacity"
+    next_offset = None if terminal or partial else offset
     return AtsFetchResult(_slug_to_name(slug), rows, new_etag,
                           "partial" if partial else "changed", partial_failure,
                           metadata={"page_count": page_count,
                                     "page_size_fallbacks": fallbacks,
-                                    "visited_rows": visited_rows})
+                                    "visited_rows": visited_rows,
+                                    "next_offset": next_offset,
+                                    "next_page_size": page_size,
+                                    "terminal": terminal})
 
 
 def _lever_job(j):
@@ -418,7 +429,8 @@ def _ashby_job(j):
             "role_evidence_raw": desc,
             "role_evidence_source": "ashby_description"}
 
-def fetch_smartrecruiters(slug, etag=None):
+def fetch_smartrecruiters(slug, etag=None, *, start_offset=0, max_pages_override=None,
+                          known_total=None):
     """SmartRecruiters public postings API. Two recall fixes live here.
 
     1. PAGINATION. The old call was a single `?limit=100` with no offset loop, so every
@@ -439,12 +451,16 @@ def fetch_smartrecruiters(slug, etag=None):
     from src.config import Config
     country = (getattr(Config, "ATS_SR_COUNTRY", "in") or "").strip()
     scope = f"&country={country}" if country else ""
-    max_pages = max(1, getattr(Config, "ATS_MAX_PAGES_PER_BOARD", 30))
+    max_pages = max(1, (max_pages_override if max_pages_override is not None else
+                        getattr(Config, "ATS_MAX_PAGES_PER_BOARD", 30)))
     page_size = 100
     base = f"https://api.smartrecruiters.com/v1/companies/{slug}/postings"
 
+    start_offset = max(0, int(start_offset or 0))
     # Page 0 keeps the ETag path (only the first page is conditional; the rest are plain).
-    d, new_etag, outcome, failure, retry_after_at = _get_text_with_etag(f"{base}?limit={page_size}&offset=0{scope}", etag=etag)
+    d, new_etag, outcome, failure, retry_after_at = _get_text_with_etag(
+        f"{base}?limit={page_size}&offset={start_offset}{scope}",
+        etag=etag if start_offset == 0 else None)
     if outcome != "changed":
         return AtsFetchResult(_slug_to_name(slug), [], new_etag, outcome, failure,
                               retry_after_at)
@@ -452,16 +468,20 @@ def fetch_smartrecruiters(slug, etag=None):
         return AtsFetchResult(_slug_to_name(slug), [], new_etag, "failed", "schema")
     content = list(d.get("content") or [])
     total = d.get("totalFound")
+    if total is None:
+        total = known_total
     partial, partial_failure = False, None
+    pages_read = 1
     for page in range(1, max_pages):
         # `totalFound` is normally present, but never REQUIRE it -- if it's ever absent the
         # short-page check alone must still terminate the loop (and must not stop it early).
-        if total is not None and len(content) >= total:
+        absolute_rows = start_offset + len(content)
+        if total is not None and absolute_rows >= total:
             break                       # have everything the API says exists
         if len(content) < page * page_size:
             break                       # last page came back short -> that was the end
         nxt, _, page_outcome, page_failure, _ = _get_text_with_etag(
-            f"{base}?limit={page_size}&offset={page * page_size}{scope}")
+            f"{base}?limit={page_size}&offset={start_offset + page * page_size}{scope}")
         if page_outcome != "changed" or not isinstance(nxt, dict):
             partial, partial_failure = True, page_failure or "schema"
             break
@@ -472,11 +492,17 @@ def fetch_smartrecruiters(slug, etag=None):
         if not chunk:
             break
         content.extend(chunk)
-    if total and len(content) < total:
+        pages_read += 1
+    absolute_rows = start_offset + len(content)
+    terminal = (not content or len(content) < pages_read * page_size or
+                (total is not None and absolute_rows >= int(total)))
+    page_limited = (not terminal and pages_read >= max_pages and
+                    max_pages_override is None)
+    if total and absolute_rows < total and page_limited:
         logger.warning("smartrecruiters board hit the page cap — postings beyond it were not fetched",
                        extra={"service": "AtsSource", "operation": "fetch_smartrecruiters",
                               "event_category": "source", "status": "truncated",
-                              "board_slug": slug[:80], "fetched": len(content),
+                              "board_slug": slug[:80], "fetched": absolute_rows,
                               "available": total, "max_pages": max_pages})
         if len(content) >= max_pages * page_size:
             partial, partial_failure = True, "capacity"
@@ -499,8 +525,13 @@ def fetch_smartrecruiters(slug, etag=None):
                      "experience_level": exp_level,
                      "_detail_spec": {"provider": "smartrecruiters", "slug": slug,
                                       "id": post_id, "experience_level": exp_level}})
-    return AtsFetchResult(_slug_to_name(slug), jobs, new_etag,
-                          "partial" if partial else "changed", partial_failure)
+    return AtsFetchResult(
+        _slug_to_name(slug), jobs, new_etag,
+        "partial" if partial else "changed", partial_failure,
+        metadata={"page_count": pages_read, "visited_rows": len(content),
+                  "reported_total": int(total or 0),
+                  "next_offset": None if terminal else absolute_rows,
+                  "terminal": terminal})
 
 def fetch_workable(slug, etag=None):
     # Workable API does not support ETag — always full fetch.

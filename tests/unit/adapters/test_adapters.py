@@ -214,8 +214,73 @@ class TestAtsAdapter:
         assert result["etag"] == ""
 
 
+def test_smartrecruiters_534_rows_become_six_restart_safe_pages_and_detail_units(
+        tmp_path, monkeypatch):
+    import time
+    from src.config import Config
+    from src.registry import board_scans, db as rdb, detail_work
+    from src.sources.ats import AtsFetchResult, FETCHERS
+
+    monkeypatch.setattr(Config, "REGISTRY_DB_PATH", str(tmp_path / "sr-pages.db"))
+    rdb.reset()
+    conn = rdb.connect()
+    conn.execute(
+        "INSERT INTO ats_boards(id,ats,slug,company_name,next_poll_at,source) "
+        "VALUES('sr:large','sr','large','Large',0,'test')")
+    conn.commit()
+    board = dict(conn.execute(
+        "SELECT * FROM ats_boards WHERE id='sr:large'").fetchone())
+    now = int(time.time())
+    board_scans.start("ats", board, provider="ats:sr", now=now)
+    offsets = []
+
+    def page(slug, etag=None, *, start_offset=0, max_pages_override=None,
+             known_total=None):
+        offsets.append(start_offset)
+        count = max(0, min(100, 534 - start_offset))
+        jobs = [{"id": f"p{start_offset + i}", "title": "Software Engineer",
+                 "location": "Bengaluru, India",
+                 "url": f"https://jobs.smartrecruiters.com/large/p{start_offset + i}",
+                 "published": datetime.now(timezone.utc),
+                 "source_posted_value": datetime.now(timezone.utc).isoformat(),
+                 "publication_precision": "exact",
+                 "publication_provenance": "smartrecruiters.releasedDate",
+                 "_detail_spec": {"provider": "smartrecruiters", "slug": "large",
+                                  "id": f"p{start_offset + i}"}}
+                for i in range(count)]
+        next_offset = start_offset + count if start_offset + count < 534 else None
+        return AtsFetchResult(
+            "Large", jobs, "v2" if start_offset == 0 else etag, "changed",
+            metadata={"visited_rows": count, "reported_total": 534,
+                      "next_offset": next_offset, "terminal": next_offset is None})
+
+    monkeypatch.setitem(FETCHERS, "sr", page)
+    monkeypatch.setattr(
+        "src.database.db.Database.filter_detail_candidates",
+        lambda self, rows: {row["source_listing_key"] for row in rows})
+
+    for index in range(6):
+        work = board_scans.claim("ats", 1, owner="worker", now=now + index)[0]
+        adapter = AtsAdapter(
+            claimed_scan_work=work, claim_owner="worker", drain_details=False)
+        assert adapter.fetch() == []
+        adapter.commit({})
+
+    assert offsets == [0, 100, 200, 300, 400, 500]
+    assert detail_work.counts("ats") == {"pending": 534}
+    generation = conn.execute(
+        "SELECT state,pages_completed,rows_seen FROM board_scan_generations"
+    ).fetchone()
+    assert tuple(generation) == ("complete", 6, 534)
+    rdb.reset()
+
+
 class TestWorkdayAdapter:
-    def test_maps_board_jobs_and_parses_date(self, mocker):
+    def test_maps_board_jobs_and_parses_date(self, mocker, tmp_path, monkeypatch):
+        from src.config import Config
+        from src.registry import db as rdb
+        monkeypatch.setattr(Config, "REGISTRY_DB_PATH", str(tmp_path / "workday-map.db"))
+        rdb.reset()
         due = [{"id": "acme/External", "host": "acme.wd1.myworkdayjobs.com",
                 "tenant": "acme", "site": "External", "company_name": "Acme"}]
         mocker.patch("src.registry.boards.get_due_boards", return_value=due)
