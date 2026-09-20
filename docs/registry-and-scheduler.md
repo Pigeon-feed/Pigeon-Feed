@@ -90,8 +90,11 @@ bounded 5m → 20m → 1h → 6h → 12h → 20h retry ladder; 429 honors a late
 quarantined until a new catalog generation releases them.
 
 Fetch health never writes `is_active=0`. Membership belongs only to the provider catalog or an
-explicit admin decision. Provider health is stored separately in `health_scopes`, so a LinkedIn
-schema change cannot pause healthy Indeed work in the same adapter.
+explicit admin decision. Provider health is stored separately in `health_scopes`. The latest
+observation per target is retained for a bounded five-minute evidence window, allowing the
+one-unit dispatcher to prove a provider-wide schema/policy/transient failure across distinct
+targets without letting one unlucky target open the breaker. A LinkedIn failure therefore cannot
+pause healthy Indeed work in the same adapter.
 
 ### The single `next_poll_at` epoch
 

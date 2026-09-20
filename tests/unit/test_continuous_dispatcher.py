@@ -38,7 +38,7 @@ def _unit(name="indeed", route="direct", route_key="listing:indeed", **kwargs):
 
 def test_decoded_reservations_never_exceed_the_global_budget(monkeypatch):
     dispatch = _dispatcher(byte_total=2 * 1024 * 1024)
-    monkeypatch.setattr("src.dispatch.continuous.health.claim_rate_token",
+    monkeypatch.setattr("src.dispatch.continuous.health.claim_rate_bundle",
                         lambda *args, **kwargs: (True, 0.0))
     one = _unit(estimated_bytes=2 * 1024 * 1024)
     two = _unit("unstop", route_key="listing:unstop", estimated_bytes=1)
@@ -66,6 +66,31 @@ def test_service_gap_preempts_an_older_deadline(monkeypatch):
         Lane("cutshort", 1, lambda: starved, 30, last_served_at=now - 31),
     ]
     assert dispatch._next_unit() is starved
+
+
+def test_never_served_lane_receives_service_gap_protection(monkeypatch):
+    dispatch = _dispatcher()
+    now = time.time()
+    old_deadline = _unit("ats", deadline_at=now - 100)
+    never_served = _unit("cutshort", deadline_at=now + 100)
+    dispatch._lanes = [
+        Lane("ats", 6, lambda: old_deadline, 10, last_served_at=now),
+        Lane("cutshort", 1, lambda: never_served, 0),
+    ]
+    assert dispatch._next_unit() is never_served
+
+
+def test_blocked_lane_does_not_hide_another_ready_lane(monkeypatch):
+    dispatch = _dispatcher()
+    now = time.time()
+    blocked = _unit("ats", deadline_at=now - 100)
+    runnable = _unit("unstop", deadline_at=now)
+    dispatch._lanes = [
+        Lane("ats", 6, lambda: blocked, 10, ready=blocked,
+             ready_since=now - 20, blocked_until=now + 60),
+        Lane("unstop", 1, lambda: runnable, 30),
+    ]
+    assert dispatch._next_unit() is runnable
 
 
 def test_weighted_cost_penalizes_large_slow_units():

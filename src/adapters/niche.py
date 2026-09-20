@@ -118,7 +118,7 @@ class NicheAdapter:
                 if target.get("_scan_work_id"):
                     from src.registry import scans
                     scans.retry(target["_scan_work_id"], owner=self.claim_owner,
-                                error=type(e).__name__)
+                                error=type(e).__name__, failure_kind="transient")
                 else:
                     self._pending_results.append({"target": target, "outcome": "failed",
                                                   "failure_kind": "transient"})
@@ -128,7 +128,9 @@ class NicheAdapter:
                 if target.get("_scan_work_id"):
                     from src.registry import scans
                     scans.retry(target["_scan_work_id"], owner=self.claim_owner,
-                                error="provider_fetch_failed")
+                                error="provider_fetch_failed",
+                                failure_kind=str(meta.get("failure_kind") or "transient"),
+                                retry_after_at=meta.get("retry_after_at"))
                 else:
                     self._pending_results.append({"target": target, "outcome": "failed",
                                                   "failure_kind": "transient"})

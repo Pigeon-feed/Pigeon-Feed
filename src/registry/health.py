@@ -8,10 +8,13 @@ from __future__ import annotations
 import time
 from typing import Optional
 
+from src.config import Config
 from src.registry import db as rdb
 
 TABLE = "health_scopes"
-VALID_SCOPE_TYPES = frozenset({"provider", "device", "phone_route", "contract"})
+VALID_SCOPE_TYPES = frozenset(
+    {"provider", "device", "phone_route", "direct_host", "contract"}
+)
 
 
 def _now() -> int:
@@ -179,6 +182,118 @@ def claim_rate_token(scope_type: str, scope_id: str, *, capacity: float,
             raise
 
 
+def claim_rate_bundle(claims, *, now=None) -> tuple[bool, float]:
+    """Atomically claim every rate contract needed for one HTTP start.
+
+    ``claim_rate_token`` remains the small single-scope API used by compatibility code.  The
+    dispatcher must not call it repeatedly: if the final/global gate says no, earlier host or
+    phone tokens would already have been spent.  This function evaluates all scopes inside one
+    SQLite transaction and writes none of them unless all are ready.
+
+    A claim may additionally provide ``rolling_window_seconds`` and ``rolling_max_starts``.
+    Those fields enforce a strict rolling-window ceiling using ``rate_start_events``; the token
+    balance still supplies the ordinary refill/start-gap contract.
+    """
+    now = float(time.time() if now is None else now)
+    normalized = []
+    for raw in claims or ():
+        item = dict(raw)
+        scope_type = str(item["scope_type"])
+        scope_id = str(item["scope_id"])
+        _validate(scope_type, scope_id)
+        capacity = max(0.0, float(item.get("capacity", 0)))
+        refill = max(0.0, float(item.get("refill_per_second", 0)))
+        cost = max(0.0, float(item.get("cost", 1.0)))
+        if not capacity or cost > capacity:
+            return False, float("inf")
+        item.update(scope_type=scope_type, scope_id=scope_id, capacity=capacity,
+                    refill_per_second=refill, cost=cost,
+                    min_start_gap_seconds=max(
+                        0.0, float(item.get("min_start_gap_seconds", 0.0))))
+        normalized.append(item)
+    if not normalized:
+        return True, 0.0
+
+    with rdb._lock:
+        conn = rdb.connect()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            prepared = []
+            wait = 0.0
+            for item in normalized:
+                row = conn.execute(
+                    f"SELECT * FROM {TABLE} WHERE scope_type=? AND scope_id=?",
+                    (item["scope_type"], item["scope_id"]),
+                ).fetchone()
+                state = dict(row) if row else {}
+                if state.get("state") in {"open", "half_open"}:
+                    cooldown = float(state.get("cooldown_until") or 0)
+                    if cooldown > now:
+                        wait = max(wait, cooldown - now)
+
+                last_refill = float(state.get("token_refill_at") or now)
+                balance = float(state.get("token_balance")
+                                if state.get("token_balance") is not None
+                                else item["capacity"])
+                balance = min(item["capacity"], balance +
+                              max(0.0, now - last_refill) * item["refill_per_second"])
+                last_start = float(state.get("last_request_start_at") or 0)
+                gap_wait = max(0.0, last_start + item["min_start_gap_seconds"] - now)
+                token_wait = (max(0.0, item["cost"] - balance) /
+                              item["refill_per_second"]
+                              if item["refill_per_second"] else float("inf"))
+                wait = max(wait, gap_wait, token_wait)
+
+                window = max(0.0, float(item.get("rolling_window_seconds", 0.0)))
+                maximum = max(0, int(item.get("rolling_max_starts", 0)))
+                if window and maximum:
+                    cutoff = now - window
+                    conn.execute(
+                        "DELETE FROM rate_start_events WHERE scope_type=? AND scope_id=? "
+                        "AND started_at<=?",
+                        (item["scope_type"], item["scope_id"], cutoff),
+                    )
+                    starts = conn.execute(
+                        "SELECT started_at FROM rate_start_events WHERE scope_type=? "
+                        "AND scope_id=? ORDER BY started_at LIMIT ?",
+                        (item["scope_type"], item["scope_id"], maximum),
+                    ).fetchall()
+                    if len(starts) >= maximum:
+                        wait = max(wait, float(starts[0][0]) + window - now)
+                prepared.append((item, state, balance))
+
+            if wait > 0:
+                conn.rollback()
+                return False, wait
+
+            for item, state, balance in prepared:
+                conn.execute(
+                    f"""INSERT INTO {TABLE}
+                        (scope_type,scope_id,state,token_balance,token_refill_at,
+                         last_request_start_at,updated_at)
+                        VALUES (?,?,?,?,?,?,?)
+                        ON CONFLICT(scope_type,scope_id) DO UPDATE SET
+                          token_balance=excluded.token_balance,
+                          token_refill_at=excluded.token_refill_at,
+                          last_request_start_at=excluded.last_request_start_at,
+                          updated_at=excluded.updated_at""",
+                    (item["scope_type"], item["scope_id"],
+                     state.get("state", "closed"), balance - item["cost"], now, now, now),
+                )
+                if (float(item.get("rolling_window_seconds", 0.0)) and
+                        int(item.get("rolling_max_starts", 0))):
+                    conn.execute(
+                        "INSERT INTO rate_start_events(scope_type,scope_id,started_at) "
+                        "VALUES(?,?,?)",
+                        (item["scope_type"], item["scope_id"], now),
+                    )
+            conn.commit()
+            return True, 0.0
+        except Exception:
+            conn.rollback()
+            raise
+
+
 def classify_provider_batch(provider: str, observations, *, now=None) -> dict:
     """Persist one bounded provider verdict from distinct target observations.
 
@@ -190,12 +305,37 @@ def classify_provider_batch(provider: str, observations, *, now=None) -> dict:
     provider = str(provider or "").strip()
     _validate("provider", provider)
     now = int(now if now is not None else _now())
-    distinct = {}
+    incoming = {}
     for item in observations or ():
         target_id = str(item.get("target_id") or "").strip()
         if target_id:
-            distinct[target_id] = item
-    attempted = [i for i in distinct.values() if i.get("outcome") != "deferred"]
+            incoming[target_id] = item
+    window = max(60, int(getattr(Config, "PROVIDER_BREAKER_EVIDENCE_WINDOW_S", 300)))
+    with rdb._lock:
+        conn = rdb.connect()
+        for target_id, item in incoming.items():
+            if item.get("outcome") == "deferred":
+                continue
+            conn.execute(
+                """INSERT INTO provider_observations
+                   (provider,target_id,outcome,failure_kind,retry_after_at,observed_at)
+                   VALUES(?,?,?,?,?,?)
+                   ON CONFLICT(provider,target_id) DO UPDATE SET
+                     outcome=excluded.outcome,failure_kind=excluded.failure_kind,
+                     retry_after_at=excluded.retry_after_at,observed_at=excluded.observed_at""",
+                (provider, target_id, str(item.get("outcome") or "failed"),
+                 str(item.get("failure_kind") or "unknown"),
+                 int(item.get("retry_after_at") or 0), now),
+            )
+        conn.execute("DELETE FROM provider_observations WHERE observed_at<?", (now - window,))
+        rows = conn.execute(
+            "SELECT target_id,outcome,failure_kind,retry_after_at FROM provider_observations "
+            "WHERE provider=? AND observed_at>=?",
+            (provider, now - window),
+        ).fetchall()
+        conn.commit()
+    distinct = {row["target_id"]: dict(row) for row in rows}
+    attempted = list(distinct.values())
     failures = [i for i in attempted if i.get("outcome") in {"failed", "partial"}]
     successes = [i for i in attempted if i.get("outcome") in
                  {"changed", "empty", "not_modified"}]
@@ -221,7 +361,12 @@ def classify_provider_batch(provider: str, observations, *, now=None) -> dict:
             consecutive_failures=int(prior.get("consecutive_failures") or 0) + 1,
             reason_code=reason,
         )
-    if successes:
+    prior = get("provider", provider) or {}
+    if successes and prior.get("state") in {"open", "half_open"}:
+        with rdb._lock:
+            conn = rdb.connect()
+            conn.execute("DELETE FROM provider_observations WHERE provider=?", (provider,))
+            conn.commit()
         return close("provider", provider, now=now)
     return get("provider", provider) or {
         "scope_type": "provider", "scope_id": provider, "state": "closed"

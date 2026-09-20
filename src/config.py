@@ -254,6 +254,9 @@ class Config:
     DISPATCH_PHONE_REQUESTS_PER_HOUR = 475
     DISPATCH_IDLE_SLEEP_S = 0.01
     DISPATCH_DECODED_BYTES = 32 * 1024 * 1024
+    DISPATCH_PROCESSOR_CPU_DUTY = 0.10
+    PROVIDER_BREAKER_EVIDENCE_WINDOW_S = 300
+    JOBSPY_CATCHUP_MAX_HOURS = 14 * 24
 
     # ats: 80 x 720 ticks = 57,600 board-fetches/day against ~37,900 boards, so the
     # 24h floor has ~1.5x headroom. The old 38,400/day left 1.4% and would have broken

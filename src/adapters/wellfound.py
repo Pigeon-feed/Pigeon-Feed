@@ -37,7 +37,7 @@ class WellfoundAdapter:
                 session, target, lambda values: listings.filter_new("wellfound", values))
         except wellfound.WellfoundError as exc:
             scans.retry(item["work_id"], owner=self.claim_owner, outcome=exc.kind,
-                        error=str(exc))
+                        error=str(exc), failure_kind=exc.kind)
             self.run_outcome = "degraded"
             return []
         finally:

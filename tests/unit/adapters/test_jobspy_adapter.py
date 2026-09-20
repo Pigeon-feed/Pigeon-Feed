@@ -60,7 +60,8 @@ def _run(targets, results, **kw):
     calls = []
 
     def fake_fetch(target, filter_new, proxy_url=None, **_):
-        calls.append({"site": target["kind"], "proxy": proxy_url})
+        calls.append({"site": target["kind"], "proxy": proxy_url,
+                      "hours": _.get("hours")})
         filter_new([r["url_hash"] for r in _row_list(results, len(calls) - 1)[0]])
         return _row_list(results, len(calls) - 1)
 
@@ -77,6 +78,14 @@ def _run(targets, results, **kw):
 
 
 class TestSeparateBudgets:
+    def test_incomplete_coverage_watermark_expands_the_next_fetch_window(self, monkeypatch):
+        now = 2_000_000_000
+        target = dict(_target("indeed"), coverage_watermark_at=now - 30 * 3600)
+        monkeypatch.setattr("src.adapters.jobspy.time.time", lambda: now)
+        _a, _j, calls = _run([target], [([], _meta(js.EMPTY, 0, 0))],
+                             max_targets=1, proxied_per_tick=0, hours_old=6)
+        assert calls[0]["hours"] == 31
+
     def test_proxied_and_free_targets_have_their_own_caps(self):
         """One shared cap would let a backlog of LinkedIn targets crowd Indeed out entirely."""
         targets = [_target("indeed", f"t{i}") for i in range(10)] + \

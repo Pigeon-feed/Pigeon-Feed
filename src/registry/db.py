@@ -216,6 +216,34 @@ CREATE TABLE IF NOT EXISTS health_scopes (
 CREATE INDEX IF NOT EXISTS ix_health_cooldown
   ON health_scopes (scope_type, state, cooldown_until);
 
+-- A token balance alone cannot enforce an exact rolling-hour request contract: a full bucket
+-- at process start can spend one hour of allowance immediately and then refill another hour's
+-- allowance during the same window.  This compact ledger is used only for scopes which declare
+-- a hard rolling cap (phones and per-phone provider routes).  At most a few hundred rows exist
+-- per scope and expired rows are deleted during the next claim.
+CREATE TABLE IF NOT EXISTS rate_start_events (
+  scope_type TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  started_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_rate_start_events_scope
+  ON rate_start_events(scope_type,scope_id,started_at);
+
+-- Provider verdicts arrive one durable work unit at a time.  Keep the latest bounded observation
+-- per target so the provider breaker can evaluate distinct targets across dispatcher commits
+-- instead of requiring several targets to finish in the same Python call.
+CREATE TABLE IF NOT EXISTS provider_observations (
+  provider TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  failure_kind TEXT,
+  retry_after_at INTEGER,
+  observed_at INTEGER NOT NULL,
+  PRIMARY KEY(provider,target_id)
+);
+CREATE INDEX IF NOT EXISTS ix_provider_observations_recent
+  ON provider_observations(provider,observed_at);
+
 CREATE TABLE IF NOT EXISTS provider_catalogs (
   provider TEXT PRIMARY KEY,
   version TEXT NOT NULL,

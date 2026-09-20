@@ -73,7 +73,10 @@ def start_due_generations(provider, limit=8, *, now=None):
                 scheduled = int(root.get("next_poll_at") or timestamp)
                 generation_id = _generation_id(root["id"], scheduled)
                 interval = tier_interval_seconds(root.get("poll_tier") or "fast")
-                deadline = scheduled + interval
+                # Cadence remains anchored to the intended schedule, but an overdue root starts
+                # a fresh bounded recovery generation now.  Giving it an already-expired
+                # deadline would prevent the coverage watermark from ever catching up.
+                deadline = timestamp + interval
                 continuation = {
                     "page": 1,
                     "cursor": None,
@@ -121,6 +124,29 @@ def claim(provider, limit, *, owner, now=None, lease_seconds=300, kind=None):
         conn = rdb.connect()
         conn.execute("BEGIN IMMEDIATE")
         try:
+            # Work past its useful scan window must not sit oldest-first forever or keep spending
+            # requests.  Preserve an explicit incomplete generation so the unchanged coverage
+            # watermark drives the next generation's catch-up lookback.
+            expired = conn.execute(
+                f"""SELECT g.generation_id FROM scan_generations g
+                    WHERE g.provider IN ({q}) AND g.state='active' AND g.deadline_at<=?""",
+                (*providers, timestamp),
+            ).fetchall()
+            expired_ids = [row["generation_id"] for row in expired]
+            if expired_ids:
+                marks = ",".join("?" for _ in expired_ids)
+                conn.execute(
+                    f"UPDATE scan_work SET state='dead',lease_owner=NULL,lease_until=NULL,"
+                    f"last_outcome='deadline_expired',updated_at=? WHERE generation_id IN "
+                    f"({marks}) AND state NOT IN ('complete','dead')",
+                    (timestamp, *expired_ids),
+                )
+                conn.execute(
+                    f"UPDATE scan_generations SET state='incomplete',"
+                    f"terminal_reason='deadline_expired',updated_at=? WHERE generation_id IN "
+                    f"({marks})",
+                    (timestamp, *expired_ids),
+                )
             conn.execute(
                 "UPDATE scan_work SET state='retry_wait',lease_owner=NULL,lease_until=NULL,"
                 "updated_at=? WHERE state='leased' AND lease_until<?", (timestamp, timestamp))
@@ -168,32 +194,47 @@ def release(work_id, *, owner, now=None):
     return changed
 
 
-def retry(work_id, *, owner, outcome="failed", error=None, now=None, max_attempts=8):
+def retry(work_id, *, owner, outcome="failed", error=None, now=None, max_attempts=8,
+          failure_kind="transient", retry_after_at=None):
     timestamp = _now(now)
     with rdb._lock:
         conn = rdb.connect()
         row = conn.execute(
-            "SELECT attempts FROM scan_work WHERE work_id=? AND lease_owner=?",
+            """SELECT w.attempts,w.provider,g.root_target_id,g.deadline_at
+               FROM scan_work w JOIN scan_generations g
+                 ON g.generation_id=w.generation_id
+               WHERE w.work_id=? AND w.lease_owner=?""",
             (work_id, owner),
         ).fetchone()
         if not row:
             return None
         attempts = int(row[0] or 0) + 1
         delay = min(1800, 30 * (2 ** min(attempts - 1, 6)))
-        state = "dead" if attempts >= int(max_attempts) else "retry_wait"
+        deadline = int(row["deadline_at"] or 0)
+        state = ("dead" if attempts >= int(max_attempts) or
+                 (deadline and timestamp + delay >= deadline) else "retry_wait")
+        next_attempt = min(timestamp + delay, deadline) if deadline else timestamp + delay
         conn.execute(
             "UPDATE scan_work SET state=?,attempts=?,next_attempt_at=?,lease_owner=NULL,"
             "lease_until=NULL,last_outcome=?,last_error=?,updated_at=? WHERE work_id=?",
-            (state, attempts, timestamp + delay, str(outcome), str(error or "")[:300] or None,
+            (state, attempts, next_attempt, str(outcome), str(error or "")[:300] or None,
              timestamp, work_id),
         )
         if state == "dead":
             conn.execute(
-                "UPDATE scan_generations SET state='incomplete',terminal_reason='retry_exhausted',"
+                "UPDATE scan_generations SET state='incomplete',terminal_reason=?,"
                 "updated_at=? WHERE generation_id=(SELECT generation_id FROM scan_work "
-                "WHERE work_id=?)", (timestamp, work_id),
+                "WHERE work_id=?)",
+                ("deadline_expired" if deadline and next_attempt >= deadline
+                 else "retry_exhausted", timestamp, work_id),
             )
         conn.commit()
+    from src.registry import health
+    health.classify_provider_batch(str(row["provider"]), [{
+        "target_id": str(row["root_target_id"]), "outcome": str(outcome),
+        "failure_kind": str(failure_kind or "transient"),
+        "retry_after_at": int(retry_after_at or 0),
+    }], now=timestamp)
     return state
 
 
@@ -262,7 +303,18 @@ def complete(work_id, *, owner, rows_seen=0, new_rows=0, next_continuation=None,
                     f"UPDATE listing_targets SET {sets} WHERE id=?",
                     (*cols.values(), gen["root_target_id"]),
                 )
+            provider = work["provider"]
+            root_target_id = conn.execute(
+                "SELECT root_target_id FROM scan_generations WHERE generation_id=?",
+                (work["generation_id"],),
+            ).fetchone()[0]
             conn.commit()
+            from src.registry import health
+            health.classify_provider_batch(str(provider), [{
+                "target_id": str(root_target_id),
+                "outcome": "changed" if int(rows_seen or 0) else "empty",
+                "failure_kind": None,
+            }], now=timestamp)
             return True
         except Exception:
             conn.rollback()

@@ -32,6 +32,17 @@ def test_two_distinct_schema_failures_open_only_that_provider():
     assert health.get("provider", "indeed") is None
 
 
+def test_distinct_failures_accumulate_across_real_single_unit_commits():
+    first = health.classify_provider_batch(
+        "linkedin", [_obs("a", kind="schema")], now=100,
+    )
+    second = health.classify_provider_batch(
+        "linkedin", [_obs("b", kind="schema")], now=101,
+    )
+    assert first["state"] == "closed"
+    assert second["state"] == "open" and second["reason_code"] == "schema"
+
+
 def test_capacity_deferral_does_not_mutate_provider_health():
     state = health.classify_provider_batch(
         "naukri", [_obs("a", outcome="deferred", kind="capacity")], now=100,
@@ -76,3 +87,33 @@ def test_open_scope_refuses_rate_token_until_cooldown():
     assert health.claim_rate_token(
         "device", "proxy_1", capacity=10, refill_per_second=1, now=150,
     ) == (False, 50.0)
+
+
+def test_rate_bundle_is_all_or_nothing():
+    ok, wait = health.claim_rate_bundle([
+        {"scope_type": "direct_host", "scope_id": "ats:gh", "capacity": 1,
+         "refill_per_second": 1, "min_start_gap_seconds": 1},
+        {"scope_type": "contract", "scope_id": "global", "capacity": 1,
+         "refill_per_second": 1, "min_start_gap_seconds": 10},
+    ], now=100)
+    assert ok and wait == 0
+    ok, wait = health.claim_rate_bundle([
+        {"scope_type": "direct_host", "scope_id": "ats:lv", "capacity": 1,
+         "refill_per_second": 1, "min_start_gap_seconds": 1},
+        {"scope_type": "contract", "scope_id": "global", "capacity": 1,
+         "refill_per_second": 1, "min_start_gap_seconds": 10},
+    ], now=101)
+    assert not ok and wait == pytest.approx(9)
+    # The host claim was rolled back when the global contract refused the bundle.
+    assert health.get("direct_host", "ats:lv") is None
+
+
+def test_rate_bundle_enforces_strict_rolling_window():
+    claim = {"scope_type": "device", "scope_id": "phone-1", "capacity": 10,
+             "refill_per_second": 10, "rolling_window_seconds": 60,
+             "rolling_max_starts": 2}
+    assert health.claim_rate_bundle([claim], now=100)[0]
+    assert health.claim_rate_bundle([claim], now=101)[0]
+    allowed, wait = health.claim_rate_bundle([claim], now=102)
+    assert not allowed and wait == pytest.approx(58)
+    assert health.claim_rate_bundle([claim], now=160.01)[0]

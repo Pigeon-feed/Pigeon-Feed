@@ -84,6 +84,22 @@ def test_provider_error_retries_without_blocking_another_provider():
     assert len(healthy) == 1
 
 
+def test_scan_failures_feed_the_cross_target_provider_breaker():
+    from src.registry import health, listings, scans
+    listings.seed_targets([
+        {"source": "internshala", "kind": "jobs", "slug": f"role-{i}", "page": 1,
+         "poll_tier": "fast", "floor_tier": "fast"}
+        for i in range(3)
+    ], now=NOW)
+    scans.start_due_generations("internshala", 3, now=NOW + 10_000)
+    for offset in range(3):
+        item = scans.claim("internshala", 1, owner="w", now=NOW + 10_000 + offset)[0]
+        scans.retry(item["work_id"], owner="w", error="timeout",
+                    failure_kind="transient", now=NOW + 10_000 + offset)
+    state = health.get("provider", "internshala")
+    assert state["state"] == "open" and state["reason_code"] == "transient"
+
+
 def test_next_root_due_is_anchored_before_a_slow_scan_finishes():
     from src.registry import db as rdb
     from src.registry import scans
@@ -98,3 +114,16 @@ def test_next_root_due_is_anchored_before_a_slow_scan_finishes():
         "SELECT next_poll_at FROM listing_targets WHERE page=1").fetchone()[0]
     assert after == root_due
     assert after < NOW + 200_000, "deadline miss must remain visible instead of drifting"
+
+
+def test_expired_scan_is_terminal_and_not_reclaimed():
+    from src.registry import db as rdb
+    from src.registry import scans
+    _seed()
+    scans.start_due_generations("internshala", now=NOW + 10_000)
+    deadline = rdb.connect().execute(
+        "SELECT deadline_at FROM scan_generations").fetchone()[0]
+    assert scans.claim("internshala", 1, owner="late", now=deadline) == []
+    generation = rdb.connect().execute(
+        "SELECT state,terminal_reason FROM scan_generations").fetchone()
+    assert tuple(generation) == ("incomplete", "deadline_expired")

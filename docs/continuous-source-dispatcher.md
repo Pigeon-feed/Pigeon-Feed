@@ -58,8 +58,10 @@ The values live in [`src/config.py`](../src/config.py):
 | each healthy phone | 1 in flight; 475 requests/hour plus the configured pace gap |
 | Naukri on each phone | its separate persisted per-route hourly cap |
 
-Tokens and last-start times are persisted through
-[`health.claim_rate_token`](../src/registry/health.py). A restart therefore cannot forget an active
+Tokens and last-start times are claimed atomically through
+[`health.claim_rate_bundle`](../src/registry/health.py). A global denial therefore cannot consume a
+host/phone token. Phone and phone-route ceilings also keep a bounded rolling-start ledger, so a
+fresh/full token bucket cannot exceed the stated hourly cap. A restart cannot forget an active
 cooldown or obtain a fresh burst. The old shared adaptive throttle and half-speed restart ramp were
 removed. A block or transport error cools only its proven provider, device, or phone-platform
 route; healthy routes continue at their fixed safe contracts.
@@ -77,6 +79,12 @@ The selector combines:
 2. a maximum service gap per lane, so a large queue cannot starve a smaller provider;
 3. weighted virtual finish cost, including expected request time and decoded bytes.
 
+A unit refused by a rate or resource gate remains attached to its lane until the exact next-ready
+time; it is not released and reclaimed in a polling loop. Other runnable lanes are inspected in the
+same dispatcher cycle. Never-served lanes use their first-ready time for the service-gap guarantee,
+so startup traffic cannot starve a newly introduced low-weight lane. The single processor measures
+its CPU time and sleeps as required to stay within `DISPATCH_PROCESSOR_CPU_DUTY` (10% by default).
+
 Indeed is claimed through its own direct registry predicate before `LIMIT`, so a LinkedIn/Naukri
 backlog cannot hide it. LinkedIn search pages and their required detail requests are separate phone
 lanes. A job that needs detail is withheld from ingestion until that durable detail request reaches
@@ -87,9 +95,12 @@ active.
 
 The shared generation contract is used by LinkedIn, Indeed, Naukri, Internshala, Unstop, Cutshort,
 and Wellfound. A successful full page creates exactly one next continuation. A short/empty terminal page
-closes the generation. A retryable failure backs off the current unit. After the bounded attempt
-limit it closes as incomplete with its reason preserved. Legacy independently scheduled deep-page
-rows are retired once during dispatcher startup.
+closes the generation. A retryable failure backs off the current unit, but never beyond the
+generation's useful deadline. Expired work closes as incomplete with its reason preserved. Only a
+complete generation advances the root coverage watermark; the next JobSpy generation widens its
+search window back to that watermark (bounded at 14 days), so a transient gap is actually
+recovered. Legacy independently scheduled deep-page rows are retired once during dispatcher
+startup.
 
 Wellfound has two dispatcher lanes over the same route: five-weight broad India work and one-weight
 official-role residual work. Its page-count range grows immediately but requires two complete,

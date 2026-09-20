@@ -227,6 +227,9 @@ and `DISPATCHER_ENABLED=0` rollback.
 | `DISPATCH_WORKDAY_TENANT_INFLIGHT` / `DISPATCH_AGGREGATOR_HOST_INFLIGHT` | `1` / `2` | Workday tenant and direct aggregator ceilings. |
 | `WELLFOUND_START_GAP_S` | `30` | One browserless Wellfound page start per 30 seconds; one request in flight. |
 | `DISPATCH_PHONE_REQUESTS_PER_HOUR` | `475` | Persisted fixed allowance per healthy phone; one request in flight per phone. |
+| `DISPATCH_PROCESSOR_CPU_DUTY` | `0.10` | Maximum measured CPU duty of the single parse/write lane. |
+| `PROVIDER_BREAKER_EVIDENCE_WINDOW_S` | `300` | Window used to aggregate distinct-target provider failures. |
+| `JOBSPY_CATCHUP_MAX_HOURS` | `336` | Maximum lookback when an incomplete scan leaves a coverage watermark behind. |
 | legacy `*_TICK_*`, `*_MAX_*_PER_TICK`, `*_FETCH_WORKERS` | source-specific | Manual/rollback compatibility only while the dispatcher is enabled. |
 
 ## 6. Listing queue and seen-URL cache

@@ -204,7 +204,9 @@ class JobSpyAdapter:
                 else:
                     from src.registry import scans
                     scans.retry(target["_scan_work_id"], owner=self.claim_owner,
-                                outcome=outcome, error=meta.get("blocked_reason"))
+                                outcome=outcome, error=meta.get("blocked_reason"),
+                                failure_kind=failure_kind,
+                                retry_after_at=meta.get("retry_after_at"))
             else:
                 self._pending_results.append(result)
 
@@ -375,10 +377,20 @@ class JobSpyAdapter:
 
         t0 = time.perf_counter()
         try:
+            base_hours = int(self.hours_old if self.hours_old is not None
+                             else _cfg("JOBSPY_HOURS_OLD", 6))
+            watermark = int(target.get("coverage_watermark_at") or 0)
+            catchup_hours = base_hours
+            if watermark:
+                elapsed = max(0, int(time.time()) - watermark)
+                catchup_hours = max(base_hours, (elapsed + 3599) // 3600 + 1)
+            catchup_hours = min(
+                catchup_hours, int(_cfg("JOBSPY_CATCHUP_MAX_HOURS", 14 * 24)))
             rows, meta = js.fetch_target(
                 target, lambda hs: listings.filter_new("jobspy", hs), proxy_url=url,
-                results=self.results_per_query, hours=self.hours_old,
+                results=self.results_per_query, hours=catchup_hours,
                 pace_fn=((lambda lb=label: pool.pace(lb)) if (needs and label) else None))
+            meta["coverage_hours"] = catchup_hours
         except Exception as e:
             logger.exception("JobSpy target raised", extra={
                 "event": "jobspy_target_failed", "service": "JobSpy", "site": site,

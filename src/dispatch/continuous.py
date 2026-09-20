@@ -43,6 +43,7 @@ class Unit:
     byte_reservation: int = 0
     ingest_enabled: bool = True
     provider: str = ""
+    admission_wait: float = 0.0
 
 
 @dataclass
@@ -62,6 +63,8 @@ class Lane:
     virtual_finish: float = 0.0
     last_served_at: float = 0.0
     ready: Optional[Unit] = None
+    ready_since: float = 0.0
+    blocked_until: float = 0.0
 
 
 class ByteBudget:
@@ -324,7 +327,9 @@ class ContinuousDispatcher:
 
     # --------------------------------------------------------------- admission
     def _admit(self, unit):
+        unit.admission_wait = 0.0
         if len(self._futures) >= self.max_workers:
+            unit.admission_wait = 0.05
             return False
         now = time.time()
         if unit.route == "direct":
@@ -341,25 +346,31 @@ class ContinuousDispatcher:
                 limit = (1 if unit.route_key == "listing:wellfound" else
                          int(getattr(Config, "DISPATCH_AGGREGATOR_HOST_INFLIGHT", 2)))
             if self._inflight[unit.route_key] >= limit:
+                unit.admission_wait = 0.05
                 return False
         else:
             label = unit.route_key.split(":", 2)[1]
             if self._inflight[f"phone:{label}"] >= 1:
+                unit.admission_wait = 0.05
                 return False
 
         reservation = self.bytes.try_acquire(unit.estimated_bytes)
         if not reservation:
+            unit.admission_wait = 0.05
             return False
         unit.byte_reservation = reservation
-        if not self._claim_start_tokens(unit, now=now):
+        allowed, wait = self._claim_start_tokens(unit, now=now)
+        if not allowed:
             self.bytes.release(unit.byte_reservation)
             unit.byte_reservation = 0
+            unit.admission_wait = max(0.01, float(wait or 0.01))
             return False
         return True
 
     def _claim_start_tokens(self, unit, *, now=None):
         """Charge one actual HTTP start to the unit's route and global contracts."""
         now = time.time() if now is None else float(now)
+        claims = []
         if unit.route == "direct":
             host_gap = float(
                 getattr(Config, "WELLFOUND_START_GAP_S", 30.0)
@@ -371,55 +382,51 @@ class ContinuousDispatcher:
                     unit.route_key in {"direct:indeed", "listing:internshala",
                                        "listing:unstop", "listing:cutshort",
                                        "listing:wellfound"}):
-                ok, _ = health.claim_rate_token(
-                    "direct_host", unit.route_key, capacity=1,
-                    refill_per_second=1.0 / max(host_gap, 0.001),
-                    min_start_gap_seconds=host_gap, now=now,
-                )
-                if not ok:
-                    return False
+                claims.append({
+                    "scope_type": "direct_host", "scope_id": unit.route_key,
+                    "capacity": 1, "refill_per_second": 1.0 / max(host_gap, 0.001),
+                    "min_start_gap_seconds": host_gap,
+                })
             direct_rate = float(getattr(Config, "DISPATCH_DIRECT_REQUESTS_PER_SECOND", 5.95))
-            ok, _ = health.claim_rate_token(
-                "contract", "dispatcher:direct", capacity=1,
-                refill_per_second=direct_rate, min_start_gap_seconds=1.0 / direct_rate,
-                now=now,
-            )
-            if not ok:
-                return False
+            claims.append({
+                "scope_type": "contract", "scope_id": "dispatcher:direct",
+                "capacity": 1, "refill_per_second": direct_rate,
+                "min_start_gap_seconds": 1.0 / direct_rate,
+            })
         else:
             label = unit.route_key.split(":", 2)[1]
             provider = unit.route_key.rsplit(":", 1)[-1]
             hourly = float(getattr(Config, "DISPATCH_PHONE_REQUESTS_PER_HOUR", 475))
-            ok, _ = health.claim_rate_token(
-                "device", label, capacity=hourly, refill_per_second=hourly / 3600.0,
-                min_start_gap_seconds=float(getattr(Config, "JOBSPY_PROXY_PACE_SECONDS", 1.6)),
-                now=now,
-            )
-            if not ok:
-                return False
+            claims.append({
+                "scope_type": "device", "scope_id": label,
+                "capacity": hourly, "refill_per_second": hourly / 3600.0,
+                "min_start_gap_seconds": float(
+                    getattr(Config, "JOBSPY_PROXY_PACE_SECONDS", 1.6)),
+                "rolling_window_seconds": 3600, "rolling_max_starts": int(hourly),
+            })
             if provider == "naukri":
                 cap = float((getattr(Config, "PROXY_SITE_HOURLY_CAP", {}) or {}).get(
                     "naukri", 300))
-                ok, _ = health.claim_rate_token(
-                    "phone_route", f"{label}:naukri", capacity=cap,
-                    refill_per_second=cap / 3600.0, now=now,
-                )
-                if not ok:
-                    return False
+                claims.append({
+                    "scope_type": "phone_route", "scope_id": f"{label}:naukri",
+                    "capacity": cap, "refill_per_second": cap / 3600.0,
+                    "rolling_window_seconds": 3600, "rolling_max_starts": int(cap),
+                })
         global_gap = float(getattr(Config, "DISPATCH_GLOBAL_START_GAP_S", 0.05))
-        ok, _ = health.claim_rate_token(
-            "contract", "dispatcher:global-start", capacity=1,
-            refill_per_second=1.0 / max(0.001, global_gap),
-            min_start_gap_seconds=global_gap, now=now,
-        )
-        return bool(ok)
+        claims.append({
+            "scope_type": "contract", "scope_id": "dispatcher:global-start",
+            "capacity": 1, "refill_per_second": 1.0 / max(0.001, global_gap),
+            "min_start_gap_seconds": global_gap,
+        })
+        return health.claim_rate_bundle(claims, now=now)
 
     def _wait_for_subrequest(self, unit):
         """A paginated board may start another request only after the broker admits it."""
         while not self.stop_event.is_set():
-            if self._claim_start_tokens(unit):
+            allowed, wait = self._claim_start_tokens(unit)
+            if allowed:
                 return
-            self.stop_event.wait(float(getattr(Config, "DISPATCH_IDLE_SLEEP_S", 0.01)))
+            self.stop_event.wait(max(0.01, min(float(wait or 0.01), 60.0)))
         raise RuntimeError("dispatcher_stopping")
 
     def _mark_started(self, unit):
@@ -465,9 +472,16 @@ class ContinuousDispatcher:
                             unit.release()
                             raise
                     else:
-                        unit.release()
+                        lane = next((item for item in self._lanes
+                                     if item.name == unit.lane), None)
+                        if lane is None or lane.ready is not None:
+                            unit.release()
+                        else:
+                            lane.ready = unit
+                            lane.ready_since = lane.ready_since or time.time()
+                            lane.blocked_until = time.time() + unit.admission_wait
             if not progressed:
-                self.stop_event.wait(float(getattr(Config, "DISPATCH_IDLE_SLEEP_S", 0.01)))
+                self.stop_event.wait(self._next_wake_delay())
         # Requests already in flight are bounded by their source timeout. Keep collecting them
         # after shutdown is requested so the writer can release their leases and byte budget.
         while self._futures:
@@ -479,21 +493,38 @@ class ContinuousDispatcher:
             return None
         now = time.time()
         for lane in self._lanes:
-            if lane.ready is None:
+            if lane.ready is None and lane.blocked_until <= now:
                 lane.ready = lane.claim()
-        ready = [lane for lane in self._lanes if lane.ready is not None]
+                if lane.ready is not None:
+                    lane.ready_since = now
+            if lane.ready is None:
+                lane.ready_since = 0.0
+        ready = [lane for lane in self._lanes
+                 if lane.ready is not None and lane.blocked_until <= now]
         if not ready:
             return None
         starved = [lane for lane in ready
-                   if lane.last_served_at and now - lane.last_served_at >= lane.max_service_gap]
+                   if now - (lane.last_served_at or lane.ready_since) >= lane.max_service_gap]
         if starved:
-            lane = max(starved, key=lambda item: now - item.last_served_at)
+            lane = max(starved,
+                       key=lambda item: now - (item.last_served_at or item.ready_since))
         else:
             lane = min(ready, key=lambda item: (
                 float(item.ready.deadline_at or float("inf")), item.virtual_finish))
         unit = lane.ready
         lane.ready = None
+        lane.ready_since = 0.0
+        lane.blocked_until = 0.0
         return unit
+
+    def _next_wake_delay(self):
+        """Sleep until work can change instead of polling a blocked durable head."""
+        now = time.time()
+        waits = [lane.blocked_until - now for lane in self._lanes
+                 if lane.ready is not None and lane.blocked_until > now]
+        if waits:
+            return max(0.01, min(min(waits), 1.0))
+        return max(0.05, float(getattr(Config, "DISPATCH_IDLE_SLEEP_S", 0.05)))
 
     def _note_lane_started(self, unit):
         lane = next((item for item in self._lanes if item.name == unit.lane), None)
@@ -525,8 +556,23 @@ class ContinuousDispatcher:
                 fetched = self.handoff.get(timeout=0.2)
             except queue.Empty:
                 continue
+            wall_started = time.perf_counter()
+            cpu_started = time.process_time()
             self._process(fetched)
             self.handoff.task_done()
+            self._respect_processor_cpu_duty(cpu_started, wall_started)
+
+    def _respect_processor_cpu_duty(self, cpu_started, wall_started):
+        """Keep parsing/writes inside the accepted single-core CPU duty envelope."""
+        duty = float(getattr(Config, "DISPATCH_PROCESSOR_CPU_DUTY", 0.10))
+        if duty <= 0 or duty >= 1:
+            return
+        cpu_used = max(0.0, time.process_time() - cpu_started)
+        wall_used = max(0.0, time.perf_counter() - wall_started)
+        required_wall = cpu_used / duty
+        delay = required_wall - wall_used
+        if delay > 0:
+            self.stop_event.wait(min(delay, 60.0))
 
     def _process(self, fetched):
         unit = fetched.unit
@@ -572,10 +618,11 @@ class ContinuousDispatcher:
                                           outcome=typed).inc()
                 metrics.work_unit_seconds.labels(provider=provider, lane=unit.lane).observe(
                     fetched.fetch_ms / 1000.0 + time.perf_counter() - started)
-                self.db.record_source_health(unit.source_name, ok=True, outcome=outcome,
+                healthy = typed in {"success", "empty_success"}
+                self.db.record_source_health(unit.source_name, ok=healthy, outcome=outcome,
                                              counts=stats)
                 metrics.record_ingest(unit.source_name, stats)
-                metrics.record_source_run(unit.source_name, ok=True,
+                metrics.record_source_run(unit.source_name, ok=healthy,
                                           duration_seconds=(fetched.fetch_ms / 1000.0 +
                                                             time.perf_counter() - started))
                 logger.info("Dispatcher unit complete", extra={
