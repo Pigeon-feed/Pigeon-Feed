@@ -712,3 +712,16 @@ class TestDoubleEncodedEntitiesReachTheReader:
         for r in rows:
             assert not _re.search(r"&[#a-zA-Z0-9]+;", r["title"]), r["title"]
             assert not _re.search(r"&[#a-zA-Z0-9]+;", r["company"]), r["company"]
+
+
+def test_scan_mode_fetches_one_search_page_and_returns_a_continuation(li):
+    calls = []
+    target = dict(_target(), _scan_continuation={"page": 1, "offset": 0,
+                                                  "cursor": None, "old_page_streak": 0})
+    rows, meta = li.fetch_target(target, ALL_NEW,
+                                 http=_http([(200, SEARCH_HTML)], calls=calls),
+                                 results=15, detail_budget=20)
+    assert meta["pages"] == 1
+    assert meta["next_continuation"]["offset"] == li.PAGE_SIZE
+    assert len(calls) == 1, "details are separate durable dispatcher units"
+    assert any(row["detail_pending"] for row in rows)

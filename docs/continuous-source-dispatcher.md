@@ -1,0 +1,102 @@
+# Continuous structured-source dispatcher
+
+> **Status (2026-09-20):** implemented and locally verified; not deployed. Coverage-backbone
+> expansion and provider-first production gauges are later phases.
+
+Structured source acquisition is no longer a set of overlapping APScheduler ticks. One process
+owns admission for ATS, Workday, niche aggregators, Indeed, LinkedIn, Naukri, and mandatory detail
+requests. The entry point is [`ContinuousDispatcher`](../src/dispatch/continuous.py), started by
+[`main.py`](../main.py) when `DISPATCHER_ENABLED` is true.
+
+## One work unit
+
+The dispatcher admits one durable unit at a time:
+
+- one ATS or Workday board visit from [`registry/boards.py`](../src/registry/boards.py);
+- one aggregator page/cursor continuation from [`registry/scans.py`](../src/registry/scans.py);
+- one mandatory listing detail from [`registry/detail_work.py`](../src/registry/detail_work.py).
+
+Every claim has a lease. A clean shutdown releases cached-but-not-started work immediately. A
+crash makes it reclaimable after the lease. An admission refusal does not count as a source
+failure. A fetch failure, parser outcome, pipeline failure, retry, and terminal discard remain
+attached to the smallest durable unit instead of blocking a whole provider batch.
+
+## Runtime flow
+
+```text
+SQLite due indexes
+  -> deadline/service-gap/weighted lane selection
+  -> route + byte admission
+  -> shared request executor (max 32)
+  -> two-result handoff
+  -> one pipeline/parser/writer thread
+  -> adapter commit settles scan/detail/board state
+```
+
+The request side and writer side are deliberately separate. Fetch workers never write Mongo.
+Only the writer calls [`pipeline.ingest`](../src/pipeline/pipeline.py), then invokes the adapter's
+`commit()` after the pipeline accepted the batch. This preserves the existing single-writer and
+mark-seen-after-ingest guarantees.
+
+The queue between them holds at most two fetched results. A shared 32 MiB decoded-data reservation
+also covers admitted work until its result has been parsed and committed. Individual HTTP bodies
+still use the hard response limit in [`sources/http_limits.py`](../src/sources/http_limits.py);
+Lever pages and Ashby streaming remain the source-specific protection for unusually large boards.
+
+## Fixed admission contracts
+
+The values live in [`src/config.py`](../src/config.py):
+
+| Scope | Contract |
+|---|---|
+| all request starts | at least 50 ms apart; at most 32 in flight |
+| direct starts | 5.95 requests/second planning envelope |
+| ATS vendor | 4 in flight; Lever 2; starts at least 250 ms apart |
+| Workday tenant | 1 in flight; starts at least 250 ms apart |
+| Indeed/Internshala/Unstop/Cutshort | 2 per provider; starts at least 250 ms apart |
+| each healthy phone | 1 in flight; 475 requests/hour plus the configured pace gap |
+| Naukri on each phone | its separate persisted per-route hourly cap |
+
+Tokens and last-start times are persisted through
+[`health.claim_rate_token`](../src/registry/health.py). A restart therefore cannot forget an active
+cooldown or obtain a fresh burst. The old shared adaptive throttle and half-speed restart ramp were
+removed. A block or transport error cools only its proven provider, device, or phone-platform
+route; healthy routes continue at their fixed safe contracts.
+
+## Fairness and schedule truth
+
+[`registry/scans.py`](../src/registry/scans.py) turns every recurring aggregator target into a scan
+generation. Page one is the only recurring root. Page two and later are continuation work owned by
+that generation, not independently scheduled targets. One root cannot overlap itself, and a
+restart resumes the outstanding continuation.
+
+The selector combines:
+
+1. the unit's durable due/deadline time;
+2. a maximum service gap per lane, so a large queue cannot starve a smaller provider;
+3. weighted virtual finish cost, including expected request time and decoded bytes.
+
+Indeed is claimed through its own direct registry predicate before `LIMIT`, so a LinkedIn/Naukri
+backlog cannot hide it. LinkedIn search pages and their required detail requests are separate phone
+lanes. A job that needs detail is withheld from ingestion until that durable detail request reaches
+a usable terminal result; the old Mongo-wide enrichment sweep is disabled while the dispatcher is
+active.
+
+## Continuation lifecycle
+
+The shared generation contract is used by LinkedIn, Indeed, Naukri, Internshala, Unstop, and
+Cutshort. A successful full page creates exactly one next continuation. A short/empty terminal page
+closes the generation. A retryable failure backs off the current unit. After the bounded attempt
+limit it closes as incomplete with its reason preserved. Legacy independently scheduled deep-page
+rows are retired once during dispatcher startup.
+
+Wellfound will join the same contract when its coverage source is enabled in the coverage phase;
+it is intentionally not claimed here before that source implementation is approved.
+
+## Compatibility boundary
+
+`DISPATCHER_ENABLED=0` preserves the older tick-based adapters for manual diagnosis and rollback.
+Their batch constants remain in configuration for that reason. Production with the dispatcher on
+does not use private ATS/Workday/JobSpy executors, positive recurring jitter, a whole-JobSpy
+wall-clock guard, or an inline second-phone retry.
+

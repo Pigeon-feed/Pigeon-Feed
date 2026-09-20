@@ -27,7 +27,7 @@ _POLL_COLS = ("total_count", "india_count", "has_india", "is_blocked", "is_activ
               "fetch_outcome", "failure_kind", "health_state", "last_success_at",
               "retry_after_at", "validator_scope", "classification_version",
               "snapshot_fingerprint", "recovery_pending", "first_observed_at",
-              "next_poll_at", "added_at", "source")
+              "lease_owner", "lease_until", "next_poll_at", "added_at", "source")
 
 
 def _now():
@@ -59,13 +59,15 @@ def get_due_boards(kind, limit, now=None):
         recovery_cap = min(limit, int(limit * .75))
         recovery = [dict(r) for r in conn.execute(
             f"SELECT * FROM {table} WHERE is_active=1 AND recovery_pending=1 "
+            "AND COALESCE(lease_until,0)<=? "
             "AND next_poll_at<=? ORDER BY next_poll_at ASC LIMIT ?",
-            (now, max(limit, limit * 4)),
+            (now, now, max(limit, limit * 4)),
         ).fetchall()]
         regular = [dict(r) for r in conn.execute(
             f"SELECT * FROM {table} WHERE is_active=1 AND recovery_pending=0 "
+            "AND COALESCE(lease_until,0)<=? "
             "AND next_poll_at<=? ORDER BY next_poll_at ASC LIMIT ?",
-            (now, max(limit, limit * 4)),
+            (now, now, max(limit, limit * 4)),
         ).fetchall()]
     provider_of = ((lambda row: f"ats:{row.get('ats')}") if kind == "ats"
                    else (lambda row: f"workday:{str(row.get('host') or '').lower()}"))
@@ -80,6 +82,59 @@ def get_due_boards(kind, limit, now=None):
     )
     selected.extend(extras[:limit - len(selected)])
     return sorted(selected, key=lambda row: row["next_poll_at"])
+
+
+def claim_due_boards(kind, limit, *, owner, now=None, lease_seconds=180):
+    """Atomically lease due boards to one dispatcher worker.
+
+    ``next_poll_at`` remains the durable schedule.  A lease is only temporary ownership of
+    one attempt; an expired worker is recovered without changing cadence or failure history.
+    """
+    now = now if now is not None else _now()
+    owner = str(owner or "").strip()
+    if not owner:
+        raise ValueError("board claim owner is required")
+    candidates = get_due_boards(kind, max(0, int(limit)) * 4, now=now)
+    if not candidates or int(limit) <= 0:
+        return []
+    claimed = []
+    table = _table(kind)
+    with rdb._lock:
+        conn = rdb.connect()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for row in candidates:
+                if len(claimed) >= int(limit):
+                    break
+                changed = conn.execute(
+                    f"UPDATE {table} SET lease_owner=?, lease_until=? "
+                    "WHERE id=? AND is_active=1 AND next_poll_at<=? "
+                    "AND COALESCE(lease_until,0)<=?",
+                    (owner, now + max(1, int(lease_seconds)), row["id"], now, now),
+                ).rowcount
+                if changed:
+                    claimed.append({**row, "lease_owner": owner,
+                                    "lease_until": now + max(1, int(lease_seconds))})
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    return claimed
+
+
+def release_board_claim(kind, board_id, *, owner=None):
+    """Release an unfinished attempt without changing its durable due time."""
+    where, args = "id=?", [board_id]
+    if owner is not None:
+        where += " AND lease_owner=?"
+        args.append(str(owner))
+    with rdb._lock:
+        conn = rdb.connect()
+        changed = conn.execute(
+            f"UPDATE {_table(kind)} SET lease_owner=NULL, lease_until=NULL WHERE {where}", args
+        ).rowcount or 0
+        conn.commit()
+    return changed
 
 
 def count_due_boards(kind, now=None):
@@ -162,7 +217,7 @@ def record_board_results(kind, results, now=None):
         updated = 0
         for set_clause, params in updates:
             updated += conn.execute(
-                f"UPDATE {table} SET {set_clause} "
+                f"UPDATE {table} SET {set_clause}, lease_owner=NULL, lease_until=NULL "
                 f"WHERE id=? AND COALESCE(last_status, '') != 'retired'", params).rowcount or 0
         conn.commit()
     for provider, batch in observations.items():

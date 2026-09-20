@@ -3,13 +3,13 @@
 > **Implementation status (2026-09-20):** categories and local embeddings are absent. Structured
 > ingestion now resolves the versioned location, publication-time, and source-identity contracts
 > documented in [job truth contracts](job-truth-contracts.md) before costly processing. Coverage
-> widening remains staged work and nothing in this branch is deployed.
+> widening remains staged work and nothing in this branch is deployed. Structured requests now
+> run through the [continuous source dispatcher](continuous-source-dispatcher.md).
 
 The feed is a long-lived worker process ([`main.py`](../main.py)) that ingests India-relevant
 jobs from many domains, rejects scams and evidence-backed repeats, and hands them to the bot.
-Everything runs
-under one APScheduler `AsyncIOScheduler` with a **bounded blocking thread pool**
-(`ThreadPoolExecutor(max_workers=5)`) for the CPU/IO-bound jobs, plus one foreground async task.
+Maintenance, delivery retries, RSS, and rollback work use APScheduler's bounded blocking pool.
+Structured acquisition uses one globally bounded continuous dispatcher plus one writer.
 
 ---
 
@@ -51,7 +51,8 @@ the delivery worker pushes).
 
 | Job | Trigger | Executor | Gate |
 |---|---|---|---|
-| Structured sources (one per enabled adapter) | interval `cadence_h` | blocking pool | per-source `*_ENABLED` |
+| Structured source dispatcher | continuous durable due-work loop | shared request pool + one writer | `DISPATCHER_ENABLED` and per-source `*_ENABLED` |
+| Wellfound (until Phase 5 migration) | interval | blocking pool | `WELLFOUND_ENABLED` |
 | RSS discoverer | every 20 min | async | `RSS_ENABLED` (default on) |
 | Enrichment loop | foreground async | — | `RSS_ENABLED` |
 | Delivery worker | every 15 min | blocking pool | `DELIVERY_ENABLED` |
@@ -59,7 +60,7 @@ the delivery worker pushes).
 | Janitor | every 24h | blocking pool | always |
 
 At boot: `Config.validate()` (aborts if required creds missing), start the `/metrics` server,
-bootstrap the SQLite registry from the Mongo catalog if empty, then start the scheduler. If
+bootstrap/reconcile the SQLite catalogs, start the continuous dispatcher, then start the scheduler. If
 `RSS_ENABLED`, the enrichment loop runs as the **foreground task** that keeps the process alive
 (if it returns, the process — and the scheduler — dies, so its errors are caught *inside* the
 loop and retried). If RSS is off (structured-only run), the process idles on
@@ -177,16 +178,7 @@ gauntlet:
 - **`run_id` via contextvars.** One correlation id threads a whole run's logs across await and
   thread boundaries with zero call-site plumbing — the raw-executor wrap (`in_current_context`)
   is the one place this is non-obvious, and it's deliberate.
-- **Bounded blocking pool.** A `max_workers=5` pool caps concurrent scheduled jobs on a 1 GB,
-  1-OCPU
-  box; the per-board fetch fan-out happens *inside* a source's own thread pool (ATS 8, Workday
-  4), not by flooding the scheduler.
-
-  Raised from 3 on 2026-08-08. The slots are mostly held by jobs that are ASLEEP rather than
-  working: a LinkedIn tick occupies one for up to 90s of its 120s interval and the detail-enrich
-  sweep for ~64s of its 240s, both spending over 90% of that waiting out a per-request pace they
-  owe to LinkedIn's rate limit, not to this box. Measured duty cycle across every scheduled job
-  is ~150% of one slot — fine on average, and not at the peak, where those two overlap and leave
-  a single slot for ATS, niche and another scheduled source. A sleeping thread costs a stack; the thing
-  that would actually hurt this shape is concurrent WORK, and that stays bounded by the
-  per-source fetch pools, the proxy pacer and the per-tick batches.
+- **One bounded acquisition pool.** Structured adapters no longer create nested request pools.
+  The dispatcher applies a global 32-request ceiling, persisted route start budgets, a 32 MiB
+  decoded-data reservation, a two-result handoff, and one writer. The scheduler's five-thread
+  pool now serves maintenance/RSS/delivery and the explicit dispatcher-off rollback path.

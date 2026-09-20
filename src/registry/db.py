@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS ats_boards (
   snapshot_fingerprint TEXT,
   recovery_pending INTEGER NOT NULL DEFAULT 0,
   first_observed_at INTEGER,
+  lease_owner   TEXT,
+  lease_until   INTEGER,
   next_poll_at  INTEGER NOT NULL DEFAULT 0,
   added_at      INTEGER,
   source        TEXT
@@ -86,6 +88,8 @@ CREATE TABLE IF NOT EXISTS workday_boards (
   snapshot_fingerprint TEXT,
   recovery_pending INTEGER NOT NULL DEFAULT 0,
   first_observed_at INTEGER,
+  lease_owner   TEXT,
+  lease_until   INTEGER,
   next_poll_at  INTEGER NOT NULL DEFAULT 0,
   added_at      INTEGER,
   source        TEXT
@@ -159,11 +163,11 @@ CREATE TABLE IF NOT EXISTS listing_targets (
   ,coverage_watermark_at INTEGER
   ,retry_after_at INTEGER
   ,catalog_generation INTEGER NOT NULL DEFAULT 0
+  ,lease_owner TEXT
+  ,lease_until INTEGER
 );
 CREATE INDEX IF NOT EXISTS ix_listing_due ON listing_targets (is_active, next_poll_at);
 CREATE INDEX IF NOT EXISTS ix_listing_src ON listing_targets (source, kind, slug, page);
-CREATE INDEX IF NOT EXISTS ix_listing_provider_due
-  ON listing_targets (provider, is_active, next_poll_at);
 """
 
 _HEALTH_DDL = """
@@ -213,6 +217,47 @@ CREATE TABLE IF NOT EXISTS detail_work (
 );
 CREATE INDEX IF NOT EXISTS ix_detail_work_due
   ON detail_work (provider, state, next_attempt_at, created_at);
+"""
+
+_SCAN_DDL = """
+CREATE TABLE IF NOT EXISTS scan_generations (
+  generation_id TEXT PRIMARY KEY,
+  root_target_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  scheduled_at INTEGER NOT NULL,
+  deadline_at INTEGER NOT NULL,
+  state TEXT NOT NULL DEFAULT 'active',
+  pages_completed INTEGER NOT NULL DEFAULT 0,
+  rows_seen INTEGER NOT NULL DEFAULT 0,
+  new_rows INTEGER NOT NULL DEFAULT 0,
+  terminal_reason TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_scan_active_root
+  ON scan_generations(root_target_id) WHERE state='active';
+CREATE INDEX IF NOT EXISTS ix_scan_generation_provider
+  ON scan_generations(provider,state,scheduled_at);
+
+CREATE TABLE IF NOT EXISTS scan_work (
+  work_id TEXT PRIMARY KEY,
+  generation_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  page_index INTEGER NOT NULL,
+  continuation TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at INTEGER NOT NULL DEFAULT 0,
+  lease_owner TEXT,
+  lease_until INTEGER,
+  last_outcome TEXT,
+  last_error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(generation_id,page_index)
+);
+CREATE INDEX IF NOT EXISTS ix_scan_work_due
+  ON scan_work(provider,state,next_attempt_at,created_at);
 """
 
 # One row per job URL we have already processed. Keyed on md5(url) -- the SAME hash the
@@ -286,7 +331,7 @@ def bootstrap_schema(conn=None):
     conn = conn or connect()
     conn.executescript(_ATS_DDL + _WORKDAY_DDL + _META_DDL
                        + _LISTING_TARGETS_DDL + _SEEN_LISTINGS_DDL + _HEALTH_DDL
-                       + _DETAIL_WORK_DDL)
+                       + _DETAIL_WORK_DDL + _SCAN_DDL)
     for table in (ATS_TABLE, WORKDAY_TABLE):
         for column, ddl in (
                 ("etag", "TEXT DEFAULT NULL"),
@@ -303,7 +348,9 @@ def bootstrap_schema(conn=None):
             except sqlite3.OperationalError:
                 pass  # column already exists
         for column, ddl in (("recovery_pending", "INTEGER NOT NULL DEFAULT 0"),
-                            ("first_observed_at", "INTEGER")):
+                            ("first_observed_at", "INTEGER"),
+                            ("lease_owner", "TEXT"),
+                            ("lease_until", "INTEGER")):
             try:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
             except sqlite3.OperationalError:
@@ -325,7 +372,9 @@ def bootstrap_schema(conn=None):
             ("last_success_at", "INTEGER"),
             ("coverage_watermark_at", "INTEGER"),
             ("retry_after_at", "INTEGER"),
-            ("catalog_generation", "INTEGER NOT NULL DEFAULT 0")):
+            ("catalog_generation", "INTEGER NOT NULL DEFAULT 0"),
+            ("lease_owner", "TEXT"),
+            ("lease_until", "INTEGER")):
         try:
             conn.execute(f"ALTER TABLE listing_targets ADD COLUMN {column} {ddl}")
         except sqlite3.OperationalError:
@@ -340,6 +389,10 @@ def bootstrap_schema(conn=None):
     conn.execute(
         "CREATE INDEX IF NOT EXISTS ix_listing_provider_due "
         "ON listing_targets (provider, is_active, next_poll_at)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_listing_lease_due "
+        "ON listing_targets (provider, is_active, lease_until, next_poll_at)"
     )
     # Old fetch failures were allowed to retire catalog members.  Catalog membership now owns
     # is_active; revive only those rows whose recorded reason was a fetch error.

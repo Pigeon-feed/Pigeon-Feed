@@ -1,0 +1,539 @@
+"""Durable, fair, one-unit dispatcher for structured acquisition.
+
+SQLite owns readiness and leases.  This process owns only bounded execution: one shared
+request pool, fixed route envelopes, a two-result handoff, and one ingest/commit lane.
+"""
+from __future__ import annotations
+
+import queue
+import threading
+import time
+import uuid
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Callable, Optional
+
+from src import metrics
+from src.adapters.ats import AtsAdapter
+from src.adapters.detail import DetailAdapter
+from src.adapters.jobspy import JobSpyAdapter
+from src.adapters.niche import NicheAdapter
+from src.adapters.workday import WorkdayAdapter
+from src.config import Config, logger, run_context
+from src.database.db import Database
+from src.notifier.admin_alerts import try_admin_alert
+from src.pipeline import pipeline
+from src.registry import boards, detail_work, health, listings, scans
+
+
+@dataclass
+class Unit:
+    lane: str
+    source_name: str
+    adapter: object
+    deliverable: bool
+    route: str
+    route_key: str
+    release: Callable[[], None]
+    deadline_at: float = 0.0
+    estimated_seconds: float = 4.0
+    estimated_bytes: int = 512 * 1024
+    byte_reservation: int = 0
+
+
+@dataclass
+class Fetched:
+    unit: Unit
+    raws: list
+    fetch_ms: int
+    error: Optional[BaseException] = None
+
+
+@dataclass
+class Lane:
+    name: str
+    weight: int
+    claim: Callable[[], Optional[Unit]]
+    max_service_gap: float
+    virtual_finish: float = 0.0
+    last_served_at: float = 0.0
+    ready: Optional[Unit] = None
+
+
+class ByteBudget:
+    """Non-blocking weighted reservation; workers never wait on admission gates."""
+
+    def __init__(self, total):
+        self.total = int(total)
+        self.used = 0
+        self._lock = threading.Lock()
+
+    def try_acquire(self, amount):
+        amount = min(self.total, max(1, int(amount)))
+        with self._lock:
+            if self.used + amount > self.total:
+                return 0
+            self.used += amount
+            return amount
+
+    def release(self, amount):
+        with self._lock:
+            self.used = max(0, self.used - int(amount or 0))
+
+
+class ContinuousDispatcher:
+    """One process-wide request broker with durable per-item ownership."""
+
+    def __init__(self, db=None):
+        self.db = db or Database()
+        self.owner = f"dispatcher-{uuid.uuid4().hex[:12]}"
+        self.max_workers = int(getattr(Config, "DISPATCH_MAX_REQUESTS", 32))
+        self.handoff = queue.Queue(maxsize=int(getattr(Config, "DISPATCH_RESULT_HANDOFF", 2)))
+        self.executor = ThreadPoolExecutor(max_workers=self.max_workers,
+                                           thread_name_prefix="source-unit")
+        self.stop_event = threading.Event()
+        self.thread = None
+        self.processor = None
+        self._futures = {}
+        self._inflight = defaultdict(int)
+        self.bytes = ByteBudget(int(getattr(Config, "DISPATCH_DECODED_BYTES",
+                                            32 * 1024 * 1024)))
+        self._lanes = self._build_lanes()
+        # One-time migration: only page-one rows remain recurring roots. Continuations are
+        # generated durably by the shared scan state machine.
+        scans.migrate_page_targets(
+            ["unstop", "internshala", "cutshort", "indeed", "linkedin", "naukri"])
+
+    # --------------------------------------------------------------- lifecycle
+    def start(self):
+        if self.thread and self.thread.is_alive():
+            return self
+        self.processor = threading.Thread(target=self._process_loop, name="source-writer",
+                                          daemon=True)
+        self.thread = threading.Thread(target=self._dispatch_loop, name="source-dispatch",
+                                       daemon=True)
+        self.processor.start()
+        self.thread.start()
+        logger.info("Continuous source dispatcher started", extra={
+            "event": "dispatcher_started", "service": "Dispatcher",
+            "request_ceiling": self.max_workers, "handoff": self.handoff.maxsize,
+            "lanes": [lane.name for lane in self._lanes],
+        })
+        return self
+
+    def stop(self, timeout=15.0):
+        self.stop_event.set()
+        if self.thread:
+            self.thread.join(timeout=max(0.0, timeout / 2))
+        self.executor.shutdown(wait=False, cancel_futures=False)
+        if self.processor:
+            self.processor.join(timeout=max(0.0, timeout / 2))
+        # A lane may have claimed one ready unit that never reached admission.  Do not make a
+        # clean deploy wait for its lease to expire before another process can resume it.
+        for lane in self._lanes:
+            if lane.ready is not None:
+                lane.ready.release()
+                lane.ready = None
+
+    # --------------------------------------------------------------- lanes
+    def _build_lanes(self):
+        lanes = []
+        if Config.ATS_INGESTER_ENABLED:
+            lanes.extend([
+                Lane("ats", 6, lambda: self._claim_board("ats"), 10),
+                Lane("ats-detail", 3, lambda: self._claim_detail("ats"), 8),
+            ])
+        if Config.WORKDAY_ENABLED:
+            lanes.extend([
+                Lane("workday", 2, lambda: self._claim_board("workday"), 10),
+                Lane("workday-detail", 2, lambda: self._claim_detail("workday"), 8),
+            ])
+        if Config.NICHE_ENABLED:
+            for provider in ("unstop", "internshala", "cutshort"):
+                weight, gap = ((2, 20) if provider == "internshala" else (1, 30))
+                lanes.append(Lane(provider, weight,
+                                  lambda p=provider: self._claim_listing_provider(p), gap))
+        if Config.JOBSPY_ENABLED:
+            lanes.extend([
+                Lane("indeed", 2, lambda: self._claim_jobspy("indeed"), 20),
+                Lane("linkedin", 4, lambda: self._claim_jobspy("linkedin"), 10),
+                Lane("linkedin-detail", 5, lambda: self._claim_detail("linkedin"), 8),
+                Lane("naukri", 2, lambda: self._claim_jobspy("naukri"), 30),
+            ])
+        return lanes
+
+    def _claim_board(self, kind):
+        rows = boards.claim_due_boards(kind, 1, owner=self.owner, lease_seconds=300)
+        if not rows:
+            return None
+        row = rows[0]
+        if kind == "ats":
+            code = str(row.get("ats") or row.get("id") or "ats").split(":", 1)[0]
+            # Every tenant of one ATS vendor reaches the same public API host.  Company-slug
+            # keys would accidentally multiply the vendor's four-request allowance.
+            route_key = f"ats:{code.lower()}"
+            adapter = AtsAdapter(claimed_boards=rows, claim_owner=self.owner,
+                                 drain_details=False)
+            deliver = bool(Config.ATS_DELIVER)
+        else:
+            host = str(row.get("host") or "workday").lower()
+            tenant = str(row.get("tenant") or row["id"]).lower()
+            route_key = f"workday:{host}:{tenant}"
+            adapter = WorkdayAdapter(claimed_boards=rows, claim_owner=self.owner,
+                                     drain_details=False)
+            deliver = bool(Config.WORKDAY_DELIVER)
+        return Unit(kind, kind, adapter, deliver, "direct", route_key,
+                    lambda: boards.release_board_claim(kind, row["id"], owner=self.owner),
+                    deadline_at=float(row.get("next_poll_at") or time.time()),
+                    estimated_seconds=4.0,
+                    estimated_bytes=(4 * 1024 * 1024 if kind == "ats"
+                                     else 2 * 1024 * 1024))
+
+    def _claim_listing_provider(self, provider):
+        scans.start_due_generations(provider, 4)
+        rows = scans.claim(provider, 1, owner=self.owner, lease_seconds=300)
+        if not rows:
+            return None
+        row = rows[0]
+        adapter = NicheAdapter(
+            sources=[provider], max_targets=1, detail_budget=0,
+            claimed_scan_work=row, claim_owner=self.owner,
+        )
+        return Unit(provider, "niche", adapter, bool(Config.NICHE_DELIVER), "direct",
+                    f"listing:{provider}",
+                    lambda: scans.release(row["work_id"], owner=self.owner),
+                    deadline_at=float(row.get("deadline_at") or time.time()),
+                    estimated_seconds=2.0, estimated_bytes=1024 * 1024)
+
+    def _claim_jobspy(self, provider):
+        route = "direct" if provider == "indeed" else "phone"
+        proxy_choice = None
+        if route == "phone":
+            from src.sources.proxy_pool import get_pool
+            proxy_choice = get_pool().choose(site=provider)
+            if not proxy_choice[1]:
+                return None
+        scans.start_due_generations(provider, 4)
+        rows = scans.claim(provider, 1, owner=self.owner, lease_seconds=300)
+        if not rows:
+            return None
+        row = rows[0]
+        route_key = (f"phone:{proxy_choice[0]}:{provider}" if proxy_choice
+                     else "direct:indeed")
+        adapter = JobSpyAdapter(
+            max_targets=1, proxied_per_tick=1, lane=provider,
+            claimed_scan_work=row, claim_owner=self.owner, proxy_choice=proxy_choice,
+        )
+        return Unit(provider, "jobspy", adapter, bool(Config.JOBSPY_DELIVER), route,
+                    route_key,
+                    lambda: scans.release(row["work_id"], owner=self.owner),
+                    deadline_at=float(row.get("deadline_at") or time.time()),
+                    estimated_seconds=5.0 if route == "phone" else 2.0,
+                    estimated_bytes=1024 * 1024)
+
+    def _claim_detail(self, provider):
+        proxy_choice = None
+        if provider == "linkedin":
+            from src.sources.proxy_pool import get_pool
+            proxy_choice = get_pool().choose(site="linkedin")
+            if not proxy_choice[1]:
+                return None
+        rows = detail_work.claim(provider, 1, lease_seconds=300)
+        if not rows:
+            return None
+        row = rows[0]
+        deliver = bool(Config.ATS_DELIVER if provider == "ats" else
+                       Config.WORKDAY_DELIVER if provider == "workday" else
+                       Config.JOBSPY_DELIVER)
+        route = "phone" if provider == "linkedin" else "direct"
+        if proxy_choice:
+            route_key = f"phone:{proxy_choice[0]}:linkedin"
+        elif provider == "ats":
+            board = (row.get("payload") or {}).get("board") or {}
+            code = str(board.get("id") or "ats").split(":", 1)[0].lower()
+            route_key = f"ats:{code}"
+        else:
+            board = (row.get("payload") or {}).get("board") or {}
+            host = str(board.get("host") or "workday").lower()
+            tenant = str(board.get("tenant") or board.get("id") or "unknown").lower()
+            route_key = f"workday:{host}:{tenant}"
+        return Unit(f"{provider}-detail", provider,
+                    DetailAdapter(provider, claimed_work=row, proxy_choice=proxy_choice),
+                    deliver, route, route_key,
+                    lambda: detail_work.release(row["work_key"]),
+                    deadline_at=float(row.get("next_attempt_at") or time.time()),
+                    estimated_seconds=4.0 if route == "phone" else 2.0,
+                    estimated_bytes=256 * 1024)
+
+    # --------------------------------------------------------------- admission
+    def _admit(self, unit):
+        if len(self._futures) >= self.max_workers:
+            return False
+        now = time.time()
+        if unit.route == "direct":
+            limit = self.max_workers
+            if unit.route_key.startswith("workday:"):
+                limit = int(getattr(Config, "DISPATCH_WORKDAY_TENANT_INFLIGHT", 1))
+            elif unit.route_key == "ats:lv":
+                limit = int(getattr(Config, "DISPATCH_LEVER_HOST_INFLIGHT", 2))
+            elif unit.route_key.startswith("ats:"):
+                limit = int(getattr(Config, "DISPATCH_ATS_HOST_INFLIGHT", 4))
+            elif unit.route_key in {"direct:indeed", "listing:internshala",
+                                    "listing:unstop", "listing:cutshort"}:
+                limit = int(getattr(Config, "DISPATCH_AGGREGATOR_HOST_INFLIGHT", 2))
+            if self._inflight[unit.route_key] >= limit:
+                return False
+        else:
+            label = unit.route_key.split(":", 2)[1]
+            if self._inflight[f"phone:{label}"] >= 1:
+                return False
+
+        reservation = self.bytes.try_acquire(unit.estimated_bytes)
+        if not reservation:
+            return False
+        unit.byte_reservation = reservation
+        if not self._claim_start_tokens(unit, now=now):
+            self.bytes.release(unit.byte_reservation)
+            unit.byte_reservation = 0
+            return False
+        return True
+
+    def _claim_start_tokens(self, unit, *, now=None):
+        """Charge one actual HTTP start to the unit's route and global contracts."""
+        now = time.time() if now is None else float(now)
+        if unit.route == "direct":
+            host_gap = float(getattr(Config, "DISPATCH_HOST_START_GAP_S", 0.25))
+            if (unit.route_key.startswith("ats:") or
+                    unit.route_key.startswith("workday:") or
+                    unit.route_key in {"direct:indeed", "listing:internshala",
+                                       "listing:unstop", "listing:cutshort"}):
+                ok, _ = health.claim_rate_token(
+                    "direct_host", unit.route_key, capacity=1,
+                    refill_per_second=1.0 / max(host_gap, 0.001),
+                    min_start_gap_seconds=host_gap, now=now,
+                )
+                if not ok:
+                    return False
+            direct_rate = float(getattr(Config, "DISPATCH_DIRECT_REQUESTS_PER_SECOND", 5.95))
+            ok, _ = health.claim_rate_token(
+                "contract", "dispatcher:direct", capacity=1,
+                refill_per_second=direct_rate, min_start_gap_seconds=1.0 / direct_rate,
+                now=now,
+            )
+            if not ok:
+                return False
+        else:
+            label = unit.route_key.split(":", 2)[1]
+            provider = unit.route_key.rsplit(":", 1)[-1]
+            hourly = float(getattr(Config, "DISPATCH_PHONE_REQUESTS_PER_HOUR", 475))
+            ok, _ = health.claim_rate_token(
+                "device", label, capacity=hourly, refill_per_second=hourly / 3600.0,
+                min_start_gap_seconds=float(getattr(Config, "JOBSPY_PROXY_PACE_SECONDS", 1.6)),
+                now=now,
+            )
+            if not ok:
+                return False
+            if provider == "naukri":
+                cap = float((getattr(Config, "PROXY_SITE_HOURLY_CAP", {}) or {}).get(
+                    "naukri", 300))
+                ok, _ = health.claim_rate_token(
+                    "phone_route", f"{label}:naukri", capacity=cap,
+                    refill_per_second=cap / 3600.0, now=now,
+                )
+                if not ok:
+                    return False
+        global_gap = float(getattr(Config, "DISPATCH_GLOBAL_START_GAP_S", 0.05))
+        ok, _ = health.claim_rate_token(
+            "contract", "dispatcher:global-start", capacity=1,
+            refill_per_second=1.0 / max(0.001, global_gap),
+            min_start_gap_seconds=global_gap, now=now,
+        )
+        return bool(ok)
+
+    def _wait_for_subrequest(self, unit):
+        """A paginated board may start another request only after the broker admits it."""
+        while not self.stop_event.is_set():
+            if self._claim_start_tokens(unit):
+                return
+            self.stop_event.wait(float(getattr(Config, "DISPATCH_IDLE_SLEEP_S", 0.01)))
+        raise RuntimeError("dispatcher_stopping")
+
+    def _mark_started(self, unit):
+        self._inflight[unit.route_key] += 1
+        if unit.route == "phone":
+            self._inflight[":".join(unit.route_key.split(":")[:2])] += 1
+
+    def _mark_finished(self, unit):
+        self._inflight[unit.route_key] = max(0, self._inflight[unit.route_key] - 1)
+        if unit.route == "phone":
+            key = ":".join(unit.route_key.split(":")[:2])
+            self._inflight[key] = max(0, self._inflight[key] - 1)
+
+    # --------------------------------------------------------------- execution
+    def _fetch(self, unit):
+        started = time.perf_counter()
+        try:
+            from src.dispatch.request_gate import request_scope
+            with run_context(f"dispatch_{unit.lane}"), \
+                    request_scope(lambda: self._wait_for_subrequest(unit)):
+                raws = unit.adapter.fetch()
+            return Fetched(unit, raws, int((time.perf_counter() - started) * 1000))
+        except BaseException as exc:
+            return Fetched(unit, [], int((time.perf_counter() - started) * 1000), exc)
+
+    def _dispatch_loop(self):
+        while not self.stop_event.is_set():
+            progressed = self._collect_finished()
+            if len(self._futures) < self.max_workers:
+                unit = self._next_unit()
+                if unit is not None:
+                    if self._admit(unit):
+                        self._mark_started(unit)
+                        self._note_lane_started(unit)
+                        try:
+                            future = self.executor.submit(self._fetch, unit)
+                            self._futures[future] = unit
+                            progressed = True
+                        except Exception:
+                            self._mark_finished(unit)
+                            self.bytes.release(unit.byte_reservation)
+                            unit.byte_reservation = 0
+                            unit.release()
+                            raise
+                    else:
+                        unit.release()
+            if not progressed:
+                self.stop_event.wait(float(getattr(Config, "DISPATCH_IDLE_SLEEP_S", 0.01)))
+        # Requests already in flight are bounded by their source timeout. Keep collecting them
+        # after shutdown is requested so the writer can release their leases and byte budget.
+        while self._futures:
+            if not self._collect_finished(force=True):
+                self.stop_event.wait(0.05)
+
+    def _next_unit(self):
+        if not self._lanes:
+            return None
+        now = time.time()
+        for lane in self._lanes:
+            if lane.ready is None:
+                lane.ready = lane.claim()
+        ready = [lane for lane in self._lanes if lane.ready is not None]
+        if not ready:
+            return None
+        starved = [lane for lane in ready
+                   if lane.last_served_at and now - lane.last_served_at >= lane.max_service_gap]
+        if starved:
+            lane = max(starved, key=lambda item: now - item.last_served_at)
+        else:
+            lane = min(ready, key=lambda item: (
+                float(item.ready.deadline_at or float("inf")), item.virtual_finish))
+        unit = lane.ready
+        lane.ready = None
+        return unit
+
+    def _note_lane_started(self, unit):
+        lane = next((item for item in self._lanes if item.name == unit.lane), None)
+        if lane is None:
+            return
+        cost = (1.0 + float(unit.estimated_seconds) / 4.0 +
+                float(unit.estimated_bytes) / (512 * 1024))
+        lane.virtual_finish += cost / max(float(lane.weight), 0.01)
+        lane.last_served_at = time.time()
+
+    def _collect_finished(self, force=False):
+        progressed = False
+        for future, unit in list(self._futures.items()):
+            if not future.done():
+                continue
+            try:
+                fetched = future.result()
+                self.handoff.put(fetched, timeout=0.1 if not force else 2.0)
+            except queue.Full:
+                continue
+            self._futures.pop(future, None)
+            self._mark_finished(unit)
+            progressed = True
+        return progressed
+
+    def _process_loop(self):
+        while not self.stop_event.is_set() or self._futures or not self.handoff.empty():
+            try:
+                fetched = self.handoff.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            self._process(fetched)
+            self.handoff.task_done()
+
+    def _process(self, fetched):
+        unit = fetched.unit
+        with run_context(f"dispatch_{unit.lane}"):
+            if fetched.error is not None:
+                logger.error("Dispatcher fetch unit failed", exc_info=(
+                    type(fetched.error), fetched.error, fetched.error.__traceback__), extra={
+                    "event": "dispatcher_unit_failed", "service": "Dispatcher",
+                    "lane": unit.lane, "source": unit.source_name,
+                    "error_type": type(fetched.error).__name__,
+                })
+                self.bytes.release(unit.byte_reservation)
+                unit.byte_reservation = 0
+                unit.release()
+                return
+            started = time.perf_counter()
+            try:
+                stats = pipeline.ingest(
+                    fetched.raws,
+                    needs_enrichment=getattr(unit.adapter, "needs_enrichment", False),
+                    deliverable=unit.deliverable, db=self.db,
+                )
+                commit = getattr(unit.adapter, "commit", None)
+                if callable(commit):
+                    commit(stats)
+                outcome = getattr(unit.adapter, "run_outcome", "success")
+                self.db.record_source_health(unit.source_name, ok=True, outcome=outcome,
+                                             counts=stats)
+                metrics.record_ingest(unit.source_name, stats)
+                metrics.record_source_run(unit.source_name, ok=True,
+                                          duration_seconds=(fetched.fetch_ms / 1000.0 +
+                                                            time.perf_counter() - started))
+                logger.info("Dispatcher unit complete", extra={
+                    "event": "dispatcher_unit_complete", "service": "Dispatcher",
+                    "lane": unit.lane, "source": unit.source_name,
+                    "fetched": len(fetched.raws), "written": stats.get("written", 0),
+                    "fetch_ms": fetched.fetch_ms,
+                    "pipeline_ms": int((time.perf_counter() - started) * 1000),
+                })
+            except Exception as exc:
+                metrics.record_source_run(unit.source_name, ok=False,
+                                          duration_seconds=fetched.fetch_ms / 1000.0)
+                logger.exception("Dispatcher pipeline unit failed", extra={
+                    "event": "dispatcher_pipeline_failed", "service": "Dispatcher",
+                    "lane": unit.lane, "source": unit.source_name,
+                    "error_type": type(exc).__name__,
+                })
+                try_admin_alert(lambda client: client.send_source_down_alert(
+                    unit.source_name, 1, None, str(exc)[:300]))
+            finally:
+                self.bytes.release(unit.byte_reservation)
+                unit.byte_reservation = 0
+                unit.release()
+
+
+_dispatcher = None
+_dispatcher_lock = threading.Lock()
+
+
+def get_dispatcher(db=None):
+    global _dispatcher
+    with _dispatcher_lock:
+        if _dispatcher is None:
+            _dispatcher = ContinuousDispatcher(db=db)
+        return _dispatcher
+
+
+def reset_dispatcher():
+    global _dispatcher
+    with _dispatcher_lock:
+        if _dispatcher is not None:
+            _dispatcher.stop(timeout=1.0)
+        _dispatcher = None

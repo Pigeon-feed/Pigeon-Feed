@@ -101,6 +101,84 @@ def is_open(scope_type: str, scope_id: str, *, now=None) -> bool:
     return True
 
 
+def claim_rate_token(scope_type: str, scope_id: str, *, capacity: float,
+                     refill_per_second: float, min_start_gap_seconds: float = 0.0,
+                     cost: float = 1.0, now=None) -> tuple[bool, float]:
+    """Atomically claim one persisted request token.
+
+    Returns ``(allowed, wait_seconds)``.  Token and last-start state live in SQLite, so a
+    restart cannot forget a phone/provider cooldown or spend a fresh burst.  This stores
+    fractional epoch seconds; SQLite's dynamic numeric type accepts them in the existing
+    columns even though their declared affinity is INTEGER.
+    """
+    _validate(scope_type, scope_id)
+    now = float(now if now is not None else time.time())
+    capacity = max(0.0, float(capacity))
+    refill_per_second = max(0.0, float(refill_per_second))
+    gap = max(0.0, float(min_start_gap_seconds))
+    cost = max(0.0, float(cost))
+    if not capacity or cost > capacity:
+        return False, float("inf")
+
+    with rdb._lock:
+        conn = rdb.connect()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                f"SELECT * FROM {TABLE} WHERE scope_type=? AND scope_id=?",
+                (scope_type, scope_id),
+            ).fetchone()
+            state = dict(row) if row else {}
+            if state.get("state") in {"open", "half_open"}:
+                cooldown = float(state.get("cooldown_until") or 0)
+                if cooldown > now:
+                    conn.commit()
+                    return False, cooldown - now
+
+            last_refill = float(state.get("token_refill_at") or now)
+            balance = float(state.get("token_balance")
+                            if state.get("token_balance") is not None else capacity)
+            balance = min(capacity, balance + max(0.0, now - last_refill) * refill_per_second)
+            last_start = float(state.get("last_request_start_at") or 0)
+            gap_wait = max(0.0, last_start + gap - now)
+            token_wait = (max(0.0, cost - balance) / refill_per_second
+                          if refill_per_second else float("inf"))
+            wait = max(gap_wait, token_wait)
+            if wait > 0:
+                conn.execute(
+                    f"""INSERT INTO {TABLE}
+                        (scope_type,scope_id,state,token_balance,token_refill_at,updated_at)
+                        VALUES (?,?,?,?,?,?)
+                        ON CONFLICT(scope_type,scope_id) DO UPDATE SET
+                          token_balance=excluded.token_balance,
+                          token_refill_at=excluded.token_refill_at,
+                          updated_at=excluded.updated_at""",
+                    (scope_type, scope_id, state.get("state", "closed"),
+                     balance, now, now),
+                )
+                conn.commit()
+                return False, wait
+
+            balance -= cost
+            conn.execute(
+                f"""INSERT INTO {TABLE}
+                    (scope_type,scope_id,state,token_balance,token_refill_at,
+                     last_request_start_at,updated_at)
+                    VALUES (?,?,?,?,?,?,?)
+                    ON CONFLICT(scope_type,scope_id) DO UPDATE SET
+                      token_balance=excluded.token_balance,
+                      token_refill_at=excluded.token_refill_at,
+                      last_request_start_at=excluded.last_request_start_at,
+                      updated_at=excluded.updated_at""",
+                (scope_type, scope_id, state.get("state", "closed"), balance, now, now, now),
+            )
+            conn.commit()
+            return True, 0.0
+        except Exception:
+            conn.rollback()
+            raise
+
+
 def classify_provider_batch(provider: str, observations, *, now=None) -> dict:
     """Persist one bounded provider verdict from distinct target observations.
 

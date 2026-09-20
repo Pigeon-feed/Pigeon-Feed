@@ -232,10 +232,26 @@ class Config:
 
     # =========================================================================
     # 5. SOURCE PACING                                                (constants)
-    # Every source is a small tick draining a bounded batch; throughput is tick x batch.
-    # Raise the BATCH as a catalog grows, never the tick: a long tick collects a whole
-    # window of due work and fires it at once, which is what caused the CPU spikes.
+    # Structured sources normally run through one continuous dispatcher.  The old tick/batch
+    # constants below remain for the manual harness and the explicit DISPATCHER_ENABLED=0
+    # rollback path; they are not production throughput controls while the dispatcher is on.
     # =========================================================================
+    # One long-lived dispatcher owns every structured-source request.  These are hard safety
+    # envelopes from the A22 replay, not throughput targets and not delivery-volume limits.
+    DISPATCHER_ENABLED = True
+    DISPATCH_MAX_REQUESTS = 32
+    DISPATCH_GLOBAL_START_GAP_S = 0.05
+    DISPATCH_DIRECT_REQUESTS_PER_SECOND = 5.95
+    DISPATCH_RESULT_HANDOFF = 2
+    DISPATCH_ATS_HOST_INFLIGHT = 4
+    DISPATCH_LEVER_HOST_INFLIGHT = 2
+    DISPATCH_AGGREGATOR_HOST_INFLIGHT = 2
+    DISPATCH_HOST_START_GAP_S = 0.25
+    DISPATCH_WORKDAY_TENANT_INFLIGHT = 1
+    DISPATCH_PHONE_REQUESTS_PER_HOUR = 475
+    DISPATCH_IDLE_SLEEP_S = 0.01
+    DISPATCH_DECODED_BYTES = 32 * 1024 * 1024
+
     # ats: 80 x 720 ticks = 57,600 board-fetches/day against ~37,900 boards, so the
     # 24h floor has ~1.5x headroom. The old 38,400/day left 1.4% and would have broken
     # silently as the catalog grew.
@@ -264,9 +280,8 @@ class Config:
     NICHE_CUTSHORT_DETAIL_PER_TICK = 0
     NICHE_CUTSHORT_MAX_PAGES = 80
 
-    # jobspy: one target per (term x location x site), with SEPARATE budgets because the two
-    # halves consume different resources. Indeed costs only time; LinkedIn and Naukri share one
-    # phone, serially.
+    # Legacy/manual JobSpy batch settings. Production claims Indeed independently from the two
+    # phone providers and schedules each page/detail as one durable dispatcher work unit.
     #
     # The full matrix is 792 targets (264 indeed + 528 proxied) at a 2h floor. Coverage is set
     # by the product requirement, NOT by a guess about the phone -- an earlier version shrank
@@ -285,15 +300,11 @@ class Config:
     # Raised 18 -> 20 on 2026-08-07: the LinkedIn harvest added five terms to the shared matrix
     # (sap abap, servicenow developer, mainframe developer, technical writer, golang developer),
     # which is 60 more Indeed targets -- 588 in all, past what 18/tick could serve at 1h. The
-    # terms are shared by design and depth on Indeed is free, so the headroom is bought rather
-    # than the coverage cut: 20 calls is 32s of a 120s tick.
+    # terms are shared by design and depth on Indeed is free.
     JOBSPY_MAX_TARGETS_PER_TICK = 21         # non-proxied (Indeed; 630 hot targets/hour)
     JOBSPY_PROBE_TARGETS_PER_TICK = 2
-    # A CEILING for the throttle to discover, not a target. Measured capacity through one phone
-    # was ~2 calls/min serial, so this is well above what a single device sustains -- deliberately,
-    # because the ceiling has to be high enough to be worth discovering once the second phone is
-    # back and concurrency is in play. The throttle holds the real rate; `proxied_deferred` says
-    # whether this number is what is actually limiting us.
+    # Manual-run ceiling only. The dispatcher uses the fixed persisted 475 requests/hour per
+    # healthy phone contract above; it has no adaptive restart ramp.
     #
     # NB since LinkedIn moved to its own client this number is usually NOT the binding
     # constraint -- the tick's wall-clock guard is. A LinkedIn target costs 2 search requests
@@ -303,7 +314,7 @@ class Config:
     # BUDGET refused, `jobspy_tick_timeboxed` counts work the CLOCK refused. If the logs show the
     # clock binding while the throttle sits at 1.0, the lever is proxy latency or concurrency --
     # raising this number would change nothing.
-    # A CEILING for the throttle to discover, not a rate. Sized so extra phones actually pay:
+    # Sized so the legacy/manual harness can use extra phones:
     # the pace is per phone, so N devices are N x 37.5 requests/minute, and at 5 requests per
     # target three phones can serve ~34 targets in the 90s wall-clock guard. A ceiling below
     # that would silently cap the benefit of adding a device.
@@ -313,7 +324,7 @@ class Config:
     #     2         75         20.0           1.52h              2.10h   ok
     #     3        112         33.6           0.90h              1.48h   ok
     #
-    # The guard, not this number, is what actually stops a tick overrunning.
+    # Production has no whole-source wall-clock guard; failed work returns to its durable queue.
     JOBSPY_PROXIED_PER_TICK = 34
 
     # How late a tick may start and still run, as a multiple of its own interval.
@@ -495,19 +506,8 @@ class Config:
     # Rotation is manual and disruptive during the day, so this must not fire lightly.
     PROXY_BLOCK_ALERT_RUNS = 5
 
-    # --- Adaptive throttle: finds what the phones actually tolerate ---
-    # Starts at half the configured proxied budget and ramps up while nothing blocks. Starting
-    # low is deliberate: overshooting flags a personal phone's IP for an hour, undershooting
-    # only means a slower sweep. `proxy_throttle_up/down` in the logs is the answer to "how much
-    # can the phones take?", which nothing measures today.
-    PROXY_THROTTLE_START = 0.5
-    PROXY_THROTTLE_FLOOR = 0.15      # never drop below ~1 proxied call per tick
-    PROXY_THROTTLE_RAMP_TICKS = 5    # clean ticks in a row before nudging the rate up
-    # Share of a tick's proxied calls that may fail before the throttle halves. Measured
-    # 2026-08-05: a healthy phone loses ~1 call in 20, a degraded one loses 5 in 12 and then 12
-    # in 12, so a third is comfortably above normal noise and well below a real outage.
-    PROXY_ERROR_BACKOFF_RATE = 0.34
-    # Proxied requests in flight at once, scaled down by the throttle. Measured on one phone:
+    # Proxied requests are fixed-rate and one-at-a-time per healthy phone. Provider/route/device
+    # failures cool only their proven scope in the durable registry; there is no shared ramp.
     # concurrency 2 roughly doubled throughput with no errors on a good link, and LinkedIn issued
     # no block at any level up to 6. The risk is the LINK, not the board, which is why the
     # throttle narrows this the moment the error rate climbs.

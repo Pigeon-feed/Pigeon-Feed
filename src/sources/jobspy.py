@@ -747,9 +747,8 @@ def locations_for(site):
     Indian companies post, so they are the last place to cut coverage -- and pre-shrinking the
     matrix to a guessed capacity guarantees we never learn the real one.
 
-    Coverage is now set by the product requirement. The phone's actual ceiling is discovered by
-    the adaptive throttle in proxy_pool (blocks halve the per-tick budget, clean ticks ramp it
-    back), which also reports what it settled on.
+    Coverage is now set by the product requirement. The shared dispatcher applies the measured
+    fixed per-phone budget; provider, route and device failures cool only their proven scope.
 
     Naukri is the exception, and only because it was MEASURED to lose nothing -- see
     _SINGLE_LOCATION_SITES.

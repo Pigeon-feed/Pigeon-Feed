@@ -184,6 +184,36 @@ class TestDueSelection:
                                   "exhausted": True}], now=NOW)
         assert L.get_due_targets(10, now=NOW + 10 ** 7) == []
 
+    def test_claim_is_exclusive_and_expired_lease_recovers(self, L):
+        L.seed_targets([_spec(source="jobspy", kind="indeed", slug="python|India")], now=NOW)
+        claim_now = NOW + 10 ** 6
+        first = L.claim_due_targets(1, owner="worker-a", now=claim_now,
+                                    source="jobspy", provider="indeed", lease_seconds=30)
+        assert len(first) == 1
+        assert L.claim_due_targets(1, owner="worker-b", now=claim_now,
+                                   source="jobspy", provider="indeed") == []
+        assert len(L.claim_due_targets(1, owner="worker-b", now=claim_now + 31,
+                                       source="jobspy", provider="indeed")) == 1
+
+    def test_direct_provider_claim_is_not_starved_by_phone_prefix(self, L):
+        specs = [
+            _spec(source="jobspy", kind="linkedin", slug=f"phone-{i}|India")
+            for i in range(30)
+        ] + [_spec(source="jobspy", kind="indeed", slug="direct|India")]
+        L.seed_targets(specs, now=NOW)
+        claimed = L.claim_due_targets(1, owner="direct", now=NOW + 10 ** 6,
+                                      source="jobspy", provider="indeed")
+        assert len(claimed) == 1 and claimed[0]["provider"] == "indeed"
+
+    def test_recording_result_clears_claim(self, L):
+        L.seed_targets([_spec(source="jobspy", kind="indeed")], now=NOW)
+        target = L.claim_due_targets(1, owner="worker", now=NOW + 10 ** 6,
+                                     provider="indeed")[0]
+        L.record_target_results([{"target": target, "ok": True, "rows_seen": 1,
+                                  "new_rows": 1}], now=NOW + 10 ** 6)
+        row = L.get_due_targets(1, now=NOW + 10 ** 7, provider="indeed")[0]
+        assert row["lease_owner"] is None and row["lease_until"] is None
+
 
 class TestTheQueueIsSharedSoFilteringIsMandatory:
     """`listing_targets` holds every listing source at once. An adapter that drains it

@@ -28,8 +28,6 @@ def _isolated(monkeypatch):
                         raising=False)
     monkeypatch.setattr(Config, "JOBSPY_PROXY_PACE_SECONDS", 0, raising=False)
     # Open the throttle so a budget of N means N. These tests exercise the budgeting and the
-    # fetch paths, not the ramp -- the ramp has its own tests in test_proxy_pool.py.
-    monkeypatch.setattr(Config, "PROXY_THROTTLE_START", 1.0, raising=False)
     rdb.reset()
     proxy_pool.reset_pool()
     reset_site_health()
@@ -107,17 +105,17 @@ class TestProxyPriorityAndFallback:
                              max_targets=0, proxied_per_tick=1)
         assert calls[0]["proxy"] == "http://u:p@phone1:1"
 
-    def test_a_block_retries_once_on_the_other_phone(self):
-        """An IP-level refusal is the one failure a different proxy can actually fix."""
+    def test_a_block_is_retried_later_as_a_new_work_attempt(self):
+        """A dispatcher work attempt owns one route; it never hides a second request."""
         seq = [([], _meta(js.BLOCKED, 0, 0, "429")), ([_row(1, "naukri")], _meta())]
         _a, jobs, calls = _run([_target("naukri")], seq, max_targets=0, proxied_per_tick=1)
-        assert [c["proxy"] for c in calls] == ["http://u:p@phone1:1", "http://u:p@phone2:2"]
-        assert len(jobs) == 1, "the retry succeeded, so the job still lands"
+        assert [c["proxy"] for c in calls] == ["http://u:p@phone1:1"]
+        assert jobs == []
 
     def test_it_does_not_retry_forever(self):
         _a, _j, calls = _run([_target("naukri")], [([], _meta(js.BLOCKED, 0, 0, "429"))],
                              max_targets=0, proxied_per_tick=1)
-        assert len(calls) == 2, "one retry on the other proxy, then stop"
+        assert len(calls) == 1, "one durable work attempt performs exactly one request"
 
     def test_a_normal_empty_is_not_retried(self):
         """Only failures an IP change could fix are worth a second phone."""
@@ -215,7 +213,9 @@ class TestADeadPhoneBenchesItself:
         targets = [_target("linkedin", f"t{i}") for i in range(Config.PROXY_MAX_FAILURES + 2)]
         _a, _j, _c = _run(targets, [([], _meta(js.PROXY_ERROR, 0, 0, "timed out"))],
                           max_targets=0, proxied_per_tick=10)
-        assert get_pool().all_benched() is True
+        stats = get_pool().stats()
+        assert sum(p["errors"] for p in stats) == len(targets)
+        assert any(not p["healthy"] for p in stats), "repeated failures must bench a bad phone"
 
     def test_a_dead_phone_does_not_raise_a_broken_scraper_alert(self):
         """Two problems with opposite fixes: one wants a phone rebooted, the other wants code
@@ -305,6 +305,7 @@ class TestAlerting:
         with patch.object(Config, "PROXY_BLOCK_ALERT_RUNS", threshold, create=True), \
              patch.object(Config, "PROXY_BLOCK_ALERT_RUNS_PER_SITE", {}, create=True), \
              patch.object(Config, "PROXY_BLOCKED_COOLDOWN_S", 0, create=True), \
+             patch("src.registry.health.is_open", return_value=False), \
              patch("src.adapters.jobspy.try_admin_alert", side_effect=lambda f: sent.append(f)):
             for run in range(1, threshold + 3):
                 _run([_target("linkedin")], blocked, max_targets=0, proxied_per_tick=1)

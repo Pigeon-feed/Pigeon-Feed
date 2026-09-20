@@ -19,7 +19,6 @@ Three failure rules:
   * **Nothing is skipped.** A failed query is a queue target, so it backs off and stays queued.
 """
 import time
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import List, Optional
 
@@ -62,7 +61,9 @@ class JobSpyAdapter:
 
     def __init__(self, max_targets: Optional[int] = None, proxied_per_tick: Optional[int] = None,
                  hours_old: Optional[int] = None, results_per_query: Optional[int] = None,
-                 proxy_concurrency: Optional[int] = None):
+                 proxy_concurrency: Optional[int] = None, *, lane: str = "all",
+                 claimed_targets=None, claim_owner: Optional[str] = None,
+                 proxy_choice=None, claimed_scan_work=None):
         self.max_targets = int(max_targets if max_targets is not None
                                else _cfg("JOBSPY_MAX_TARGETS_PER_TICK", 21))
         self.proxied_per_tick = int(proxied_per_tick if proxied_per_tick is not None
@@ -71,8 +72,17 @@ class JobSpyAdapter:
                                      else _cfg("JOBSPY_PROXY_CONCURRENCY", 2))
         self.hours_old = hours_old
         self.results_per_query = results_per_query
+        if lane not in {"all", "direct", "phone", "indeed", "linkedin", "naukri"}:
+            raise ValueError(f"unknown JobSpy lane: {lane}")
+        self.lane = lane
+        self.claimed_targets = (list(claimed_targets)
+                                if claimed_targets is not None else None)
+        self.claim_owner = claim_owner
+        self.proxy_choice = proxy_choice
+        self.claimed_scan_work = claimed_scan_work
         self._pending_seen = []
         self._pending_results = []
+        self._pending_scan = []
         self.run_outcome = "success"
 
     # ------------------------------------------------------------------ fetch
@@ -82,26 +92,29 @@ class JobSpyAdapter:
         from src.sources import jobspy as js
         from src.sources.proxy_pool import get_pool
 
-        from src.sources.proxy_pool import get_throttle
+        pool = get_pool()
 
-        pool, throttle = get_pool(), get_throttle()
-
-        due = self._claim(listings, js, pool, throttle)
+        if self.claimed_scan_work is not None:
+            scan_item = self.claimed_scan_work
+            continuation = dict(scan_item.get("continuation") or {})
+            due = [dict(scan_item, id=scan_item["root_target_id"],
+                        page=int(continuation.get("page") or 1),
+                        _scan_continuation=continuation,
+                        _scan_work_id=scan_item["work_id"])]
+        else:
+            due = (self.claimed_targets if self.claimed_targets is not None else
+                   self._claim(listings, js, pool))
         out, attempted, ok_count, broken_count = [], 0, 0, 0
         per_site = {}
         blocked_any = False
         prox_attempts = prox_errors = 0
         fresh_rows = []
-        # A proxied call measured 8-80s through a phone, so a count alone can overrun the tick.
-        # Stop starting new work once most of the interval is spent; whatever was not started is
-        # still queued and simply goes next tick.
-        deadline = time.monotonic() + float(_cfg("JOBSPY_TICK_MINUTES", 2.0)) * 60 * 0.75
-
-        # Indeed runs sequentially and first (cheap, and it cannot block). The proxied boards run
-        # concurrently through the one phone, because their cost is latency we can overlap rather
-        # than CPU we cannot. Every result is collected here and applied below on THIS thread, so
-        # nothing in the adapter's own state is touched from a worker.
-        results = self._gather(due, listings, js, pool, throttle, deadline)
+        # Each target is one durable dispatcher unit.  There is no private executor or
+        # whole-source deadline: a unit finishes independently or its lease expires.
+        results = []
+        for target in due:
+            rows, meta, label = self._fetch_one(target, listings, js, pool)
+            results.append((target, rows, meta, label))
 
         for target, rows, meta, proxy_label in results:
             attempted += 1
@@ -136,6 +149,22 @@ class JobSpyAdapter:
                 self._note_site_broken(site, meta)
 
             for r in rows:
+                if site == "linkedin" and r.get("detail_pending"):
+                    from src.registry import detail_work
+                    listing_key = str(r.get("id") or r.get("url_hash") or r.get("url"))
+                    fingerprint = str(r.get("source_activity_version") or
+                                      r.get("published") or listing_key)
+                    detail_work.enqueue(
+                        "linkedin", listing_key, fingerprint,
+                        {"job": r, "target": {
+                            "id": target.get("id"), "slug": target.get("slug"),
+                            "kind": target.get("kind"),
+                            "vocabulary_version": target.get("vocabulary_version"),
+                            "query_kind": target.get("query_kind"),
+                            "canonical_role_id": target.get("canonical_role_id"),
+                        }},
+                    )
+                    continue
                 job = self._to_raw(r, target)
                 if job is not None:
                     out.append(job)
@@ -160,11 +189,23 @@ class JobSpyAdapter:
                 failure_kind = "capacity" if no_route else "transient"
             else:
                 outcome, failure_kind = "failed", "transient"
-            self._pending_results.append({
+            result = {
                 "target": target, "outcome": outcome, "failure_kind": failure_kind,
                 "ok": outcome in {"changed", "empty"},
                 "rows_seen": meta.get("rows_seen", 0), "new_rows": meta.get("new_rows", 0),
-                "exhausted": False})
+                "exhausted": False}
+            if target.get("_scan_work_id"):
+                if outcome in {"changed", "empty"}:
+                    self._pending_scan.append((target["_scan_work_id"], result,
+                                               meta.get("next_continuation"),
+                                               meta.get("terminal_reason") or
+                                               "provider_terminal"))
+                else:
+                    from src.registry import scans
+                    scans.retry(target["_scan_work_id"], owner=self.claim_owner,
+                                outcome=outcome, error=meta.get("blocked_reason"))
+            else:
+                self._pending_results.append(result)
 
             # verdict is already js.OK / EMPTY / BLOCKED / BROKEN — the bounded enum the
             # target_polls metric expects. This is what makes "LinkedIn is refusing us" a
@@ -175,20 +216,14 @@ class JobSpyAdapter:
             metrics.record_listing_rows("jobspy", SITE_SOURCE.get(site, site),
                                         agg["rows"], agg["new"])
 
-        # The throttle is the only thing that adapts to capacity, so it is fed once per tick from
-        # the tick's own outcome rather than per request. It is given the ERROR RATE as well as
-        # the block flag: measured, LinkedIn never blocked at any concurrency, while the mobile
-        # link went from 1 failure in 20 to 12 in 12 within half an hour. A block-only controller
-        # would hold full rate straight through that.
-        throttle.note_tick(blocked=blocked_any, attempts=prox_attempts, errors=prox_errors)
-
+        # The dispatcher owns fixed persisted phone/route budgets.  This aggregate remains useful
+        # to the manual compatibility path and to provider-level diagnostics.
         active = listings.count_targets("jobspy", active_only=True)
         logger.info("JobSpy tick complete", extra={
             "event": "jobspy_tick_complete", "service": "JobSpy",
             "targets_due": len(due), "targets_ok": ok_count, "emitted": len(out),
-            "per_site": per_site, "proxies": pool.stats(), "throttle": throttle.stats(),
-            # Backlog: how much proxied work was due but did not fit. If this stays high while
-            # the throttle sits at 1.0, the budget itself is the limit and should be raised.
+            "per_site": per_site, "proxies": pool.stats(), "lane": self.lane,
+            # Backlog: how much proxied work was due but did not fit this compatibility run.
             "proxied_deferred": getattr(self, "_deferred_proxied", 0),
             # Honest freshness: measured against the ORIGINAL posting date, over
             # listings that were never refreshed. See _freshness.
@@ -209,114 +244,69 @@ class JobSpyAdapter:
 
     # ------------------------------------------------------------------ helpers
 
-    def _claim(self, listings, js, pool, throttle):
-        """Take the due targets, applying the two budgets separately.
+    def _claim(self, listings, js, pool):
+        """Lease work from an explicit direct or phone registry lane.
 
-        Proxied and non-proxied work draw on different resources, so one queue with one cap
-        would let a backlog of LinkedIn targets crowd out Indeed entirely (or the reverse).
-
-        The proxied budget is the CONFIGURED maximum scaled by the throttle, which is what
-        discovers the phones' real ceiling. Coverage is never reduced to fit capacity -- the
-        rate is.
+        The provider predicate is inside the SQLite selection, before ``LIMIT``.  A large phone
+        backlog therefore cannot hide due Indeed rows (A12), and a dead phone never consumes a
+        direct lease.  Fixed dispatcher/route caps replace the old process-local throttle.
         """
-        want = (self.max_targets + self.proxied_per_tick) * 4     # over-fetch, then split
-        due = listings.get_due_targets(
-            want, source="jobspy",
-            probe_reserve=int(_cfg("JOBSPY_PROBE_TARGETS_PER_TICK", 2)))
-        free_budget = self.max_targets
-        prox_budget = throttle.budget(self.proxied_per_tick)
-        # JOBSPY_ALLOW_DIRECT is off in prod, so no usable phone means the proxied boards simply
-        # do not run. See the config note: the server's IP is fixed, and we cannot rotate it back.
+        if self.lane in {"direct", "indeed"}:
+            providers, limit = "indeed", self.max_targets
+        elif self.lane == "linkedin":
+            providers, limit = "linkedin", self.proxied_per_tick
+        elif self.lane == "naukri":
+            providers, limit = "naukri", self.proxied_per_tick
+        elif self.lane == "phone":
+            providers, limit = ["linkedin", "naukri"], self.proxied_per_tick
+        else:
+            providers, limit = None, self.max_targets + self.proxied_per_tick
+
         allow_direct = bool(_cfg("JOBSPY_ALLOW_DIRECT", False))
         proxies_up = (pool.configured and not pool.all_benched()) or allow_direct
+        if self.lane not in {"direct", "indeed"} and self.lane != "all" and not proxies_up:
+            self._deferred_proxied = 1
+            return []
+
+        reserve = min(int(_cfg("JOBSPY_PROBE_TARGETS_PER_TICK", 2)),
+                      max(0, int(limit) - 1))
+        if self.claim_owner:
+            due = listings.claim_due_targets(
+                limit, owner=self.claim_owner, source="jobspy", provider=providers,
+                probe_reserve=reserve,
+            )
+        else:
+            # Compatibility path for the manual harness and focused adapter tests. Production
+            # dispatch supplies an owner or an already-leased target.
+            due = listings.get_due_targets(
+                max(limit, (self.max_targets + self.proxied_per_tick) * 4),
+                source="jobspy", provider=providers, probe_reserve=reserve,
+            )
+            if self.lane == "all":
+                free_left, phone_left, selected = self.max_targets, self.proxied_per_tick, []
+                for target in due:
+                    if js.needs_proxy(target["kind"]):
+                        if phone_left <= 0:
+                            continue
+                        phone_left -= 1
+                    else:
+                        if free_left <= 0:
+                            continue
+                        free_left -= 1
+                    selected.append(target)
+                due = selected
         picked, deferred_prox = [], 0
-        for t in due:
-            if js.needs_proxy(t["kind"]):
-                # Degrade rather than fail: with no usable phone we simply do not schedule the
-                # proxied boards this tick, and Indeed keeps producing.
-                if not proxies_up or self._site_cooling(t["kind"]):
-                    deferred_prox += 1
-                    continue
-                if prox_budget <= 0:
-                    deferred_prox += 1
-                    continue
-                prox_budget -= 1
+        for target in due:
+            if js.needs_proxy(target["kind"]) and (
+                    not proxies_up or self._site_cooling(target["kind"])):
+                if self.claim_owner:
+                    listings.release_target_claim(target["id"], owner=self.claim_owner)
+                deferred_prox += 1
             else:
-                if free_budget <= 0:
-                    continue
-                free_budget -= 1
-            picked.append(t)
-        if pool.configured and not proxies_up:
-            logger.warning("All proxies benched; running unproxied boards only", extra={
-                "event": "jobspy_degraded", "service": "JobSpy", "proxies": pool.stats()})
+                picked.append(target)
         self._deferred_proxied = deferred_prox
-        # Cheap, reliable work first. Measured 2026-08-05: ONE call to an unreachable phone takes
-        # ~65s, because jobspy retries internally on a 10s connect timeout and we then try the
-        # second phone. In queue order a single such target sits in front of the Indeed work and
-        # pushes it past the tick's wall-clock guard -- so a dead phone would quietly cost us the
-        # board that never needed one. Indeed costs ~1.6s a call and cannot block, so it goes
-        # first and the proxied boards get whatever time is left.
-        picked.sort(key=lambda t: js.needs_proxy(t["kind"]))
+        picked.sort(key=lambda target: js.needs_proxy(target["kind"]))
         return picked
-
-    def _gather(self, due, listings, js, pool, throttle, deadline):
-        """Fetch every claimed target -> [(target, rows, meta, proxy_label)].
-
-        Two halves with different shapes. Indeed is sequential: it is ~1.6s a call, it cannot
-        block, and running it first means a sick phone can never eat the time budget of the board
-        that needs no phone. The proxied boards run concurrently, because their cost is latency
-        through a mobile link -- time spent waiting, which overlaps -- rather than work we do.
-
-        Concurrency comes from the throttle, so a degrading link narrows it automatically. That is
-        the measured failure mode: on a good link concurrency 2 roughly doubled throughput with no
-        errors, and on a bad one concurrency 3 turned a 42% failure rate into 100%.
-        """
-        free = [t for t in due if not js.needs_proxy(t["kind"])]
-        prox = [t for t in due if js.needs_proxy(t["kind"])]
-        results = []
-
-        for target in free:
-            if time.monotonic() > deadline:
-                self._note_timeboxed(len(free) - len(results))
-                break
-            rows, meta, label = self._fetch_one(target, listings, js, pool)
-            results.append((target, rows, meta, label))
-
-        if not prox:
-            return results
-
-        conc = max(1, min(int(throttle.concurrency(self.proxy_concurrency)), len(prox)))
-        if conc == 1:
-            for target in prox:
-                if time.monotonic() > deadline:
-                    self._note_timeboxed(len(prox))
-                    break
-                rows, meta, label = self._fetch_one(target, listings, js, pool)
-                results.append((target, rows, meta, label))
-            return results
-
-        started = []
-        with ThreadPoolExecutor(max_workers=conc, thread_name_prefix="jobspy") as ex:
-            futures = {}
-            for target in prox:
-                # Checked before SUBMIT, not inside the worker: a target that never starts must
-                # stay queued and untouched rather than be recorded as a failed attempt.
-                if time.monotonic() > deadline:
-                    self._note_timeboxed(len(prox) - len(started))
-                    break
-                futures[ex.submit(self._fetch_one, target, listings, js, pool)] = target
-                started.append(target)
-            for fut, target in futures.items():
-                try:
-                    rows, meta, label = fut.result()
-                except Exception as e:      # a worker must never take the tick down
-                    logger.exception("JobSpy proxied worker raised", extra={
-                        "event": "jobspy_worker_failed", "service": "JobSpy",
-                        "target": target["id"], "error_type": type(e).__name__})
-                    rows, meta, label = [], {"verdict": js.BROKEN, "rows_seen": 0, "new_rows": 0,
-                                             "blocked_reason": type(e).__name__}, None
-                results.append((target, rows, meta, label))
-        return results
 
     @staticmethod
     def _freshness(rows, now=None):
@@ -370,74 +360,46 @@ class JobSpyAdapter:
         return (now or time.time()) < _site_state(site)["cooldown_until"]
 
     def _fetch_one(self, target, listings, js, pool):
-        """One target, with a single retry on the OTHER proxy when the first one is refused."""
+        """Run one target on one route; retries return to the durable broker."""
         site = target["kind"]
         needs = js.needs_proxy(site)
-        tried = None
+        label, url = (None, None)
+        if needs:
+            label, url = self.proxy_choice or pool.choose(site=site)
+            if not url:
+                if not _cfg("JOBSPY_ALLOW_DIRECT", False):
+                    return [], {"verdict": js.PROXY_ERROR, "rows_seen": 0, "new_rows": 0,
+                                "blocked_reason": "no healthy proxy"}, None
+                label = None
 
-        for attempt in (1, 2):
-            label, url = (None, None)
-            if needs:
-                # `site` matters: a phone cooling because Naukri refused it is still
-                # a good phone for LinkedIn.
-                label, url = pool.choose(exclude=tried, site=site)
-                if not url:
-                    # With JOBSPY_ALLOW_DIRECT the caller has accepted using the plain IP for
-                    # these boards, so a missing phone degrades to direct instead of failing.
-                    if not _cfg("JOBSPY_ALLOW_DIRECT", False):
-                        return [], {"verdict": js.PROXY_ERROR, "rows_seen": 0, "new_rows": 0,
-                                    "blocked_reason": "no healthy proxy"}, None
-                    label = None
-                # NOTE: no pool.pace() here any more. It used to be called ONCE per target,
-                # which spaced target STARTS but not the requests inside them -- so at
-                # concurrency 2 the phone emitted ~80 requests/minute against the ~38/minute the
-                # harvest demonstrated safe. The pacer is now handed to the fetcher so it fires
-                # before EVERY request through that phone. See linkedin._externally_paced.
+        t0 = time.perf_counter()
+        try:
+            rows, meta = js.fetch_target(
+                target, lambda hs: listings.filter_new("jobspy", hs), proxy_url=url,
+                results=self.results_per_query, hours=self.hours_old,
+                pace_fn=((lambda lb=label: pool.pace(lb)) if (needs and label) else None))
+        except Exception as e:
+            logger.exception("JobSpy target raised", extra={
+                "event": "jobspy_target_failed", "service": "JobSpy", "site": site,
+                "target": target["id"], "error_type": type(e).__name__})
+            return [], {"verdict": js.BROKEN, "rows_seen": 0, "new_rows": 0,
+                        "blocked_reason": f"{type(e).__name__}: {str(e)[:150]}"}, label
+        meta["latency_ms"] = int((time.perf_counter() - t0) * 1000)
 
-            t0 = time.perf_counter()
-            try:
-                # Both overrides default to None, which lets the source pick per site --
-                # Indeed pages deep for free, LinkedIn does not. See js.results_for.
-                rows, meta = js.fetch_target(
-                    target, lambda hs: listings.filter_new("jobspy", hs), proxy_url=url,
-                    results=self.results_per_query, hours=self.hours_old,
-                    # Per-PHONE, shared across every target in flight. A per-IP rate limit can
-                    # only be honoured by a pacer the whole pool shares.
-                    pace_fn=((lambda lb=label: pool.pace(lb)) if (needs and label) else None))
-            except Exception as e:
-                logger.exception("JobSpy target raised", extra={
-                    "event": "jobspy_target_failed", "service": "JobSpy", "site": site,
-                    "target": target["id"], "error_type": type(e).__name__})
-                return [], {"verdict": js.BROKEN, "rows_seen": 0, "new_rows": 0,
-                            "blocked_reason": f"{type(e).__name__}: {str(e)[:150]}"}, label
-            meta["latency_ms"] = int((time.perf_counter() - t0) * 1000)
-
-            if needs and label:
-                v = meta.get("verdict")
-                pool.report(label, "blocked" if v == js.BLOCKED
-                            else "error" if v == js.PROXY_ERROR else "ok",
-                            # Scope a BLOCK to this board. A transport error is reported without
-                            # a site inside `report` and stays device-wide.
-                            site=site,
-                            # The real number of HTTP calls, not 1 per target -- the hourly
-                            # allowance is about requests, and a target may page several times.
-                            requests=max(1, meta.get("pages", 0) + meta.get("detail_calls", 0)),
-                            # Per-TARGET wall clock over the requests it made, so the pool
-                            # compares like with like: a target that paged twice and enriched
-                            # ten rows is not "slower" than one that did two requests.
-                            latency_ms=(meta["latency_ms"] //
-                                        max(1, meta.get("pages", 0) + meta.get("detail_calls", 0))
-                                        if meta.get("latency_ms") else None))
-
-            # Retry once on the other phone, but only for failures an IP change could fix --
-            # and only if we were on a phone at all. Retrying a direct call just repeats it.
-            if needs and label and attempt == 1 and meta.get("verdict") in (js.BLOCKED,
-                                                                           js.PROXY_ERROR):
-                tried = label
-                continue
-            return rows, meta, label
-        return [], {"verdict": js.PROXY_ERROR, "rows_seen": 0, "new_rows": 0,
-                    "blocked_reason": "both proxies refused"}, tried
+        if needs and label:
+            verdict = meta.get("verdict")
+            requests = max(1, meta.get("pages", 0) + meta.get("detail_calls", 0))
+            pool.report(
+                label,
+                "blocked" if verdict == js.BLOCKED else
+                "error" if verdict == js.PROXY_ERROR else "ok",
+                site=site, requests=requests,
+                latency_ms=(meta["latency_ms"] // requests
+                            if meta.get("latency_ms") else None),
+            )
+        # A failure is persisted and retried later as a new unit.  Inline failover used two
+        # phones while holding one worker, obscuring request accounting and route health.
+        return rows, meta, label
 
     def _note_site_ok(self, site):
         st = _site_state(site)
@@ -555,9 +517,19 @@ class JobSpyAdapter:
                 listings.mark_seen("jobspy", self._pending_seen)
             if self._pending_results:
                 listings.record_target_results(self._pending_results)
+            if self._pending_scan:
+                from src.registry import scans
+                for work_id, result, continuation, terminal_reason in self._pending_scan:
+                    scans.complete(
+                        work_id, owner=self.claim_owner,
+                        rows_seen=result.get("rows_seen", 0),
+                        new_rows=result.get("new_rows", 0),
+                        next_continuation=continuation,
+                        terminal_reason=(terminal_reason if continuation is None else None),
+                    )
         except Exception as e:
             logger.exception("JobSpy commit failed", extra={
                 "event": "jobspy_commit_failed", "service": "JobSpy",
                 "error_type": type(e).__name__, "error": str(e)[:200]})
         finally:
-            self._pending_seen, self._pending_results = [], []
+            self._pending_seen, self._pending_results, self._pending_scan = [], [], []

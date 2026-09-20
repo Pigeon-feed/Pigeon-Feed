@@ -100,3 +100,19 @@ def test_graphql_country_header_uses_api_code_not_domain_slug():
 
     indeed._default_http(Session(), 10)({"query": "query"})
     assert captured["indeed-co"] == "IN"
+
+
+def test_scan_mode_follows_one_cursor_per_work_unit():
+    target = dict(_target(), _scan_continuation={"page": 1, "cursor": None,
+                                                 "offset": 0, "old_page_streak": 0})
+    calls = []
+
+    def http(payload):
+        calls.append(payload)
+        return 200, _response([_raw("a")], cursor="next")
+
+    rows, meta = indeed.fetch_target(target, lambda hashes: set(hashes), http=http,
+                                     results=2)
+    assert rows and len(calls) == 1
+    assert meta["next_continuation"]["cursor"] == "next"
+    assert meta["next_continuation"]["offset"] == 1

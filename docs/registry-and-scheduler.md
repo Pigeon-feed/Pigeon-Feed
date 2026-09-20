@@ -199,6 +199,21 @@ no-op; the same version with different contents is rejected; an invalid candidat
 provider's last-known-good generation without blocking other providers. Adapter hot paths only
 claim work and record results—they never add or retire catalog members.
 
+### Aggregator scan generations
+
+Paginated aggregators share the durable state machine in
+[`registry/scans.py`](../src/registry/scans.py). Only page one/cursor zero remains a recurring
+catalog target. When it becomes due, the registry creates one non-overlapping generation and one
+work row. Each successful full page replaces that row with the next provider-specific continuation;
+a short/empty page closes the generation. A process death resumes from the lease instead of
+restarting the whole query or independently scheduling every deep page.
+
+The contract currently covers LinkedIn, Indeed, Naukri, Internshala, Unstop, and Cutshort. It is
+claimed by the [continuous dispatcher](continuous-source-dispatcher.md). Failed continuations back
+off independently and end in an explicit incomplete terminal state after the bounded attempt rail.
+The next recurring due time remains anchored to the root's intended cadence, not completion time,
+so slow work is visible as overdue rather than silently drifting its schedule.
+
 ---
 
 ## Design decisions & rationale

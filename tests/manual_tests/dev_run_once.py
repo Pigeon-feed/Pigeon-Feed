@@ -169,9 +169,6 @@ Config.JOBSPY_MAX_TARGETS_PER_TICK = JOBSPY_PER_TICK
 Config.JOBSPY_PROXIED_PER_TICK = JOBSPY_PROXIED_TICK
 Config.JOBSPY_HOURS_OLD = JOBSPY_HOURS
 Config.JOBSPY_ALLOW_DIRECT = JOBSPY_ALLOW_DIRECT
-# The throttle starts at half budget to find the phones' ceiling safely. A 3-tick dev run has no
-# time to ramp, and here we want to exercise the full budget, so start it open.
-Config.PROXY_THROTTLE_START = 1.0
 
 from src.database.db import Database
 from src.registry import boards as registry, db as rdb
@@ -438,9 +435,9 @@ def _force_due_jobspy():
 
 def _run_jobspy(db):
     """A fixed number of real ticks. Each is a full run_source call, so the proxy pool, the
-    throttle, the commit hook and the tier updates all go through the production path."""
+    fixed route budgets, commit hook and tier updates all go through the production path."""
     from src.registry import listings
-    from src.sources.proxy_pool import get_pool, get_throttle
+    from src.sources.proxy_pool import get_pool
     spec = SOURCES_BY_NAME["jobspy"]
     pool = get_pool()
     print(f"[jobspy] proxies configured={len(pool)}  allow_direct={JOBSPY_ALLOW_DIRECT}")
@@ -455,8 +452,7 @@ def _run_jobspy(db):
             all_stats.append(stats)
         print(f"  [jobspy tick {tick}] {int((time.time()-t0)*1000):>6}ms  "
               f"fetched={(stats or {}).get('fetched', 0)} "
-              f"written={(stats or {}).get('written', 0)}  "
-              f"throttle={get_throttle().stats()}")
+              f"written={(stats or {}).get('written', 0)}")
     print(f"[jobspy] proxy health: {pool.stats()}")
     return all_stats
 

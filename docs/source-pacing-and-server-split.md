@@ -1,7 +1,14 @@
 # Source pacing, and splitting the browser sources onto a second server
 
-Two related things. First, how every source is scheduled now and why it changed. Second, the
-plan for moving the headed-browser sources to a second OCI box when they are ready.
+> **Historical pacing record:** the tick/batch architecture in Part 1 was replaced on
+> 2026-09-20. The production-intended runtime is now the
+> [continuous source dispatcher](continuous-source-dispatcher.md): durable one-page/detail work,
+> one shared request pool, fixed persisted route contracts, and one writer. The measurements below
+> explain why bursts were removed, but its tick tables and adaptive-capacity language are no longer
+> operational configuration. The server-split discussion remains background only.
+
+Two related things. First, the historical pacing design and why it changed. Second, the plan for
+moving isolated sources to a second OCI box when they are ready.
 
 ---
 

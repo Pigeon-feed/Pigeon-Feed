@@ -1,9 +1,9 @@
 # Bounded discovery and mandatory detail work
 
-> **Status (2026-09-20):** implemented for ATS and Workday discovery/detail splits and for
-> Cutshort's official JSON path. The adapters temporarily drain their own bounded detail slices;
-> Phase 4 will move that drain into the shared dispatcher without changing the durable work
-> contract.
+> **Status (2026-09-20):** implemented for ATS, Workday, LinkedIn, and Cutshort. Mandatory ATS,
+> Workday, and LinkedIn details are now independent units in the
+> [continuous dispatcher](continuous-source-dispatcher.md). The adapters retain a bounded drain
+> only for the explicit dispatcher-off/manual compatibility path.
 
 Some providers expose enough truth in their list endpoint. Others require one job-detail request
 before a `RawJob` is safe to ingest. Doing every detail request inline made a large board block its
@@ -31,6 +31,9 @@ The code boundaries are:
 - [`sources/workday.py`](../src/sources/workday.py) and
   [`adapters/workday.py`](../src/adapters/workday.py): list/detail split with the final Workday
   `startDate`, locations and duties accepted only from the detail response.
+- [`adapters/detail.py`](../src/adapters/detail.py): exactly one claimed ATS, Workday, or LinkedIn
+  detail debt; success flows to the single writer, while retry/permanent/freshness outcomes settle
+  only that item.
 
 `detail_work` is keyed by provider + stable source listing identity + a content fingerprint. A
 completed unchanged listing is therefore not fetched again, while a real revision creates a new
@@ -71,4 +74,3 @@ object is buffered, and a single object over 32 MiB fails explicitly as `respons
 
 These are memory-safety rails, not job-count limiters. Every valid item in every reachable page is
 still eligible to flow onward.
-

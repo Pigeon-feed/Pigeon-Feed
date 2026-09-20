@@ -147,6 +147,31 @@ def test_open_ats_provider_does_not_consume_healthy_provider_capacity(reg):
     assert [row["id"] for row in due] == ["lv:healthy"]
 
 
+def test_claim_is_exclusive_and_expired_lease_recovers(reg):
+    boards.bootstrap_from_mongo("ats", _catalog([_ats_doc("gh:lease")]))
+    claim_now = int(time.time()) + 400 * 3600
+    first = boards.claim_due_boards("ats", 1, owner="worker-a", now=claim_now,
+                                    lease_seconds=30)
+    assert [row["id"] for row in first] == ["gh:lease"]
+    assert boards.claim_due_boards("ats", 1, owner="worker-b", now=claim_now) == []
+    recovered = boards.claim_due_boards("ats", 1, owner="worker-b", now=claim_now + 31)
+    assert [row["id"] for row in recovered] == ["gh:lease"]
+
+
+def test_recording_result_clears_claim(reg):
+    boards.bootstrap_from_mongo("ats", _catalog([_ats_doc("gh:lease")]))
+    claim_now = int(time.time()) + 400 * 3600
+    board = boards.claim_due_boards("ats", 1, owner="worker-a", now=claim_now)[0]
+    boards.record_board_results(
+        "ats", [{"board": board, "ok": True, "total": 1, "india_count": 1}],
+        now=claim_now,
+    )
+    row = dict(rdb.connect().execute(
+        "SELECT lease_owner,lease_until FROM ats_boards WHERE id='gh:lease'"
+    ).fetchone())
+    assert row == {"lease_owner": None, "lease_until": None}
+
+
 # ---------------------------------------------------------------- result writes
 def test_record_results_updates_state(reg):
     boards.bootstrap_from_mongo("ats", _catalog([_ats_doc("gh:stripe", has_india=False)]))

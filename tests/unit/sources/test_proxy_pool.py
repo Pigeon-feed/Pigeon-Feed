@@ -5,6 +5,9 @@ PROXY_URL_1 is the founder's own device and PROXY_URL_2 belongs to a friend, whi
 selection is strict priority and never round-robin. python-jobspy's own RotatingProxySession
 cycles a list, so handing it both would put the second phone on half the traffic.
 """
+import os
+import tempfile
+
 import pytest
 
 from src.config import Config
@@ -12,6 +15,16 @@ from src.sources.proxy_pool import ProxyPool, OK, BLOCKED, ERROR
 
 P1, P2 = "http://u:p@phone1:2197", "http://u:p@phone2:2022"
 NOW = 1_800_000_000
+
+
+@pytest.fixture(autouse=True)
+def _durable_health_isolation(monkeypatch):
+    from src.registry import db as rdb
+    monkeypatch.setattr(Config, "REGISTRY_DB_PATH",
+                        os.path.join(tempfile.mkdtemp(), "proxy-health.db"), raising=False)
+    rdb.reset()
+    yield
+    rdb.reset()
 
 
 @pytest.fixture
@@ -122,122 +135,6 @@ class TestSerialAccess:
     def test_pacing_can_be_switched_off(self, pool, monkeypatch):
         monkeypatch.setattr(Config, "JOBSPY_PROXY_PACE_SECONDS", 0, raising=False)
         assert pool.pace("proxy_1", now=NOW) == 0.0
-
-
-class TestThrottleFindsTheCeiling:
-    """The coverage matrix is fixed by the product requirement, so this is the only thing that
-    adapts to capacity. It exists to ANSWER "how much can the phones take?" rather than to
-    encode a guess about it -- pre-shrinking the matrix, which is what it replaced, guaranteed
-    that number could never be learned."""
-
-    def _t(self, start=1.0, floor=0.15):
-        from src.sources.proxy_pool import Throttle
-        return Throttle(start=start, floor=floor)
-
-    def test_a_block_halves_the_budget(self):
-        t = self._t()
-        assert t.budget(8) == 8
-        t.note_block()
-        assert t.budget(8) == 4
-
-    def test_repeated_blocks_keep_backing_off(self):
-        t = self._t()
-        for _ in range(3):
-            t.note_block()
-        assert t.budget(8) == 1
-
-    def test_it_never_reaches_zero(self):
-        """Dropping to nothing would stop the proxied boards permanently, and they are the
-        highest-value ones."""
-        t = self._t()
-        for _ in range(20):
-            t.note_block()
-        assert t.budget(8) >= 1
-
-    def test_clean_ticks_ramp_it_back_up(self, monkeypatch):
-        monkeypatch.setattr(Config, "PROXY_THROTTLE_RAMP_TICKS", 2, raising=False)
-        t = self._t(start=0.5)
-        before = t.factor
-        for _ in range(2):
-            t.note_clean_tick(did_work=True)
-        assert t.factor > before
-
-    def test_one_clean_tick_does_not_undo_a_backoff(self, monkeypatch):
-        """Additive up, multiplicative down: overshooting flags a personal phone's IP for an
-        hour, undershooting only means a slower sweep."""
-        monkeypatch.setattr(Config, "PROXY_THROTTLE_RAMP_TICKS", 5, raising=False)
-        t = self._t(start=1.0)
-        t.note_block()
-        after_block = t.factor
-        t.note_clean_tick(did_work=True)
-        assert t.factor == after_block
-
-    def test_a_tick_that_used_no_proxy_is_not_evidence(self):
-        """An Indeed-only tick says nothing about what the phones tolerate."""
-        t = self._t(start=0.5)
-        for _ in range(10):
-            t.note_clean_tick(did_work=False)
-        assert t.factor == 0.5
-
-    def test_it_never_exceeds_the_configured_ceiling(self, monkeypatch):
-        monkeypatch.setattr(Config, "PROXY_THROTTLE_RAMP_TICKS", 1, raising=False)
-        t = self._t(start=0.9)
-        for _ in range(20):
-            t.note_clean_tick(did_work=True)
-        assert t.budget(8) == 8, "1.0 is the cap; the ceiling is the configured budget"
-
-    def test_a_bad_link_backs_it_off_even_with_no_block(self):
-        """The measurement that forced this. Across ~60 LinkedIn calls through one mobile proxy
-        at concurrency 1 to 6, the board issued ZERO blocks -- while the link itself went from 1
-        failure in 20 to 12 in 12 within half an hour. A throttle that only watched for blocks
-        would have held full rate straight through a total outage."""
-        t = self._t(start=1.0)
-        t.note_tick(blocked=False, attempts=12, errors=12)
-        assert t.factor == 0.5
-
-    def test_normal_noise_does_not_back_it_off(self):
-        """A healthy phone still loses about one call in twenty. Treating that as trouble would
-        ratchet the rate down to the floor and never recover."""
-        t = self._t(start=1.0)
-        t.note_tick(blocked=False, attempts=20, errors=1)
-        assert t.factor == 1.0
-
-    def test_a_block_still_backs_it_off(self):
-        """Blocks are not the failure mode today, but if LinkedIn ever starts refusing us that
-        must not need a code change to notice."""
-        t = self._t(start=1.0)
-        t.note_tick(blocked=True, attempts=4, errors=0)
-        assert t.factor == 0.5
-
-    def test_a_tick_with_no_proxied_work_is_not_evidence(self):
-        t = self._t(start=0.5)
-        t.note_tick(blocked=False, attempts=0, errors=0)
-        assert t.factor == 0.5
-
-    def test_concurrency_narrows_with_the_factor(self):
-        """One factor drives budget and parallelism together, so a degrading link goes serial by
-        itself. Measured: concurrency 3 on a bad link took a 42% failure rate to 100%."""
-        t = self._t(start=1.0)
-        assert t.concurrency(4) == 4
-        t.note_tick(blocked=False, attempts=10, errors=10)
-        assert t.concurrency(4) == 2
-
-    def test_concurrency_never_reaches_zero(self):
-        t = self._t(start=1.0)
-        for _ in range(20):
-            t.note_block()
-        assert t.concurrency(4) >= 1
-
-    def test_it_records_the_best_rate_it_sustained(self, monkeypatch):
-        """This is the number the whole mechanism exists to produce."""
-        monkeypatch.setattr(Config, "PROXY_THROTTLE_RAMP_TICKS", 1, raising=False)
-        t = self._t(start=0.5)
-        for _ in range(3):
-            t.note_clean_tick(did_work=True)
-        peak = t.stats()["best_seen"]
-        t.note_block()
-        assert t.stats()["best_seen"] == peak, "a later block does not erase what worked"
-        assert peak > 0.5
 
 
 class TestLatencyWeightedSelection:

@@ -211,19 +211,21 @@ Edit these in [`src/config.py`](../src/config.py) and deploy. Section numbers ma
 
 ## 5. Source pacing
 
-Every source is a **small tick** draining a **bounded batch**. Throughput is tick × batch; the
-batch also caps peak load, memory and wall-clock. **Raise the batch as a catalog grows, never
-the tick** — a longer tick collects everything that came due in that window and fires it at
-once, which is what produced the periodic CPU spikes.
+Structured production acquisition is continuous and durable. These fixed envelopes are safety
+contracts, not job-volume limiters. Tick/batch constants below remain only for the manual harness
+and `DISPATCHER_ENABLED=0` rollback.
 
-| Name | Value | Capacity/day |
+| Name | Value | Meaning |
 |---|---|---|
-| `ATS_TICK_MINUTES` / `ATS_MAX_BOARDS_PER_RUN` / `ATS_FETCH_WORKERS` | `2.0` / `80` / `8` | 57,600 board-fetches against ~37,900 boards |
-| `WORKDAY_TICK_MINUTES` / `WORKDAY_MAX_BOARDS_PER_RUN` / `WORKDAY_FETCH_WORKERS` | `10.0` / `8` / `4` | 1,152 against ~76 boards |
-| `NICHE_TICK_MINUTES` / `NICHE_MAX_TARGETS_PER_TICK` | `2.0` / `8` | 5,760 listing pages |
-| `NICHE_CUTSHORT_DETAIL_PER_TICK` | `0` | Legacy compatibility knob. Official Cutshort JSON now carries creation, refresh, and duties. |
-| `JOBSPY_TICK_MINUTES` | `60.0` | Not queue-backed yet, so still whole-run. |
-| `SOURCE_MISFIRE_GRACE_CYCLES` | `1.0` | How late a tick may start and still run, as a multiple of its interval. APScheduler's default is 1 second, which drops any run that cannot start instantly. |
+| `DISPATCHER_ENABLED` | `True` | Use the continuous dispatcher; false is an explicit legacy/manual rollback. |
+| `DISPATCH_MAX_REQUESTS` / `DISPATCH_RESULT_HANDOFF` | `32` / `2` | Global request ceiling and fetched-result handoff size. |
+| `DISPATCH_DECODED_BYTES` | `32 MiB` | Shared decoded-result reservation until the single writer finishes. |
+| `DISPATCH_DIRECT_REQUESTS_PER_SECOND` | `5.95` | Direct-route planning envelope with reserve. |
+| `DISPATCH_GLOBAL_START_GAP_S` / `DISPATCH_HOST_START_GAP_S` | `0.05` / `0.25` | Minimum global and direct-host request-start gaps. |
+| `DISPATCH_ATS_HOST_INFLIGHT` / `DISPATCH_LEVER_HOST_INFLIGHT` | `4` / `2` | Per-vendor ATS in-flight ceilings. |
+| `DISPATCH_WORKDAY_TENANT_INFLIGHT` / `DISPATCH_AGGREGATOR_HOST_INFLIGHT` | `1` / `2` | Workday tenant and direct aggregator ceilings. |
+| `DISPATCH_PHONE_REQUESTS_PER_HOUR` | `475` | Persisted fixed allowance per healthy phone; one request in flight per phone. |
+| legacy `*_TICK_*`, `*_MAX_*_PER_TICK`, `*_FETCH_WORKERS` | source-specific | Manual/rollback compatibility only while the dispatcher is enabled. |
 
 ## 6. Listing queue and seen-URL cache
 

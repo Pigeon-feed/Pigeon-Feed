@@ -169,7 +169,10 @@ def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, h
     meta = {"verdict": EMPTY, "rows_seen": 0, "new_rows": 0, "blocked_reason": "",
             "pages": 0, "detail_calls": 0, "sort": "DATE", "cap_reached": False,
             "depth_limit_reached": False, "platform_cap_reached": False}
-    raw_jobs, seen, cursor = [], set(), None
+    continuation = target.get("_scan_continuation")
+    one_page = continuation is not None
+    raw_jobs, seen = [], set()
+    cursor = (continuation or {}).get("cursor")
     try:
         while len(raw_jobs) < want:
             meta["pages"] += 1
@@ -204,6 +207,8 @@ def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, h
             cursor = next_cursor
             if not cursor or not added:
                 break
+            if one_page:
+                break
         meta["depth_limit_reached"] = bool(cursor and len(raw_jobs) >= want)
         meta["platform_cap_reached"] = bool(cursor and want >= MAX_RESULTS
                                              and len(raw_jobs) >= MAX_RESULTS)
@@ -223,6 +228,15 @@ def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, h
 
     built = [row for row in (_row(raw, location) for raw in raw_jobs[:want]) if row]
     meta["rows_seen"] = len(built)
+    if one_page:
+        consumed = int((continuation or {}).get("offset") or 0) + len(raw_jobs)
+        can_continue = bool(cursor and consumed < want and consumed < MAX_RESULTS)
+        meta["next_continuation"] = ({
+            "page": int((continuation or {}).get("page") or 1) + 1,
+            "cursor": cursor, "offset": consumed, "old_page_streak": 0,
+        } if can_continue else None)
+        meta["terminal_reason"] = (None if can_continue else
+                                   "cursor_exhausted" if not cursor else "depth_limit")
     if not built:
         return [], meta
     meta["verdict"] = OK

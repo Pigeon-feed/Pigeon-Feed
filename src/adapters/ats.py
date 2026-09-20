@@ -10,7 +10,6 @@ ATS boards are GLOBAL, so the adapter applies the India filter itself (India-nat
 sources like niche/naukri/wellfound must NOT be filtered — their "Remote" is India-remote).
 """
 import hashlib
-from concurrent.futures import ThreadPoolExecutor
 from typing import List, Optional
 
 from src import metrics
@@ -51,8 +50,13 @@ class AtsAdapter:
     # the orchestrator must not also count `fetched` as "read", or the two would double.
     applies_gate = True
 
-    def __init__(self, max_boards: Optional[int] = None):
+    def __init__(self, max_boards: Optional[int] = None, *, claimed_boards=None,
+                 claim_owner: Optional[str] = None, drain_details: bool = True):
         self.max_boards = max_boards
+        self.claimed_boards = list(claimed_boards) if claimed_boards is not None else None
+        self.claim_owner = claim_owner
+        self.drain_details = bool(drain_details)
+        self._pending_results = []
 
     def fetch(self) -> List[RawJob]:
         from src.config import Config, in_current_context, logger
@@ -99,7 +103,9 @@ class AtsAdapter:
         # the full 800 -- the opposite of what the caller asked for.
         limit = (self.max_boards if self.max_boards is not None
                  else getattr(Config, "ATS_MAX_BOARDS_PER_RUN", 80))
-        due = registry.get_due_boards("ats", limit=limit)
+        due = (self.claimed_boards if self.claimed_boards is not None else
+               registry.claim_due_boards("ats", limit=limit, owner=self.claim_owner)
+               if self.claim_owner else registry.get_due_boards("ats", limit=limit))
         _log_backlog("ats", registry, limit, len(due), logger)
         if not due:
             return []
@@ -261,10 +267,9 @@ class AtsAdapter:
         # Fallback matches Config. It used to read 32 -- the pre-redesign value -- which is
         # unreachable (Config always defines the attribute) but told every reader the pool was
         # four times its real width. Same for the 800 above.
-        workers = getattr(Config, "ATS_FETCH_WORKERS", 8)
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            # in_current_context: raw executor threads don't inherit contextvars -> keep run_id
-            results = list(ex.map(in_current_context(_fetch_board), due))
+        # The process-wide dispatcher owns network concurrency.  Creating another pool here
+        # multiplies the configured ceiling and makes one slow batch hold unrelated work.
+        results = [in_current_context(_fetch_board)(board) for board in due]
 
         from src.registry import detail_work
         for result in results:
@@ -290,7 +295,8 @@ class AtsAdapter:
         # other listings in its discovery batch.
         from datetime import datetime, timezone
         from src.sources.ats import fetch_ats_detail
-        detail_limit = int(getattr(Config, "ATS_DETAIL_UNITS_PER_TICK", 80))
+        detail_limit = (int(getattr(Config, "ATS_DETAIL_UNITS_PER_TICK", 80))
+                        if self.drain_details else 0)
         for work in detail_work.claim("ats", detail_limit):
             payload = work["payload"]
             boundary = _epoch_or_iso(payload.get("deliverable_until"))
@@ -313,5 +319,16 @@ class AtsAdapter:
                                "complete" if (update or {}).get("role_evidence_raw")
                                else "complete_empty")
         # one batched write back to the registry (tiering/backoff) -- never per-thread.
-        registry.record_board_results("ats", results)
+        if self.claim_owner or self.claimed_boards is not None:
+            self._pending_results.extend(results)
+        else:
+            registry.record_board_results("ats", results)
         return out
+
+    def commit(self, stats=None):
+        from src.registry import boards as registry
+        try:
+            if self._pending_results:
+                registry.record_board_results("ats", self._pending_results)
+        finally:
+            self._pending_results = []

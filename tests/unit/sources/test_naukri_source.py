@@ -442,3 +442,15 @@ class TestWiring:
         assert established <= set(terms_for("linkedin"))
         assert set(SITE_ROLE_PROBES["naukri"]) <= set(terms_for("naukri"))
         assert terms_for("naukri") != terms_for("linkedin"), "queries are site-specific"
+
+
+def test_scan_mode_fetches_exactly_one_naukri_page():
+    http = http_returning((200, SEARCH_JSON), (200, SEARCH_JSON))
+    target = {"kind": "naukri", "slug": make_slug("dept:all", "India"),
+              "_scan_continuation": {"page": 1, "cursor": None, "offset": 0,
+                                     "old_page_streak": 0}}
+    _rows, meta = nk.fetch_target(target, keep_all, http=http, results=300,
+                                  hours=10_000, now=FIXTURE_NOW)
+    assert meta["pages"] == 1 and len(http.calls) == 1
+    assert meta["next_continuation"] is None
+    assert meta["terminal_reason"] == "short_page"

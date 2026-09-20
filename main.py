@@ -183,19 +183,9 @@ async def main():
     if start_metrics_server(metrics_port):
         logger.info("Metrics server started", extra={"event": "metrics_server_started", "port": metrics_port})
 
-    # Five, raised from three on 2026-08-08 when the JobSpy tier grew a second paced stage.
-    #
-    # These slots are held by jobs that are almost entirely ASLEEP, not busy. A LinkedIn tick
-    # holds one for up to 90s of its 120s interval and the detail-enrich sweep for ~64s of its
-    # 240s -- both spend over 90% of that waiting out a 1.6s-per-request pace, because the limit
-    # they respect is LinkedIn's, not this box's. Measured duty cycle across every scheduled job
-    # is ~150% of one slot, so three is enough on AVERAGE and not at the peak: when those two
-    # overlap, two of three slots are gone and ats/niche/embed contend for the last one.
-    #
-    # A sleeping thread costs a stack and nothing else -- no CPU, no sockets, no memory worth
-    # counting on a 2 GiB box. The thing that would actually hurt this shape is CONCURRENT WORK,
-    # and that is bounded elsewhere: each source's own fetch pool (ATS 8, Workday 4), the
-    # proxy pacer, and the per-tick batches. Raising this number adds waiting room, not load.
+    # The scheduler pool serves maintenance, delivery retry, RSS and the explicit dispatcher-off
+    # rollback path. Structured acquisition has its own globally bounded continuous dispatcher;
+    # adapters no longer create nested request pools.
     executors = {"blocking_pool": ThreadPoolExecutor(max_workers=5)}
     scheduler = AsyncIOScheduler(executors=executors)
 
@@ -288,7 +278,8 @@ async def main():
                           misfire_grace_time=_grace(minutes=5),
                           coalesce=True, max_instances=1)
 
-    # --- Structured sources: one scheduled job per ENABLED adapter, via the orchestrator.
+    # --- Structured sources. Registry-backed work runs through one long-lived dispatcher;
+    # Wellfound remains on its bounded legacy schedule until its scan root is migrated.
     # Each runs fetch -> pipeline -> processed, fully isolated (a broken source can't
     # affect the others). All gated OFF by default (per-source *_ENABLED flags). ---
     # APScheduler's default misfire_grace_time is ONE SECOND, so a run that can't start within a
@@ -303,30 +294,35 @@ async def main():
     # both, ats and niche (each on a 2-minute interval) would fire on the same second forever
     # and rebuild in miniature exactly the simultaneous burst this design removes.
     _now = datetime.now(timezone.utc)
+    source_dispatcher = None
+    dispatcher_enabled = bool(getattr(Config, "DISPATCHER_ENABLED", True))
+    if dispatcher_enabled:
+        from src.dispatch.continuous import get_dispatcher
+        source_dispatcher = get_dispatcher()
+        source_dispatcher.start()
     for spec in SOURCES:
-        if spec.enabled:
+        if spec.enabled and (not dispatcher_enabled or spec.name == "wellfound"):
             grace = misfire_grace_seconds(spec)
-            jitter = max(1, int(spec.tick_minutes * 60 * 0.05))     # +/-5% of the interval
             scheduler.add_job(run_source, trigger="interval", minutes=spec.tick_minutes,
                               id=f"src_{spec.name}", args=[spec], executor="blocking_pool",
                               misfire_grace_time=grace, coalesce=True, max_instances=1,
-                              jitter=jitter,
                               start_date=_now + timedelta(seconds=spec.offset_seconds))
             logger.info("Source scheduled", extra={"event_category": "initialization",
                         "source": spec.name, "tick_minutes": spec.tick_minutes,
                         "batch": spec.batch, "offset_s": spec.offset_seconds,
-                        "jitter_s": jitter, "deliver": spec.deliver,
+                        "jitter_s": 0, "deliver": spec.deliver,
                         "misfire_grace_s": grace})
 
-    # Second-chance detail enrichment. Runs OFTEN, because the delivery worker only holds an
-    # unplaced job for DELIVER_DETAIL_GRACE_MINUTES before sending it anyway -- this has to win
-    # that race most of the time to be worth anything.
-    _enrich_min = float(getattr(Config, "DETAIL_ENRICH_MINUTES", 4))
-    scheduler.add_job(run_detail_enrich_sweep, trigger="interval", minutes=_enrich_min,
-                      id="detail_enrich_job", executor="blocking_pool", jitter=15,
-                      misfire_grace_time=_grace(minutes=_enrich_min),
-                      coalesce=True, max_instances=1,
-                      start_date=_now + timedelta(seconds=75))
+    # Legacy recovery only.  In dispatcher mode a new LinkedIn job is withheld until its
+    # durable `detail_work` unit reaches a terminal outcome; scheduling this Mongo scan as well
+    # would duplicate the same phone request and bypass the shared broker.
+    if not dispatcher_enabled:
+        _enrich_min = float(getattr(Config, "DETAIL_ENRICH_MINUTES", 4))
+        scheduler.add_job(run_detail_enrich_sweep, trigger="interval", minutes=_enrich_min,
+                          id="detail_enrich_job", executor="blocking_pool",
+                          misfire_grace_time=_grace(minutes=_enrich_min),
+                          coalesce=True, max_instances=1,
+                          start_date=_now + timedelta(seconds=75))
 
     # --- Delivery ---
     #
@@ -346,8 +342,9 @@ async def main():
 
     _retry_min = float(getattr(Config, "DELIVERY_RETRY_MINUTES", 15))
     scheduler.add_job(run_delivery, trigger="interval", minutes=_retry_min, id="delivery_job",
-                      executor="blocking_pool", jitter=30,
-                      misfire_grace_time=int(_retry_min * 60), coalesce=True, max_instances=1)
+                      executor="blocking_pool",
+                      misfire_grace_time=int(_retry_min * 60), coalesce=True, max_instances=1,
+                      start_date=_now + timedelta(seconds=105))
 
     # --- What is actually on. One list, three readers. ---
     # The old banner named only the ENABLED sources and printed to stdout, so a switch that
@@ -383,13 +380,13 @@ async def main():
             await asyncio.Event().wait()             # keep the process alive for the scheduled jobs
     except (KeyboardInterrupt, SystemExit):
         logger.info("Shutdown signal received", extra={"event_category": "shutdown"})
-        _shutdown(scheduler)
+        _shutdown(scheduler, source_dispatcher)
     except Exception:
         logger.exception("Unhandled exception in main", extra={"event_category": "error"})
-        _shutdown(scheduler)
+        _shutdown(scheduler, source_dispatcher)
 
 
-def _shutdown(scheduler) -> None:
+def _shutdown(scheduler, source_dispatcher=None) -> None:
     """Stop the scheduler, then give the pusher a moment to finish what it is holding.
 
     `DeliveryPusher.stop()` existed and was called from nowhere -- I grepped main.py and all of
@@ -403,6 +400,12 @@ def _shutdown(scheduler) -> None:
         scheduler.shutdown()
     except Exception:
         logger.exception("Scheduler shutdown failed", extra={"event_category": "shutdown"})
+    if source_dispatcher is not None:
+        try:
+            source_dispatcher.stop(timeout=15.0)
+        except Exception:
+            logger.exception("Source dispatcher shutdown failed",
+                             extra={"event_category": "shutdown"})
     try:
         from src.delivery.pusher import get_pusher
         pusher = get_pusher()

@@ -47,7 +47,9 @@ class NicheAdapter:
     # rather than noise to drop.
 
     def __init__(self, sources: Optional[list] = None, fresh: bool = True,
-                 max_targets: Optional[int] = None, detail_budget: Optional[int] = None):
+                 max_targets: Optional[int] = None, detail_budget: Optional[int] = None, *,
+                 claimed_targets=None, claim_owner: Optional[str] = None,
+                 claimed_scan_work=None):
         # The queue is shared with every other listing source, so this is not cosmetic: it is
         # the filter that keeps this adapter inside its own three platforms. See fetch().
         self.sources = list(sources) if sources else list(SRC_DOMAIN)
@@ -56,10 +58,15 @@ class NicheAdapter:
                                else _cfg("NICHE_MAX_TARGETS_PER_TICK", 8))
         self.detail_budget = int(detail_budget if detail_budget is not None
                                  else _cfg("NICHE_CUTSHORT_DETAIL_PER_TICK", 3))
+        self.claimed_targets = (list(claimed_targets)
+                                if claimed_targets is not None else None)
+        self.claim_owner = claim_owner
+        self.claimed_scan_work = claimed_scan_work
         # Filled by fetch(), applied by commit() -- see commit() for why the split exists.
         self._pending_seen = []
         self._pending_results = []
         self._pending_resolved = []
+        self._pending_scan = []
         self.run_outcome = "success"
 
     # ------------------------------------------------------------------ fetch
@@ -74,8 +81,17 @@ class NicheAdapter:
         # `ValueError: unknown listing source: 'jobspy'`, with 23 jobspy rows backed off by an
         # adapter that cannot fetch them. Latent in production only because no jobspy targets
         # were seeded there yet.
-        due = listings.get_due_targets(
-            self.max_targets, source=self.sources,
+        selector = listings.claim_due_targets if self.claim_owner else listings.get_due_targets
+        selector_kwargs = {"owner": self.claim_owner} if self.claim_owner else {}
+        if self.claimed_scan_work is not None:
+            scan_item = self.claimed_scan_work
+            continuation = dict(scan_item.get("continuation") or {})
+            due = [dict(scan_item, id=scan_item["root_target_id"],
+                        page=int(continuation.get("page") or 1),
+                        _scan_work_id=scan_item["work_id"])]
+        else:
+            due = self.claimed_targets if self.claimed_targets is not None else selector(
+            self.max_targets, source=self.sources, **selector_kwargs,
             # This is one adapter but three independent vendors. A Cutshort outage must not
             # consume all eight bounded slots and hide healthy Unstop/Internshala supply.
             fair_by_source=True,
@@ -99,13 +115,23 @@ class NicheAdapter:
                     "event": "niche_target_failed", "service": "Niche", "source": src,
                     "target": target["id"], "error_type": type(e).__name__,
                     "error": str(e)[:200]})
-                self._pending_results.append({"target": target, "outcome": "failed",
-                                              "failure_kind": "transient"})
+                if target.get("_scan_work_id"):
+                    from src.registry import scans
+                    scans.retry(target["_scan_work_id"], owner=self.claim_owner,
+                                error=type(e).__name__)
+                else:
+                    self._pending_results.append({"target": target, "outcome": "failed",
+                                                  "failure_kind": "transient"})
                 continue
 
             if not meta.get("ok"):
-                self._pending_results.append({"target": target, "outcome": "failed",
-                                              "failure_kind": "transient"})
+                if target.get("_scan_work_id"):
+                    from src.registry import scans
+                    scans.retry(target["_scan_work_id"], owner=self.claim_owner,
+                                error="provider_fetch_failed")
+                else:
+                    self._pending_results.append({"target": target, "outcome": "failed",
+                                                  "failure_kind": "transient"})
                 metrics.record_target_poll("niche", SRC_DOMAIN.get(src, src), "error")
                 continue
             ok_count += 1
@@ -122,15 +148,25 @@ class NicheAdapter:
                     out.append(job)
                     self._pending_seen.append((src, r["url_hash"], r["url"]))
 
-            self._pending_results.append({
+            result = {
                 "target": target,
                 "outcome": "empty" if not meta.get("rows_seen", 0) else "changed",
                 "ok": True, "rows_seen": meta.get("rows_seen", 0),
-                "new_rows": meta.get("new_rows", 0), "exhausted": meta.get("exhausted", False)})
+                "new_rows": meta.get("new_rows", 0), "exhausted": meta.get("exhausted", False)}
+            if target.get("_scan_work_id"):
+                next_page = int(target.get("page") or 1) + 1
+                continuation = ({"page": next_page, "cursor": None, "offset": 0,
+                                 "old_page_streak": 0}
+                                if meta.get("full_slate") and
+                                next_page <= ns.max_pages_for(src, kind) else None)
+                self._pending_scan.append((target["_scan_work_id"], result, continuation,
+                                           "provider_terminal" if continuation is None else None))
+            else:
+                self._pending_results.append(result)
 
             # A full slate means the listing continues past this page, so make sure the next
             # one exists. Depth is discovered rather than configured.
-            if meta.get("full_slate"):
+            if meta.get("full_slate") and not target.get("_scan_work_id"):
                 listings.ensure_next_page(
                     dict(target, floor_tier=ns.floor_tier_for(src, kind, int(target["page"]) + 1)),
                     ns.max_pages_for(src, kind))
@@ -279,9 +315,20 @@ class NicheAdapter:
                 listings.mark_resolved(self._pending_resolved)
             if self._pending_results:
                 listings.record_target_results(self._pending_results)
+            if self._pending_scan:
+                from src.registry import scans
+                for work_id, result, continuation, terminal_reason in self._pending_scan:
+                    scans.complete(
+                        work_id, owner=self.claim_owner,
+                        rows_seen=result.get("rows_seen", 0),
+                        new_rows=result.get("new_rows", 0),
+                        next_continuation=continuation,
+                        terminal_reason=terminal_reason,
+                    )
         except Exception as e:
             logger.exception("Niche commit failed", extra={
                 "event": "niche_commit_failed", "service": "Niche",
                 "error_type": type(e).__name__, "error": str(e)[:200]})
         finally:
-            self._pending_seen, self._pending_results, self._pending_resolved = [], [], []
+            self._pending_seen, self._pending_results = [], []
+            self._pending_resolved, self._pending_scan = [], []

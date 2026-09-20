@@ -1,5 +1,7 @@
 import pytest
 
+import pytest
+
 from src.config import Config
 from src.registry import db as rdb
 from src.registry import health
@@ -49,3 +51,28 @@ def test_abandoned_half_open_probe_can_be_reclaimed_after_lease():
     assert health.claim_half_open("provider", "lever", now=111, lease_seconds=10)
     assert not health.claim_half_open("provider", "lever", now=120)
     assert health.claim_half_open("provider", "lever", now=121, lease_seconds=10)
+
+
+def test_persisted_token_bucket_enforces_gap_and_refills():
+    allowed, wait = health.claim_rate_token(
+        "phone_route", "proxy_1:linkedin", capacity=2, refill_per_second=0.5,
+        min_start_gap_seconds=1.6, now=100.0,
+    )
+    assert allowed and wait == 0
+    allowed, wait = health.claim_rate_token(
+        "phone_route", "proxy_1:linkedin", capacity=2, refill_per_second=0.5,
+        min_start_gap_seconds=1.6, now=100.5,
+    )
+    assert not allowed and wait == pytest.approx(1.1)
+    allowed, wait = health.claim_rate_token(
+        "phone_route", "proxy_1:linkedin", capacity=2, refill_per_second=0.5,
+        min_start_gap_seconds=1.6, now=101.6,
+    )
+    assert allowed and wait == 0
+
+
+def test_open_scope_refuses_rate_token_until_cooldown():
+    health.record("device", "proxy_1", state="open", now=100, cooldown_until=200)
+    assert health.claim_rate_token(
+        "device", "proxy_1", capacity=10, refill_per_second=1, now=150,
+    ) == (False, 50.0)

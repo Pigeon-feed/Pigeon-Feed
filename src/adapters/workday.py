@@ -11,7 +11,6 @@ curl_cffi sessions are not safe to share across threads, so each pool thread get
 """
 import hashlib
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from typing import List, Optional
 
 from src import metrics
@@ -36,9 +35,15 @@ class WorkdayAdapter:
     needs_enrichment = False
     applies_gate = True     # global boards -> filters India + tech itself, owns raw_items_seen
 
-    def __init__(self, max_boards: Optional[int] = None, pages: Optional[int] = None):
+    def __init__(self, max_boards: Optional[int] = None, pages: Optional[int] = None, *,
+                 claimed_boards=None, claim_owner: Optional[str] = None,
+                 drain_details: bool = True):
         self.max_boards = max_boards
         self.pages = pages
+        self.claimed_boards = list(claimed_boards) if claimed_boards is not None else None
+        self.claim_owner = claim_owner
+        self.drain_details = bool(drain_details)
+        self._pending_results = []
 
     def fetch(self) -> List[RawJob]:
         from src.config import Config, in_current_context, logger
@@ -50,7 +55,9 @@ class WorkdayAdapter:
         # `is not None`, not `or`: max_boards=0 means "fetch no boards", not "use the default".
         limit = (self.max_boards if self.max_boards is not None
                  else getattr(Config, "WORKDAY_MAX_BOARDS_PER_RUN", 8))
-        due = registry.get_due_boards("workday", limit=limit)
+        due = (self.claimed_boards if self.claimed_boards is not None else
+               registry.claim_due_boards("workday", limit=limit, owner=self.claim_owner)
+               if self.claim_owner else registry.get_due_boards("workday", limit=limit))
         from src.adapters.ats import _log_backlog
         _log_backlog("workday", registry, limit, len(due), logger)
         if not due:
@@ -173,9 +180,7 @@ class WorkdayAdapter:
                     "snapshot_fingerprint": snapshot_fingerprint}
 
         # Fallback matches Config (was 24, the pre-redesign value; unreachable but misleading).
-        workers = getattr(Config, "WORKDAY_FETCH_WORKERS", 4)
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            rep_results = list(ex.map(in_current_context(_fetch_board), reps))
+        rep_results = [in_current_context(_fetch_board)(board) for board in reps]
 
         # Every row still needs its polling state recorded, or the ones we skipped would stay
         # permanently due. Share the representative's outcome (counts/tier signals) but hand
@@ -211,7 +216,8 @@ class WorkdayAdapter:
         from datetime import datetime, timezone
         from src.sources.ats import _epoch_or_iso
         from src.sources.workday import fetch_workday_jd_detail
-        detail_limit = int(getattr(Config, "WORKDAY_DETAIL_UNITS_PER_TICK", 80))
+        detail_limit = (int(getattr(Config, "WORKDAY_DETAIL_UNITS_PER_TICK", 80))
+                        if self.drain_details else 0)
         for work in detail_work.claim("workday", detail_limit):
             payload = work["payload"]
             spec = payload.get("detail_spec") or {}
@@ -254,5 +260,16 @@ class WorkdayAdapter:
             out.append(raw)
             detail_work.settle(work["work_key"],
                                "complete" if raw.role_evidence_raw else "complete_empty")
-        registry.record_board_results("workday", results)
+        if self.claim_owner or self.claimed_boards is not None:
+            self._pending_results.extend(results)
+        else:
+            registry.record_board_results("workday", results)
         return out
+
+    def commit(self, stats=None):
+        from src.registry import boards as registry
+        try:
+            if self._pending_results:
+                registry.record_board_results("workday", self._pending_results)
+        finally:
+            self._pending_results = []

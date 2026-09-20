@@ -53,6 +53,8 @@ def _fetch(session, host, tenant, site, pages=None, search="India"):
     pages_read = 0
     for _ in range(max_pages):
         try:
+            from src.dispatch.request_gate import before_request
+            before_request()
             r = session.post(f"https://{host}/wday/cxs/{tenant}/{site}/jobs",
                              json={"appliedFacets": {}, "limit": 20, "offset": offset, "searchText": search},
                              timeout=25)
@@ -119,6 +121,8 @@ def fetch_workday_jd_detail(session, host, tenant, site, external_path, timeout=
         if ep and not ep.startswith("/"):
             ep = "/" + ep
         url = f"https://{host}/wday/cxs/{tenant}/{site}/job{ep}"
+        from src.dispatch.request_gate import before_request
+        before_request()
         r = session.get(url, timeout=timeout)
         ensure_bounded(r)
         if r.status_code != 200:

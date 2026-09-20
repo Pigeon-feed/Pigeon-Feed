@@ -429,7 +429,9 @@ def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, h
     else:
         paced = http
     try:
-        return _fetch(filter_new, paced, want, hours, budget, term, location, now)
+        continuation = target.get("_scan_continuation")
+        return _fetch(filter_new, paced, want, hours, budget, term, location, now,
+                      continuation=continuation)
     finally:
         # AFTER enrichment, not after the page walk. An earlier version closed the session at
         # the end of the paging block, so every detail request then failed with SessionClosed
@@ -442,10 +444,12 @@ def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, h
                 pass
 
 
-def _fetch(filter_new, http, want, hours, budget, term, location, now):
+def _fetch(filter_new, http, want, hours, budget, term, location, now, continuation=None):
     meta = {"verdict": EMPTY, "rows_seen": 0, "new_rows": 0, "blocked_reason": "",
             "pages": 0, "detail_calls": 0}
-    cards, seen_ids, start = [], set(), 0
+    cards, seen_ids = [], set()
+    start = int((continuation or {}).get("offset") or 0)
+    one_page = continuation is not None
     try:
         while len(cards) < want:
             params = {"keywords": term, "location": location, "start": start,
@@ -482,6 +486,8 @@ def _fetch(filter_new, http, want, hours, budget, term, location, now):
             if fresh_on_page == 0:
                 break                 # the walk stopped producing anything new
             start += PAGE_SIZE
+            if one_page:
+                break
     except Exception as e:
         verdict = PROXY_ERROR if _is_transport(e) else BROKEN
         meta.update(verdict=verdict,
@@ -511,12 +517,61 @@ def _fetch(filter_new, http, want, hours, budget, term, location, now):
         r["url_hash"] = h
         rows.append(r)
     meta["new_rows"] = len(rows)
+    if one_page:
+        fetched_count = len(cards)
+        more_depth = fetched_count >= PAGE_SIZE and start < want
+        meta["next_continuation"] = ({"page": int((continuation or {}).get("page") or 1) + 1,
+                                      "offset": start, "cursor": None,
+                                      "old_page_streak": 0}
+                                     if more_depth else None)
+        meta["terminal_reason"] = (None if more_depth else
+                                   "empty_page" if not fetched_count else
+                                   "depth_limit")
+        # Detail calls are separate durable phone work in dispatcher mode.  Mark every row
+        # that actually needs that evidence; the adapter withholds it until detail completes.
+        for row in rows:
+            row["detail_pending"] = bool(needs_detail(row.get("title")))
+        return rows, meta
     if not rows:
         return [], meta
 
     if budget > 0:
         rows = _enrich(rows, budget, http, meta)
     return rows, meta
+
+
+def fetch_detail(row, proxy_url=None, http=None, pace_fn=None):
+    """Fetch exactly one LinkedIn detail fragment and fold it into a copied row."""
+    timeout = float(_cfg("LINKEDIN_TIMEOUT_SECONDS", 25))
+    session = None
+    if http is None:
+        session = _session(proxy_url)
+        http = _default_http(session, timeout)
+    if session is not None:
+        request = (_paced(http, float(_cfg("LINKEDIN_PACE_SECONDS", 1.5)))
+                   if pace_fn is None else _externally_paced(http, pace_fn))
+    else:
+        request = http
+    try:
+        status, body = request(DETAIL_URL.format(row.get("id")), None)
+        if status == 404:
+            return None, "permanent"
+        if status in {403, 429}:
+            return None, "blocked"
+        if status != 200:
+            return None, "retry"
+        updated = dict(row)
+        _apply_detail(updated, _parse_detail(body))
+        updated["detail_pending"] = False
+        return updated, "complete"
+    except Exception:
+        return None, "retry"
+    finally:
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
 
 
 # Only an explicit YEARS figure in the title places the experience. A seniority WORD does not.

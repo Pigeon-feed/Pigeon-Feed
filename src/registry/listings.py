@@ -47,7 +47,8 @@ def provider_for(spec):
 
 # ---------------------------------------------------------------- targets: reads
 
-def get_due_targets(limit, now=None, source=None, probe_reserve=0, fair_by_source=False):
+def get_due_targets(limit, now=None, source=None, provider=None, exclude_provider=None,
+                    probe_reserve=0, fair_by_source=False):
     """Active targets whose next_poll_at has arrived, soonest-due first, capped at `limit`.
 
     The cap is what bounds a tick's wall-clock, memory and outbound request rate — it is the
@@ -63,14 +64,27 @@ def get_due_targets(limit, now=None, source=None, probe_reserve=0, fair_by_sourc
     now = now if now is not None else _now()
     limit = max(0, int(limit))
     probe_reserve = min(limit, max(0, int(probe_reserve)))
-    where = "is_active=1 AND next_poll_at<=?"
-    args = [now]
+    where = "is_active=1 AND next_poll_at<=? AND COALESCE(lease_until,0)<=?"
+    args = [now, now]
     names = []
     if source:
         names = [source] if isinstance(source, str) else [s for s in source if s]
         if names:
             where += f" AND source IN ({','.join('?' * len(names))})"
             args.extend(names)
+    providers = []
+    if provider:
+        providers = [provider] if isinstance(provider, str) else [p for p in provider if p]
+        if providers:
+            where += f" AND provider IN ({','.join('?' * len(providers))})"
+            args.extend(providers)
+    excluded = []
+    if exclude_provider:
+        excluded = ([exclude_provider] if isinstance(exclude_provider, str)
+                    else [p for p in exclude_provider if p])
+        if excluded:
+            where += f" AND provider NOT IN ({','.join('?' * len(excluded))})"
+            args.extend(excluded)
     with rdb._lock:
         conn = rdb.connect()
 
@@ -123,6 +137,66 @@ def get_due_targets(limit, now=None, source=None, probe_reserve=0, fair_by_sourc
     selected_ids = {r["id"] for r in selected}
     selected.extend(r for r in eligible if r["id"] not in selected_ids)
     return sorted(selected[:limit], key=lambda r: r["next_poll_at"])
+
+
+def claim_due_targets(limit, *, owner, now=None, lease_seconds=180, source=None,
+                      provider=None, exclude_provider=None, probe_reserve=0,
+                      fair_by_source=False):
+    """Atomically lease due listing work from an explicitly scoped lane.
+
+    Provider filters are applied by SQLite before the limit.  This is the A12 invariant:
+    direct Indeed capacity can never depend on whether Indeed happened to appear inside a
+    bounded prefix dominated by LinkedIn/Naukri work.
+    """
+    now = now if now is not None else _now()
+    owner = str(owner or "").strip()
+    limit = max(0, int(limit))
+    if not owner:
+        raise ValueError("listing claim owner is required")
+    if not limit:
+        return []
+    candidates = get_due_targets(
+        max(limit, limit * 4), now=now, source=source, provider=provider,
+        exclude_provider=exclude_provider, probe_reserve=probe_reserve,
+        fair_by_source=fair_by_source,
+    )
+    claimed = []
+    with rdb._lock:
+        conn = rdb.connect()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for row in candidates:
+                if len(claimed) >= limit:
+                    break
+                changed = conn.execute(
+                    f"UPDATE {TABLE} SET lease_owner=?,lease_until=? "
+                    "WHERE id=? AND is_active=1 AND next_poll_at<=? "
+                    "AND COALESCE(lease_until,0)<=?",
+                    (owner, now + max(1, int(lease_seconds)), row["id"], now, now),
+                ).rowcount
+                if changed:
+                    claimed.append({**row, "lease_owner": owner,
+                                    "lease_until": now + max(1, int(lease_seconds))})
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    return claimed
+
+
+def release_target_claim(target_id, *, owner=None):
+    """Release unfinished listing work without treating capacity loss as a fetch failure."""
+    where, args = "id=?", [target_id]
+    if owner is not None:
+        where += " AND lease_owner=?"
+        args.append(str(owner))
+    with rdb._lock:
+        conn = rdb.connect()
+        changed = conn.execute(
+            f"UPDATE {TABLE} SET lease_owner=NULL,lease_until=NULL WHERE {where}", args
+        ).rowcount or 0
+        conn.commit()
+    return changed
 
 
 def count_targets(source=None, active_only=False):
@@ -427,7 +501,7 @@ def record_target_results(results, now=None):
         conn = rdb.connect()
         for cols, tid in updates:
             sets = ", ".join(f"{k}=?" for k in cols)
-            conn.execute(f"UPDATE {TABLE} SET {sets} WHERE id=?",
+            conn.execute(f"UPDATE {TABLE} SET {sets}, lease_owner=NULL, lease_until=NULL WHERE id=?",
                          list(cols.values()) + [tid])
         conn.commit()
     for provider, batch in observations.items():

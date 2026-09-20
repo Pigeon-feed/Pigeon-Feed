@@ -503,7 +503,8 @@ def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, h
     else:
         paced = http
     try:
-        return _fetch(filter_new, paced, want, hours, term, location, now)
+        return _fetch(filter_new, paced, want, hours, term, location, now,
+                      continuation=target.get("_scan_continuation"))
     finally:
         if session is not None:
             try:
@@ -512,7 +513,7 @@ def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, h
                 pass
 
 
-def _fetch(filter_new, http, want, hours, term, location, now):
+def _fetch(filter_new, http, want, hours, term, location, now, continuation=None):
     import json as _json
 
     meta = {"verdict": EMPTY, "rows_seen": 0, "new_rows": 0, "blocked_reason": "",
@@ -524,8 +525,11 @@ def _fetch(filter_new, http, want, hours, term, location, now):
     # department searches were measured strictly monotonic and retain the cheaper early stop.
     broad_departments = term == "dept:all"
     max_pages = max(1, math.ceil(want / PAGE_SIZE) + (2 if broad_departments else 0))
-    consecutive_old_pages = 0
-    page = 1
+    one_page = continuation is not None
+    consecutive_old_pages = int((continuation or {}).get("old_page_streak") or 0)
+    page = int((continuation or {}).get("page") or 1)
+    last_batch_size = 0
+    terminal_reason = None
     try:
         while len(collected) < want and page <= max_pages:
             meta["pages"] += 1
@@ -560,7 +564,9 @@ def _fetch(filter_new, http, want, hours, term, location, now):
                             blocked_reason="200 with no jobDetails key (shape changed?)")
                 return [], meta
             if not batch:
+                terminal_reason = "empty_page"
                 break                      # a genuinely empty answer
+            last_batch_size = len(batch)
             stop = False
             fresh_on_page = 0
             for raw in batch:
@@ -581,12 +587,17 @@ def _fetch(filter_new, http, want, hours, term, location, now):
             if broad_departments:
                 consecutive_old_pages = consecutive_old_pages + 1 if fresh_on_page == 0 else 0
                 if consecutive_old_pages >= 2:
+                    terminal_reason = "two_old_pages"
                     break
             elif stop or fresh_on_page == 0:
+                terminal_reason = "freshness_boundary"
                 break
             if len(batch) < PAGE_SIZE:
+                terminal_reason = "short_page"
                 break                      # short page: the feed is exhausted
             page += 1
+            if one_page:
+                break
     except Exception as e:
         verdict = PROXY_ERROR if _is_transport(e) else BROKEN
         meta.update(verdict=verdict, blocked_reason=f"{type(e).__name__}: {str(e)[:150]}")
@@ -594,6 +605,16 @@ def _fetch(filter_new, http, want, hours, term, location, now):
 
     collected = collected[:want]
     meta["rows_seen"] = len(collected)
+    if one_page:
+        can_continue = (terminal_reason is None and last_batch_size >= PAGE_SIZE and
+                        page <= max_pages)
+        meta["next_continuation"] = ({
+            "page": page, "cursor": None,
+            "offset": int((continuation or {}).get("offset") or 0) + last_batch_size,
+            "old_page_streak": consecutive_old_pages,
+        } if can_continue else None)
+        meta["terminal_reason"] = (None if can_continue else
+                                   terminal_reason or "depth_limit")
     if not collected:
         return [], meta
     meta["verdict"] = OK

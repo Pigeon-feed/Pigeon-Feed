@@ -68,6 +68,8 @@ class AtsFetchResult:
 # ------------------------- low-level HTTP -------------------------
 def _get_text(url, timeout=20):
     try:
+        from src.dispatch.request_gate import before_request
+        before_request()
         req = urllib.request.Request(url, headers={"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=timeout, context=_CTX) as r:
             return _read_bounded(r).decode("utf-8", "replace") if r.status == 200 else None
@@ -142,6 +144,8 @@ def _stream_json_array_with_etag(url, array_key, *, timeout=20, etag=None,
     released chunk by chunk.
     """
     try:
+        from src.dispatch.request_gate import before_request
+        before_request()
         headers = {"User-Agent": UA}
         if etag:
             headers["If-None-Match"] = etag
@@ -205,6 +209,8 @@ def _stream_json_array_with_etag(url, array_key, *, timeout=20, etag=None,
 
 def _post_json(url, payload, headers, timeout=15):
     try:
+        from src.dispatch.request_gate import before_request
+        before_request()
         data = json.dumps(payload).encode("utf-8")
         h = {"Content-Type": "application/json", "User-Agent": UA}
         h.update(headers or {})
@@ -563,6 +569,8 @@ def fetch_keka(slug, etag=None):
 
 def _post_json_body(url, payload, timeout=15):
     try:
+        from src.dispatch.request_gate import before_request
+        before_request()
         req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
                                      headers={"User-Agent": UA, "Content-Type": "application/json"}, method="POST")
         with urllib.request.urlopen(req, timeout=timeout, context=_CTX) as r:

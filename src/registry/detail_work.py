@@ -97,6 +97,19 @@ def settle(work_key, state, *, error=None, now=None):
         conn.commit()
 
 
+def release(work_key, *, now=None):
+    """Return an admitted-but-not-started unit without counting a failed attempt."""
+    timestamp = _now(now)
+    with rdb._lock:
+        conn = _connection()
+        changed = conn.execute(
+            "UPDATE detail_work SET state='pending',lease_until=NULL,updated_at=? "
+            "WHERE work_key=? AND state='leased'", (timestamp, work_key),
+        ).rowcount or 0
+        conn.commit()
+    return changed
+
+
 def retry(work_key, *, error=None, now=None, base_seconds=60, max_attempts=6):
     timestamp = _now(now)
     with rdb._lock:

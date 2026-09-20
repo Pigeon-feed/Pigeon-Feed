@@ -1,5 +1,12 @@
 # JobSpy adapter — design
 
+> **Runtime update (2026-09-20):** the historical tick budgets, private executor, adaptive
+> throttle, and inline failover described later in this document are retired in production.
+> Indeed, LinkedIn, Naukri, and mandatory LinkedIn details now use the durable
+> [continuous source dispatcher](continuous-source-dispatcher.md). This file remains useful for
+> source measurements and parser rationale; the linked dispatcher document is authoritative for
+> scheduling and capacity.
+
 > **Discovery update (2026-09-05, implemented locally; not promoted):** warm reconciliation and
 > source-specific probes now exist, along with a delivery-disabled broad-vs-residual comparator.
 > Broad targets remain outside production seeding. Established technology queries are the first
