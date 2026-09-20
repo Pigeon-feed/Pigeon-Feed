@@ -44,7 +44,7 @@ class WorkdayAdapter:
         from src.config import Config, in_current_context, logger
         from src.registry import boards as registry
         from src.sources.workday import _fetch
-        from src.pipeline.categorize import is_india
+        from src.pipeline.location_contract import parse_location
         from src.pipeline.ghost import parse_relative_date
 
         # `is not None`, not `or`: max_boards=0 means "fetch no boards", not "use the default".
@@ -114,22 +114,16 @@ class WorkdayAdapter:
                 if not url or not title or url in seen:
                     continue
                 n_seen += 1
-                if not is_india(loc):
+                location_facts = parse_location(loc, location_source="listing")
+                if location_facts.india_eligibility == "ineligible":
                     n_not_india += 1
                     continue
                 seen.add(url)
-                tech_count += 1
+                if location_facts.india_eligibility == "eligible":
+                    tech_count += 1
 
-                pub = parse_relative_date(j.get("posted"))
-                if pub:
-                    try:
-                        pub_epoch = int(pub.timestamp())
-                        if newest_pub is None or pub_epoch > newest_pub:
-                            newest_pub = pub_epoch
-                    except Exception:
-                        pass
-
-                passing.append({"title": title, "url": url, "loc": loc, "pub": pub,
+                passing.append({"title": title, "url": url, "loc": loc, "pub": None,
+                                "source_posted_value": j.get("posted"),
                                 "_externalPath": j.get("_externalPath", "")})
 
             metrics.record_gate("workday", "myworkdayjobs.com",
@@ -166,14 +160,31 @@ class WorkdayAdapter:
                         "jobs_without_experience": len(passing)}, exc_info=True)
 
             for p in passing:
+                pub = p.get("published")
+                if pub:
+                    try:
+                        from src.sources.ats import _epoch_or_iso
+                        pub = _epoch_or_iso(pub)
+                        pub_epoch = int(pub.timestamp()) if pub else None
+                        if pub_epoch is not None and (newest_pub is None or pub_epoch > newest_pub):
+                            newest_pub = pub_epoch
+                    except Exception:
+                        pub = None
                 raws.append(RawJob(
                     title=p["title"], url=p["url"], company=b.get("company_name", ""),
                     location=p["loc"] or "", job_type=None,
-                    published=p["pub"], experience=p.get("experience"),
+                    published=pub, experience=p.get("experience"),
                     source="myworkdayjobs.com", source_tag=b.get("host", "workday"),
                     role_evidence_raw=(p.get("role_evidence_raw") or "")[:8000],
                     role_evidence_source=p.get("role_evidence_source"),
                     raw_title=p["title"], raw_location=p["loc"], location_source="source",
+                    structured_places=p.get("structured_places"), work_mode=p.get("work_mode"),
+                    source_listing_id=p.get("_externalPath") or None,
+                    source_account_id=f"{b.get('host')}:{b.get('tenant')}:{b.get('site')}",
+                    identity_required=True,
+                    source_posted_value=str(p.get("source_posted_value") or "") or None,
+                    publication_precision="day",
+                    publication_provenance="workday.jobPostingInfo.startDate",
                     retrieval_target_id=str(b.get("id") or
                                             f"{b.get('host')}:{b.get('tenant')}:{b.get('site')}"),
                     retrieval_query="India", retrieval_query_kind="board_feed",

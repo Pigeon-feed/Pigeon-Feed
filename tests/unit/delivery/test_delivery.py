@@ -121,7 +121,11 @@ def test_query_targets_fresh_processed_undelivered(mocker):
     filt = db.jobs.find.call_args.args[0]
     assert filt["status"] == "processed"
     assert filt["delivered"] == {"$ne": True}
-    assert "$gte" in filt["published_time"]
+    freshness = filt["$and"][0]["$or"]
+    assert any("deliverable_until" in branch for branch in freshness)
+    legacy = next(branch for branch in freshness
+                  if branch.get("freshness_policy_version") == {"$exists": False})
+    assert "$gte" in legacy["published_time"]
     assert "embedding_status" not in filt
     assert "embedding_model" not in filt
 
@@ -176,10 +180,14 @@ class TestAJobStillOwedItsDescriptionWaitsBriefly:
         deliver_pending(db=db, client=MagicMock(), now=now, max_age_hours=24)
         return db.jobs.find.call_args[0][0]
 
+    @staticmethod
+    def _detail_clauses(query):
+        return query["$and"][-1]["$or"]
+
     def test_pending_rows_are_excluded_until_the_grace_expires(self, mocker):
         from src.config import Config
         q = self._query(mocker)
-        clauses = q["$or"]
+        clauses = self._detail_clauses(q)
         assert {"detail_status": {"$ne": "pending"}} in clauses, \
             "a row still owed its JD must not be delivered as match-all straight away"
         cut = next(c["first_seen"]["$lte"] for c in clauses if "first_seen" in c
@@ -191,21 +199,23 @@ class TestAJobStillOwedItsDescriptionWaitsBriefly:
         """Past the window the job is delivered anyway. Slightly worse targeting beats never
         sending it at all."""
         q = self._query(mocker)
-        assert any("first_seen" in c and "$lte" in c["first_seen"] for c in q["$or"]), \
+        clauses = self._detail_clauses(q)
+        assert any("first_seen" in c and "$lte" in c["first_seen"] for c in clauses), \
             "there must be an escape clause on age, or an unenriched job is stuck forever"
 
     def test_a_job_that_never_owed_anything_is_unaffected(self, mocker):
         """Every other source sets no detail_status at all. Those docs must still deliver, so
         the clause has to tolerate a MISSING field, not just a non-pending one."""
         q = self._query(mocker)
-        assert {"first_seen": {"$exists": False}} in q["$or"]
+        assert {"first_seen": {"$exists": False}} in self._detail_clauses(q)
 
     def test_the_freshness_and_quality_gates_are_untouched(self, mocker):
         q = self._query(mocker)
         assert q["status"] == "processed"
         assert q["delivered"] == {"$ne": True}
         assert q["quality_tier"] == {"$ne": "low_signal"}
-        assert "published_time" in q
+        freshness = q["$and"][0]["$or"]
+        assert all("published_time" in branch for branch in freshness)
 
 
 # ---------------------------------------------------------------- round-robin across sources

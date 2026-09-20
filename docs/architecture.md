@@ -1,12 +1,12 @@
 # Architecture
 
-> **Planning status (2026-09-05):** the pipeline topology remains valid. The accepted work to
-> widen ATS, Workday, niche, and JobSpy before matching calibration is documented in
-> [multi-domain-source-expansion-plan](multi-domain-source-expansion-plan.md). It is not deployed.
-> Categories remain deleted; query targets are retrieval provenance, never job labels.
+> **Implementation status (2026-09-20):** categories and local embeddings are absent. Structured
+> ingestion now resolves the versioned location, publication-time, and source-identity contracts
+> documented in [job truth contracts](job-truth-contracts.md) before costly processing. Coverage
+> widening remains staged work and nothing in this branch is deployed.
 
 The feed is a long-lived worker process ([`main.py`](../main.py)) that ingests India-relevant
-jobs from many domains, rejects scams and duplicates, embeds them, and hands them to the bot.
+jobs from many domains, rejects scams and evidence-backed repeats, and hands them to the bot.
 Everything runs
 under one APScheduler `AsyncIOScheduler` with a **bounded blocking thread pool**
 (`ThreadPoolExecutor(max_workers=5)`) for the CPU/IO-bound jobs, plus one foreground async task.
@@ -26,17 +26,14 @@ under one APScheduler `AsyncIOScheduler` with a **bounded blocking thread pool**
 
 1. **Fetch** — a [source adapter](./sources-and-adapters.md) pulls `[RawJob]` from a platform.
    Fetch-only: no DB, no push.
-2. **Ingest** — [`pipeline.ingest`](./pipeline-and-filtering.md) runs the gauntlet
-   (normalize → scam-reject → dedup → **embed** → write) and is the **single writer** of `jobs`.
-   Embedding is attempted before the write. Today a failed vector is stored explicitly and may
-   still reach delivery; quarantine/retry before personalized delivery is accepted Phase 1 work.
-   Structured jobs land `status="processed"`.
+2. **Ingest** — [`pipeline.ingest`](./pipeline-and-filtering.md) runs cheap source-truth gates,
+   one bulk novelty lookup, scam rejection, deterministic normalization/evidence extraction, and
+   exact listing/revision writes. It is the **single writer** of structured `jobs`; no semantic
+   model runs on the feed. Structured jobs land `status="processed"`.
 3. **Enrich** — only the RSS path uses this. The discoverer writes `status="pending"` jobs; the
-   [enrichment worker](#the-rss--enrichment-path) fills them in (Jina + Groq + embed) and flips
-   them to `processed`. Structured jobs are embedded inline by the pipeline; there is currently
-   no embedding retry sweep.
+   [enrichment worker](#the-rss--enrichment-path) fills them in and flips them to `processed`.
 4. **Deliver** — the [delivery worker](./delivery.md) is the **single pusher**: it polls
-   `processed + undelivered + fresh` jobs and POSTs them to the bot, paced.
+   `processed + undelivered + eligible + source-policy-fresh` jobs and POSTs them to the bot.
 
 ### Components talk only through `jobs.status`
 

@@ -129,21 +129,22 @@ def _unstop_row(j, opp):
     else:
         exp = None
     loc = "Remote" if jd.get("type") == "wfh" else (
-        ", ".join(str(x) for x in (jd.get("locations") or [])) or "India")
+        ", ".join(str(x) for x in (jd.get("locations") or [])) or None)
     # `approved_date` is when the listing went LIVE. `updated_at` is a last-MODIFIED stamp that
     # any employer edit bumps: measured over 300 rows it ran >24h ahead of approved_date on 28%
     # of them (worst drift 144 days), which would launder a stale posting straight through the
     # 24h freshness gate. Prefer the true go-live date; fall back only when it is absent.
     published = j.get("approved_date") or j.get("updated_at") or j.get("posting_date")
     evidence_raw = (j.get("details") or jd.get("description") or "")
-    return {"title": j.get("title", ""),
+    return {"id": j.get("id") or j.get("opportunity_id"), "title": j.get("title", ""),
             "company": (j.get("organisation") or {}).get("name", ""),
             "location": loc,
             "url": j.get("seo_url") or j.get("public_url", ""),
             "exp": exp, "published": published, "extra": _unstop_extra(j),
             "role_evidence_raw": str(evidence_raw)[:8000],
             "role_evidence_source": "unstop_listing_details",
-            "src": "unstop"}
+            "src": "unstop", "india_context": True,
+            "work_mode": "remote" if jd.get("type") == "wfh" else None}
 
 
 def _unstop_page(session, opp, page, per_page=30):
@@ -274,12 +275,13 @@ def _cutshort_page(session, skill, page=1):
 
 def _cutshort_row(j):
     cd = j.get("companyDetails") or {}
-    return {"title": j.get("headline", ""),
+    return {"id": j.get("id") or j.get("jobId"), "title": j.get("headline", ""),
             "company": cd.get("name") or cd.get("companyName") or "",
             "location": ", ".join(str(l) for l in (j.get("locations") or [])),
             "url": j.get("publicUrl", ""), "exp": _cutshort_exp(j.get("expRange")),
             "published": None, "job_type": None,
-            "extra": " ".join(j.get("allSkills") or [])[:400], "src": "cutshort"}
+            "extra": " ".join(j.get("allSkills") or [])[:400], "src": "cutshort",
+            "india_context": True}
 
 
 def resolve_cutshort_dates(session, limit, pace=True):
@@ -458,14 +460,16 @@ def _internshala_card(c, internship=False):
     # ago..."). The row also trails badges ("3 weeks agoFresher Job"), hence the leading match.
     m = _IS_DATE_RE.search(_txt(c.select_one(".detail-row-2")))
     skills = " ".join(_txt(x) for x in c.select(".job_skills .job_skill, .job_skills span"))
-    return {"title": title,
+    return {"id": (c.get("internshipid") or c.get("data-internship-id") or
+                    c.get("data-id")), "title": title,
             "company": _txt(c.select_one(".company-name")),
             "location": _txt(c.select_one(".row-1-item.locations")) or "",
             "url": url,
             "exp": "Entry-level" if internship else _internshala_exp(c),
             "job_type": "Internship" if internship else None,
             "published": m.group(0) if m else None,
-            "extra": skills[:400], "src": "internshala"}
+            "extra": skills[:400], "src": "internshala", "india_context": True,
+            "source_posted_value": m.group(0) if m else None}
 
 
 def _internshala_url(card):

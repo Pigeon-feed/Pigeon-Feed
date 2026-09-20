@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field, ConfigDict
-from typing import Optional, List
+from typing import Any, Dict, Optional, List
 from datetime import datetime, timezone, timedelta
 
 # Default retention: jobs expire 10 days after they're created (Mongo TTL index on expireAt).
@@ -39,6 +39,15 @@ class JobSchema(BaseModel):
     location: Optional[str] = Field(None, description="Job location (AI-enhanced)")
     raw_location: Optional[str] = None
     location_source: Optional[str] = None
+    location_contract_version: Optional[str] = None
+    places: List[Dict[str, Any]] = Field(default_factory=list)
+    work_mode: str = "unknown"
+    remote_scope: Optional[str] = None
+    allowed_country_codes: List[str] = Field(default_factory=list)
+    location_scope: str = "unknown"
+    india_eligibility: str = "unknown"
+    india_eligibility_reason: str = "missing_evidence"
+    location_resolution: str = "unresolved"
     job_type: Optional[str] = Field(
         None, description="e.g., Full-time, Contract (AI-enhanced)"
     )
@@ -62,6 +71,16 @@ class JobSchema(BaseModel):
     published_time: Optional[datetime] = Field(
         None, description="Real posted date (None if the source doesn't expose one)"
     )
+    first_published_at: Optional[datetime] = None
+    source_activity_at: Optional[datetime] = None
+    source_posted_value: Optional[str] = None
+    publication_precision: str = "unknown"
+    publication_provenance: Optional[str] = None
+    freshness_policy: str = "unregistered"
+    freshness_policy_version: Optional[str] = None
+    freshness_basis: str = "unknown"
+    deliverable_until: Optional[datetime] = None
+    freshness_decision: str = "no_date"
     added_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
     job_summary: Optional[str] = Field(
@@ -105,6 +124,27 @@ class JobSchema(BaseModel):
     dedup_key: Optional[str] = Field(
         None, description="Fuzzy key (company + normalized title + location) for cross-post dedup"
     )
+    source_listing_id: Optional[str] = None
+    source_account_id: Optional[str] = None
+    source_listing_key: Optional[str] = None
+    source_listing_ref: Optional[str] = None
+    identity_method: str = "missing"
+    identity_confidence: str = "none"
+    identity_status: str = "identity_unresolved"
+    identity_contract_version: Optional[str] = None
+    canonical_job_url: Optional[str] = None
+    canonical_apply_url: Optional[str] = None
+    employer_requisition_id: Optional[str] = None
+    delivery_identity: Optional[str] = None
+    delivery_identity_version: Optional[str] = None
+    content_fingerprint: Optional[str] = None
+    content_fingerprint_version: Optional[str] = None
+    opening_id: Optional[str] = None
+    campaign_episode_id: Optional[str] = None
+    summary_fingerprint: Optional[str] = None
+    summary_fingerprint_version: Optional[str] = None
+    listing_decision: Optional[str] = None
+    revision_number: int = 1
 
     # --- Quality (source-trust label; reposts live in the seen_jobs ledger now) ---
     first_seen: datetime = Field(

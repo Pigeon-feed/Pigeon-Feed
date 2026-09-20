@@ -17,9 +17,9 @@ class TestNormalizeLocation:
         ("Work From Home", "Remote"),
         ("Hybrid", "Hybrid"),
         ("Hybrid - Bangalore", "Bangalore (Hybrid)"),
-        ("", "India"),
+        ("", ""),
         ("India", "India"),
-        (None, "India"),
+        (None, ""),
         ("Timbuktu", "Timbuktu"),
     ])
     def test_cases(self, raw, expected):

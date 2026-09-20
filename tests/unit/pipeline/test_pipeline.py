@@ -51,7 +51,8 @@ class _FakeDB:
 
 def _raw(**kw):
     d = dict(title="Software Engineer", url="https://x/1", company="Acme",
-             location="Bengaluru, India", source="greenhouse.io", source_tag="board", extra="")
+             location="Bengaluru, India", source="greenhouse.io", source_tag="board", extra="",
+             published=NOW - timedelta(hours=1))
     d.update(kw)
     return RawJob(**d)
 
@@ -178,7 +179,7 @@ def test_one_malformed_job_is_skipped_not_batch_fatal():
     # rest of the batch must still be written (previously a single bad job aborted the whole
     # source run and eventually tripped its circuit breaker).
     db = _FakeDB()
-    bad = _raw(url="https://x/bad", published="not-a-real-date")   # unparseable -> JobSchema raises
+    bad = _raw(url="https://x/bad", title=object())  # non-string title fails the cheap row guard
     good = _raw(url="https://x/good")
     stats = pipeline.ingest([bad, good], db=db, now=NOW)
     assert stats["dropped"]["malformed"] == 1

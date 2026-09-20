@@ -44,6 +44,9 @@ class Database:
             cls._instance.rss_feeds = cls._instance.db["rss_feeds"]
             cls._instance.jobs = cls._instance.db["jobs"]
             cls._instance.seen_jobs = cls._instance.db["seen_jobs"]   # gap-aware repost ledger
+            cls._instance.source_listings = cls._instance.db["source_listings"]
+            cls._instance.delivery_identities = cls._instance.db["delivery_identities"]
+            cls._instance.identity_decisions = cls._instance.db["identity_decisions"]
             cls._instance.source_health = cls._instance.db["source_health"]
             cls._instance._create_indexes()
             logger.info("Database initialized with indexes", extra={
@@ -112,6 +115,10 @@ class Database:
             sparse=True
         )
         self.jobs.create_index([("dedup_key", ASCENDING)], sparse=True)
+        self.jobs.create_index([("source_listing_key", ASCENDING)], unique=True, sparse=True,
+                               name="source_listing_key_unique")
+        self.jobs.create_index([("deliverable_until", ASCENDING), ("delivered", ASCENDING)],
+                               sparse=True, name="delivery_boundary")
         # Phase 1 delivery poll: {status: processed, delivered: false}. The `delivered`
         # field and the `expireAt` TTL index land in Stage G / Stage I; this index is
         # prepared here so the delivery worker's poll is covered from day one.
@@ -153,6 +160,13 @@ class Database:
         # its next appearance counts as new.
         self._ensure_ttl(self.seen_jobs, "last_seen", "last_seen_ttl",
                          getattr(Config, "SEEN_TTL_DAYS", 60) * 86400)
+        self.source_listings.create_index([("source_listing_key", ASCENDING)], unique=True)
+        self.source_listings.create_index([("source", ASCENDING), ("last_observed_at", DESCENDING)])
+        self.delivery_identities.create_index([("delivery_identity", ASCENDING)], unique=True)
+        self.delivery_identities.create_index([("last_eligible_occurrence_at", ASCENDING)])
+        self.identity_decisions.create_index([("decided_at", ASCENDING)],
+                                             expireAfterSeconds=90 * 86400,
+                                             name="identity_decisions_ttl")
         logger.debug("Database indexes created", extra={
             "service": "Database",
             "operation": "index_creation",
@@ -235,8 +249,176 @@ class Database:
         )
 
     # ------------------------------------------------------------------ Jobs
+    def classify_listing_stubs(self, stubs, *, now=None):
+        """One bulk novelty read and one bulk observation write for an ingest batch.
+
+        This is A07's durable source-listing state and A25's cheap gate. It intentionally
+        precedes JobSchema construction and never uses the expiring jobs collection as novelty
+        memory. The returned mapping is keyed by source_listing_key; unresolved observations use
+        their caller-provided observation key.
+        """
+        now = now or datetime.now(timezone.utc)
+        stubs = list(stubs or ())
+        keys = [s["source_listing_key"] for s in stubs if s.get("source_listing_key")]
+        existing = {}
+        for offset in range(0, len(keys), 500):
+            for row in self.source_listings.find(
+                    {"source_listing_key": {"$in": keys[offset:offset + 500]}},
+                    {"source_listing_key": 1, "last_processing_fingerprint": 1,
+                     "summary_fingerprint": 1}):
+                existing[row["source_listing_key"]] = row
+
+        delivery_ids = list({s.get("delivery_identity") for s in stubs
+                             if s.get("delivery_identity")})
+        existing_delivery = {}
+        for offset in range(0, len(delivery_ids), 500):
+            for row in self.delivery_identities.find(
+                    {"delivery_identity": {"$in": delivery_ids[offset:offset + 500]}},
+                    {"delivery_identity": 1, "last_eligible_occurrence_at": 1}):
+                existing_delivery[row["delivery_identity"]] = row
+        gap = timedelta(days=int(getattr(Config, "LEDGER_GAP_DAYS", 45)))
+        active_delivery = {
+            key for key, row in existing_delivery.items()
+            if row.get("last_eligible_occurrence_at") is not None
+            and ((row["last_eligible_occurrence_at"].replace(tzinfo=timezone.utc)
+                  if row["last_eligible_occurrence_at"].tzinfo is None
+                  else row["last_eligible_occurrence_at"]) >= now - gap)
+        }
+
+        decisions, operations, decision_rows = {}, [], []
+        for stub in stubs:
+            key = stub.get("source_listing_key")
+            observation_key = key or stub.get("observation_key")
+            if stub.get("identity_status") != "resolved":
+                decision = "identity_unresolved"
+            elif stub.get("india_eligibility") == "ineligible":
+                decision = "non_india"
+            elif stub.get("india_eligibility") != "eligible":
+                decision = "location_unknown"
+            elif stub.get("freshness_decision") == "no_date":
+                decision = "no_date"
+            elif stub.get("freshness_decision") != "fresh":
+                decision = "stale"
+            else:
+                previous = existing.get(key)
+                if not previous:
+                    delivery_identity = stub.get("delivery_identity")
+                    if delivery_identity in active_delivery and stub.get("opening_id"):
+                        decision = "confirmed_same_opening"
+                    elif delivery_identity in active_delivery and stub.get("campaign_episode_id"):
+                        decision = "confirmed_repost_campaign"
+                    else:
+                        decision = "new"
+                        if delivery_identity:
+                            active_delivery.add(delivery_identity)
+                elif previous.get("last_processing_fingerprint") == stub.get("summary_fingerprint"):
+                    decision = "unchanged"
+                else:
+                    decision = "material_revision"
+            decisions[observation_key] = decision
+            if key:
+                operations.append(UpdateOne(
+                    {"source_listing_key": key},
+                    {"$set": {
+                        "source": stub.get("source"),
+                        "source_account_id": stub.get("source_account_id"),
+                        "source_listing_id": stub.get("source_listing_id"),
+                        "summary_fingerprint": stub.get("summary_fingerprint"),
+                        "content_fingerprint": stub.get("content_fingerprint"),
+                        "opening_id": stub.get("opening_id"),
+                        "campaign_episode_id": stub.get("campaign_episode_id"),
+                        "delivery_identity": stub.get("delivery_identity"),
+                        "raw_title": stub.get("raw_title"),
+                        "raw_location": stub.get("raw_location"),
+                        "raw_url": stub.get("raw_url"),
+                        "identity_status": stub.get("identity_status"),
+                        "india_eligibility": stub.get("india_eligibility"),
+                        "freshness_decision": stub.get("freshness_decision"),
+                        "last_observed_at": now,
+                        "last_decision": decision,
+                    }, "$setOnInsert": {"first_observed_at": now, "current_state": "open"}},
+                    upsert=True,
+                ))
+            if decision not in {"new", "unchanged"}:
+                decision_rows.append({
+                    "observation_key": observation_key,
+                    "source_listing_key": key, "source": stub.get("source"),
+                    "source_account_id": stub.get("source_account_id"),
+                    "source_listing_id": stub.get("source_listing_id"),
+                    "identity_status": stub.get("identity_status"),
+                    "opening_id": stub.get("opening_id"),
+                    "campaign_episode_id": stub.get("campaign_episode_id"),
+                    "delivery_identity": stub.get("delivery_identity"),
+                    "raw_title": stub.get("raw_title"),
+                    "raw_location": stub.get("raw_location"),
+                    "raw_url": stub.get("raw_url"),
+                    "decision": decision, "decided_at": now,
+                    "identity_contract_version": stub.get("identity_contract_version"),
+                    "summary_fingerprint_version": stub.get("summary_fingerprint_version"),
+                })
+        if operations:
+            try:
+                self.source_listings.bulk_write(operations, ordered=False)
+            except TypeError:
+                # mongomock may lag pymongo's UpdateOne signature; preserve production's bulk
+                # path while keeping contract tests representative.
+                for op in operations:
+                    self.source_listings.update_one(op._filter, op._doc, upsert=op._upsert)
+        if decision_rows:
+            self.identity_decisions.insert_many(decision_rows, ordered=False)
+        return decisions
+
+    def mark_source_listings_processed(self, schemas, *, now=None):
+        now = now or datetime.now(timezone.utc)
+        ops, delivery_ops = [], []
+        for schema in schemas or ():
+            key = getattr(schema, "source_listing_key", None)
+            fingerprint = getattr(schema, "summary_fingerprint", None)
+            if key and fingerprint:
+                decision = getattr(schema, "listing_decision", None)
+                update = {"$set": {"last_processing_fingerprint": fingerprint,
+                                    "last_processed_at": now,
+                                    "last_decision": decision}}
+                if decision in {"new", "material_revision"}:
+                    update["$inc"] = {"revision_number": 1}
+                    update["$push"] = {"revision_history": {"$each": [{
+                        "observed_at": now,
+                        "summary_fingerprint": fingerprint,
+                        "content_fingerprint": getattr(schema, "content_fingerprint", None),
+                        "decision": decision,
+                    }], "$slice": -20}}
+                ops.append(UpdateOne(
+                    {"source_listing_key": key},
+                    update,
+                ))
+            delivery_identity = getattr(schema, "delivery_identity", None)
+            if delivery_identity:
+                delivery_ops.append(UpdateOne(
+                    {"delivery_identity": delivery_identity},
+                    {"$set": {"last_eligible_occurrence_at": now,
+                              "opening_id": getattr(schema, "opening_id", None),
+                              "campaign_episode_id": getattr(schema, "campaign_episode_id", None)},
+                     "$setOnInsert": {"first_eligible_occurrence_at": now},
+                     "$addToSet": {"member_source_listing_keys": key},
+                     "$inc": {"occurrence_count": 1}},
+                    upsert=True,
+                ))
+        if ops:
+            try:
+                self.source_listings.bulk_write(ops, ordered=False)
+            except TypeError:
+                for op in ops:
+                    self.source_listings.update_one(op._filter, op._doc, upsert=op._upsert)
+        if delivery_ops:
+            try:
+                self.delivery_identities.bulk_write(delivery_ops, ordered=False)
+            except TypeError:
+                for op in delivery_ops:
+                    self.delivery_identities.update_one(op._filter, op._doc, upsert=op._upsert)
+
     def add_jobs(self, jobs: List[JobSchema], per_platform: Optional[dict] = None,
-                 inserted_ids: Optional[set] = None) -> int:
+                 inserted_ids: Optional[set] = None,
+                 accepted_ids: Optional[set] = None) -> int:
         """Bulk insert new jobs if they don't already exist (based on job_url).
 
         `per_platform`, when given, is filled in with the count of rows ACTUALLY INSERTED per
@@ -256,16 +438,23 @@ class Database:
             batch = jobs[i:i+BATCH_SIZE]
             operations = []
             op_source = []          # parallel to `operations`: which source each op came from
+            revision_ids = []
             for job in batch:
                 job_dict = self._dump_model(job)
                 if job_dict.get("_id"):
-                    operations.append(
-                        UpdateOne(
+                    if job_dict.get("listing_decision") == "material_revision":
+                        mutable = dict(job_dict)
+                        for field in ("_id", "first_seen", "added_at", "delivered"):
+                            mutable.pop(field, None)
+                        operations.append(UpdateOne({"_id": job_dict["_id"]},
+                                                    {"$set": mutable}, upsert=False))
+                        revision_ids.append(str(job_dict["_id"]))
+                    else:
+                        operations.append(UpdateOne(
                             {"_id": job_dict["_id"]},
                             {"$setOnInsert": job_dict},
                             upsert=True
-                        )
-                    )
+                        ))
                     op_source.append(str(job_dict.get("source") or "?"))
 
             if operations:
@@ -284,6 +473,10 @@ class Database:
                 if inserted_ids is not None:
                     for idx in (result.upserted_ids or {}):
                         inserted_ids.add(str(batch[int(idx)].id))
+                if accepted_ids is not None:
+                    for idx in (result.upserted_ids or {}):
+                        accepted_ids.add(str(batch[int(idx)].id))
+                    accepted_ids.update(revision_ids)
 
         return total_inserted
 
@@ -318,19 +511,26 @@ class Database:
             if bool(getattr(schema, "delivered", False)):
                 return False
             published = getattr(schema, "published_time", None)
+            deliverable_until = getattr(schema, "deliverable_until", None)
             if published is None:
                 return False
             if published.tzinfo is None:
                 published = published.replace(tzinfo=timezone.utc)
-            age = now - published
-            return timedelta(0) <= age <= max_age
+            # Rolling migration: old rows/test fixtures predate the central freshness
+            # contract. Their historical exact-time rule remains the fallback only when the
+            # persisted per-source boundary is absent.
+            if deliverable_until is None:
+                deliverable_until = published + max_age
+            if deliverable_until.tzinfo is None:
+                deliverable_until = deliverable_until.replace(tzinfo=timezone.utc)
+            return published - timedelta(minutes=5) <= now <= deliverable_until
 
         # Within-batch collapse. A fresh delivery-eligible copy beats a stale one; ATS source
         # quality is only the tie-breaker. Otherwise a stale ATS row can hide a fresh aggregator
         # row in the very batch where the latter should be rescued.
         within, keyless = {}, []
         for s in schemas:
-            k = getattr(s, "dedup_key", None)
+            k = getattr(s, "source_listing_key", None) or getattr(s, "dedup_key", None)
             if not k:
                 keyless.append(s)
                 continue
@@ -387,7 +587,7 @@ class Database:
         max_age = timedelta(hours=float(getattr(Config, "MAX_DELIVER_AGE_HOURS", 24)))
         by_key = {}
         for schema in schemas:
-            key = getattr(schema, "dedup_key", None)
+            key = getattr(schema, "source_listing_key", None) or getattr(schema, "dedup_key", None)
             if key:
                 by_key[str(key)] = schema
         if not by_key:
@@ -397,11 +597,16 @@ class Database:
             if bool(getattr(schema, "delivered", False)):
                 return False
             published = getattr(schema, "published_time", None)
+            deliverable_until = getattr(schema, "deliverable_until", None)
             if published is None:
                 return False
             if published.tzinfo is None:
                 published = published.replace(tzinfo=timezone.utc)
-            return timedelta(0) <= now - published <= max_age
+            if deliverable_until is None:
+                deliverable_until = published + max_age
+            if deliverable_until.tzinfo is None:
+                deliverable_until = deliverable_until.replace(tzinfo=timezone.utc)
+            return published - timedelta(minutes=5) <= now <= deliverable_until
 
         def _uop(item):
             key, schema = item

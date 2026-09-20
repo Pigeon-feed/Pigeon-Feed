@@ -501,11 +501,7 @@ class JobSpyAdapter:
         # Measured 2026-08-27: ~60 live rows advertised work in Germany, Oman, Dubai, Malaysia,
         # Qatar, Saudi Arabia, Canada, Singapore, Nigeria, Uganda, Japan and Australia, and 189
         # of the 224 non-India rows in the corpus were delivered to users.
-        from src.pipeline.categorize import is_foreign
-        loc = r.get("location") or "India"
-        if is_foreign(loc):
-            metrics.errors_total.labels("JobSpyAdapter", "foreign_location").inc()
-            return None
+        loc = r.get("location") or None
         return RawJob(
             title=title, url=url,
             company=(r.get("company") or "").strip(),
@@ -527,6 +523,17 @@ class JobSpyAdapter:
             # Owed a job description. The re-enrich sweep picks these up.
             detail_pending=bool(r.get("detail_pending")),
             raw_title=title, raw_location=r.get("location"), location_source="source",
+            structured_places=r.get("structured_places"),
+            work_mode=r.get("work_mode"), remote_scope=r.get("remote_scope"),
+            india_context=bool(r.get("india_context", False)),
+            source_listing_id=(str(r.get("id")) if r.get("id") is not None else None),
+            source_account_id=site, identity_required=True,
+            source_posted_value=(str(r.get("published"))
+                                 if r.get("published") is not None else None),
+            publication_precision="exact",
+            publication_provenance=("naukri.createdDate" if site == "naukri"
+                                    else f"{site}.published"),
+            source_activity_version=r.get("source_activity_version"),
             retrieval_target_id=(target or {}).get("id"),
             retrieval_query=((target or {}).get("slug") or "").partition("|")[0] or None,
             retrieval_query_kind=(target or {}).get("query_kind"),

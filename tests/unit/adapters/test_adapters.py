@@ -215,7 +215,9 @@ class TestWorkdayAdapter:
         assert j.company == "Acme"
         assert j.source == "myworkdayjobs.com"
         assert j.source_tag == "acme.wd1.myworkdayjobs.com"
-        assert j.published is not None    # "Posted 2 Days Ago" -> real datetime
+        # Relative list text is not a publication clock. A real run takes the public calendar
+        # date from jobPostingInfo.startDate; this mocked row deliberately has no detail date.
+        assert j.published is None
 
     def test_dormant_unchanged_listing_skips_detail_fetch(self, mocker):
         import hashlib

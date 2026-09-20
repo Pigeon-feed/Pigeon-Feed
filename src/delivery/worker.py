@@ -71,12 +71,31 @@ def deliver_pending(db=None, client=None, max_deliver: Optional[int] = None,
     # slightly less well targeted beats never being sent, and this source's whole value is being
     # early. `$or` keeps every doc that never owed anything (detail_status missing or null).
     grace = now - timedelta(minutes=float(getattr(Config, "DELIVER_DETAIL_GRACE_MINUTES", 20)))
-    deliverable_q = {"status": "processed", "delivered": {"$ne": True},
-                     "published_time": {"$gte": cutoff},
-                     "quality_tier": {"$ne": "low_signal"},
-                     "$or": [{"detail_status": {"$ne": "pending"}},
-                             {"first_seen": {"$lte": grace}},
-                             {"first_seen": {"$exists": False}}]}
+    deliverable_q = {
+        "status": "processed", "delivered": {"$ne": True},
+        "quality_tier": {"$ne": "low_signal"},
+        "$and": [
+            {"$or": [
+                {"freshness_policy_version": {"$exists": True},
+                 "deliverable_until": {"$gte": now},
+                 "published_time": {"$lte": now + timedelta(minutes=5)}},
+                {"freshness_policy_version": {"$exists": False},
+                 "published_time": {"$gte": cutoff}},
+            ]},
+            {"$or": [
+                {"location_contract_version": {"$exists": False}},
+                {"location_contract_version": "job-location/v1",
+                 "india_eligibility": "eligible"},
+            ]},
+            {"$or": [
+                {"identity_contract_version": {"$exists": False}},
+                {"identity_status": "resolved"},
+            ]},
+            {"$or": [{"detail_status": {"$ne": "pending"}},
+                     {"first_seen": {"$lte": grace}},
+                     {"first_seen": {"$exists": False}}]},
+        ],
+    }
     # Oversample, then INTERLEAVE BY SOURCE.
     #
     # Oldest-first alone let a single source own every batch: one real run was 200/200 Naukri,

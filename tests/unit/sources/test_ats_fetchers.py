@@ -144,9 +144,10 @@ class TestZohoDateOrder:
         order = ats._zoho_date_order(rows)
         assert ats._zoho_date("01/07/2026", order) == datetime(2026, 1, 7, tzinfo=timezone.utc)
 
-    def test_wholly_ambiguous_board_falls_back_to_india_ddmm(self):
+    def test_wholly_ambiguous_board_stays_unresolved(self):
         order = ats._zoho_date_order([{"Date_Opened": "01/07/2026"}])
-        assert ats._zoho_date("01/07/2026", order) == datetime(2026, 7, 1, tzinfo=timezone.utc)
+        assert order is None
+        assert ats._zoho_date("01/07/2026", order) is None
 
     def test_one_unambiguous_row_pins_the_whole_board(self, stub_http):
         stub_http({"zohorecruit.com": {"data": [

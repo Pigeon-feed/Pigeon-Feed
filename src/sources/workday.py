@@ -124,12 +124,27 @@ def fetch_workday_jd_detail(session, host, tenant, site, external_path, timeout=
         # Workday detail has jobPostingInfo.jobDescription (HTML)
         info = detail.get("jobPostingInfo") or detail
         jd = info.get("jobDescription") or info.get("description") or ""
-        if not jd:
-            return {}
+        places = []
+        for value in (info.get("location"), info.get("primaryLocation"),
+                      *(info.get("additionalLocations") or [])):
+            if isinstance(value, str) and value.strip():
+                places.append({"name": value.strip()})
+            elif isinstance(value, dict):
+                places.append(value)
+        requisition_location = info.get("jobRequisitionLocation") or {}
+        if isinstance(requisition_location, dict):
+            country = requisition_location.get("country") or {}
+            if isinstance(country, dict) and country.get("alpha2Code"):
+                places.append({"country_code": country.get("alpha2Code"),
+                               "name": requisition_location.get("descriptor")})
         return {
-            "experience": extract_experience_from_jd(jd),
-            "role_evidence_raw": str(jd)[:8000],
-            "role_evidence_source": "workday_description",
+            "experience": extract_experience_from_jd(jd) if jd else None,
+            "role_evidence_raw": str(jd)[:8000] if jd else "",
+            "role_evidence_source": "workday_description" if jd else None,
+            "structured_places": places,
+            "work_mode": str(info.get("remoteType") or "").lower() or None,
+            "published": info.get("startDate") or info.get("datePosted"),
+            "source_posted_value": info.get("startDate") or info.get("datePosted"),
         }
     except Exception:
         return {}
@@ -166,6 +181,9 @@ def fetch_workday_jds(session, host, tenant, site, jobs, jitter=(0.3, 1.0)):
         if detail.get("role_evidence_raw"):
             jobs[idx]["role_evidence_raw"] = detail["role_evidence_raw"]
             jobs[idx]["role_evidence_source"] = detail["role_evidence_source"]
+        for field in ("structured_places", "work_mode", "published", "source_posted_value"):
+            if detail.get(field) is not None:
+                jobs[idx][field] = detail[field]
         if k + 1 < len(paths):
             time.sleep(random.uniform(*jitter))   # one JD at a time, same host
 

@@ -10,6 +10,10 @@ The ingest pipeline ([`src/pipeline/pipeline.py`](../src/pipeline/pipeline.py)) 
 and runs a uniform gauntlet, then hands off to the delivery worker via `jobs.status`. It never
 pushes to the bot.
 
+The active location, publication-time, source-identity, revision, and cheap-gate contracts are
+documented in [job truth contracts](job-truth-contracts.md). Those contracts supersede the older
+URL/company-title assumptions retained in historical sections below.
+
 > **Two ingestion paths of different rigor.** Structured adapters (ATS/Workday/JobSpy/…) go
 > through `pipeline.ingest()` — the full gauntlet below. The **RSS path does NOT**: the RSS
 > discoverer writes `status="pending"` jobs straight to Mongo via `db.add_jobs`, and the
@@ -22,23 +26,25 @@ pushes to the bot.
 
 For each `RawJob`, in order:
 
-1. **Skip empties / within-batch URL dupes.** No URL or no title → skipped; a URL already
-   seen this batch → skipped.
-2. **Scam reject** (`ghost.hard_reject`). The **only content hard drop** — outright scams (fees /
+1. **Build cheap truth facts.** Validate title/URL, derive `job-location/v1`, source-specific
+   freshness, exact source-listing identity, and a summary fingerprint.
+2. **Bulk novelty/applicability decision.** One source-listing read identifies terminal location,
+   date, identity, unchanged-poll, and evidence-backed repeat-campaign outcomes before expensive
+   normalization.
+3. **Scam reject** (`ghost.hard_reject`). The **only content hard drop** — outright scams (fees /
    deposits / WhatsApp-only / MLM / "selected without interview" / paid "typing" jobs). Counted
    `dropped.scam`.
-3. **Quality tier** (`quality.quality_tier`). A source-trust *label* only: `verified_ats` (came
+4. **Quality tier** (`quality.quality_tier`). A source-trust *label* only: `verified_ats` (came
    straight from a company ATS) or `likely_real` (everything else). Not a filter — nothing is
    dropped here.
-4. **Build `JobSchema`** (`to_schema`). Normalizes location/experience, sets `status`
+5. **Build `JobSchema`** (`to_schema`). Normalizes experience and job type, extracts bounded role
+   evidence, and writes the already-resolved identity/location/freshness facts. It sets `status`
    (`pending` if the source needs enrichment, else `processed`), `expireAt` (now + 10 days),
    `delivered` (`True` when the source is ingest-only, so the delivery worker skips it), and
    `dedup_key`.
-5. **Gap-aware ledger dedup** (`db.dedup_and_ledger`). Collapses cross-posts and drops
-   continuous reposts. See [Dedup](#dedup--the-gap-aware-ledger).
-6. **Extract bounded role evidence.** Deterministically retain at most 1,600 characters of
-   role-neutral duties/responsibilities with status, route, hash, and version. No model runs here.
-7. **Bulk write** the survivors (`db.add_jobs`, `$setOnInsert` upsert by `_id`) and submit them to
+6. **Exact identity/campaign handling.** Stable listing edits update one document; only
+   evidence-backed campaigns share a delivery identity. Company + title never deletes a job.
+7. **Bulk write** new listings or material revisions (`db.add_jobs`) and submit deliverable rows to
    the one batched pusher.
 
 It returns and logs a canonical `pipeline_ingest_complete` event including `fetched`,
@@ -329,16 +335,16 @@ condition required an *empty* experience, so a title guess counted as settled).
 
 ## Dedup — the gap-aware ledger
 
-`dedup_key(title, company, location)` ([`ghost.py`](../src/pipeline/ghost.py)) normalizes away
-city/seniority/req-id/years so the same role cross-posted across boards maps to one key —
-**but keys on location too**, so the same role in different cities stays separately deliverable.
+`dedup_key(title, company, location)` is retained as a legacy/shadow candidate key only. Active
+identity comes from the native source listing, optional authoritative employer opening, and the
+high-precision campaign contract in [`identity.py`](../src/pipeline/identity.py).
 
 `db.dedup_and_ledger(schemas)` ([`db.py`](../src/database/db.py)) then:
 
-1. **Within-batch collapse** by key, preferring an **ATS-sourced** member on a collision (so an
-   Indeed repost of a Lever job doesn't win over the direct ATS posting).
+1. **Within-batch collapse** by exact source listing (legacy documents may still use the fuzzy key).
 2. Look up each surviving key in the `seen_jobs` ledger.
-3. A key **last seen within `LEDGER_GAP_DAYS`** (default 21) → **drop** as a continuous repost
+3. A delivery-eligible key **last seen within `LEDGER_GAP_DAYS`** (default 45) → suppress the
+   same activity cycle;
    we already delivered. A key unseen, or last seen **after a longer gap** → **survivor**
    (new, or a new hiring cycle → treated as fresh, *not* demoted).
 4. Record `{last_seen, first_seen, repost_count}` for every key seen this run (best-effort).
@@ -493,12 +499,11 @@ and be stale the moment extraction filled the fields in. (`RSS_ENABLED=0` today.
 - **Recall corpus, precision delivery.** A vague role is *ranked, not rejected* — the feed's job
   is to have the job at all; the bot decides who sees it. Over-filtering here is unrecoverable
   (the job is gone); over-keeping is cheap (TTL + the bot's per-user gate).
-- **India gate at the adapter, not the pipeline.** Applying it globally in the pipeline would
-  wrongly drop India-native "Remote" postings. Only the *global* boards (ATS/Workday) need the
-  gate, and they apply it at fetch. This is a deliberate seam.
+- **One India verdict.** Adapters pass source evidence and may cheaply reject only an explicit
+  `ineligible` result. `location_contract.py` owns the authoritative tri-state decision; unknown
+  global rows remain non-deliverable rather than being guessed into India.
 - **Word-bounded regex everywhere.** The `.net`/`intern`/airport-code bug family (substring
   matches producing false positives) is guarded by boundary-anchored patterns and normalized
   keyword matching. An agent must not "simplify" these into substring checks.
-- **`dedup_key` includes location.** A multi-location role is genuinely multiple opportunities;
-  collapsing them would hide jobs. Cross-posts of the *same* (company, role, location) still
-  collapse.
+- **Location is evidence, not identity.** A single opening can have many cities and two separate
+  requisitions can share one city. Native listing/requisition evidence owns identity.

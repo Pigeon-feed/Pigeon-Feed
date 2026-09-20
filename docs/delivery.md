@@ -18,8 +18,9 @@ Gated by `DELIVERY_ENABLED` (default OFF). Scheduled every 15 minutes.
 
 ## How it works (`deliver_pending`)
 
-1. **Query** `{status: "processed", delivered != True, published_time >= cutoff}` where
-   `cutoff = now - MAX_DELIVER_AGE_HOURS` (default 24h). A legacy `quality_tier != "low_signal"`
+1. **Query** processed, undelivered jobs whose persisted `deliverable_until` has not passed, whose
+   `job-location/v1` verdict is India-eligible, and whose source identity is resolved. Legacy rows
+   temporarily use the old 24-hour `published_time` fallback. A legacy `quality_tier != "low_signal"`
    clause remains but only filters *legacy* docs — the pipeline no longer produces
    `low_signal` (ghost retired).
 2. **Materialize the batch first** (`list(...)`), oldest-fresh-first (`sort published_time
@@ -35,9 +36,9 @@ Gated by `DELIVERY_ENABLED` (default OFF). Scheduled every 15 minutes.
 5. Log the canonical `delivery_run_complete` event: `considered`, `delivered`, `failed`,
    `oldest_age_min`, `duration_ms`.
 
-**Oldest-fresh-first** deliberately doesn't starve jobs about to age past the cutoff. **Stale
-or unknown-date jobs are never delivered** — the freshness filter excludes them (and
-`published_time = None` never satisfies `>= cutoff`); the TTL cleans them up later.
+**Oldest-fresh-first** deliberately doesn't starve jobs about to age past their source-policy
+boundary. **Stale, unknown-date, unknown-location, and unresolved-identity jobs are never
+delivered**; their observation/decision state remains available for repair and audit.
 
 ---
 
@@ -67,7 +68,8 @@ Authorization: Bearer {WORKER_API_KEY}
 User-Agent: PigeonFeed-Delivery/1.0
 ```
 
-`job_payload(doc)` sends: `id` (md5 of the job URL — the bot's job identity everywhere),
+`job_payload(doc)` sends the source `id` plus `delivery_identity` (the user-facing duplicate
+identity), source-listing/opening/campaign fields, all structured location/freshness facts,
 `dedup_key`, `title`, `job_url`, `company`, `location`, `job_type`, `job_types` (the
 M1 canonical set, e.g. `["full_time", "internship"]`), `experience_required`, `salary_range`,
 `job_summary`, `tech_stack_must_have[]`, `tech_stack_good_to_have[]`, `source`, `quality_tier`,

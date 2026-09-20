@@ -304,7 +304,7 @@ _STATE_CODE_IN_RE = re.compile(
     r"up|uk|ut|wb|dl|ch|py|jk|la|an|dn|dd|ld)\s*,\s*in\b", re.I)
 
 
-def is_india(loc):
+def _legacy_is_india(loc):
     """Return True if `loc` contains any Indian location indicator OR is a global-remote
     listing (eligible for India feed since the company has no location barrier).
 
@@ -367,7 +367,7 @@ _FOREIGN_RE = re.compile(
     r")\b", re.I)
 
 
-def is_foreign(loc):
+def _legacy_is_foreign(loc):
     """True when a location explicitly names a place outside India.
 
     `is_india` wins: a string carrying both ("Bangalore, Singapore", "India / UK") is an India
@@ -375,9 +375,21 @@ def is_foreign(loc):
     """
     if not (loc or "").strip():
         return False
-    if is_india(loc):
+    if _legacy_is_india(loc):
         return False
     return any(_FOREIGN_RE.search(v) for v in _loc_variants(loc))
+
+
+def is_india(loc):
+    """Compatibility Boolean over the authoritative tri-state location contract."""
+    from src.pipeline.location_contract import parse_location
+    return parse_location(loc).india_eligibility == "eligible"
+
+
+def is_foreign(loc):
+    """Compatibility negative verdict; unknown is deliberately not foreign."""
+    from src.pipeline.location_contract import parse_location
+    return parse_location(loc).india_eligibility == "ineligible"
 
 
 

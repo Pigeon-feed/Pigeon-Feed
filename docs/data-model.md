@@ -7,7 +7,7 @@ Mongo collections ([`src/database/schemas.py`](../src/database/schemas.py),
 [`src/database/db.py`](../src/database/db.py)) and the SQLite tables
 ([`src/registry/db.py`](../src/registry/db.py)).
 
-> **Current storage boundary (2026-09-10).** The registry is a local SQLite file and never touches
+> **Current storage boundary (2026-09-20).** The registry is a local SQLite file and never touches
 > Atlas. The feed no longer creates or stores local job embeddings. Mongo `jobs` holds normalized
 > job facts plus at most 1,600 characters of bounded responsibility evidence; the bot owns cached
 > hosted occupation cards, Voyage vectors, reranks, and durable matcher state.
@@ -25,14 +25,17 @@ The pipeline is the **single writer** of this collection. Key fields:
 
 | Field | Type | Notes |
 |---|---|---|
-| `_id` | str | md5 of the job URL (stable dedup identity). |
+| `_id` | str | Stable hash of `source_listing_key`; title/location URL edits do not create another job. |
 | `title`, `company`, `location`, `job_type` | str | Normalized display fields. |
 | `job_url` | str | Direct apply link. |
 | `source_url` | str | Original source tag (debugging). |
 | `source` | str | Origin domain/platform, e.g. `greenhouse`, `naukri.com`. Drives `quality_tier`. |
-| `published_time` | datetime \| **None** | **Real posted date or `None`** — never `now()` as a guess. Drives the freshness gate. |
+| `published_time`, `deliverable_until` | datetime \| **None** | Approved source clock and persisted source-policy deadline. Never `now()` as a guess. |
 | `experience_required` | str \| None | Normalized band. |
-| `dedup_key` | str | Fuzzy `company + normalized-title + location` key (location included so multi-location roles stay separate). |
+| `dedup_key` | str | Legacy fuzzy candidate key for diagnostics/shadow comparison only; never a hard source identity. |
+| `source_listing_key` | str | `source-listing/v1` identity scoped by source and tenant/account. Unique sparse index. |
+| `opening_id`, `campaign_episode_id`, `delivery_identity` | str \| None | Evidence-backed cluster IDs and the stable user-facing duplicate identity. |
+| `places`, `work_mode`, `remote_scope`, `india_eligibility` | structured | Authoritative `job-location/v1` facts; scalar `location` is display-only. |
 | `quality_tier` | str | Source-trust label: `verified_ats` \| `likely_real`. |
 | `role_evidence_text` | str \| None | At most 1,600 cleaned, role-neutral source characters selected from duties/responsibilities or structured work-function evidence. Never tailored to a user or role. |
 | `role_evidence_status` | str | `pending` \| `available` \| `unavailable`; an empty value never impersonates completed extraction. |
@@ -45,7 +48,8 @@ The pipeline is the **single writer** of this collection. Key fields:
 | `expireAt` | datetime | TTL anchor: created + 10 days (`_RETENTION_DAYS`). |
 
 **Indexes** (`_create_indexes`): `(status, published_time)`, `(status, processing_started_at)`,
-`(status, location, job_type)` sparse, `(dedup_key)` sparse, `(status, delivered)` (delivery
+`(status, location, job_type)` sparse, `(dedup_key)` sparse, `(source_listing_key)` unique sparse,
+`(deliverable_until, delivered)`, `(status, delivered)` (delivery
 poll), and the **TTL index** `(expireAt)` with
 `expireAfterSeconds=0` — Mongo deletes each job when `now > expireAt`. This TTL replaced the
 old `clear_expired_jobs` janitor cron (that method survives but is superseded).
@@ -54,15 +58,25 @@ old `clear_expired_jobs` janitor cron (that method survives but is superseded).
 query, platform slug, and source metadata are retrieval provenance only; the bot independently
 decides role relevance from job evidence.
 
-### `seen_jobs` — the gap-aware repost ledger
+### `source_listings`, `delivery_identities`, and `identity_decisions`
 
-A tiny collection that **outlives the shorter `jobs` TTL**, giving the pipeline repost memory
-without keeping whole job docs around. Keyed by `dedup_key`. Written by `dedup_and_ledger`
+`source_listings` is the durable exact-listing observation state used by the cheap novelty gate.
+It keeps the latest source facts, last successfully processed fingerprint, bounded revision history,
+and last bounded decision. `delivery_identities` remembers evidence-backed opening/campaign
+occurrences across native listing IDs. `identity_decisions` retains non-new decisions for 90 days,
+including unresolved/terminal observations and protected review evidence. See
+[job truth contracts](job-truth-contracts.md).
+
+### `seen_jobs` — the compatibility gap ledger
+
+A small compatibility collection that **outlives the shorter `jobs` TTL**. New rows prefer the
+exact `source_listing_key`; legacy rows fall back to `dedup_key`. Written by `dedup_and_ledger`
 (best-effort): for every key seen in a run it upserts `{last_seen: now}`,
 `$inc repost_count`, `$setOnInsert first_seen`. A separate **TTL index on `last_seen`**
 (`SEEN_TTL_DAYS`, default 60d) forgets a key not seen for that long, so its next appearance
 counts as new. The gap logic itself (drop within `LEDGER_GAP_DAYS`, keep after) lives in
-`dedup_and_ledger` — see [pipeline-and-filtering](./pipeline-and-filtering.md).
+`dedup_and_ledger`. The approved activity-cycle gap is 45 days and the cleanup TTL remains 60 days.
+See [pipeline-and-filtering](./pipeline-and-filtering.md).
 
 ### `source_health` — per-adapter health + circuit breaker
 

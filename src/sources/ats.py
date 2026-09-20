@@ -175,9 +175,13 @@ def fetch_greenhouse(slug, etag=None):
     jobs = []
     for j in d["jobs"]:
         content = j.get("content") or ""
-        jobs.append({"title": j.get("title", ""), "location": (j.get("location") or {}).get("name", "") or "",
+        jobs.append({"id": j.get("id"), "title": j.get("title", ""), "location": (j.get("location") or {}).get("name", "") or "",
+                     "structured_places": j.get("offices") or [],
                      "url": j.get("absolute_url", ""), "job_type": None,
-                     "published": _epoch_or_iso(j.get("updated_at")),
+                     "published": _epoch_or_iso(j.get("first_published")),
+                     "source_posted_value": j.get("first_published"),
+                     "publication_precision": "exact",
+                     "publication_provenance": "greenhouse.first_published",
                      "experience": extract_experience_from_jd(content),
                      "role_evidence_raw": content,
                      "role_evidence_source": "greenhouse_description"})
@@ -208,9 +212,13 @@ def fetch_lever(slug, etag=None):
             part for part in [j.get("descriptionPlain") or "", *list_sections]
             if str(part).strip()
         )
-        jobs.append({"title": j.get("text", ""), "location": (j.get("categories") or {}).get("location", "") or "",
+        jobs.append({"id": j.get("id"), "title": j.get("text", ""), "location": (j.get("categories") or {}).get("location", "") or "",
+                     "structured_places": j.get("allLocations") or [],
+                     "work_mode": str(j.get("workplaceType") or "").lower() or None,
                      "url": j.get("hostedUrl", ""), "job_type": (j.get("categories") or {}).get("commitment"),
                      "published": _epoch_or_iso(j.get("createdAt")),
+                     "source_posted_value": j.get("createdAt"),
+                     "publication_precision": "exact", "publication_provenance": "lever.createdAt",
                      "experience": extract_experience_from_jd(desc),
                      "role_evidence_raw": desc,
                      "role_evidence_source": "lever_description"})
@@ -231,10 +239,15 @@ def fetch_ashby(slug, etag=None):
     jobs = []
     for j in d["jobs"]:
         desc = j.get("descriptionPlain") or ""
-        jobs.append({"title": j.get("title", ""), "location": j.get("location", "") or "",
+        jobs.append({"id": j.get("id"), "title": j.get("title", ""), "location": j.get("location", "") or "",
+                     "structured_places": j.get("secondaryLocations") or [],
+                     "work_mode": str(j.get("workplaceType") or "").lower() or None,
+                     "remote_scope": "global" if j.get("isRemote") is True else None,
                      "url": j.get("jobUrl") or j.get("applicationUrl") or "",
                      "job_type": j.get("employmentType"),
                      "published": _epoch_or_iso(j.get("publishedAt") or j.get("publishedDate")),
+                     "source_posted_value": j.get("publishedAt") or j.get("publishedDate"),
+                     "publication_precision": "exact", "publication_provenance": "ashby.publishedAt",
                      "experience": extract_experience_from_jd(desc),
                      "role_evidence_raw": desc,
                      "role_evidence_source": "ashby_description"})
@@ -334,10 +347,14 @@ def fetch_smartrecruiters(slug, etag=None):
                     "board_slug": slug[:80]}, exc_info=True)
             time.sleep(random.uniform(0.2, 0.6))   # steady pace — one posting at a time
         exp = smartrecruiters_exp(exp_level, jd_text)
-        jobs.append({"title": title, "location": loc_str,
+        jobs.append({"id": post_id, "title": title, "location": loc_str,
+                     "structured_places": [loc] if loc else [],
                      "url": f"https://jobs.smartrecruiters.com/{slug}/{j.get('id')}" if j.get("id") else "",
                      "job_type": (j.get("typeOfEmployment") or {}).get("label"),
                      "published": _epoch_or_iso(j.get("releasedDate")),
+                     "source_posted_value": j.get("releasedDate"),
+                     "publication_precision": "exact",
+                     "publication_provenance": "smartrecruiters.releasedDate",
                      "experience": exp,
                      "role_evidence_raw": jd_text,
                      "role_evidence_source": "smartrecruiters_description"})
@@ -352,10 +369,13 @@ def fetch_workable(slug, etag=None):
     jobs = []
     for j in d["jobs"]:
         desc = j.get("description") or ""
-        jobs.append({"title": j.get("title", ""),
+        jobs.append({"id": j.get("shortcode") or j.get("id"), "title": j.get("title", ""),
                      "location": ", ".join(x for x in [j.get("city"), j.get("country")] if x),
                      "url": j.get("url") or j.get("application_url") or "",
                      "job_type": j.get("employment_type"), "published": _epoch_or_iso(j.get("published_on")),
+                     "source_posted_value": j.get("published_on"),
+                     "publication_precision": "day",
+                     "publication_provenance": "workable.published_on",
                      "experience": extract_experience_from_jd(desc),
                      "role_evidence_raw": desc,
                      "role_evidence_source": "workable_description"})
@@ -383,11 +403,18 @@ def fetch_breezy(slug, etag=None):
             loc_str = str(loc)
         jt = j.get("type")
         desc = j.get("description") or ""
-        jobs.append({"title": j.get("name", ""), "location": loc_str,
+        jobs.append({"id": j.get("_id") or j.get("id"), "title": j.get("name", ""), "location": loc_str,
+                     "structured_places": [loc] if isinstance(loc, dict) else [],
+                     "work_mode": "remote" if (j.get("is_remote") or
+                                                  str(j.get("remote_details") or "").strip()) else None,
+                     "remote_scope": "global" if "no location" in str(j.get("remote_details") or "").lower() else None,
                      "url": _uniq_url(j.get("url"), j.get("_id"),
                                       lambda i: f"https://{slug}.breezy.hr/p/{i}"),
                      "job_type": jt.get("name") if isinstance(jt, dict) else jt,
                      "published": _epoch_or_iso(j.get("published_date")),
+                     "source_posted_value": j.get("published_date"),
+                     "publication_precision": "exact",
+                     "publication_provenance": "breezy.published_date",
                      "experience": extract_experience_from_jd(desc),
                      "role_evidence_raw": desc,
                      "role_evidence_source": "breezy_description"})
@@ -416,10 +443,13 @@ def fetch_keka(slug, etag=None):
         locs = [x for x in (j.get("jobLocations") or []) if isinstance(x, dict)]
         loc_str = ", ".join(filter(None, [locs[0].get("city"), locs[0].get("state"),
                                           locs[0].get("countryName")])) if locs else ""
-        jobs.append({"title": j.get("title", ""), "location": loc_str,
+        jobs.append({"id": j.get("id"), "title": j.get("title", ""), "location": loc_str,
+                     "structured_places": locs,
                      "url": _uniq_url(None, j.get("id"),
                                       lambda i: f"https://{slug}.keka.com/careers/jobdetails/{i}"),
-                     "job_type": j.get("jobType"), "published": _epoch_or_iso(j.get("publishedOn"))})
+                     "job_type": j.get("jobType"), "published": _epoch_or_iso(j.get("publishedOn")),
+                     "source_posted_value": j.get("publishedOn"),
+                     "publication_precision": "exact", "publication_provenance": "keka.publishedOn"})
     return _slug_to_name(slug), jobs, None
 
 def _post_json_body(url, payload, timeout=15):
@@ -446,8 +476,8 @@ def _zoho_date_order(rows):
     `publishedAt` bug, just probabilistic instead of total.
 
     So: scan the WHOLE board for one unambiguous date (a part >12 can only be the day) and
-    let it pin the order for every row. Only if the board is entirely ambiguous do we fall
-    back to the DD/MM-first India default.
+    let it pin the order for every row. If the board is entirely ambiguous, return no order:
+    inventing DD/MM or MM/DD can move a posting by months and silently make it deliverable.
     """
     for r in rows:
         if not isinstance(r, dict):
@@ -460,10 +490,10 @@ def _zoho_date_order(rows):
             return ("%d/%m/%Y", "%m/%d/%Y")   # first part must be the day -> DD/MM tenant
         if b > 12 and a <= 12:
             return ("%m/%d/%Y", "%d/%m/%Y")   # second part must be the day -> MM/DD tenant
-    return ("%d/%m/%Y", "%m/%d/%Y")
+    return None
 
-def _zoho_date(v, order=("%d/%m/%Y", "%m/%d/%Y")):
-    for fmt in order:
+def _zoho_date(v, order=None):
+    for fmt in order or ():
         try:
             return datetime.strptime(str(v), fmt).replace(tzinfo=timezone.utc)
         except Exception:
@@ -489,11 +519,15 @@ def fetch_zoho(slug, etag=None):
         if not isinstance(j, dict):
             continue
         loc = ", ".join(filter(None, [j.get("City"), j.get("State"), j.get("Country")]))
-        jobs.append({"title": j.get("Posting_Title") or j.get("Job_Opening_Name", ""), "location": loc,
+        jobs.append({"id": j.get("id"), "title": j.get("Posting_Title") or j.get("Job_Opening_Name", ""), "location": loc,
+                     "structured_places": [{"city": j.get("City"), "state": j.get("State"),
+                                            "country": j.get("Country")}],
                      "url": _uniq_url(j.get("$url"), j.get("id"),
                                       lambda i: f"https://{slug}.zohorecruit.com/jobs/Careers/{i}"),
                      "job_type": j.get("Job_Type"),
-                     "published": _zoho_date(j.get("Date_Opened"), order)})
+                     "published": _zoho_date(j.get("Date_Opened"), order),
+                     "source_posted_value": j.get("Date_Opened"),
+                     "publication_precision": "day", "publication_provenance": "zoho.Date_Opened"})
     return _slug_to_name(slug), jobs, None
 
 def fetch_greythr(slug, etag=None):
@@ -505,10 +539,15 @@ def fetch_greythr(slug, etag=None):
         return None            # transport/parse failure -> genuinely unhealthy
     raw = [j for j in ((d.get("data") if isinstance(d, dict) else None) or [])
            if isinstance(j, dict)]
-    jobs = [{"title": j.get("title", ""), "location": "India",
+    jobs = [{"id": j.get("id") or j.get("slug"), "title": j.get("title", ""), "location": None,
              "url": _uniq_url(None, j.get("slug") or j.get("id"),
                               lambda i: f"https://{slug}.greythr.com/hire/jobs/{i}"),
-             "job_type": j.get("job_type"), "published": _epoch_or_iso(j.get("created_at"))} for j in raw]
+             "job_type": j.get("job_type"),
+             "published": _epoch_or_iso(j.get("published_on_career_page")),
+             "source_posted_value": j.get("published_on_career_page"),
+             "publication_precision": "exact",
+             "publication_provenance": "greythr.published_on_career_page",
+             "india_context": True} for j in raw]
     return _slug_to_name(slug), jobs, None
 
 # Elasticsearch sorts documents missing the sort field to Long.MIN_VALUE; it means
@@ -563,10 +602,13 @@ def fetch_zappyhire(slug, etag=None):
             sort = h.get("sort") or []
             raw_sort = sort[0] if sort and isinstance(sort[0], (int, float)) else None
             pub = _epoch_or_iso(raw_sort) if raw_sort is not None and raw_sort > _ES_NULL_SORT else None
-            jobs.append({"title": src.get("title", ""), "location": src.get("location") or "",
+            jobs.append({"id": jid, "title": src.get("title", ""), "location": src.get("location") or "",
                          "url": _uniq_url(None, jid,
                                           lambda i: f"https://recruitcareers.zappyhire.com/{slug}?job={i}"),
-                         "job_type": src.get("job_type"), "published": pub})
+                         "job_type": src.get("job_type"), "published": pub,
+                         "source_posted_value": raw_sort,
+                         "publication_precision": "exact",
+                         "publication_provenance": "zappyhire.sort_timestamp"})
         if new_on_page == 0 or len(hits) < page_size:
             break                 # replayed page or last page -> done
         if page == max_pages:

@@ -118,7 +118,7 @@ _STATE_CODES = {
 }
 
 
-def normalize_location(raw) -> str:
+def _legacy_normalize_location(raw) -> str:
     """Canonicalize a location string to a clean display value.
     Known cities > 'Remote' > 'Hybrid' > cleaned raw > 'India'.
 
@@ -172,6 +172,12 @@ def normalize_location(raw) -> str:
     if had_country and cleaned in _STATE_CODES:
         return _STATE_CODES[cleaned]
     return cleaned.title()[:60]
+
+
+def normalize_location(raw) -> str:
+    """Backward-compatible display derived from the v1 structured location contract."""
+    from src.pipeline.location_contract import parse_location
+    return parse_location(raw).display
 
 
 # ---------------- experience ----------------

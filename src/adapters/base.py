@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import List, Optional, Protocol, runtime_checkable
+from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
 
 @dataclass
@@ -22,7 +22,7 @@ class RawJob:
     title: str
     url: str
     company: str = ""
-    location: str = "India"
+    location: Optional[str] = None
     job_type: Optional[str] = None
     published: Optional[datetime] = None   # real posted date, or None if unknown
     experience: Optional[str] = None
@@ -62,6 +62,23 @@ class RawJob:
     retrieval_query_kind: Optional[str] = None
     retrieval_vocabulary_version: Optional[str] = None
     retrieval_role_id: Optional[str] = None
+    # A06: exact, structured geography. Retrieval scope never belongs here.
+    structured_places: Optional[List[Dict[str, Any]]] = None
+    work_mode: Optional[str] = None
+    remote_scope: Optional[str] = None
+    allowed_country_codes: Optional[List[str]] = None
+    india_context: bool = False
+    # A07: source identity is independent of title/location/description edits.
+    source_listing_id: Optional[str] = None
+    source_account_id: Optional[str] = None
+    identity_required: bool = False
+    canonical_apply_url: Optional[str] = None
+    employer_requisition_id: Optional[str] = None
+    # A18-A21: source clock semantics, carried without downstream reinterpretation.
+    source_posted_value: Optional[str] = None
+    publication_precision: Optional[str] = None
+    publication_provenance: Optional[str] = None
+    source_activity_version: Optional[str] = None
 
 
 @runtime_checkable

@@ -216,11 +216,7 @@ class NicheAdapter:
         tag = r.get("src", src)
         # See the same guard in adapters/jobspy.py: the India-native tier is exempt from the
         # positive `is_india` gate, so it needs the negative one.
-        from src.pipeline.categorize import is_foreign
         loc = r.get("location") or ""
-        if is_foreign(loc):
-            metrics.errors_total.labels("NicheAdapter", "foreign_location").inc()
-            return None
         # `extra` is a discovery/search hint (Internshala and Cutshort populate it
         # with skill tags).  Skills are not evidence of day-to-day duties and made
         # unrelated occupations look applicable, so only source text explicitly
@@ -248,6 +244,16 @@ class NicheAdapter:
             role_evidence_source=(r.get("role_evidence_source") or
                                   (f"{tag}_description" if evidence_raw else None)),
             raw_title=title, raw_location=r.get("location"), location_source="source",
+            work_mode=r.get("work_mode"), remote_scope=r.get("remote_scope"),
+            structured_places=r.get("structured_places"),
+            india_context=bool(r.get("india_context", True)),
+            source_listing_id=(str(r.get("id")) if r.get("id") is not None else None),
+            source_account_id=tag, identity_required=True,
+            source_posted_value=(str(r.get("source_posted_value"))
+                                 if r.get("source_posted_value") is not None else None),
+            publication_precision="exact",
+            publication_provenance=("internshala.url_epoch" if tag == "internshala"
+                                    else f"{tag}.published"),
             retrieval_target_id=r.get("_retrieval_target_id"),
             retrieval_query=r.get("_retrieval_query"),
             retrieval_query_kind=r.get("_retrieval_query_kind"),

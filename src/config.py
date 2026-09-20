@@ -521,7 +521,7 @@ class Config:
     # =========================================================================
     # A key seen again within this gap is a continuous repost and is dropped. Seen again
     # after a longer gap, it is a new hiring cycle and is delivered as fresh.
-    LEDGER_GAP_DAYS = 21
+    LEDGER_GAP_DAYS = 45
     SEEN_TTL_DAYS = 60       # forget a key not seen for this long
 
     # =========================================================================

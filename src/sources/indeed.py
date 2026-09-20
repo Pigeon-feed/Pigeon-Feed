@@ -125,14 +125,16 @@ def _row(raw, location):
     loc = raw.get("location") or {}
     formatted = loc.get("formatted") or {}
     place = (formatted.get("long") or formatted.get("short") or loc.get("city")
-             or loc.get("admin1Code") or location or "India")
+             or loc.get("admin1Code"))
     experience = extract_experience_from_jd(description) if description else None
     return {
         "id": key,
         "title": title,
         "url": f"{BASE_URL}/viewjob?jk={key}",
         "company": str(employer.get("name") or "").strip(),
-        "location": str(place).strip(),
+        "location": str(place).strip() if place else None,
+        "structured_places": [{"city": loc.get("city"), "state": loc.get("admin1Code"),
+                               "country_code": loc.get("countryCode") or "IN"}],
         "published": _dt(raw.get("datePublished")),
         "source_refreshed_at": _dt(raw.get("dateOnIndeed")),
         "job_type": _job_type(raw),
@@ -143,6 +145,8 @@ def _row(raw, location):
         "role_evidence_source": "indeed_description",
         "src": "indeed",
         "source_tag": f"jobspy:indeed:{location}",
+        "india_context": True,
+        "source_posted_value": raw.get("datePublished"),
     }
 
 

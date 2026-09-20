@@ -25,20 +25,53 @@ from src.pipeline.categorize import _is_blocked
 from src.pipeline.ghost import hard_reject, dedup_key
 from src.pipeline.quality import quality_tier as compute_quality_tier
 from src.pipeline.role_evidence import extract_role_evidence
-from src.pipeline.normalize import (normalize_location, normalize_experience,
+from src.pipeline.normalize import (normalize_experience,
                                     experience_band, normalize_job_type,
                                     canonical_job_types)
+from src.pipeline.location_contract import parse_location
+from src.pipeline.freshness import evaluate as evaluate_freshness
+from src.pipeline.identity import (CLUSTER_VERSION, FINGERPRINT_VERSION,
+                                   cluster_identities, derive as derive_identity,
+                                   summary_fingerprint)
 
 
 def _job_id(url: str) -> str:
     return hashlib.md5((url or "").encode("utf-8")).hexdigest()
 
 
+def _prepare(raw, now):
+    """Compute the cheap A06/A07/freshness facts exactly once for this observation."""
+    cached = getattr(raw, "_pipeline_facts", None)
+    if cached:
+        return cached
+    location = parse_location(
+        getattr(raw, "raw_location", None) if getattr(raw, "raw_location", None) is not None
+        else getattr(raw, "location", None),
+        structured_places=getattr(raw, "structured_places", None),
+        work_mode=getattr(raw, "work_mode", None),
+        remote_scope=getattr(raw, "remote_scope", None),
+        allowed_country_codes=getattr(raw, "allowed_country_codes", None),
+        india_context=bool(getattr(raw, "india_context", False)),
+        location_source=getattr(raw, "location_source", None),
+    )
+    freshness = evaluate_freshness(raw, now=now)
+    identity = derive_identity(raw)
+    location_payload = location.payload()
+    freshness_payload = freshness.payload()
+    fingerprint = (summary_fingerprint(raw, identity, location_payload, freshness_payload)
+                   if identity.source_listing_key else None)
+    clusters = cluster_identities(raw, identity, location_payload)
+    cached = (location, freshness, identity, fingerprint, clusters)
+    setattr(raw, "_pipeline_facts", cached)
+    return cached
+
+
 def to_schema(raw, *, status: str, expire_at: datetime,
               now: datetime, delivered: bool = False, quality: str = "likely_real") -> JobSchema:
     """Build a JobSchema from a RawJob + the pipeline's quality verdict."""
     title = raw.title.strip()
-    loc = normalize_location(raw.location)
+    location_facts, freshness, identity, fingerprint, clusters = _prepare(raw, now)
+    loc = location_facts.display
     # Parsed ONCE. It used to be called twice -- for the field and again for the detail_status
     # decision -- which is wasted work on every row and two call sites that could disagree the
     # moment the function stops being pure. It now also feeds the dedup key.
@@ -61,13 +94,22 @@ def to_schema(raw, *, status: str, expire_at: datetime,
         pending=bool(getattr(raw, "role_evidence_pending", False)),
     )
     return JobSchema(
-        _id=_job_id(raw.url),
+        _id=_job_id(identity.source_listing_key or raw.url),
         title=title[:200],
         raw_title=(getattr(raw, "raw_title", None) or raw.title)[:300],
         company=(raw.company or "")[:120],
         location=loc[:120],
-        raw_location=(getattr(raw, "raw_location", None) or raw.location or "")[:200] or None,
-        location_source=getattr(raw, "location_source", None) or "source",
+        raw_location=location_facts.raw_location,
+        location_source=location_facts.location_source,
+        location_contract_version=location_facts.location_contract_version,
+        places=[p for p in location_facts.payload()["places"]],
+        work_mode=location_facts.work_mode,
+        remote_scope=location_facts.remote_scope,
+        allowed_country_codes=list(location_facts.allowed_country_codes),
+        location_scope=location_facts.location_scope,
+        india_eligibility=location_facts.india_eligibility,
+        india_eligibility_reason=location_facts.india_eligibility_reason,
+        location_resolution=location_facts.location_resolution,
         job_type=normalize_job_type(raw.job_type, title),
         job_types=canonical_job_types(raw.job_type, title),
         job_type_raw=(str(raw_job_type)[:120] if raw_job_type is not None else None),
@@ -78,7 +120,17 @@ def to_schema(raw, *, status: str, expire_at: datetime,
         job_url=raw.url,
         source_url=raw.source_tag or raw.source,
         source=raw.source,
-        published_time=raw.published,
+        published_time=freshness.published_time,
+        first_published_at=freshness.first_published_at,
+        source_activity_at=freshness.source_activity_at,
+        source_posted_value=freshness.source_posted_value,
+        publication_precision=freshness.publication_precision,
+        publication_provenance=freshness.publication_provenance,
+        freshness_policy=freshness.freshness_policy,
+        freshness_policy_version=freshness.freshness_policy_version,
+        freshness_basis=freshness.freshness_basis,
+        deliverable_until=freshness.deliverable_until,
+        freshness_decision=freshness.decision,
         experience_required=exp_norm,
         experience_source=exp_source,
         # Owed when the source says a description is still outstanding AND what we have is not
@@ -95,13 +147,33 @@ def to_schema(raw, *, status: str, expire_at: datetime,
         role_evidence_version=role_evidence.version,
         status=status,
         updated_at=now,
-        delivered=delivered,
+        delivered=(delivered or location_facts.india_eligibility != "eligible" or
+                   freshness.decision != "fresh" or identity.identity_status != "resolved"),
         expireAt=expire_at,
         # Company + title only. `loc` and `exp_norm` are passed for readability and are
         # deliberately ignored by the key -- see the reasoning in ghost.dedup_key: a field one
         # board omits splits the same job into two keys, which is the failure dedup exists to
         # prevent.
         dedup_key=dedup_key(title, raw.company, loc, experience=exp_norm),
+        source_listing_id=identity.source_listing_id,
+        source_account_id=identity.source_account_id,
+        source_listing_key=identity.source_listing_key,
+        source_listing_ref=identity.source_listing_ref,
+        identity_method=identity.identity_method,
+        identity_confidence=identity.identity_confidence,
+        identity_status=identity.identity_status,
+        identity_contract_version=identity.identity_contract_version,
+        canonical_job_url=identity.canonical_job_url,
+        canonical_apply_url=identity.canonical_apply_url,
+        employer_requisition_id=identity.employer_requisition_id,
+        delivery_identity=clusters["delivery_identity"],
+        delivery_identity_version=CLUSTER_VERSION,
+        content_fingerprint=clusters["content_fingerprint"],
+        content_fingerprint_version=clusters["content_fingerprint_version"],
+        opening_id=clusters["opening_id"],
+        campaign_episode_id=clusters["campaign_episode_id"],
+        summary_fingerprint=fingerprint,
+        summary_fingerprint_version=FINGERPRINT_VERSION,
         quality_tier=quality,
         staffing_shell=_is_blocked(raw.company),
         retrieval_target_id=getattr(raw, "retrieval_target_id", None),
@@ -143,16 +215,20 @@ def ingest(raws: List, *, needs_enrichment: bool = False,
     # delivered=True means "no delivery pending" -> the delivery worker skips it
     delivered_flag = not deliverable
 
-    schemas, seen = [], set()
+    schemas, seen, prepared = [], set(), []
     # `blank` and `dupe_url` were added 2026-08-14. Rows failing the guard below were skipped
     # with no counter at all, so `fetched` and `candidates + dropped` did not reconcile and the
     # difference was invisible. Measured on one real niche run: 619 fetched, 357 candidates,
     # 83 counted as dropped -- 179 rows (28.9%) unaccounted for. A source that suddenly starts
     # emitting blank titles looked identical to a source that had gone quiet.
-    dropped = {"scam": 0, "malformed": 0, "blank": 0, "dupe_url": 0}
+    dropped = {"scam": 0, "malformed": 0, "blank": 0, "dupe_url": 0,
+               "non_india": 0, "location_unknown": 0, "no_date": 0, "stale": 0,
+               "identity_unresolved": 0, "unchanged": 0}
     malformed_logged = 0
 
     _t_classify = time.perf_counter()
+    # Cheap stubs first. No experience/evidence normalization or JobSchema construction happens
+    # until location, time, identity and one bulk novelty read say the row is useful.
     for r in raws:
         try:
             url = (getattr(r, "url", "") or "").strip()
@@ -160,17 +236,14 @@ def ingest(raws: List, *, needs_enrichment: bool = False,
             if not url or not title:
                 dropped["blank"] += 1
                 continue
-            if url in seen:
+            location_facts, freshness, identity, fingerprint, clusters = _prepare(r, now)
+            observation_key = identity.source_listing_key or f"unresolved:{_job_id(url)}"
+            if observation_key in seen:
                 dropped["dupe_url"] += 1
                 continue
-            if hard_reject(f"{title} {r.extra} {r.company}"):
-                dropped["scam"] += 1
-                continue
-            # scam is the ONLY hard drop now (ghost heuristics retired). quality_tier is a
-            # source-trust label; repost/age-laundering is the gap-aware ledger (dedup_and_ledger).
-            q_tier = compute_quality_tier(getattr(r, "source", ""))
-            schema = to_schema(r, status=status, expire_at=expire_at,
-                               now=now, delivered=delivered_flag, quality=q_tier)
+            seen.add(observation_key)
+            prepared.append((r, location_facts, freshness, identity, fingerprint,
+                             clusters, observation_key))
         except Exception as e:
             # A single malformed job (e.g. a source returning a non-string field like Keka's
             # numeric jobType) must NEVER abort the whole batch -- one bad record used to kill
@@ -185,8 +258,84 @@ def ingest(raws: List, *, needs_enrichment: bool = False,
                     "error_type": type(e).__name__, "error": str(e)[:200]})
                 malformed_logged += 1
             continue
-        seen.add(url)
-        schemas.append(schema)
+
+    stubs = [{
+        "observation_key": observation_key,
+        "source": getattr(r, "source", None),
+        "source_listing_key": identity.source_listing_key,
+        "source_listing_id": identity.source_listing_id,
+        "source_account_id": identity.source_account_id,
+        "identity_status": identity.identity_status,
+        "identity_contract_version": identity.identity_contract_version,
+        "india_eligibility": location_facts.india_eligibility,
+        "freshness_decision": freshness.decision,
+        "summary_fingerprint": fingerprint,
+        "summary_fingerprint_version": FINGERPRINT_VERSION,
+        "delivery_identity": clusters["delivery_identity"],
+        "opening_id": clusters["opening_id"],
+        "campaign_episode_id": clusters["campaign_episode_id"],
+        "content_fingerprint": clusters["content_fingerprint"],
+        # Protected review evidence, never metric labels. Terminal unknown/unresolved rows do
+        # not enter the deliverable jobs corpus, but their source observation remains auditable.
+        "raw_title": str(getattr(r, "title", "") or "")[:300],
+        "raw_location": location_facts.raw_location,
+        "raw_url": str(getattr(r, "url", "") or "")[:1000],
+    } for r, location_facts, freshness, identity, fingerprint, clusters, observation_key in prepared]
+
+    classify_stubs = getattr(db, "classify_listing_stubs", None)
+    if callable(classify_stubs):
+        try:
+            decisions = classify_stubs(stubs, now=now)
+        except Exception:
+            # Lookup failure is fail-open for recall: useful resolved rows take the slower full
+            # path. Terminal truth gates remain terminal and do not become deliverable.
+            logger.exception("Source-listing novelty lookup failed", extra={
+                "event": "novelty_lookup_failed", "service": "Pipeline"})
+            decisions = {}
+    else:
+        # Compatibility for test doubles and phased migration. The production Database always
+        # supplies the bulk classifier.
+        decisions = {s["observation_key"]: "new" for s in stubs}
+
+    for r, location_facts, freshness, identity, fingerprint, clusters, observation_key in prepared:
+        decision = decisions.get(observation_key)
+        if decision is None:
+            if identity.identity_status != "resolved":
+                decision = "identity_unresolved"
+            elif location_facts.india_eligibility == "ineligible":
+                decision = "non_india"
+            elif location_facts.india_eligibility != "eligible":
+                decision = "location_unknown"
+            elif freshness.decision == "no_date":
+                decision = "no_date"
+            elif freshness.decision != "fresh":
+                decision = "stale"
+            else:
+                decision = "lookup_failed"
+        if decision in dropped:
+            dropped[decision] += 1
+            continue
+        try:
+            if hard_reject(f"{r.title} {r.extra} {r.company}"):
+                dropped["scam"] += 1
+                continue
+            q_tier = compute_quality_tier(getattr(r, "source", ""))
+            schema = to_schema(r, status=status, expire_at=expire_at,
+                               now=now,
+                               delivered=(delivered_flag or decision in {
+                                   "confirmed_same_opening", "confirmed_repost_campaign"}),
+                               quality=q_tier)
+            schema.listing_decision = decision
+            schemas.append(schema)
+        except Exception as e:
+            dropped["malformed"] += 1
+            metrics.errors_total.labels("Pipeline", "malformed_job").inc()
+            if malformed_logged < 5:
+                logger.warning("Skipped malformed job", extra={
+                    "event": "job_malformed", "service": "Pipeline", "url": str(r.url)[:200],
+                    "source": str(getattr(r, "source", "?")),
+                    "error_type": type(e).__name__, "error": str(e)[:200]})
+                malformed_logged += 1
 
     metrics.pipeline_stage_seconds.labels("classify").observe(time.perf_counter() - _t_classify)
 
@@ -209,10 +358,12 @@ def ingest(raws: List, *, needs_enrichment: bool = False,
     # high. add_jobs tolerates a DB that does not support the kwarg (the test fakes).
     per_platform_written = {}
     inserted_ids = set()
+    accepted_ids = set()
     with metrics.pipeline_stage_seconds.labels("write").time():
         try:
             written = db.add_jobs(
-                survivors, per_platform=per_platform_written, inserted_ids=inserted_ids
+                survivors, per_platform=per_platform_written, inserted_ids=inserted_ids,
+                accepted_ids=accepted_ids,
             )
         except TypeError:
             try:
@@ -223,6 +374,10 @@ def ingest(raws: List, *, needs_enrichment: bool = False,
             # inserts. Only treat all survivors as inserted when their reported count agrees.
             if written == len(survivors):
                 inserted_ids = {str(s.id) for s in survivors}
+                accepted_ids = set(inserted_ids)
+    mark_processed = getattr(db, "mark_source_listings_processed", None)
+    if callable(mark_processed):
+        mark_processed([s for s in survivors if str(s.id) in accepted_ids], now=now)
     record_seen = getattr(db, "record_seen_jobs", None)
     if callable(record_seen):
         # Record every candidate observed in this committed ingest, including rows rejected as
@@ -257,18 +412,22 @@ def ingest(raws: List, *, needs_enrichment: bool = False,
         # attribute EVERY survivor to whichever source happened to come last in the fetch.
         p = str(getattr(s, "source", "") or "?")
         pt = getattr(s, "published_time", None)
-        if pt is None:
+        boundary = getattr(s, "deliverable_until", None)
+        if pt is None or boundary is None:
             verdict = "no_date"
         else:
             if pt.tzinfo is None:
                 pt = pt.replace(tzinfo=timezone.utc)
+            if boundary.tzinfo is None:
+                boundary = boundary.replace(tzinfo=timezone.utc)
             age = (now - pt).total_seconds()
             # Observed straight into the histogram rather than accumulated into `stats`: a run
             # can survive thousands of jobs, and that list would be persisted into the
             # source_health document for no reason.
             metrics.job_age_at_write_seconds.labels(p).observe(max(0.0, age))
-            verdict = "too_old" if age > max_age_h * 3600 else "fresh"
-            if (verdict == "fresh" and deliverable and str(s.id) in inserted_ids
+            verdict = "fresh" if pt - timedelta(minutes=5) <= now <= boundary else "too_old"
+            if (verdict == "fresh" and deliverable and str(s.id) in accepted_ids
+                    and not bool(getattr(s, "delivered", False))
                     and getattr(s, "detail_status", None) != "pending"):
                 # Collected HERE rather than recomputed: this loop already decides freshness by
                 # the same rule the delivery sweep applies, and two copies of that rule would

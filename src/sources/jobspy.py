@@ -545,15 +545,16 @@ def _row_to_dict(r, site, location):
     # src/sources/indeed_raw.py.
     jd_exp = extract_experience_from_jd(desc) if desc else None
     raw = indeed_raw.get(r.get("id")) if site == "indeed" else None
-    loc = (raw or {}).get("location") or _clean(r.get("location")) or "India"
+    loc = (raw or {}).get("location") or _clean(r.get("location")) or None
     published = (raw or {}).get("published") or r.get("date_posted")
     return {
+        "id": (raw or {}).get("id") or r.get("id"),
         "title": title,
         "url": url,
         "company": _clean(r.get("company")),
         # The query-city fallback only fires when Indeed gave a bare state code, which now only
         # happens if the raw capture is unavailable.
-        "location": _city_from_query(loc, location),
+        "location": loc,
         # When the BOARD last refreshed this listing (Indeed's `dateOnIndeed`).
         #
         # Not to be confused with three other things that sound similar and are unrelated:
@@ -583,6 +584,8 @@ def _row_to_dict(r, site, location):
         "role_evidence_source": f"{site}_description",
         "src": site,
         "source_tag": f"jobspy:{site}:{location}",
+        "india_context": site == "indeed",
+        "source_activity_version": str((raw or {}).get("on_indeed") or published or ""),
     }
 
 

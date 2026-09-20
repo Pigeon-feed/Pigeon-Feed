@@ -58,7 +58,7 @@ class AtsAdapter:
         from src.config import Config, in_current_context, logger
         from src.registry import boards as registry
         from src.sources.ats import FETCHERS, ATS_SOURCE
-        from src.pipeline.categorize import is_india
+        from src.pipeline.location_contract import parse_location
 
         # `is not None`, not `or`: max_boards=0 means "fetch no boards" but fell through to
         # the full 800 -- the opposite of what the caller asked for.
@@ -170,11 +170,17 @@ class AtsAdapter:
                 if not url or not title or url in seen:
                     continue
                 n_seen += 1
-                if not is_india(loc):
+                location_facts = parse_location(
+                    j.get("location"), structured_places=j.get("structured_places"),
+                    work_mode=j.get("work_mode"), remote_scope=j.get("remote_scope"),
+                    india_context=bool(j.get("india_context")), location_source="listing",
+                )
+                if location_facts.india_eligibility == "ineligible":
                     n_not_india += 1
                     continue
                 seen.add(url)
-                tech_count += 1
+                if location_facts.india_eligibility == "eligible":
+                    tech_count += 1
 
                 pub = j.get("published")
                 if pub:
@@ -196,6 +202,18 @@ class AtsAdapter:
                     role_evidence_raw=(j.get("role_evidence_raw") or "")[:8000],
                     role_evidence_source=j.get("role_evidence_source"),
                     raw_title=title, raw_location=loc, location_source="source",
+                    structured_places=j.get("structured_places"),
+                    work_mode=j.get("work_mode"), remote_scope=j.get("remote_scope"),
+                    allowed_country_codes=j.get("allowed_country_codes"),
+                    india_context=bool(j.get("india_context")),
+                    source_listing_id=(str(j.get("id")) if j.get("id") is not None else None),
+                    source_account_id=f"{code}:{b.get('slug', '')}", identity_required=True,
+                    canonical_apply_url=j.get("canonical_apply_url"),
+                    employer_requisition_id=j.get("employer_requisition_id"),
+                    source_posted_value=(str(j.get("source_posted_value"))
+                                         if j.get("source_posted_value") is not None else None),
+                    publication_precision=j.get("publication_precision"),
+                    publication_provenance=j.get("publication_provenance"),
                     retrieval_target_id=str(b.get("id") or f"{code}:{b.get('slug', '')}"),
                     retrieval_query=b.get("slug"), retrieval_query_kind="board_feed",
                     retrieval_vocabulary_version="ats-board-catalog/v1",
@@ -210,7 +228,7 @@ class AtsAdapter:
             tech_heavy = (total_jobs >= 5 and tech_count >= 5
                           and (tech_count / max(total_jobs, 1)) >= 0.30)
 
-            return {"board": b, "raws": raws, "india_count": len(raws), "total": total_jobs,
+            return {"board": b, "raws": raws, "india_count": tech_count, "total": total_jobs,
                     "ok": True, "outcome": "empty" if not total_jobs else "changed",
                     "last_india_seen": newest_pub,
                     "tech_heavy": tech_heavy, "etag_changed": True,

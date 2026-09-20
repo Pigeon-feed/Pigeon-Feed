@@ -37,7 +37,7 @@ def test_first_sighting_survives(mock_db):
 
 def test_recent_repost_dropped(mock_db):
     mock_db.dedup_and_ledger([_job("k1")], now=NOW)
-    # 5 days later (within the 21-day gap) -> continuous repost -> dropped
+    # 5 days later (within the 45-day source-activity gap) -> continuous repost -> dropped
     survivors, reposts = mock_db.dedup_and_ledger([
         _job("k1", published_time=NOW + timedelta(days=5))
     ], now=NOW + timedelta(days=5))
@@ -46,33 +46,33 @@ def test_recent_repost_dropped(mock_db):
 
 def test_new_cycle_after_gap_survives(mock_db):
     mock_db.dedup_and_ledger([_job("k1")], now=NOW)
-    # 30 days later (> 21-day gap) -> new cycle -> survivor (fresh, not demoted)
+    # 46 days later (> 45-day gap) -> new cycle -> survivor (fresh, not demoted)
     survivors, reposts = mock_db.dedup_and_ledger([
-        _job("k1", published_time=NOW + timedelta(days=30))
-    ], now=NOW + timedelta(days=30))
+        _job("k1", published_time=NOW + timedelta(days=46))
+    ], now=NOW + timedelta(days=46))
     assert len(survivors) == 1 and reposts == 0
 
 
-def test_gap_boundary_at_21_days_is_recent(mock_db):
+def test_gap_boundary_at_45_days_is_recent(mock_db):
     mock_db.dedup_and_ledger([_job("k1")], now=NOW)
     # exactly at the boundary: last_seen == cutoff -> still "recent" -> dropped
     survivors, reposts = mock_db.dedup_and_ledger([
-        _job("k1", published_time=NOW + timedelta(days=21))
-    ], now=NOW + timedelta(days=21))
+        _job("k1", published_time=NOW + timedelta(days=45))
+    ], now=NOW + timedelta(days=45))
     assert reposts == 1 and survivors == []
 
 
 def test_ledger_records_appearances_and_advances_last_seen(mock_db):
     mock_db.dedup_and_ledger([_job("k1")], now=NOW)
     mock_db.dedup_and_ledger([
-        _job("k1", published_time=NOW + timedelta(days=30))
-    ], now=NOW + timedelta(days=30))
+        _job("k1", published_time=NOW + timedelta(days=46))
+    ], now=NOW + timedelta(days=46))
     entry = mock_db.seen_jobs.find_one({"_id": "k1"})
     assert entry["repost_count"] == 2
     ls = entry["last_seen"]
     if ls.tzinfo is None:
         ls = ls.replace(tzinfo=timezone.utc)
-    assert ls == NOW + timedelta(days=30)
+    assert ls == NOW + timedelta(days=46)
 
 
 def test_stale_ats_observation_does_not_suppress_later_fresh_aggregator(mock_db):
