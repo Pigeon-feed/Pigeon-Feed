@@ -259,45 +259,43 @@ def _cutshort_html(jobs):
 
 
 def _cs_job(i=1, **kw):
-    d = {"headline": f"Python Developer {i}", "publicUrl": f"https://cutshort.io/job/x-{i}",
+    created = int(datetime.now(timezone.utc).timestamp())
+    d = {"_id": f"{created:08x}{i:016x}",
+         "headline": f"Python Developer {i}", "publicUrl": f"https://cutshort.io/job/x-{i}",
          "companyDetails": {"name": "Acme"}, "locations": ["Bangalore"],
-         "expRange": {"min": 2}, "allSkills": ["Python", "Django"]}
+         "expRange": {"min": 2}, "allSkills": ["Python", "Django"],
+         "jobFactSummary": {"postedDate": datetime.now(timezone.utc).isoformat()},
+         "sanitizedComment": "Build and operate Python APIs."}
     d.update(kw)
     return d
 
 
 class TestCutshortTarget:
     def test_blank_skill_is_the_generic_jobs_feed(self):
-        s = _Session([("cutshort.io", _Resp(text=_cutshort_html([])))])
+        s = _Session([("cutshort.io", _Resp(payload={"jobs": []}))])
         niche.fetch_target(s, _target("cutshort", "skill", ""), all_new)
-        assert s.calls[-1] == "https://cutshort.io/jobs"
+        assert "/backend-api/webpage/jobs/startup-jobs?page=1" in s.calls[-1]
 
-    def test_listing_rows_are_deferred_not_emitted(self):
-        """Cutshort's listing carries no date at all, and a job with no date can never pass the
-        delivery gate. It is held unresolved rather than ingested, because `add_jobs` upserts
-        with `$setOnInsert` -- a document written with a null date would keep that null forever,
-        so a date resolved on a later tick could never reach Mongo."""
-        s = _Session([("cutshort.io", _Resp(text=_cutshort_html([_cs_job(1)])))])
+    def test_listing_json_emits_complete_two_clock_row(self):
+        s = _Session([("cutshort.io", _Resp(payload={"jobs": [_cs_job(1)]}))])
         rows, deferred, meta = niche.fetch_target(
             s, _target("cutshort", "skill", "python"), all_new)
-        assert rows == [], "nothing is emitted until the date is known"
-        assert len(deferred) == 1 and meta["new_rows"] == 1
-        h, url, payload = deferred[0]
-        assert h == niche._job_id(url)
-        assert json.loads(payload)["company"] == "Acme", "the parsed row travels with it"
+        assert deferred == [] and len(rows) == 1 and meta["new_rows"] == 1
+        assert rows[0]["source_created_at"] is not None
+        assert rows[0]["source_refreshed_at"] is not None
+        assert rows[0]["role_evidence_source"] == "cutshort_listing_json"
 
-    def test_a_skill_slug_never_spawns_a_page_two(self):
-        """?page=N does not paginate on Cutshort -- SSR always renders page 1."""
+    def test_a_full_fresh_json_page_continues(self):
         s = _Session([("cutshort.io",
-                       _Resp(text=_cutshort_html([_cs_job(i) for i in range(50)])))])
+                       _Resp(payload={"jobs": [_cs_job(i) for i in range(50)]}))])
         _r, _d, meta = niche.fetch_target(s, _target("cutshort", "skill", "python"), all_new)
-        assert meta["full_slate"] is False
+        assert meta["full_slate"] is True
 
     def test_zero_min_experience_is_entry_level(self):
         s = _Session([("cutshort.io",
-                       _Resp(text=_cutshort_html([_cs_job(1, expRange={"min": 0})])))])
-        _r, deferred, _m = niche.fetch_target(s, _target("cutshort", "skill", "python"), all_new)
-        assert json.loads(deferred[0][2])["exp"] == "Entry-level"
+                       _Resp(payload={"jobs": [_cs_job(1, expRange={"min": 0})]}))])
+        rows, deferred, _m = niche.fetch_target(s, _target("cutshort", "skill", "python"), all_new)
+        assert deferred == [] and rows[0]["exp"] == "Entry-level"
 
     def test_transport_failure_is_not_exhaustion(self):
         s = _Session([("cutshort.io", None)])
@@ -489,8 +487,8 @@ class TestSeedingAndOrdering:
         assert niche.is_recency_ordered("internshala", "jobs") is False
         assert niche.is_recency_ordered("unstop", "jobs") is False
 
-    def test_cutshort_depth_is_one_page(self):
-        assert niche.max_pages_for("cutshort", "skill") == 1
+    def test_cutshort_json_has_a_bounded_pagination_rail(self):
+        assert niche.max_pages_for("cutshort", "skill") == 80
 
 
 class TestNoFallbackSlugsAreShipped:

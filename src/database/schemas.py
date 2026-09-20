@@ -73,6 +73,8 @@ class JobSchema(BaseModel):
     )
     first_published_at: Optional[datetime] = None
     source_activity_at: Optional[datetime] = None
+    source_created_at: Optional[datetime] = None
+    source_refreshed_at: Optional[datetime] = None
     source_posted_value: Optional[str] = None
     publication_precision: str = "unknown"
     publication_provenance: Optional[str] = None

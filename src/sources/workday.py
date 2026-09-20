@@ -15,6 +15,7 @@ import random
 from src.database.db import Database
 from src.config import Config, logger
 from src.pipeline.experience import extract_experience_from_jd
+from src.sources.http_limits import ensure_bounded
 
 
 class BoardUnreachable(RuntimeError):
@@ -55,6 +56,7 @@ def _fetch(session, host, tenant, site, pages=None, search="India"):
             r = session.post(f"https://{host}/wday/cxs/{tenant}/{site}/jobs",
                              json={"appliedFacets": {}, "limit": 20, "offset": offset, "searchText": search},
                              timeout=25)
+            ensure_bounded(r)
             if r.status_code != 200:
                 break
             d = r.json()
@@ -118,6 +120,7 @@ def fetch_workday_jd_detail(session, host, tenant, site, external_path, timeout=
             ep = "/" + ep
         url = f"https://{host}/wday/cxs/{tenant}/{site}/job{ep}"
         r = session.get(url, timeout=timeout)
+        ensure_bounded(r)
         if r.status_code != 200:
             return {}
         detail = r.json()

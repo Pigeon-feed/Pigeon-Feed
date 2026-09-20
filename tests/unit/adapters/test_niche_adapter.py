@@ -214,13 +214,13 @@ class TestPageDiscovery:
         assert listings.count_targets() == before
 
     def test_discovery_stops_at_the_page_rail(self):
-        """Cutshort's ?page=N does not paginate at all, so a skill slug is a single target."""
+        """Cutshort JSON pagination grows one continuation but never past its safety rail."""
         from src.registry import listings
         _seed_all_due()
         target = _first_due("cutshort", "skill")
         before = listings.count_targets()
         self._tick_one(target, _meta(full_slate=True, rows_seen=50, new_rows=0))
-        assert listings.count_targets() == before
+        assert listings.count_targets() == before + 1
 
     def test_an_exhausted_page_is_deactivated_not_deleted(self):
         """If the listing grows again the page before it comes back full and re-activates
@@ -240,14 +240,12 @@ class TestPageDiscovery:
 
 
 class TestDeferredTwoStepRows:
-    def test_deferred_rows_are_cached_immediately_and_not_emitted(self):
-        """Nothing is being ingested for them yet, so recording them is safe — and it is what
-        stops the same listing being re-queued on every tick."""
+    def test_obsolete_cutshort_debt_is_discarded_without_a_detail_request(self):
         from src.registry import listings
         deferred = [("h1", "https://cutshort.io/job/x-1", '{"title":"Dev","url":"u"}')]
         _a, out = _drain([([], deferred, _meta(new_rows=1))], max_targets=1)
         assert out == []
-        assert listings.seen_stats()["unresolved"] == 1
+        assert listings.seen_stats()["unresolved"] == 0
 
 
 class TestRawJobMapping:

@@ -1,8 +1,20 @@
 """WorkdayAdapter: per-board failure isolation + case-variant tenant collapse."""
 import pytest
 from unittest.mock import patch
+from datetime import datetime, timezone
 
 from src.adapters.workday import WorkdayAdapter
+
+
+@pytest.fixture(autouse=True)
+def _isolated_detail_registry(tmp_path, monkeypatch):
+    """A completed detail debt is intentionally durable; tests must not share that cache."""
+    from src.config import Config
+    from src.registry import db as rdb
+    monkeypatch.setattr(Config, "REGISTRY_DB_PATH", str(tmp_path / "workday.db"), raising=False)
+    rdb.reset()
+    yield
+    rdb.reset()
 
 
 def _board(i, host="acme.wd1.myworkdayjobs.com", tenant="acme", site="external"):
@@ -12,7 +24,7 @@ def _board(i, host="acme.wd1.myworkdayjobs.com", tenant="acme", site="external")
 
 def _jobs(n, prefix="u"):
     return [{"title": "Software Engineer", "location": "Pune, India",
-             "url": f"https://x/{prefix}{i}", "posted": "Posted 3 Days Ago",
+             "url": f"https://x/{prefix}{i}", "posted": "Posted 3 Hours Ago",
              "_externalPath": f"/job/{prefix}{i}"} for i in range(n)]
 
 
@@ -30,7 +42,10 @@ class TestPerBoardIsolation:
         with patch("src.registry.boards.get_due_boards", return_value=boards), \
              patch("src.registry.boards.record_board_results", side_effect=rec), \
              patch("src.sources.workday._fetch", side_effect=fetch_side_effect), \
-             patch("src.sources.workday.fetch_workday_jds", return_value=None), \
+             patch("src.sources.workday.fetch_workday_jd_detail", return_value={
+                 "published": datetime.now(timezone.utc).isoformat(),
+                 "role_evidence_raw": "Build software services.",
+                 "role_evidence_source": "workday_description"}), \
              patch("src.adapters.workday._thread_session", return_value=None):
             out = WorkdayAdapter(max_boards=len(boards)).fetch()
         return out, recorded.get("results", [])
@@ -60,7 +75,8 @@ class TestPerBoardIsolation:
         out, results = self._run(side, boards)
         assert len(results) == 3
         assert len(out) == 3, "job is kept; only its date is unknown"
-        assert all(r.published is None for r in out), "never fake a date (guardrail #4)"
+        assert all(r.published is not None for r in out), \
+            "the preliminary clock is never stored; detail supplies final source truth"
 
 
 class TestCaseVariantCollapse:
@@ -82,7 +98,10 @@ class TestCaseVariantCollapse:
         with patch("src.registry.boards.get_due_boards", return_value=boards), \
              patch("src.registry.boards.record_board_results", side_effect=rec), \
              patch("src.sources.workday._fetch", side_effect=side), \
-             patch("src.sources.workday.fetch_workday_jds", return_value=None), \
+             patch("src.sources.workday.fetch_workday_jd_detail", return_value={
+                 "published": datetime.now(timezone.utc).isoformat(),
+                 "role_evidence_raw": "Build software services.",
+                 "role_evidence_source": "workday_description"}), \
              patch("src.adapters.workday._thread_session", return_value=None):
             out = WorkdayAdapter(max_boards=len(boards)).fetch()
         return out, recorded.get("results", []), fetched

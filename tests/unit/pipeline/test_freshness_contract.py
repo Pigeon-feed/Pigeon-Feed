@@ -43,3 +43,16 @@ def test_internshala_uses_only_trailing_url_epoch():
     epoch = int((NOW - timedelta(hours=2)).timestamp())
     assert internshala_url_time(f"https://internshala.com/job/foo-{epoch}", now=NOW)
     assert internshala_url_time(f"https://internshala.com/{epoch}/job/foo", now=NOW) is None
+
+
+def test_cutshort_refresh_cannot_launder_an_old_native_entity():
+    created = NOW - timedelta(days=30)
+    refreshed = NOW - timedelta(minutes=5)
+    facts = evaluate(_raw(
+        "cutshort.io", refreshed, source_created_at=created,
+        source_refreshed_at=refreshed, publication_precision="exact",
+        publication_provenance="cutshort.object_id",
+    ), now=NOW)
+    assert facts.decision == "stale"
+    assert facts.published_time == created
+    assert facts.source_refreshed_at == refreshed

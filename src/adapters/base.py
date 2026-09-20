@@ -79,6 +79,11 @@ class RawJob:
     publication_precision: Optional[str] = None
     publication_provenance: Optional[str] = None
     source_activity_version: Optional[str] = None
+    # Providers may expose more than one truthful clock.  Keep them distinct: the original
+    # source entity creation controls age, while a later refresh/promotion is audit evidence
+    # and must never launder an old opening back into the delivery window.
+    source_created_at: Optional[datetime] = None
+    source_refreshed_at: Optional[datetime] = None
 
 
 @runtime_checkable

@@ -15,8 +15,51 @@ Every fetcher is driven through a stubbed HTTP layer; no network is touched.
 """
 import pytest
 from datetime import datetime, timezone
+from io import BytesIO
 
 from src.sources import ats
+
+
+class _ChunkedResponse:
+    def __init__(self, body, *, chunk_size=7, status=200, etag='"v1"'):
+        self._body = BytesIO(body)
+        self._chunk_size = chunk_size
+        self.status = status
+        self.headers = {"ETag": etag}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def read(self, size=-1):
+        return self._body.read(min(size, self._chunk_size))
+
+
+class TestStreamingJsonArray:
+    def test_decodes_objects_across_network_chunk_boundaries(self, monkeypatch):
+        response = _ChunkedResponse(
+            b'{"apiVersion":1,"jobs":[{"id":"a","title":"One"},'
+            b'{"id":"b","title":"Two"}],"meta":{"count":2}}')
+        monkeypatch.setattr(ats.urllib.request, "urlopen", lambda *_a, **_k: response)
+
+        rows, etag, outcome, failure, retry_at = ats._stream_json_array_with_etag(
+            "https://example.invalid/jobs", "jobs")
+
+        assert [row["id"] for row in rows] == ["a", "b"]
+        assert (etag, outcome, failure, retry_at) == ('"v1"', "changed", None, None)
+
+    def test_rejects_one_oversized_object_without_buffering_the_response(self, monkeypatch):
+        response = _ChunkedResponse(
+            b'{"jobs":[{"id":"a","description":"0123456789"}]}', chunk_size=4)
+        monkeypatch.setattr(ats.urllib.request, "urlopen", lambda *_a, **_k: response)
+
+        rows, _etag, outcome, failure, _retry_at = ats._stream_json_array_with_etag(
+            "https://example.invalid/jobs", "jobs", max_object_bytes=24)
+
+        assert rows == []
+        assert (outcome, failure) == ("failed", "response_too_large")
 
 
 # --------------------------------------------------------------- helpers
@@ -48,8 +91,17 @@ def stub_http(monkeypatch):
                     return payload() if callable(payload) else payload
             return None
 
+        def _stream_json_array_with_etag(url, array_key, **kwargs):
+            calls.append(url)
+            for frag, payload in routes.items():
+                if frag in url:
+                    value = payload() if callable(payload) else payload
+                    return list((value or {}).get(array_key) or []), None, "changed", None, None
+            return [], None, "failed", "transient", None
+
         monkeypatch.setattr(ats, "_get_json", _get_json)
         monkeypatch.setattr(ats, "_get_text_with_etag", _get_text_with_etag)
+        monkeypatch.setattr(ats, "_stream_json_array_with_etag", _stream_json_array_with_etag)
         monkeypatch.setattr(ats, "_post_json_body", _post_json_body)
         monkeypatch.setattr(ats, "_get_text", lambda url, timeout=20: routes.get("__html__"))
         return calls
@@ -163,7 +215,7 @@ class TestZohoDateOrder:
 
 
 # --------------------------------------------------------------- SmartRecruiters duties
-def test_smartrecruiters_fetches_duties_even_when_board_experience_is_present(monkeypatch):
+def test_smartrecruiters_defers_duties_even_when_board_experience_is_present(monkeypatch):
     from src.config import Config
     monkeypatch.setattr(Config, "ATS_SR_MAX_DETAIL_FETCHES", 1, raising=False)
     monkeypatch.setattr(ats.time, "sleep", lambda *_: None)
@@ -183,7 +235,10 @@ def test_smartrecruiters_fetches_duties_even_when_board_experience_is_present(mo
         }}}
     })
     _name, jobs, _etag = ats.fetch_smartrecruiters("acme")
-    assert "Build payment APIs" in jobs[0]["role_evidence_raw"]
+    assert jobs[0]["_detail_spec"] == {
+        "provider": "smartrecruiters", "slug": "acme", "id": "p1",
+        "experience_level": "Entry-level"}
+    assert "role_evidence_raw" not in jobs[0]
 
 
 # --------------------------------------------------------------- pagination

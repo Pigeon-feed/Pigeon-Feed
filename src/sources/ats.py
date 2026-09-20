@@ -14,6 +14,7 @@ ghost-filtering / dedup / write live in the pipeline.
 import re
 import ssl
 import json
+import codecs
 import time
 import random
 import hashlib
@@ -29,6 +30,22 @@ from src.pipeline.experience import extract_experience_from_jd, smartrecruiters_
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
 _CTX = ssl.create_default_context()
+_MAX_BUFFERED_BYTES = 32 * 1024 * 1024
+
+
+def _read_bounded(response, limit=_MAX_BUFFERED_BYTES):
+    """Read at most one response budget; oversized bodies fail before JSON parsing."""
+    declared = response.headers.get("Content-Length") if getattr(response, "headers", None) else None
+    try:
+        if declared is not None and int(declared) > limit:
+            raise ValueError("response_too_large")
+    except (TypeError, ValueError):
+        if str(declared or "").isdigit():
+            raise
+    body = response.read(limit + 1)
+    if len(body) > limit:
+        raise ValueError("response_too_large")
+    return body
 
 
 @dataclass(frozen=True)
@@ -53,7 +70,7 @@ def _get_text(url, timeout=20):
     try:
         req = urllib.request.Request(url, headers={"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=timeout, context=_CTX) as r:
-            return r.read().decode("utf-8", "replace") if r.status == 200 else None
+            return _read_bounded(r).decode("utf-8", "replace") if r.status == 200 else None
     except Exception:
         return None
 
@@ -95,7 +112,7 @@ def _get_text_with_etag(url, timeout=20, etag=None):
             if r.status == 304:
                 return None, etag, "not_modified", None, None
             if r.status == 200:
-                body = r.read().decode("utf-8", "replace")
+                body = _read_bounded(r).decode("utf-8", "replace")
                 try:
                     data = json.loads(body)
                 except Exception:
@@ -114,6 +131,77 @@ def _get_text_with_etag(url, timeout=20, etag=None):
         return None, etag, "failed", "transient", None
     except Exception:
         return None, etag, "failed", "transient", None
+
+
+def _stream_json_array_with_etag(url, array_key, *, timeout=20, etag=None,
+                                 max_object_bytes=_MAX_BUFFERED_BYTES):
+    """Incrementally decode one top-level JSON array without buffering the response.
+
+    Ashby's public endpoint is not pageable.  The decoder retains only the current object plus
+    a small prefix; normalized output objects are compact and the multi-megabyte raw response is
+    released chunk by chunk.
+    """
+    try:
+        headers = {"User-Agent": UA}
+        if etag:
+            headers["If-None-Match"] = etag
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout, context=_CTX) as response:
+            new_etag = response.headers.get("ETag")
+            if response.status == 304:
+                return [], etag, "not_modified", None, None
+            if response.status != 200:
+                return [], etag, "failed", "transient", None
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            json_decoder = json.JSONDecoder()
+            buffer, started, done, items = "", False, False, []
+            needle = f'"{array_key}"'
+            while not done:
+                chunk = response.read(64 * 1024)
+                if not chunk:
+                    buffer += decoder.decode(b"", final=True)
+                    done = True
+                else:
+                    buffer += decoder.decode(chunk)
+                if len(buffer.encode("utf-8", "replace")) > max_object_bytes:
+                    return [], etag, "failed", "response_too_large", None
+                if not started:
+                    pos = buffer.find(needle)
+                    if pos < 0:
+                        buffer = buffer[-(len(needle) + 8):]
+                        continue
+                    bracket = buffer.find("[", pos + len(needle))
+                    if bracket < 0:
+                        continue
+                    buffer = buffer[bracket + 1:]
+                    started = True
+                while started:
+                    buffer = buffer.lstrip()
+                    if buffer.startswith(","):
+                        buffer = buffer[1:].lstrip()
+                    if buffer.startswith("]"):
+                        return items, new_etag, "changed", None, None
+                    if not buffer:
+                        break
+                    try:
+                        item, end = json_decoder.raw_decode(buffer)
+                    except json.JSONDecodeError:
+                        break
+                    if isinstance(item, dict):
+                        items.append(item)
+                    buffer = buffer[end:]
+            return [], etag, "failed", "schema", None
+    except urllib.error.HTTPError as error:
+        if error.code == 304:
+            return [], etag, "not_modified", None, None
+        if error.code == 429:
+            return [], etag, "failed", "rate_limited", _retry_after(
+                error.headers.get("Retry-After"))
+        if error.code in (404, 410):
+            return [], etag, "failed", "absent", None
+        return [], etag, "failed", "transient", None
+    except Exception:
+        return [], etag, "failed", "transient", None
 
 def _post_json(url, payload, headers, timeout=15):
     try:
@@ -164,7 +252,7 @@ def _uniq_url(primary, ident, build):
 # returns None only on transport/parse failure -- that is the ONLY thing that may become None
 # here. A response that arrived and parsed means the board is alive, however few jobs it holds.
 def fetch_greenhouse(slug, etag=None):
-    d, new_etag, outcome, failure, retry_after_at = _get_text_with_etag(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true", etag=etag)
+    d, new_etag, outcome, failure, retry_after_at = _get_text_with_etag(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs", etag=etag)
     if outcome != "changed":
         return AtsFetchResult(_slug_to_name(slug), [], new_etag, outcome, failure,
                               retry_after_at)
@@ -174,7 +262,6 @@ def fetch_greenhouse(slug, etag=None):
     name = (meta or {}).get("name") or _slug_to_name(slug)
     jobs = []
     for j in d["jobs"]:
-        content = j.get("content") or ""
         jobs.append({"id": j.get("id"), "title": j.get("title", ""), "location": (j.get("location") or {}).get("name", "") or "",
                      "structured_places": j.get("offices") or [],
                      "url": j.get("absolute_url", ""), "job_type": None,
@@ -182,20 +269,40 @@ def fetch_greenhouse(slug, etag=None):
                      "source_posted_value": j.get("first_published"),
                      "publication_precision": "exact",
                      "publication_provenance": "greenhouse.first_published",
-                     "experience": extract_experience_from_jd(content),
-                     "role_evidence_raw": content,
-                     "role_evidence_source": "greenhouse_description"})
+                     "_detail_spec": {"provider": "greenhouse", "slug": slug,
+                                      "id": j.get("id")}})
     return AtsFetchResult(name, jobs, new_etag)
 
 def fetch_lever(slug, etag=None):
-    d, new_etag, outcome, failure, retry_after_at = _get_text_with_etag(f"https://api.lever.co/v0/postings/{slug}?mode=json", etag=etag)
+    page_size = 250
+    base = f"https://api.lever.co/v0/postings/{slug}?mode=json&limit={page_size}"
+    d, new_etag, outcome, failure, retry_after_at = _get_text_with_etag(
+        f"{base}&skip=0", etag=etag)
     if outcome != "changed":
         return AtsFetchResult(_slug_to_name(slug), [], new_etag, outcome, failure,
                               retry_after_at)
     if not isinstance(d, list):
         return AtsFetchResult(_slug_to_name(slug), [], new_etag, "failed", "schema")
+    rows = list(d)
+    # Lever supports limit/skip.  Keeping each response at 250 prevents one large tenant from
+    # monopolising the 32 MiB buffered-response budget; process one page before requesting the
+    # next.  A page replay is treated as partial rather than looping forever.
+    seen_page_ids = {str(j.get("id")) for j in rows if isinstance(j, dict) and j.get("id")}
+    for offset in range(page_size, page_size * 200, page_size):
+        if len(d) < page_size:
+            break
+        d = _get_json(f"{base}&skip={offset}")
+        if not isinstance(d, list):
+            break
+        fresh = [j for j in d if not isinstance(j, dict) or not j.get("id")
+                 or str(j.get("id")) not in seen_page_ids]
+        if not fresh and d:
+            break
+        rows.extend(fresh)
+        seen_page_ids.update(str(j.get("id")) for j in fresh
+                             if isinstance(j, dict) and j.get("id"))
     jobs = []
-    for j in d:
+    for j in rows:
         # Lever stores the substantive duties in `lists` on most boards; using only
         # descriptionPlain left almost every listing without occupational evidence.
         # Preserve the list heading so the deterministic extractor can distinguish
@@ -230,14 +337,14 @@ def fetch_ashby(slug, etag=None):
     job published=None, which the delivery freshness gate ($gte skips nulls) then dropped,
     so the whole platform was ingested but never deliverable. `publishedDate` is kept as a
     fallback only in case the API ever adds it."""
-    d, new_etag, outcome, failure, retry_after_at = _get_text_with_etag(f"https://api.ashbyhq.com/posting-api/job-board/{slug}?includeCompensation=false", etag=etag)
+    rows, new_etag, outcome, failure, retry_after_at = _stream_json_array_with_etag(
+        f"https://api.ashbyhq.com/posting-api/job-board/{slug}?includeCompensation=false",
+        "jobs", etag=etag)
     if outcome != "changed":
         return AtsFetchResult(_slug_to_name(slug), [], new_etag, outcome, failure,
                               retry_after_at)
-    if not isinstance(d, dict) or "jobs" not in d:
-        return AtsFetchResult(_slug_to_name(slug), [], new_etag, "failed", "schema")
     jobs = []
-    for j in d["jobs"]:
+    for j in rows:
         desc = j.get("descriptionPlain") or ""
         jobs.append({"id": j.get("id"), "title": j.get("title", ""), "location": j.get("location", "") or "",
                      "structured_places": j.get("secondaryLocations") or [],
@@ -306,16 +413,6 @@ def fetch_smartrecruiters(slug, etag=None):
                               "board_slug": slug[:80], "fetched": len(content),
                               "available": total, "max_pages": max_pages})
 
-    # SmartRecruiters needs an extra per-posting detail GET to read the JD for experience.
-    # Only spend it on postings that would actually survive the pipeline (India + tech) AND
-    # whose structured experienceLevel didn't already resolve, and pace it (serial + jitter)
-    # so a single board can't hammer the API. This avoids the N+1 blowup (a detail GET for
-    # every posting incl. non-India/non-tech) and the IP-throttle risk that comes with it.
-    # Pagination raised the India yield per board from ~3 to ~170, so the budget below is
-    # what stops that serial+sleep loop from dominating the run; over-budget postings keep
-    # their structured experienceLevel and simply lose the JD fallback.
-    from src.pipeline.categorize import is_india
-    detail_budget = max(0, getattr(Config, "ATS_SR_MAX_DETAIL_FETCHES", 40))
     jobs = []
     for j in content:
         loc = j.get("location") or {}
@@ -323,30 +420,6 @@ def fetch_smartrecruiters(slug, etag=None):
         title = j.get("name", "")
         exp_level = (j.get("experienceLevel") or {}).get("label", "")
         post_id = j.get("id")
-        jd_text = ""
-        # Fall back to the JD only when the structured level didn't resolve, and only for a
-        # posting that passes the India gate the adapter will apply anyway. (There was a tech
-        # gate here too; it went with the classifier on 2026-09-04. `detail_budget` is what
-        # bounds this loop, not the gate.)
-        if post_id and detail_budget > 0 and is_india(loc_str):
-            detail_budget -= 1
-            try:
-                detail = _get_json(f"https://api.smartrecruiters.com/v1/companies/{slug}/postings/{post_id}")
-                sections = ((detail or {}).get("jobAd") or {}).get("sections") or {}
-                jd_text = sections.get("jobDescription", {}).get("text", "") or ""
-                qual = sections.get("qualifications", {}).get("text", "") or ""
-                if qual:
-                    jd_text = (jd_text + " " + qual).strip()
-            except Exception:
-                # Not fatal -- the posting keeps its structured experienceLevel. But swallowing
-                # this silently meant a board-wide or API-wide detail outage looked identical to
-                # "no JD available", so experience quality could rot with zero signal.
-                logger.warning("smartrecruiters JD detail fetch failed", extra={
-                    "service": "AtsSource", "operation": "fetch_smartrecruiters_detail",
-                    "event_category": "source", "status": "error",
-                    "board_slug": slug[:80]}, exc_info=True)
-            time.sleep(random.uniform(0.2, 0.6))   # steady pace — one posting at a time
-        exp = smartrecruiters_exp(exp_level, jd_text)
         jobs.append({"id": post_id, "title": title, "location": loc_str,
                      "structured_places": [loc] if loc else [],
                      "url": f"https://jobs.smartrecruiters.com/{slug}/{j.get('id')}" if j.get("id") else "",
@@ -355,20 +428,19 @@ def fetch_smartrecruiters(slug, etag=None):
                      "source_posted_value": j.get("releasedDate"),
                      "publication_precision": "exact",
                      "publication_provenance": "smartrecruiters.releasedDate",
-                     "experience": exp,
-                     "role_evidence_raw": jd_text,
-                     "role_evidence_source": "smartrecruiters_description"})
+                     "experience_level": exp_level,
+                     "_detail_spec": {"provider": "smartrecruiters", "slug": slug,
+                                      "id": post_id, "experience_level": exp_level}})
     return AtsFetchResult(_slug_to_name(slug), jobs, new_etag)
 
 def fetch_workable(slug, etag=None):
     # Workable API does not support ETag — always full fetch.
-    d = _get_json(f"https://apply.workable.com/api/v1/widget/accounts/{slug}?details=true")
+    d = _get_json(f"https://apply.workable.com/api/v1/widget/accounts/{slug}")
     if not isinstance(d, dict) or "jobs" not in d:
         return None
     name = d.get("name") or _slug_to_name(slug)
     jobs = []
     for j in d["jobs"]:
-        desc = j.get("description") or ""
         jobs.append({"id": j.get("shortcode") or j.get("id"), "title": j.get("title", ""),
                      "location": ", ".join(x for x in [j.get("city"), j.get("country")] if x),
                      "url": j.get("url") or j.get("application_url") or "",
@@ -376,10 +448,47 @@ def fetch_workable(slug, etag=None):
                      "source_posted_value": j.get("published_on"),
                      "publication_precision": "day",
                      "publication_provenance": "workable.published_on",
-                     "experience": extract_experience_from_jd(desc),
-                     "role_evidence_raw": desc,
-                     "role_evidence_source": "workable_description"})
+                     "_detail_spec": {"provider": "workable", "slug": slug,
+                                      "id": j.get("shortcode") or j.get("id")}})
     return name, jobs, None
+
+
+def fetch_ats_detail(spec):
+    """Fetch one mandatory detail after discovery/free gates have selected the listing."""
+    provider = str((spec or {}).get("provider") or "")
+    slug, ident = (spec or {}).get("slug"), (spec or {}).get("id")
+    if not slug or ident is None:
+        return None, "permanent"
+    if provider == "greenhouse":
+        data = _get_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs/{ident}")
+        if data is None:
+            return None, "retry"
+        text = data.get("content") or ""
+        return {"experience": extract_experience_from_jd(text),
+                "role_evidence_raw": text, "role_evidence_source": "greenhouse_description",
+                "structured_places": data.get("offices") or []}, "complete"
+    if provider == "smartrecruiters":
+        data = _get_json(f"https://api.smartrecruiters.com/v1/companies/{slug}/postings/{ident}")
+        if data is None:
+            return None, "retry"
+        sections = ((data.get("jobAd") or {}).get("sections") or {})
+        parts = []
+        for name in ("jobDescription", "responsibilities", "qualifications"):
+            value = (sections.get(name) or {}).get("text") or ""
+            if value:
+                parts.append(value)
+        text = "\n".join(parts)
+        return {"experience": smartrecruiters_exp((spec or {}).get("experience_level"), text),
+                "role_evidence_raw": text,
+                "role_evidence_source": "smartrecruiters_description"}, "complete"
+    if provider == "workable":
+        data = _get_json(f"https://apply.workable.com/api/v2/accounts/{slug}/jobs/{ident}")
+        if data is None:
+            return None, "retry"
+        text = data.get("description") or data.get("full_description") or ""
+        return {"experience": extract_experience_from_jd(text),
+                "role_evidence_raw": text, "role_evidence_source": "workable_description"}, "complete"
+    return None, "permanent"
 
 def _bz_part(v):
     if isinstance(v, dict):
@@ -457,7 +566,7 @@ def _post_json_body(url, payload, timeout=15):
         req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
                                      headers={"User-Agent": UA, "Content-Type": "application/json"}, method="POST")
         with urllib.request.urlopen(req, timeout=timeout, context=_CTX) as r:
-            return json.loads(r.read().decode("utf-8", "replace")) if r.status == 200 else None
+            return json.loads(_read_bounded(r).decode("utf-8", "replace")) if r.status == 200 else None
     except Exception:
         return None
 

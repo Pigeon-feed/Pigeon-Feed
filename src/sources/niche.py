@@ -30,10 +30,11 @@ import json
 import time
 import random
 import hashlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from src.config import Config, logger
 from src.pipeline.ghost import parse_relative_date
+from src.sources.http_limits import ensure_bounded, ResponseTooLarge
 from src.sources.query_vocabulary import (
     CUTSHORT_ROLE_PROBES, INTERNSHALA_INTERNSHIP_PROBES, INTERNSHALA_JOB_PROBES,
     QUERY_VOCABULARY_VERSION, role_id_for_query,
@@ -212,6 +213,43 @@ CUTSHORT_SKILLS = ["python", "java", "javascript", "nodejs", "reactjs", "angular
 
 _NEXT_DATA_RE = re.compile(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S)
 _LD_DATE_RE = re.compile(r'"datePosted"\s*:\s*"([^"]+)"')
+_OBJECT_ID_RE = re.compile(r"^[0-9a-fA-F]{24}$")
+
+
+def _cutshort_objectid_time(value, *, now=None):
+    """Decode Cutshort's native Mongo ObjectId creation second.
+
+    This is the conservative delivery clock.  ``jobFactSummary.postedDate`` is a separate
+    refresh/promotion clock and must not make an old entity fresh again.
+    """
+    text = str(value or "").strip()
+    if not _OBJECT_ID_RE.fullmatch(text):
+        return None
+    try:
+        result = datetime.fromtimestamp(int(text[:8], 16), tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    current = current.astimezone(timezone.utc)
+    if result < datetime(2010, 1, 1, tzinfo=timezone.utc) or result > current + timedelta(minutes=5):
+        return None
+    return result
+
+
+def _cutshort_posted_date(job):
+    facts = job.get("jobFactSummary") or {}
+    value = facts.get("postedDate") if isinstance(facts, dict) else None
+    return _pub(value), value
+
+
+def _cutshort_cache_slot(*, now=None, seconds=3600):
+    """Stable CDN key inside one cadence window; changes exactly at the next boundary."""
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    return int(current.timestamp()) // max(60, int(seconds))
 
 
 def _cutshort_jobs(text):
@@ -258,28 +296,74 @@ def _cutshort_detail_date(session, url):
     return None, "retry"
 
 
-def _cutshort_page(session, skill, page=1):
-    """ONE Cutshort skill listing -> (items, meta). `items` are raw job dicts from
-    `__NEXT_DATA__`.
+def _cutshort_page(session, skill, page=1, *, now=None):
+    """Read one real page from Cutshort's official JSON category contract.
 
-    Cutshort's `?page=N` does not paginate — SSR always renders page 1 — so a skill slug is a
-    single target and `full_slate` is always False. Breadth comes from the slug list.
+    The old SSR route ignored ``page=N`` and carried neither a trustworthy original clock nor
+    duties.  This endpoint returns native IDs, both clocks, duties, and disjoint pages.  A 400 is
+    a terminal page only after the catalog/lifecycle phase validates the slug; here it is exposed
+    as ``terminal_400`` so registry policy can keep that distinction from transport/schema errors.
     """
-    url = f"https://cutshort.io/jobs/{skill}-jobs" if skill else "https://cutshort.io/jobs"
-    r = _get(session, url, timeout=25)
-    if r is None:
-        return [], {"ok": False, "exhausted": False, "full_slate": False}
-    items = [j for j in (_cutshort_jobs(r.text) or []) if isinstance(j, dict)]
-    return items, {"ok": True, "exhausted": not items, "full_slate": False}
+    slug = str(skill or "startup-jobs").strip("/")
+    if not slug.endswith("-jobs"):
+        slug += "-jobs"
+    slot = _cutshort_cache_slot(now=now)
+    url = (f"https://cutshort.io/backend-api/webpage/jobs/{slug}"
+           f"?page={max(1, int(page))}&_cw={slot}")
+    try:
+        r = session.get(url, timeout=25)
+        ensure_bounded(r)
+    except ResponseTooLarge:
+        return [], {"ok": False, "exhausted": False, "full_slate": False,
+                    "outcome": "response_too_large", "cache_slot": slot}
+    except Exception:
+        r = None
+    status = int(getattr(r, "status_code", 0) or 0) if r is not None else 0
+    if status == 400:
+        return [], {"ok": True, "exhausted": True, "full_slate": False,
+                    "outcome": "terminal_400", "cache_slot": slot}
+    if r is None or status != 200:
+        return [], {"ok": False, "exhausted": False, "full_slate": False,
+                    "outcome": "failed", "cache_slot": slot}
+    try:
+        payload = r.json() if callable(getattr(r, "json", None)) else json.loads(r.text)
+    except Exception:
+        try:
+            payload = json.loads(r.text)
+        except Exception:
+            return [], {"ok": False, "exhausted": False, "full_slate": False,
+                        "outcome": "schema", "cache_slot": slot}
+    found = _deep_find_jobs(payload)
+    if found is None:
+        return [], {"ok": False, "exhausted": False, "full_slate": False,
+                    "outcome": "schema", "cache_slot": slot}
+    items = [j for j in found if isinstance(j, dict)]
+    original_times = [_cutshort_objectid_time(j.get("_id") or j.get("id"), now=now)
+                      for j in items]
+    original_times = [value for value in original_times if value is not None]
+    current = now or datetime.now(timezone.utc)
+    current = (current.replace(tzinfo=timezone.utc) if current.tzinfo is None
+               else current.astimezone(timezone.utc))
+    useful_edge_open = bool(original_times and max(original_times) >= current - timedelta(hours=24))
+    return items, {"ok": True, "exhausted": not items,
+                   "full_slate": len(items) >= 50 and useful_edge_open,
+                   "outcome": "changed" if items else "empty", "cache_slot": slot}
 
 
 def _cutshort_row(j):
     cd = j.get("companyDetails") or {}
-    return {"id": j.get("id") or j.get("jobId"), "title": j.get("headline", ""),
+    native_id = j.get("_id") or j.get("id") or j.get("jobId")
+    created = _cutshort_objectid_time(native_id)
+    refreshed, refreshed_raw = _cutshort_posted_date(j)
+    duties = j.get("sanitizedComment") or ""
+    return {"id": native_id, "title": j.get("headline", ""),
             "company": cd.get("name") or cd.get("companyName") or "",
             "location": ", ".join(str(l) for l in (j.get("locations") or [])),
             "url": j.get("publicUrl", ""), "exp": _cutshort_exp(j.get("expRange")),
-            "published": None, "job_type": None,
+            "published": created, "source_created_at": created,
+            "source_refreshed_at": refreshed, "source_posted_value": refreshed_raw,
+            "job_type": None,
+            "role_evidence_raw": duties, "role_evidence_source": "cutshort_listing_json",
             "extra": " ".join(j.get("allSkills") or [])[:400], "src": "cutshort",
             "india_context": True}
 
@@ -547,7 +631,7 @@ def max_pages_for(source, kind):
     if source == "unstop":
         return int(_cfg("NICHE_UNSTOP_MAX_PAGES", 40))
     if source == "cutshort":
-        return 1                                   # ?page=N does not paginate; SSR renders p1
+        return int(_cfg("NICHE_CUTSHORT_MAX_PAGES", 80))
     if kind == "internships":
         return int(_cfg("NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES", 20))
     return int(_cfg("NICHE_INTERNSHALA_MAX_PAGES", 100))
@@ -637,18 +721,7 @@ def fetch_target(session, target, filter_new):
         if source == "unstop":
             row = _unstop_row(it, kind)
         elif source == "cutshort":
-            # Held, not emitted: the listing has no date field at all, and a job with no date
-            # can never pass the delivery gate. Carry the parsed row forward so the detail pass
-            # can emit it complete rather than re-fetching this listing.
             row = _cutshort_row(it)
-            row["url_hash"] = h
-            row.update({"_retrieval_target_id": target.get("id"),
-                        "_retrieval_query": slug,
-                        "_retrieval_query_kind": target.get("query_kind"),
-                        "_retrieval_vocabulary_version": target.get("vocabulary_version"),
-                        "_retrieval_role_id": target.get("canonical_role_id")})
-            deferred.append((h, u, json.dumps(row)))
-            continue
         else:
             row = _internshala_card(it, internship=(kind == "internships"))
         if not row or not row.get("url") or not row.get("title"):

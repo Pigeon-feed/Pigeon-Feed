@@ -59,6 +59,41 @@ class AtsAdapter:
         from src.registry import boards as registry
         from src.sources.ats import FETCHERS, ATS_SOURCE
         from src.pipeline.location_contract import parse_location
+        from src.pipeline.freshness import evaluate as evaluate_freshness
+        from src.sources.ats import _epoch_or_iso
+
+        def _to_raw_job(j, board, company):
+            title = str(j.get("title") or "").strip()
+            loc = str(j.get("location") or "").strip()
+            published = j.get("published")
+            if published is not None and not hasattr(published, "timestamp"):
+                published = _epoch_or_iso(published)
+            code = (board.get("id") or "").split(":", 1)[0]
+            return RawJob(
+                title=title, url=j.get("url") or "",
+                company=company or board.get("company_name") or "",
+                location=loc, job_type=j.get("job_type"), published=published,
+                experience=j.get("experience"), source=ATS_SOURCE.get(code, code),
+                source_tag=board.get("board_url") or f"ats:{code}",
+                role_evidence_raw=(j.get("role_evidence_raw") or "")[:8000],
+                role_evidence_source=j.get("role_evidence_source"),
+                raw_title=title, raw_location=loc, location_source="source",
+                structured_places=j.get("structured_places"), work_mode=j.get("work_mode"),
+                remote_scope=j.get("remote_scope"),
+                allowed_country_codes=j.get("allowed_country_codes"),
+                india_context=bool(j.get("india_context")),
+                source_listing_id=(str(j.get("id")) if j.get("id") is not None else None),
+                source_account_id=f"{code}:{board.get('slug', '')}", identity_required=True,
+                canonical_apply_url=j.get("canonical_apply_url"),
+                employer_requisition_id=j.get("employer_requisition_id"),
+                source_posted_value=(str(j.get("source_posted_value"))
+                                     if j.get("source_posted_value") is not None else None),
+                publication_precision=j.get("publication_precision"),
+                publication_provenance=j.get("publication_provenance"),
+                retrieval_target_id=str(board.get("id") or f"{code}:{board.get('slug', '')}"),
+                retrieval_query=board.get("slug"), retrieval_query_kind="board_feed",
+                retrieval_vocabulary_version="ats-board-catalog/v1",
+            )
 
         # `is not None`, not `or`: max_boards=0 means "fetch no boards" but fell through to
         # the full 800 -- the opposite of what the caller asked for.
@@ -150,7 +185,7 @@ class AtsAdapter:
                         "classification_version": classification_version,
                         "snapshot_fingerprint": snapshot_fingerprint}
 
-            raws, seen, tech_count = [], set(), 0
+            raws, detail_debts, seen, tech_count = [], [], set(), 0
             newest_pub = None
             # Gate accounting. `is_india` rejects the overwhelming majority of every board
             # (a US-heavy Greenhouse board can be 100% not_india) and used to be counted
@@ -191,33 +226,19 @@ class AtsAdapter:
                     except Exception:
                         pass
 
-                raws.append(RawJob(
-                    title=title, url=url,
-                    company=company or b.get("company_name") or "",
-                    location=loc, job_type=j.get("job_type"),
-                    published=pub,   # real date or None (fetchers never fake now())
-                    experience=j.get("experience"),
-                    source=ATS_SOURCE.get(code, code),
-                    source_tag=b.get("board_url") or f"ats:{code}",
-                    role_evidence_raw=(j.get("role_evidence_raw") or "")[:8000],
-                    role_evidence_source=j.get("role_evidence_source"),
-                    raw_title=title, raw_location=loc, location_source="source",
-                    structured_places=j.get("structured_places"),
-                    work_mode=j.get("work_mode"), remote_scope=j.get("remote_scope"),
-                    allowed_country_codes=j.get("allowed_country_codes"),
-                    india_context=bool(j.get("india_context")),
-                    source_listing_id=(str(j.get("id")) if j.get("id") is not None else None),
-                    source_account_id=f"{code}:{b.get('slug', '')}", identity_required=True,
-                    canonical_apply_url=j.get("canonical_apply_url"),
-                    employer_requisition_id=j.get("employer_requisition_id"),
-                    source_posted_value=(str(j.get("source_posted_value"))
-                                         if j.get("source_posted_value") is not None else None),
-                    publication_precision=j.get("publication_precision"),
-                    publication_provenance=j.get("publication_provenance"),
-                    retrieval_target_id=str(b.get("id") or f"{code}:{b.get('slug', '')}"),
-                    retrieval_query=b.get("slug"), retrieval_query_kind="board_feed",
-                    retrieval_vocabulary_version="ats-board-catalog/v1",
-                ))
+                raw = _to_raw_job(j, b, company)
+                detail_spec = j.get("_detail_spec")
+                if detail_spec:
+                    freshness = evaluate_freshness(raw)
+                    if (location_facts.india_eligibility != "eligible" or
+                            freshness.decision != "fresh" or not raw.source_listing_id):
+                        continue
+                    detail_debts.append({"job": j, "board": b, "company": company,
+                                         "detail_spec": detail_spec,
+                                         "deliverable_until": freshness.deliverable_until.isoformat()
+                                         if freshness.deliverable_until else None})
+                else:
+                    raws.append(raw)
 
             # Fail-open (guardrail #2): metrics must never cost a board its jobs.
             metrics.record_gate("ats", ATS_SOURCE.get(code, code),
@@ -228,7 +249,8 @@ class AtsAdapter:
             tech_heavy = (total_jobs >= 5 and tech_count >= 5
                           and (tech_count / max(total_jobs, 1)) >= 0.30)
 
-            return {"board": b, "raws": raws, "india_count": tech_count, "total": total_jobs,
+            return {"board": b, "raws": raws, "detail_debts": detail_debts,
+                    "india_count": tech_count, "total": total_jobs,
                     "ok": True, "outcome": "empty" if not total_jobs else "changed",
                     "last_india_seen": newest_pub,
                     "tech_heavy": tech_heavy, "etag_changed": True,
@@ -244,6 +266,18 @@ class AtsAdapter:
             # in_current_context: raw executor threads don't inherit contextvars -> keep run_id
             results = list(ex.map(in_current_context(_fetch_board), due))
 
+        from src.registry import detail_work
+        for result in results:
+            for debt in result.get("detail_debts", []):
+                job, board = debt["job"], debt["board"]
+                code = (board.get("id") or "").split(":", 1)[0]
+                listing_key = f"{code}:{board.get('slug','')}:{job.get('id')}"
+                fingerprint = hashlib.sha256(
+                    repr((job.get("title"), job.get("location"), job.get("published"),
+                          job.get("job_type"))).encode("utf-8")
+                ).hexdigest()
+                detail_work.enqueue("ats", listing_key, fingerprint, debt)
+
         out, seen = [], set()
         for r in results:
             for rj in r["raws"]:
@@ -251,6 +285,33 @@ class AtsAdapter:
                     continue
                 seen.add(rj.url)
                 out.append(rj)
+        # Compatibility drain until Phase 4's shared dispatcher owns these units.  It is
+        # bounded, durable, and item-isolated: a failed detail is retried without blocking the
+        # other listings in its discovery batch.
+        from datetime import datetime, timezone
+        from src.sources.ats import fetch_ats_detail
+        detail_limit = int(getattr(Config, "ATS_DETAIL_UNITS_PER_TICK", 80))
+        for work in detail_work.claim("ats", detail_limit):
+            payload = work["payload"]
+            boundary = _epoch_or_iso(payload.get("deliverable_until"))
+            if boundary is not None and datetime.now(timezone.utc) > boundary:
+                detail_work.settle(work["work_key"], "freshness_expired")
+                continue
+            update, status = fetch_ats_detail(payload.get("detail_spec") or {})
+            if status == "retry":
+                detail_work.retry(work["work_key"], error="detail_fetch_failed")
+                continue
+            if status == "permanent":
+                detail_work.settle(work["work_key"], "permanent_failure")
+                continue
+            job = dict(payload.get("job") or {})
+            job.update(update or {})
+            raw = _to_raw_job(job, payload.get("board") or {}, payload.get("company"))
+            if raw.url and raw.title:
+                out.append(raw)
+            detail_work.settle(work["work_key"],
+                               "complete" if (update or {}).get("role_evidence_raw")
+                               else "complete_empty")
         # one batched write back to the registry (tiering/backoff) -- never per-thread.
         registry.record_board_results("ats", results)
         return out

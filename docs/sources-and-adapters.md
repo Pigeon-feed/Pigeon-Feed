@@ -105,19 +105,18 @@ registry in **one batched transaction**.
   format for every row — falling back to DD/MM only if the board is entirely ambiguous. Guessing
   per-row mis-dates by up to ~11 months whenever both parts are ≤12, and a fresh job read as
   stale is dropped by the freshness gate — the same failure mode as the Ashby `publishedAt` bug.
-- **Greenhouse enabled-JD experience parse:** Greenhouse is fetched with `?content=true` and the
-  JD HTML is run through `extract_experience_from_jd` (Lever/Ashby/Workable/Breezy do the same
-  with their description fields).
+- **Selective durable details:** Greenhouse, SmartRecruiters, and Workable list rows are cheap.
+  Only India/fresh candidates create idempotent SQLite `detail_work` units; their descriptions are
+  fetched in a bounded drain and converted to `RawJob` independently. Lever and Ashby already
+  carry duties in their list payload. See
+  [bounded discovery and details](./bounded-discovery-and-details.md).
 - **ETag / 304 conditional GET** where supported (Greenhouse, Lever, Ashby, SmartRecruiters,
   Breezy): sends `If-None-Match`. A 304 is accepted only when the registry already has a complete
   snapshot produced by the same validator scope and classification version; it preserves that
   snapshot and advances cadence. Otherwise the stale validator is cleared and a full response is
   required. Workable/Keka/Zoho/greytHR/Zappyhire have no ETag support (always full fetch).
-- **SmartRecruiters N+1 avoidance:** a per-posting detail GET is spent **only** when the
-  structured `experienceLevel` didn't resolve **and** the posting passes the India gate —
-  paced serially with jitter (`0.2–0.6s`), and bounded by `ATS_SR_MAX_DETAIL_FETCHES=40` per
-  board. This avoids a detail GET for every posting (incl. non-India/non-tech) and the
-  IP-throttle that would follow.
+- **No board-local N+1 loop:** SmartRecruiters details are durable per-listing work, not the first
+  N rows of each board. One failure retries only that posting and cannot block its siblings.
 - **Per-board pagination (`ATS_MAX_PAGES_PER_BOARD=30`).** A fetcher must never return only the
   API's first page. SmartRecruiters caps at 100/response and Zappyhire at 50; both now loop on
   `offset`/`page` until a short page, no new ids, the declared total, or the cap — and log
@@ -142,11 +141,11 @@ Transport is `curl_cffi` with Chrome impersonation. Boards from the registry; ou
 - **Thread-local curl_cffi sessions:** curl_cffi sessions are **not thread-safe**, so each pool
   thread gets its own via `threading.local()` (sharing one across threads was the original bug
   here).
-- **Serial JD fetch with jitter:** after India filtering, the short surviving list gets JD
-  detail GETs run **serially on the caller's own thread and session** (`0.3–1.0s` jitter) —
-  deliberately *not* a nested pool. All detail GETs hit the same throttling host, so serial +
-  jitter is gentler; cross-board concurrency is the outer pool's job. Dates come from the
-  listing's "Posted N Days Ago" via `parse_relative_date`.
+- **Durable job details:** after cheap India and preliminary-freshness checks, each listing becomes
+  an idempotent `detail_work` row. The bounded compatibility drain fetches the final `startDate`,
+  locations, and duties independently; a failed item cannot block a board or disappear on restart.
+  The list's "Posted N Days Ago" is an early rejection hint only and is never stored as source
+  truth.
 
 ### JobSpy ([`adapters/jobspy.py`](../src/adapters/jobspy.py))
 
@@ -236,7 +235,7 @@ the `__NEXT_DATA__` Apollo state, and dates from the `liveStartAt` epoch. OFF by
 
 ### Niche ([`adapters/niche.py`](../src/adapters/niche.py) + [`sources/niche.py`](../src/sources/niche.py))
 
-Unstop (public JSON), Cutshort (Next.js `__NEXT_DATA__` blob), Internshala (server-rendered
+Unstop (public JSON), Cutshort (official webpage JSON), Internshala (server-rendered
 HTML, currently iterated over technology-oriented slugs). India-native, HTTP-only (one shared curl_cffi session,
 no browser/proxy). `_pub` handles Unstop's `GMT+0530` stamp, ISO (naive = UTC), then
 relative-date, else `None`.
@@ -248,9 +247,9 @@ relative-date, else `None`.
 - **Empty vs unreachable.** `SourceUnreachable` (page 1 dead everywhere) is distinguished from an
   empty listing; a later-page failure keeps what was collected. One dead platform can't cost the
   other two, but a total outage raises so the circuit breaker counts it.
-- **Cutshort dates cost a detail GET.** The listing carries no date field; the date lives on each
-  job's page as JSON-LD `datePosted`. Bounded by `NICHE_CUTSHORT_DETAIL_BUDGET` and rotated per
-  run so successive runs sweep the corpus.
+- **Cutshort is one-stage JSON.** The native ObjectId supplies immutable creation time,
+  `postedDate` is retained separately as refresh time, and `sanitizedComment` supplies duties.
+  No routine per-job detail request remains.
 - **`source_scoped = False`.** This legacy field remains false. Each job carries the platform's
   skills in `RawJob.extra`; the query or slug that found a job is provenance, not a role label.
 
@@ -289,9 +288,9 @@ relative-date, else `None`.
   India; India-native sources must not be (their "Remote" is India-remote). Applying the gate at
   the fetch boundary — not in the pipeline — is what keeps both foreign-remote-eligible and
   small-Indian-company jobs.
-- **N+1 avoidance and gentle pacing.** Detail GETs (SmartRecruiters experience, Workday JDs) are
-  spent only on postings that already passed the India gate, and paced serially with jitter against
-  the same host — precisely to avoid the N+1 blowup and IP throttling.
+- **Durable N+1 control.** Mandatory details are spent only after cheap list-stage gates and are
+  leased from a bounded persistent queue. Completion is cached by source identity and revision;
+  retries are isolated and capped.
 - **Word-bounded regex, never substring.** `is_india` and the intern/fresher patterns are
   boundary-anchored (the airport-code removal above is the canonical example). An agent must not
   relax these to substring matches.

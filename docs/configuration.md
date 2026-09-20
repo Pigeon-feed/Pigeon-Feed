@@ -221,7 +221,7 @@ once, which is what produced the periodic CPU spikes.
 | `ATS_TICK_MINUTES` / `ATS_MAX_BOARDS_PER_RUN` / `ATS_FETCH_WORKERS` | `2.0` / `80` / `8` | 57,600 board-fetches against ~37,900 boards |
 | `WORKDAY_TICK_MINUTES` / `WORKDAY_MAX_BOARDS_PER_RUN` / `WORKDAY_FETCH_WORKERS` | `10.0` / `8` / `4` | 1,152 against ~76 boards |
 | `NICHE_TICK_MINUTES` / `NICHE_MAX_TARGETS_PER_TICK` | `2.0` / `8` | 5,760 listing pages |
-| `NICHE_CUTSHORT_DETAIL_PER_TICK` | `3` | Cutshort's date lives on each job's own page. |
+| `NICHE_CUTSHORT_DETAIL_PER_TICK` | `0` | Legacy compatibility knob. Official Cutshort JSON now carries creation, refresh, and duties. |
 | `JOBSPY_TICK_MINUTES` | `60.0` | Not queue-backed yet, so still whole-run. |
 | `SOURCE_MISFIRE_GRACE_CYCLES` | `1.0` | How late a tick may start and still run, as a multiple of its interval. APScheduler's default is 1 second, which drops any run that cannot start instantly. |
 
@@ -254,11 +254,14 @@ once, which is what produced the periodic CPU spikes.
 | `ATS_ENUM_CAP` / `WORKDAY_ENUM_CAP` | `2500` / `1500` | Slugs enumerated per host from Common Crawl during registry refresh. |
 | `ATS_MAX_PAGES_PER_BOARD` | `30` | Several ATS APIs cap a response, so without an offset loop a big board is silently truncated. |
 | `ATS_SR_COUNTRY` | `"in"` | SmartRecruiters server-side India scope: pages ~670 instead of ~5,700 on a big board. |
-| `ATS_SR_MAX_DETAIL_FETCHES` | `40` | Caps the SmartRecruiters per-posting JD fetch (an N+1). |
+| `ATS_DETAIL_UNITS_PER_TICK` | `80` | Maximum durable ATS detail debts drained per adapter tick; it limits requests, never matched jobs. |
+| `WORKDAY_DETAIL_UNITS_PER_TICK` | `80` | Maximum durable Workday detail debts drained per adapter tick. |
+| `ATS_SR_MAX_DETAIL_FETCHES` | `0` | Legacy compatibility only; SmartRecruiters now uses the shared ATS detail ledger. |
 | `JOBSPY_HOURS_OLD` | `48` | JobSpy's own recency filter. |
 | `NICHE_UNSTOP_MAX_PAGES` | `40` | Page-discovery rails. Not coverage settings — the tier policy keeps deep pages cheap; these only stop discovery growing without bound. |
 | `NICHE_INTERNSHALA_MAX_PAGES` | `100` | |
 | `NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES` | `20` | |
+| `NICHE_CUTSHORT_MAX_PAGES` | `80` | Safety rail for official Cutshort JSON pagination. |
 
 ## 9. Dedup ledger
 

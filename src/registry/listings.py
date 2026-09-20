@@ -559,6 +559,26 @@ def retire_unresolved(url_hashes, reason=""):
     return n
 
 
+def discard_unresolved_source(source):
+    """Drop an obsolete two-step queue after its replacement can emit complete rows.
+
+    Cutshort's official JSON migration is the first caller.  Deleting only unresolved cache
+    rows lets those URLs be rediscovered with native ID, both clocks, and duties; resolved rows
+    retain their normal duplicate protection.
+    """
+    with rdb._lock:
+        conn = rdb.connect()
+        n = conn.execute(
+            f"DELETE FROM {SEEN} WHERE source=? AND resolved=0", (str(source),)
+        ).rowcount or 0
+        conn.commit()
+    if n:
+        logger.info("Discarded obsolete unresolved listing queue", extra={
+            "event": "listing_unresolved_migrated", "service": "Registry",
+            "source": str(source), "removed": n})
+    return n
+
+
 def prune_seen(ttl_days=None, now=None):
     """Drop cache entries not seen for `ttl_days`, so a URL is re-processed periodically.
 

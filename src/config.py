@@ -242,11 +242,13 @@ class Config:
     ATS_TICK_MINUTES = 2.0
     ATS_MAX_BOARDS_PER_RUN = 80
     ATS_FETCH_WORKERS = 8
+    ATS_DETAIL_UNITS_PER_TICK = 80
 
     # workday is ~76 boards, not ~37,900. A longer tick is fine because the batch is small.
     WORKDAY_TICK_MINUTES = 10.0
     WORKDAY_MAX_BOARDS_PER_RUN = 8
     WORKDAY_FETCH_WORKERS = 4
+    WORKDAY_DETAIL_UNITS_PER_TICK = 80
     # Completeness rail, not a target depth. Workday pagination stops at the reported total or
     # an empty/short page; this only protects against a broken tenant that paginates forever.
     WORKDAY_MAX_PAGES_PER_BOARD = 50
@@ -257,8 +259,10 @@ class Config:
     # One request per tick is reserved for a candidate query so a mature queue cannot starve
     # coverage discovery. This limits source requests only; it never caps matched jobs.
     NICHE_PROBE_TARGETS_PER_TICK = 1
-    # Cutshort's date lives on each job's own page, so it costs one GET per job.
-    NICHE_CUTSHORT_DETAIL_PER_TICK = 3
+    # Cutshort's official listing JSON carries native identity, clocks, and duties.  Routine
+    # detail calls are therefore zero; this legacy knob remains accepted but unused.
+    NICHE_CUTSHORT_DETAIL_PER_TICK = 0
+    NICHE_CUTSHORT_MAX_PAGES = 80
 
     # jobspy: one target per (term x location x site), with SEPARATE budgets because the two
     # halves consume different resources. Indeed costs only time; LinkedIn and Naukri share one
@@ -372,9 +376,9 @@ class Config:
     # SmartRecruiters server-side India scope: "in" pages ~670 instead of ~5,700 on a big
     # board. "" fetches unscoped and lets is_india() filter it (complete, far more requests).
     ATS_SR_COUNTRY = "in"
-    # Caps the SmartRecruiters per-posting JD fetch (an N+1, each sleeping 0.2-0.6s).
-    # Postings past the budget keep their structured experienceLevel, just no JD fallback.
-    ATS_SR_MAX_DETAIL_FETCHES = 40
+    # Legacy compatibility only. SmartRecruiters details are now durable work units governed by
+    # ATS_DETAIL_UNITS_PER_TICK and no longer truncate after the first N postings on a board.
+    ATS_SR_MAX_DETAIL_FETCHES = 0
 
     # JobSpy's own recency filter, in hours. Sized to the pace tier with a safety factor: a small
     # window returns few rows, which means fewer pages, which is both faster to detect AND less

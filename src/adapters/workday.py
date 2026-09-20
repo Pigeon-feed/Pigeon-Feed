@@ -143,59 +143,28 @@ class WorkdayAdapter:
                         "classification_version": INDIA_CLASSIFICATION_VERSION,
                         "snapshot_fingerprint": snapshot_fingerprint}
 
-            # Fetch JDs for passing jobs (concurrent, batched with jitter)
-            if passing:
-                try:
-                    from src.sources.workday import fetch_workday_jds
-                    fetch_workday_jds(_thread_session(), b["host"], b["tenant"], b["site"], passing)
-                except Exception:
-                    # Per-JD failures are already absorbed inside fetch_workday_jd, so reaching
-                    # here means something systemic (session/import/host-wide). Jobs still ship
-                    # without experience -- but silently dropping it for EVERY posting on the
-                    # board, with no log line, made that outage invisible.
-                    logger.warning("workday JD enrichment failed for the whole board", extra={
-                        "service": "WorkdayAdapter", "operation": "fetch_jds",
-                        "event_category": "source", "status": "error",
-                        "board_host": b.get("host", ""), "board_tenant": b.get("tenant", ""),
-                        "jobs_without_experience": len(passing)}, exc_info=True)
-
+            detail_debts = []
             for p in passing:
-                pub = p.get("published")
-                if pub:
-                    try:
-                        from src.sources.ats import _epoch_or_iso
-                        pub = _epoch_or_iso(pub)
-                        pub_epoch = int(pub.timestamp()) if pub else None
-                        if pub_epoch is not None and (newest_pub is None or pub_epoch > newest_pub):
-                            newest_pub = pub_epoch
-                    except Exception:
-                        pub = None
-                raws.append(RawJob(
-                    title=p["title"], url=p["url"], company=b.get("company_name", ""),
-                    location=p["loc"] or "", job_type=None,
-                    published=pub, experience=p.get("experience"),
-                    source="myworkdayjobs.com", source_tag=b.get("host", "workday"),
-                    role_evidence_raw=(p.get("role_evidence_raw") or "")[:8000],
-                    role_evidence_source=p.get("role_evidence_source"),
-                    raw_title=p["title"], raw_location=p["loc"], location_source="source",
-                    structured_places=p.get("structured_places"), work_mode=p.get("work_mode"),
-                    source_listing_id=p.get("_externalPath") or None,
-                    source_account_id=f"{b.get('host')}:{b.get('tenant')}:{b.get('site')}",
-                    identity_required=True,
-                    source_posted_value=str(p.get("source_posted_value") or "") or None,
-                    publication_precision="day",
-                    publication_provenance="workday.jobPostingInfo.startDate",
-                    retrieval_target_id=str(b.get("id") or
-                                            f"{b.get('host')}:{b.get('tenant')}:{b.get('site')}"),
-                    retrieval_query="India", retrieval_query_kind="board_feed",
-                    retrieval_vocabulary_version="workday-board-catalog/v1",
-                ))
+                preliminary = parse_relative_date(str(p.get("source_posted_value") or ""))
+                if preliminary is not None:
+                    from datetime import datetime, timezone, timedelta
+                    age = datetime.now(timezone.utc) - preliminary
+                    if age > timedelta(hours=48) or age < -timedelta(minutes=5):
+                        continue
+                if not p.get("_externalPath"):
+                    continue
+                detail_debts.append({"job": p, "board": b,
+                                     "detail_spec": {"provider": "workday",
+                                         "host": b.get("host"), "tenant": b.get("tenant"),
+                                         "site": b.get("site"),
+                                         "external_path": p.get("_externalPath")}})
 
             # Tech-heavy heuristic (same as ATS adapter)
             tech_heavy = (total >= 5 and tech_count >= 5
                           and (tech_count / max(total, 1)) >= 0.30)
 
-            return {"board": b, "raws": raws, "india_count": len(raws), "total": total,
+            return {"board": b, "raws": raws, "detail_debts": detail_debts,
+                    "india_count": len(passing), "total": total,
                     "ok": True, "outcome": "empty" if not total else "changed",
                     "last_india_seen": newest_pub,
                     "tech_heavy": tech_heavy, "etag_changed": True, "etag": None,
@@ -217,7 +186,20 @@ class WorkdayAdapter:
             key = ((rep.get("host") or "").lower(), (rep.get("tenant") or "").lower(),
                    (rep.get("site") or "").lower())
             for b in groups[key]:
-                results.append(res if b is rep else {**res, "board": b, "raws": []})
+                results.append(res if b is rep else {**res, "board": b, "raws": [],
+                                                     "detail_debts": []})
+
+        from src.registry import detail_work
+        for result in results:
+            for debt in result.get("detail_debts", []):
+                board, job = debt["board"], debt["job"]
+                account = f"{board.get('host')}:{board.get('tenant')}:{board.get('site')}"
+                listing_key = f"{account}:{job.get('_externalPath')}"
+                fingerprint = hashlib.sha256(
+                    repr((job.get("title"), job.get("loc"),
+                          job.get("source_posted_value"))).encode("utf-8")
+                ).hexdigest()
+                detail_work.enqueue("workday", listing_key, fingerprint, debt)
 
         out, seen = [], set()
         for r in results:
@@ -226,5 +208,51 @@ class WorkdayAdapter:
                     continue
                 seen.add(rj.url)
                 out.append(rj)
+        from datetime import datetime, timezone
+        from src.sources.ats import _epoch_or_iso
+        from src.sources.workday import fetch_workday_jd_detail
+        detail_limit = int(getattr(Config, "WORKDAY_DETAIL_UNITS_PER_TICK", 80))
+        for work in detail_work.claim("workday", detail_limit):
+            payload = work["payload"]
+            spec = payload.get("detail_spec") or {}
+            detail = fetch_workday_jd_detail(
+                _thread_session(), spec.get("host"), spec.get("tenant"), spec.get("site"),
+                spec.get("external_path"),
+            )
+            if not detail:
+                detail_work.retry(work["work_key"], error="detail_fetch_failed")
+                continue
+            published = _epoch_or_iso(detail.get("published"))
+            if published is None:
+                detail_work.settle(work["work_key"], "complete_empty")
+                continue
+            job, board = dict(payload.get("job") or {}), payload.get("board") or {}
+            job.update(detail)
+            loc = str(job.get("loc") or "")
+            raw = RawJob(
+                title=job.get("title") or "", url=job.get("url") or "",
+                company=board.get("company_name", ""), location=loc, job_type=None,
+                published=published, experience=job.get("experience"),
+                source="myworkdayjobs.com", source_tag=board.get("host", "workday"),
+                role_evidence_raw=(job.get("role_evidence_raw") or "")[:8000],
+                role_evidence_source=job.get("role_evidence_source"),
+                raw_title=job.get("title") or "", raw_location=loc,
+                location_source="source", structured_places=job.get("structured_places"),
+                work_mode=job.get("work_mode"),
+                source_listing_id=job.get("_externalPath") or None,
+                source_account_id=(f"{board.get('host')}:{board.get('tenant')}:"
+                                   f"{board.get('site')}"), identity_required=True,
+                source_posted_value=str(job.get("source_posted_value") or "") or None,
+                publication_precision="day",
+                publication_provenance="workday.jobPostingInfo.startDate",
+                retrieval_target_id=str(board.get("id") or ""), retrieval_query="India",
+                retrieval_query_kind="board_feed",
+                retrieval_vocabulary_version="workday-board-catalog/v1",
+            )
+            # Final detail truth can narrow location or date.  Let the central pipeline make
+            # the authoritative decision; the preliminary listing clock only saved stale calls.
+            out.append(raw)
+            detail_work.settle(work["work_key"],
+                               "complete" if raw.role_evidence_raw else "complete_empty")
         registry.record_board_results("workday", results)
         return out

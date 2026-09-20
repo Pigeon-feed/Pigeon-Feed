@@ -25,7 +25,10 @@ under one APScheduler `AsyncIOScheduler` with a **bounded blocking thread pool**
 ```
 
 1. **Fetch** — a [source adapter](./sources-and-adapters.md) pulls `[RawJob]` from a platform.
-   Fetch-only: no DB, no push.
+   Fetch-only with one explicit exception: providers that require mandatory job detail first
+   persist small continuation records in the local SQLite `detail_work` ledger. The bounded
+   list/detail flow is documented in [bounded discovery and details](./bounded-discovery-and-details.md).
+   Adapters still do not write Mongo or push.
 2. **Ingest** — [`pipeline.ingest`](./pipeline-and-filtering.md) runs cheap source-truth gates,
    one bulk novelty lookup, scam rejection, deterministic normalization/evidence extraction, and
    exact listing/revision writes. It is the **single writer** of structured `jobs`; no semantic

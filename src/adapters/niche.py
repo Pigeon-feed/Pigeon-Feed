@@ -195,17 +195,9 @@ class NicheAdapter:
             try_admin_alert(lambda c: c.send_listing_starvation_alert(streak, rows_seen, hours))
 
     def _resolve_deferred(self, session, listings, ns):
-        """Spend this tick's detail budget on listings whose date we still do not have."""
-        if self.detail_budget <= 0:
-            return []
-        rows, resolved = ns.resolve_cutshort_dates(session, self.detail_budget)
-        out = []
-        for r in rows:
-            job = self._to_raw(r, "cutshort")
-            if job is not None:
-                out.append(job)
-        self._pending_resolved.extend(resolved)
-        return out
+        """Retire the obsolete Cutshort detail queue without issuing detail requests."""
+        listings.discard_unresolved_source("cutshort")
+        return []
 
     def _to_raw(self, r, src) -> Optional[RawJob]:
         from src.sources.niche import SRC_DOMAIN, _pub
@@ -251,9 +243,12 @@ class NicheAdapter:
             source_account_id=tag, identity_required=True,
             source_posted_value=(str(r.get("source_posted_value"))
                                  if r.get("source_posted_value") is not None else None),
+            source_created_at=r.get("source_created_at"),
+            source_refreshed_at=r.get("source_refreshed_at"),
             publication_precision="exact",
-            publication_provenance=("internshala.url_epoch" if tag == "internshala"
-                                    else f"{tag}.published"),
+            publication_provenance=("internshala.url_epoch" if tag == "internshala" else
+                                    "cutshort.object_id" if tag == "cutshort" else
+                                    f"{tag}.published"),
             retrieval_target_id=r.get("_retrieval_target_id"),
             retrieval_query=r.get("_retrieval_query"),
             retrieval_query_kind=r.get("_retrieval_query_kind"),

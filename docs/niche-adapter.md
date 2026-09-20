@@ -17,7 +17,7 @@ Files: [`src/adapters/niche.py`](../src/adapters/niche.py) (the `SourceAdapter` 
 | Platform | Transport | Corpus (measured 2026-07-29) | Date source |
 |---|---|---|---|
 | Unstop | public JSON API (`/api/public/opportunity/search-result`) | ~1,000 jobs + ~770 internships | `approved_date` |
-| Cutshort | `__NEXT_DATA__` blob scraped from the SSR HTML | ~470 unique across 18 skill slugs | detail-page JSON-LD `datePosted` |
+| Cutshort | official webpage JSON (`backend-api/webpage/jobs`) | historical ~470 unique across 18 skill slugs | native ObjectId creation clock; `postedDate` retained as refresh only |
 | Internshala `/jobs/` | server-rendered HTML, per tech-category slug | ~4,400 unique across 6 categories | `.detail-row-2` relative date |
 | Internshala `/internships/` | same markup, different tree | ~900+ across 24 slugs (page 1 alone) | `.detail-row-2` relative date |
 
@@ -59,8 +59,7 @@ It is also far fresher in absolute terms — 52–76% of its cards were posted w
 so it costs a slug list and a page cap and no new parsing.
 
 `FRESH_MODE` does *not* shorten the walk for this adapter (it does for JobSpy/Naukri, whose
-sources *are* recency-ordered). It only zeroes Cutshort's detail-date budget, which is the one
-genuinely expensive part of a run.
+sources *are* recency-ordered). Cutshort no longer has a separate detail-date budget.
 
 Bounds live in config as safety rails, not as coverage tuning:
 
@@ -68,8 +67,9 @@ Bounds live in config as safety rails, not as coverage tuning:
 |---|---|---|
 | `NICHE_UNSTOP_MAX_PAGES` | 40 | Unstop reports `last_page` (34 / 26) and stops there; the rail is never normally reached. |
 | `NICHE_INTERNSHALA_MAX_PAGES` | 100 | What actually bounds the `/jobs/` walk (no page count is published). |
-| `NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES` | 6 | The `/internships/` tree is recency-ordered, so this is a *coverage* setting, not a rail — page 5 is already a week old. |
-| `NICHE_CUTSHORT_DETAIL_BUDGET` | 80 | Detail GETs per run for date resolution. |
+| `NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES` | 20 | The `/internships/` tree is recency-ordered; this ceiling covers the observed tree and prevents a broken paginator from running forever. |
+| `NICHE_CUTSHORT_MAX_PAGES` | 80 | Completeness rail for the official JSON paginator. |
+| `NICHE_CUTSHORT_DETAIL_PER_TICK` | 0 | Legacy compatibility only; the official list response now contains the required truth. |
 
 Either page cap set to **0** skips that tree entirely — the supported way to run one without the
 other.
@@ -129,14 +129,11 @@ ISO — it is `2026-07-29 00:38:24 GMT+0530` — which a bare `fromisoformat` re
 dedicated pattern in `_pub`. `posting_date` is present in the schema but empty in practice.
 Result: **100% of Unstop rows carry a real date.**
 
-**Cutshort — a bounded detail pass.** The listing payload carries no date key of any kind, and a
-job with `published=None` can never be delivered (Mongo's `$gte` matches neither `null` nor a
-missing field). The date exists only on the job's own page, in both the JSON-LD `JobPosting`
-block and the page's `__NEXT_DATA__` — one regex covers both. Detail GETs are capped by
-`NICHE_CUTSHORT_DETAIL_BUDGET` and paced with jitter against the single host, the same
-N+1-avoidance shape as `ATS_SR_MAX_DETAIL_FETCHES`. Because there is no recency order to exploit,
-the budget window **rotates on the clock**, so successive runs sweep the corpus instead of
-re-dating the same head forever. A failed detail fetch leaves `None` — never a guess.
+**Cutshort — two source clocks from official JSON.** The official webpage JSON supplies a native
+24-hex job id, `jobFactSummary.postedDate`, and `sanitizedComment`. The ObjectId timestamp becomes
+`source_created_at` and is the only freshness/delivery clock; `postedDate` becomes
+`source_refreshed_at` for audit. An employer refresh therefore cannot launder an old opening into
+the 24-hour delivery window. Duties arrive in the same response, so routine detail GETs are zero.
 
 **Internshala — the row that carries it.** The relative date is read from `.detail-row-2` and
 matched at the front of that element's own text. Reading it from the whole card would let the
@@ -152,10 +149,10 @@ carry a date;** the remainder genuinely show none.
 `jobDetail.type == "wfh"`), `seo_url`. Experience: internships and any `fresher`/`student`
 eligibility filter → `Entry-level`, else `jobDetail.min_experience` → `"N+ years"`.
 
-**Cutshort.** `_deep_find_jobs` walks the `__NEXT_DATA__` tree for a list whose members carry both
-`headline` and `publicUrl` — resilient to Next.js reshuffling its prop tree. Pagination via
-`?page=N` does not work (SSR always renders page 1), so the fetcher iterates 18 skill slugs and
-dedups by URL; a job listed under several skills collapses to one.
+**Cutshort.** `_cutshort_page` calls the official JSON endpoint for each skill slug and page, with
+a deterministic hourly cache slot. `_cutshort_row` preserves native identity, both clocks, duties,
+and query provenance. Pagination advances while the API returns a full useful slate, bounded by
+`NICHE_CUTSHORT_MAX_PAGES`; a job found through several skills still collapses by URL.
 
 **Internshala.** Every field gets its **own** `select_one`. This matters more than it looks: a
 comma-separated selector list returns the first element in *document order* matching any branch —
@@ -310,17 +307,12 @@ tracks each listing's real shape in both directions — which matters, because t
 nothing alike: five Internshala job categories end by page ~12 while `it-jobs` runs past 160.
 `NICHE_*_MAX_PAGES` are rails on that discovery, not coverage settings.
 
-### Cutshort's two-step
+### Cutshort migration
 
-Cutshort's listing carries no date at all, and a job with no date can never pass the delivery
-gate. Such a row is therefore held in `seen_listings` as **seen-but-unresolved, without being
-ingested**, with its parsed fields in `payload`, until a detail GET supplies `datePosted`.
-
-It has to be held rather than ingested-then-patched: `add_jobs` upserts with `$setOnInsert`, so
-a document written with a null date would keep that null forever and a date resolved on a later
-tick could never reach Mongo. A failed GET leaves the row unresolved for a later retry rather
-than writing the job off as undated. This also fixes what the old rotating detail window did —
-it re-dated jobs it had already dated, because nothing remembered which were done.
+The old HTML path held Cutshort rows in `seen_listings` until a second request found a date. The
+official JSON path makes those continuation rows obsolete. On the first new run,
+`discard_unresolved_source("cutshort")` removes only unresolved legacy rows so the same openings
+can be rediscovered with native identity and trustworthy clocks. Resolved seen rows remain intact.
 
 **Misfire tolerance matters here in a way it does not for ATS/Workday.** APScheduler's default
 `misfire_grace_time` is one second, so a run that cannot be dispatched immediately — the blocking
@@ -344,9 +336,9 @@ into a single run instead of stampeding the pool on resume: **start late if we m
 - **Empty vs unreachable, kept distinct end to end.** A health verdict that cannot tell "no jobs"
   from "no answer" is worse than none — it converts an outage into silence. The adapter records
   typed target failures and exposes a degraded run without pausing healthy sibling providers.
-- **Bounded, rotating detail fetches.** Cutshort's dates are worth real requests but not
-  unbounded ones. A fixed budget bounds the cost per run; rotating the window is what stops the
-  same head being re-dated forever while the tail stays permanently undeliverable.
+- **Immutable creation beats promotion time.** Cutshort exposes both. Delivery uses the ObjectId
+  creation clock, while the mutable `postedDate` is retained only for audit. That rule prevents a
+  promoted old opening from becoming fresh again without adding another request.
 - **Trust earned per job, not asserted per batch.** `source_scoped` is a blunt batch-level
   instrument. Populating `extra` moves the decision to where the evidence is, and costs almost
   nothing on the platforms that really are tech-scoped.

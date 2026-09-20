@@ -196,6 +196,25 @@ CREATE TABLE IF NOT EXISTS provider_catalogs (
 );
 """
 
+_DETAIL_WORK_DDL = """
+CREATE TABLE IF NOT EXISTS detail_work (
+  work_key TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
+  source_listing_key TEXT NOT NULL,
+  content_fingerprint TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at INTEGER NOT NULL DEFAULT 0,
+  lease_until INTEGER,
+  last_error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_detail_work_due
+  ON detail_work (provider, state, next_attempt_at, created_at);
+"""
+
 # One row per job URL we have already processed. Keyed on md5(url) -- the SAME hash the
 # pipeline uses for the Mongo `_id`, so the two agree by construction. URLs were verified
 # stable across repeated fetches on all three platforms (identical sets, no query params,
@@ -266,7 +285,8 @@ def bootstrap_schema(conn=None):
     """Create the tables + indexes (idempotent) and migrate existing tables."""
     conn = conn or connect()
     conn.executescript(_ATS_DDL + _WORKDAY_DDL + _META_DDL
-                       + _LISTING_TARGETS_DDL + _SEEN_LISTINGS_DDL + _HEALTH_DDL)
+                       + _LISTING_TARGETS_DDL + _SEEN_LISTINGS_DDL + _HEALTH_DDL
+                       + _DETAIL_WORK_DDL)
     for table in (ATS_TABLE, WORKDAY_TABLE):
         for column, ddl in (
                 ("etag", "TEXT DEFAULT NULL"),

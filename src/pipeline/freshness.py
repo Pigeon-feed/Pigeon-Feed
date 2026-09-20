@@ -37,6 +37,8 @@ class FreshnessFacts:
     reason: str
     first_published_at: Optional[datetime] = None
     source_activity_at: Optional[datetime] = None
+    source_created_at: Optional[datetime] = None
+    source_refreshed_at: Optional[datetime] = None
 
     def payload(self) -> dict:
         return asdict(self)
@@ -108,7 +110,12 @@ def evaluate(raw, *, now=None) -> FreshnessFacts:
     precision = str(getattr(raw, "publication_precision", "") or
                     (policy.precision if policy else "unknown")).lower()
     provenance = getattr(raw, "publication_provenance", None)
-    value = getattr(raw, "published", None)
+    created = _utc(getattr(raw, "source_created_at", None))
+    refreshed = _utc(getattr(raw, "source_refreshed_at", None))
+    # Cutshort is the first two-clock source: its ObjectId creation second is the original
+    # listing age, while postedDate may move when an old entity is promoted.  Other sources
+    # continue to use their explicit published value.
+    value = created if source == "cutshort.io" else getattr(raw, "published", None)
     source_value = getattr(raw, "source_posted_value", None)
     if source == "internshala.com":
         value = internshala_url_time(getattr(raw, "url", ""), now=now)
@@ -119,19 +126,23 @@ def evaluate(raw, *, now=None) -> FreshnessFacts:
     if policy is None:
         return FreshnessFacts(None, str(source_value) if source_value is not None else None,
                               "unknown", provenance, "unregistered", POLICY_VERSION,
-                              "unknown", None, "no_date", "unregistered_source")
+                              "unknown", None, "no_date", "unregistered_source",
+                              source_created_at=created, source_refreshed_at=refreshed)
     if precision not in {"exact", "day"} or precision != policy.precision:
         return FreshnessFacts(None, str(source_value) if source_value is not None else None,
                               precision, provenance, policy.policy_id, POLICY_VERSION,
-                              policy.basis, None, "no_date", "precision_mismatch")
+                              policy.basis, None, "no_date", "precision_mismatch",
+                              source_created_at=created, source_refreshed_at=refreshed)
     if parsed is None:
         return FreshnessFacts(None, str(source_value) if source_value is not None else None,
                               precision, provenance, policy.policy_id, POLICY_VERSION,
-                              policy.basis, None, "no_date", "missing_or_malformed")
+                              policy.basis, None, "no_date", "missing_or_malformed",
+                              source_created_at=created, source_refreshed_at=refreshed)
     if parsed > now + FUTURE_TOLERANCE:
         return FreshnessFacts(None, str(source_value) if source_value is not None else None,
                               precision, provenance, policy.policy_id, POLICY_VERSION,
-                              policy.basis, None, "no_date", "future")
+                              policy.basis, None, "no_date", "future",
+                              source_created_at=created, source_refreshed_at=refreshed)
 
     published = (datetime.combine(parsed.date(), time.min, tzinfo=timezone.utc)
                  if precision == "day" else parsed)
@@ -144,6 +155,7 @@ def evaluate(raw, *, now=None) -> FreshnessFacts:
         precision, provenance, policy.policy_id, POLICY_VERSION, policy.basis, until,
         decision, "inside_window" if decision == "fresh" else "outside_window",
         first_published_at=first, source_activity_at=activity,
+        source_created_at=created, source_refreshed_at=refreshed,
     )
 
 

@@ -88,23 +88,27 @@ class TestNicheAdapter:
         from src.sources.niche import fetch_target, _job_id
         dupe = {"headline": "A", "publicUrl": "https://cutshort.io/j/1",
                 "companyDetails": {"name": "Acme"}, "locations": ["Pune"],
-                "expRange": {"min": 1}, "allSkills": []}
+                "expRange": {"min": 1}, "allSkills": [],
+                "_id": f"{int(datetime.now(timezone.utc).timestamp()):08x}" + "0" * 16,
+                "jobFactSummary": {"postedDate": datetime.now(timezone.utc).isoformat()},
+                "sanitizedComment": "Build APIs."}
 
         class _R:
             status_code = 200
-            text = ('<script id="__NEXT_DATA__">'
-                    + json.dumps({"p": {"jobs": [dupe, dict(dupe)]}}) + "</script>")
+            text = ""
+            def json(self):
+                return {"p": {"jobs": [dupe, dict(dupe)]}}
 
         class _S:
             def get(self, url, timeout=None, **kw):
                 return _R()
 
-        _rows, deferred, meta = fetch_target(
+        rows, deferred, meta = fetch_target(
             _S(), {"id": "cutshort:skill:python:1", "source": "cutshort", "kind": "skill",
                    "slug": "python", "page": 1, "poll_tier": "fast", "floor_tier": "fast"},
             lambda hs: set(hs))
         assert meta["rows_seen"] == 2
-        assert len(deferred) == 1, "the same URL is only carried forward once"
+        assert deferred == [] and len(rows) == 1, "the same URL is emitted once"
 
 
 class _FakeDF:
@@ -205,8 +209,12 @@ class TestWorkdayAdapter:
         mocker.patch("src.sources.workday._sess", return_value=None)
         rows = [{"title": "Data Engineer", "location": "Hyderabad, India",
                  "url": "https://acme.wd1.myworkdayjobs.com/External/job/1",
-                 "posted": "Posted 2 Days Ago"}]
+                 "posted": "Posted 2 Hours Ago", "_externalPath": "/job/1"}]
         mocker.patch("src.sources.workday._fetch", return_value=(rows, 1))
+        mocker.patch("src.sources.workday.fetch_workday_jd_detail", return_value={
+            "published": datetime.now(timezone.utc).isoformat(),
+            "role_evidence_raw": "Build data pipelines.",
+            "role_evidence_source": "workday_description"})
 
         jobs = WorkdayAdapter().fetch()
 
@@ -215,9 +223,7 @@ class TestWorkdayAdapter:
         assert j.company == "Acme"
         assert j.source == "myworkdayjobs.com"
         assert j.source_tag == "acme.wd1.myworkdayjobs.com"
-        # Relative list text is not a publication clock. A real run takes the public calendar
-        # date from jobPostingInfo.startDate; this mocked row deliberately has no detail date.
-        assert j.published is None
+        assert j.published is not None
 
     def test_dormant_unchanged_listing_skips_detail_fetch(self, mocker):
         import hashlib
@@ -235,7 +241,7 @@ class TestWorkdayAdapter:
             "title": "Data Engineer", "location": "Hyderabad, India", "url": url,
             "posted": "Posted 2 Days Ago", "_externalPath": "/job/1",
         }], 1))
-        details = mocker.patch("src.sources.workday.fetch_workday_jds")
+        details = mocker.patch("src.sources.workday.fetch_workday_jd_detail")
         assert WorkdayAdapter().fetch() == []
         details.assert_not_called()
         assert rec.call_args.args[1][0]["outcome"] == "not_modified"
