@@ -39,6 +39,11 @@ from src.sources.query_vocabulary import (
     CUTSHORT_ROLE_PROBES, INTERNSHALA_INTERNSHIP_PROBES, INTERNSHALA_JOB_PROBES,
     QUERY_VOCABULARY_VERSION, role_id_for_query,
 )
+from src.sources.coverage_catalogs import (
+    COVERAGE_CATALOG_VERSION, CUTSHORT_BROAD_SLUGS,
+    CUTSHORT_CANONICAL_REPLACEMENTS, INTERNSHALA_INTERNSHIP_CATEGORIES,
+    INTERNSHALA_JOB_CATEGORIES,
+)
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 SRC_DOMAIN = {"unstop": "unstop.com", "internshala": "internshala.com", "cutshort": "cutshort.io"}
@@ -148,7 +153,7 @@ def _unstop_row(j, opp):
             "work_mode": "remote" if jd.get("type") == "wfh" else None}
 
 
-def _unstop_page(session, opp, page, per_page=30):
+def _unstop_page(session, opp, page, per_page=100):
     """ONE Unstop listing page -> (items, meta). `items` are raw API dicts.
 
     The API is not ordered by recency (page 5 held rows four days older than page 17) and
@@ -348,6 +353,76 @@ def _cutshort_page(session, skill, page=1, *, now=None):
     return items, {"ok": True, "exhausted": not items,
                    "full_slate": len(items) >= 50 and useful_edge_open,
                    "outcome": "changed" if items else "empty", "cache_slot": slot}
+
+
+def _cutshort_catalog_rows(value):
+    """Extract canonical country/category slugs without binding to one wrapper name."""
+    out = []
+    if isinstance(value, dict):
+        raw = value.get("slug") or value.get("urlSlug") or value.get("seoSlug")
+        if raw:
+            slug = str(raw).strip().strip("/").split("/")[-1]
+            if slug.endswith("-jobs"):
+                out.append(slug)
+        for item in value.values():
+            out.extend(_cutshort_catalog_rows(item))
+    elif isinstance(value, list):
+        for item in value:
+            out.extend(_cutshort_catalog_rows(item))
+    return out
+
+
+def fetch_cutshort_catalog(session=None, *, page_size=250):
+    """Read the complete official Cutshort category index or fail without a partial result."""
+    owned = session is None
+    session = session or _session()
+    collected, expected_pages = set(), None
+    try:
+        for page in range(1, 100):
+            url = ("https://cutshort.io/backend-api/webpage/jobs"
+                   f"?page={page}&pageSize={int(page_size)}")
+            try:
+                response = session.get(url, timeout=25)
+                ensure_bounded(response)
+                if int(getattr(response, "status_code", 0) or 0) != 200:
+                    raise RuntimeError(f"catalog HTTP {getattr(response, 'status_code', 0)}")
+                payload = (response.json() if callable(getattr(response, "json", None))
+                           else json.loads(response.text))
+            except Exception as exc:
+                raise RuntimeError(f"incomplete Cutshort catalog at page {page}: {exc}") from exc
+            slugs = _cutshort_catalog_rows(payload)
+            if page == 1:
+                for node in _walk_dicts(payload):
+                    for field in ("pageCount", "totalPages", "numPages"):
+                        if node.get(field) is not None:
+                            expected_pages = int(node[field])
+                            break
+                    if expected_pages:
+                        break
+            collected.update(slugs)
+            if expected_pages is not None and page >= expected_pages:
+                break
+            if expected_pages is None and len(slugs) < int(page_size):
+                break
+        if expected_pages is not None and page < expected_pages:
+            raise RuntimeError(f"truncated Cutshort catalog ({page}/{expected_pages} pages)")
+        if len(collected) < len(CUTSHORT_BROAD_SLUGS):
+            raise RuntimeError(f"truncated Cutshort catalog ({len(collected)} slugs)")
+        fingerprint = hashlib.sha256("\n".join(sorted(collected)).encode()).hexdigest()
+        return sorted(collected), fingerprint
+    finally:
+        if owned:
+            session.close()
+
+
+def _walk_dicts(value):
+    if isinstance(value, dict):
+        yield value
+        for item in value.values():
+            yield from _walk_dicts(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _walk_dicts(item)
 
 
 def _cutshort_row(j):
@@ -638,36 +713,52 @@ def max_pages_for(source, kind):
 
 
 def seed_specs():
-    """Page-1 targets for every slug. Depth is DISCOVERED from there (a full slate creates the
-    next page), so the queue grows to each listing's real shape instead of a hardcoded depth
-    that drifts — five Internshala job categories end by page ~12 while `it-jobs` runs past 160.
-    """
+    """Versioned source-native roots plus bounded delivery-disabled controls."""
     specs = []
-    def spec(source, kind, slug, *, tier="fast", state="established"):
+    def spec(source, kind, slug, *, tier="fast", state="established",
+             query_kind=None, delivery_enabled=True):
         return {"source": source, "kind": kind, "slug": slug, "page": 1,
                 "floor_tier": floor_tier_for(source, kind, 1), "poll_tier": tier,
-                "vocabulary_version": QUERY_VOCABULARY_VERSION, "state": state,
-                "query_kind": "country_feed" if source == "unstop" else "slug",
+                "vocabulary_version": COVERAGE_CATALOG_VERSION, "state": state,
+                "query_kind": (query_kind or
+                               ("country_backbone" if source == "unstop" else "slug")),
+                "delivery_enabled": bool(delivery_enabled),
                 "canonical_role_id": role_id_for_query(slug) if slug else None}
 
     for opp in ("jobs", "internships"):
-        specs.append(spec("unstop", opp, ""))
-    for sk in CUTSHORT_SKILLS:
-        specs.append(spec("cutshort", "skill", sk))
-    for sk in CUTSHORT_ROLE_PROBES:
-        if sk not in CUTSHORT_SKILLS:
-            specs.append(spec("cutshort", "skill", sk, tier="floor", state="probe"))
-    for cat in INTERNSHALA_CATS:
-        specs.append(spec("internshala", "jobs", cat))
-    for cat in INTERNSHALA_JOB_PROBES:
-        if cat not in INTERNSHALA_CATS:
-            specs.append(spec("internshala", "jobs", cat, tier="floor", state="probe"))
-    for cat in INTERNSHALA_INTERNSHIP_CATS:
-        specs.append(spec("internshala", "internships", cat, tier="hot"))
-    for cat in INTERNSHALA_INTERNSHIP_PROBES:
-        if cat not in INTERNSHALA_INTERNSHIP_CATS:
-            specs.append(spec("internshala", "internships", cat,
-                              tier="floor", state="probe"))
+        specs.append(spec("unstop", opp, "", state="backbone"))
+
+    for slug in CUTSHORT_BROAD_SLUGS:
+        specs.append(spec("cutshort", "skill", slug,
+                          tier="hot" if slug == "startup-jobs" else "fast",
+                          state="backbone", query_kind="broad_backbone"))
+    corrected = [CUTSHORT_CANONICAL_REPLACEMENTS.get(value, value)
+                 for value in list(CUTSHORT_SKILLS) + list(CUTSHORT_ROLE_PROBES)]
+    broad_keys = {value[:-5] if value.endswith("-jobs") else value
+                  for value in CUTSHORT_BROAD_SLUGS}
+    for slug in dict.fromkeys(corrected):
+        if slug in broad_keys or f"{slug}-jobs" in CUTSHORT_BROAD_SLUGS:
+            continue
+        specs.append(spec("cutshort", "skill", slug, tier="floor", state="shadow",
+                          query_kind="residual_control", delivery_enabled=False))
+
+    job_categories = dict.fromkeys(
+        list(INTERNSHALA_JOB_CATEGORIES) + list(INTERNSHALA_CATS) +
+        list(INTERNSHALA_JOB_PROBES)
+    )
+    internship_categories = dict.fromkeys(
+        list(INTERNSHALA_INTERNSHIP_CATEGORIES) + list(INTERNSHALA_INTERNSHIP_CATS) +
+        list(INTERNSHALA_INTERNSHIP_PROBES)
+    )
+    for cat in job_categories:
+        specs.append(spec("internshala", "jobs", cat, state="backbone",
+                          query_kind="taxonomy_backbone"))
+    for cat in internship_categories:
+        specs.append(spec("internshala", "internships", cat, tier="hot",
+                          state="backbone", query_kind="taxonomy_backbone"))
+    for kind in ("jobs", "internships"):
+        specs.append(spec("internshala", kind, "", tier="floor", state="shadow",
+                          query_kind="country_control", delivery_enabled=False))
     return specs
 
 

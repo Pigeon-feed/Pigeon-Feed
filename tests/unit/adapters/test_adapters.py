@@ -20,22 +20,36 @@ from src.adapters.workday import WorkdayAdapter
 class TestWellfoundAdapter:
     def test_maps_rows_and_drops_incomplete(self, mocker):
         rows = [
-            {"title": "Backend Engineer", "company": "hidden", "location": "Bangalore",
-             "url": "https://wellfound.com/jobs/1", "job_type": "Full-time",
-             "published": datetime(2026, 6, 1, tzinfo=timezone.utc)},
+            {"id": "1", "title": "Backend Engineer", "company": "Acme",
+             "location": "Bangalore", "url": "https://wellfound.com/jobs/1-backend",
+             "job_type": None, "published": datetime(2026, 6, 1, tzinfo=timezone.utc),
+             "url_hash": "h1", "role_evidence_raw": "Build payment APIs.",
+             "role_evidence_source": "wellfound_description"},
             {"title": "", "url": "https://wellfound.com/jobs/2"},   # dropped: no title
         ]
-        mocker.patch("src.sources.wellfound.fetch_wellfound", return_value=rows)
+        session = mocker.Mock()
+        mocker.patch("src.sources.wellfound._session", return_value=session)
+        mocker.patch("src.registry.source_catalogs.wellfound_page_count", return_value=1)
+        mocker.patch("src.sources.wellfound.fetch_target", return_value=(rows, {
+            "rows_seen": 2, "new_rows": 2, "next_continuation": None,
+            "terminal_reason": "page_count_exhausted", "reported_page_count": 1,
+        }))
+        item = {"root_target_id": "wellfound:broad:india:1", "work_id": "work:1",
+                "kind": "broad", "slug": "india", "query_kind": "country_backbone",
+                "vocabulary_version": "v1", "continuation": {"page": 1}}
 
-        jobs = WellfoundAdapter().fetch()
+        jobs = WellfoundAdapter(claimed_scan_work=item, claim_owner="owner").fetch()
 
         assert len(jobs) == 1
         j = jobs[0]
         assert j.title == "Backend Engineer"
-        assert j.company == ""                 # Wellfound hides company in search
+        assert j.company == "Acme"
         assert j.source == "wellfound.com"
-        assert j.source_tag == "wellfound:browser"
+        assert j.source_tag == "wellfound:apollo"
         assert j.published.year == 2026
+        assert j.job_type is None
+        assert j.role_evidence_raw == "Build payment APIs."
+        session.close.assert_called_once()
 
     def test_contract(self):
         a = WellfoundAdapter()

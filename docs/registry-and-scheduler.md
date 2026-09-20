@@ -208,7 +208,9 @@ work row. Each successful full page replaces that row with the next provider-spe
 a short/empty page closes the generation. A process death resumes from the lease instead of
 restarting the whole query or independently scheduling every deep page.
 
-The contract currently covers LinkedIn, Indeed, Naukri, Internshala, Unstop, and Cutshort. It is
+The contract currently covers LinkedIn, Indeed, Naukri, Internshala, Unstop, Cutshort, and
+Wellfound. Wellfound uses separate broad-India and official-role lanes over the same generation
+state, with weighted 5:1 service and one request start every 30 seconds. It is
 claimed by the [continuous dispatcher](continuous-source-dispatcher.md). Failed continuations back
 off independently and end in an explicit incomplete terminal state after the bounded attempt rail.
 The next recurring due time remains anchored to the root's intended cadence, not completion time,

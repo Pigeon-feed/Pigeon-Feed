@@ -41,6 +41,8 @@ from src.pipeline.experience import extract_experience_from_jd
 from src.sources import indeed_raw
 from src.sources.query_vocabulary import (QUERY_VOCABULARY_VERSION, SITE_ROLE_PROBES,
                                           role_id_for_query)
+from src.sources.coverage_catalogs import (COVERAGE_CATALOG_VERSION,
+                                           LINKEDIN_GEO_SHARDS)
 
 SITE_SOURCE = {"indeed": "indeed.com", "naukri": "naukri.com", "linkedin": "linkedin.com",
                "glassdoor": "glassdoor.com", "google": "google.com"}
@@ -250,19 +252,27 @@ def terms_for(site):
 # tech jobs, only 75% carried one of the four tech departments -- the rest sit in `Other` (the
 # employer never classified it) or under `Consulting`. The union of the two paths covers ~99% of
 # the population they sample from. See src/sources/naukri.py for the full measurement.
-DEPARTMENT_TERMS = {"naukri": ["dept:tech"]}
+DEPARTMENT_TERMS = {"naukri": []}
+
+
+def _all_naukri_department_terms():
+    """All source-owned departments, imported lazily to avoid a module cycle."""
+    from src.sources.naukri import ALL_DEPARTMENTS
+    return [f"dept:{department_id}" for department_id in sorted(ALL_DEPARTMENTS)]
 
 
 def department_specs(site, locations):
     """Queue targets for the department sweep, or [] for a board that has no such taxonomy."""
     out = []
-    for term in DEPARTMENT_TERMS.get(site, []):
+    terms = (_all_naukri_department_terms() if site == "naukri"
+             else DEPARTMENT_TERMS.get(site, []))
+    for term in terms:
         for loc in locations:
             out.append({"source": "jobspy", "kind": site, "slug": make_slug(term, loc),
-                        "page": 1, "floor_tier": floor_tier_for(site),
-                        "poll_tier": floor_tier_for(site),
-                        "vocabulary_version": QUERY_VOCABULARY_VERSION,
-                        "state": "established", "query_kind": "department",
+                        "page": 1, "floor_tier": "hot", "poll_tier": "hot",
+                        "vocabulary_version": COVERAGE_CATALOG_VERSION,
+                        "state": "backbone", "query_kind": "department_backbone",
+                        "delivery_enabled": True,
                         "canonical_role_id": role_id_for_query(term)})
     return out
 
@@ -792,6 +802,42 @@ def seed_specs(terms=None, locations=None, sites=None):
     sites = sites if sites is not None else DEFAULT_SITES
     out = []
     for site in sites:
+        if terms is None and locations is None:
+            if site == "indeed":
+                out.append({"source": "jobspy", "kind": site,
+                            "slug": make_slug("", "India"), "page": 1,
+                            "floor_tier": "hot", "poll_tier": "hot",
+                            "vocabulary_version": COVERAGE_CATALOG_VERSION,
+                            "state": "backbone", "query_kind": "country_backbone",
+                            "delivery_enabled": True, "canonical_role_id": None})
+            elif site == "linkedin":
+                for location in LINKEDIN_GEO_SHARDS:
+                    out.append({"source": "jobspy", "kind": site,
+                                "slug": make_slug("", location), "page": 1,
+                                "floor_tier": "hot", "poll_tier": "hot",
+                                "vocabulary_version": COVERAGE_CATALOG_VERSION,
+                                "state": "backbone", "query_kind": "geography_backbone",
+                                "delivery_enabled": True, "canonical_role_id": None})
+                out.append({"source": "jobspy", "kind": site,
+                            "slug": make_slug("", "India"), "page": 1,
+                            "floor_tier": "floor", "poll_tier": "floor",
+                            "vocabulary_version": COVERAGE_CATALOG_VERSION,
+                            "state": "shadow", "query_kind": "nationwide_control",
+                            "delivery_enabled": False, "canonical_role_id": None})
+            elif site == "naukri":
+                out.extend(department_specs(site, ["India"]))
+
+            # Keep the previous title matrix as a low-frequency, delivery-disabled comparator.
+            # It may be retired only from a machine-readable repeated residual-yield report.
+            for term in terms_for(site):
+                out.append({"source": "jobspy", "kind": site,
+                            "slug": make_slug(term, "India"), "page": 1,
+                            "floor_tier": "floor", "poll_tier": "floor",
+                            "vocabulary_version": COVERAGE_CATALOG_VERSION,
+                            "state": "shadow", "query_kind": "residual_control",
+                            "delivery_enabled": False,
+                            "canonical_role_id": role_id_for_query(term)})
+            continue
         # PER SITE: a term's value is a property of how that board indexes titles, and the
         # LinkedIn probe was not run against Indeed. See EXTRA_TERMS.
         site_terms = terms if terms is not None else terms_for(site)
@@ -812,6 +858,7 @@ def seed_specs(terms=None, locations=None, sites=None):
                             "vocabulary_version": QUERY_VOCABULARY_VERSION,
                             "state": "probe" if t in probes else "established",
                             "query_kind": "keyword",
+                            "delivery_enabled": True,
                             "canonical_role_id": role_id_for_query(t)})
         # Only Naukri has these. They are added when the caller did not pin an explicit term
         # list, because a caller passing `terms=` is asking for exactly those queries.

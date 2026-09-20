@@ -194,6 +194,13 @@ def record_board_results(kind, results, now=None):
         for field in ("validator_scope", "classification_version", "snapshot_fingerprint"):
             if r.get(field) is not None:
                 upd[field] = r[field]
+        if kind == "ats" and normalized.outcome.value not in {"failed", "partial"}:
+            if "zappy_frontier_ms" in r and r.get("zappy_frontier_ms") is not None:
+                incoming = (int(r["zappy_frontier_ms"]), str(r.get("zappy_frontier_id") or ""))
+                existing = (int(board.get("zappy_frontier_ms") or 0),
+                            str(board.get("zappy_frontier_id") or ""))
+                if incoming >= existing:
+                    upd["zappy_frontier_ms"], upd["zappy_frontier_id"] = incoming
         cols = list(upd.keys())
         updates.append((", ".join(f"{c}=?" for c in cols),
                         [upd[c] for c in cols] + [board["id"]]))

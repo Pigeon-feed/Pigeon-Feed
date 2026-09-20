@@ -52,6 +52,8 @@ CREATE TABLE IF NOT EXISTS ats_boards (
   first_observed_at INTEGER,
   lease_owner   TEXT,
   lease_until   INTEGER,
+  zappy_frontier_ms INTEGER,
+  zappy_frontier_id TEXT,
   next_poll_at  INTEGER NOT NULL DEFAULT 0,
   added_at      INTEGER,
   source        TEXT
@@ -113,7 +115,7 @@ CREATE TABLE IF NOT EXISTS registry_meta (
 # whatever the platform: some fetch (a listing page, a search query, a skill slug) returns a
 # set of job URLs, and most of those URLs are ones we already processed on the last pass.
 # Niche (Unstop/Cutshort/Internshala) is the first adopter, but JobSpy (work unit = one
-# term x location query) and the headed-browser sources (work unit = one listing page) fit
+# term x location query) and other paginated sources (work unit = one listing page) fit
 # without a schema change -- adopting one is seeding rows, not a migration.
 #
 # Why this exists at all: the previous design walked every listing to exhaustion on a 2h
@@ -163,6 +165,7 @@ CREATE TABLE IF NOT EXISTS listing_targets (
   ,coverage_watermark_at INTEGER
   ,retry_after_at INTEGER
   ,catalog_generation INTEGER NOT NULL DEFAULT 0
+  ,delivery_enabled INTEGER NOT NULL DEFAULT 1
   ,lease_owner TEXT
   ,lease_until INTEGER
 );
@@ -355,6 +358,13 @@ def bootstrap_schema(conn=None):
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
             except sqlite3.OperationalError:
                 pass
+        if table == ATS_TABLE:
+            for column, ddl in (("zappy_frontier_ms", "INTEGER"),
+                                ("zappy_frontier_id", "TEXT")):
+                try:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+                except sqlite3.OperationalError:
+                    pass
     # Added after seen_listings shipped, so an existing volume needs the column backfilled.
     try:
         conn.execute("ALTER TABLE seen_listings ADD COLUMN attempts INTEGER DEFAULT 0")
@@ -373,6 +383,7 @@ def bootstrap_schema(conn=None):
             ("coverage_watermark_at", "INTEGER"),
             ("retry_after_at", "INTEGER"),
             ("catalog_generation", "INTEGER NOT NULL DEFAULT 0"),
+            ("delivery_enabled", "INTEGER NOT NULL DEFAULT 1"),
             ("lease_owner", "TEXT"),
             ("lease_until", "INTEGER")):
         try:

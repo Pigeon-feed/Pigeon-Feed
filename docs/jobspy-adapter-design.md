@@ -7,6 +7,11 @@
 > source measurements and parser rationale; the linked dispatcher document is authoritative for
 > scheduling and capacity.
 
+> **Coverage update (2026-09-20):** the old shared query-matrix discussion is superseded for
+> membership. Indeed now has a blank-query India backbone, LinkedIn has blank-keyword state/UT
+> shards, and Naukri traverses all native department roots. Narrow technology queries remain
+> delivery-disabled residual controls. See [coverage backbones](coverage-backbones.md).
+
 > **Discovery update (2026-09-05, implemented locally; not promoted):** warm reconciliation and
 > source-specific probes now exist, along with a delivery-disabled broad-vs-residual comparator.
 > Broad targets remain outside production seeding. Established technology queries are the first

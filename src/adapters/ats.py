@@ -147,6 +147,7 @@ class AtsAdapter:
             outcome = getattr(res, "outcome", "changed")
             failure_kind = getattr(res, "failure_kind", None)
             retry_after_at = getattr(res, "retry_after_at", None)
+            source_metadata = getattr(res, "metadata", None) or {}
             validator_scope = f"{code}:listing:v2"
             classification_version = INDIA_CLASSIFICATION_VERSION
             if outcome == "not_modified":
@@ -255,14 +256,22 @@ class AtsAdapter:
             tech_heavy = (total_jobs >= 5 and tech_count >= 5
                           and (tech_count / max(total_jobs, 1)) >= 0.30)
 
-            return {"board": b, "raws": raws, "detail_debts": detail_debts,
+            final_outcome = (outcome if outcome == "partial" else
+                             "empty" if not total_jobs else "changed")
+            result = {"board": b, "raws": raws, "detail_debts": detail_debts,
                     "india_count": tech_count, "total": total_jobs,
-                    "ok": True, "outcome": "empty" if not total_jobs else "changed",
+                    "ok": final_outcome != "partial", "outcome": final_outcome,
+                    "partial": final_outcome == "partial",
+                    "failure_kind": failure_kind if final_outcome == "partial" else None,
                     "last_india_seen": newest_pub,
                     "tech_heavy": tech_heavy, "etag_changed": True,
                     "etag": new_etag, "validator_scope": validator_scope,
                     "classification_version": classification_version,
                     "snapshot_fingerprint": snapshot_fingerprint}
+            if source_metadata.get("frontier_complete"):
+                result["zappy_frontier_ms"] = source_metadata.get("zappy_frontier_ms")
+                result["zappy_frontier_id"] = source_metadata.get("zappy_frontier_id")
+            return result
 
         # Fallback matches Config. It used to read 32 -- the pre-redesign value -- which is
         # unreachable (Config always defines the attribute) but told every reader the pool was

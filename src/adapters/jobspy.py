@@ -162,6 +162,7 @@ class JobSpyAdapter:
                             "vocabulary_version": target.get("vocabulary_version"),
                             "query_kind": target.get("query_kind"),
                             "canonical_role_id": target.get("canonical_role_id"),
+                            "delivery_enabled": target.get("delivery_enabled", 1),
                         }},
                     )
                     continue

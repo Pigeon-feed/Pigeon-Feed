@@ -54,6 +54,7 @@ The values live in [`src/config.py`](../src/config.py):
 | ATS vendor | 4 in flight; Lever 2; starts at least 250 ms apart |
 | Workday tenant | 1 in flight; starts at least 250 ms apart |
 | Indeed/Internshala/Unstop/Cutshort | 2 per provider; starts at least 250 ms apart |
+| Wellfound | 1 in flight; one start per 30 seconds; broad/residual weights 5:1 |
 | each healthy phone | 1 in flight; 475 requests/hour plus the configured pace gap |
 | Naukri on each phone | its separate persisted per-route hourly cap |
 
@@ -84,14 +85,16 @@ active.
 
 ## Continuation lifecycle
 
-The shared generation contract is used by LinkedIn, Indeed, Naukri, Internshala, Unstop, and
-Cutshort. A successful full page creates exactly one next continuation. A short/empty terminal page
+The shared generation contract is used by LinkedIn, Indeed, Naukri, Internshala, Unstop, Cutshort,
+and Wellfound. A successful full page creates exactly one next continuation. A short/empty terminal page
 closes the generation. A retryable failure backs off the current unit. After the bounded attempt
 limit it closes as incomplete with its reason preserved. Legacy independently scheduled deep-page
 rows are retired once during dispatcher startup.
 
-Wellfound will join the same contract when its coverage source is enabled in the coverage phase;
-it is intentionally not claimed here before that source implementation is approved.
+Wellfound has two dispatcher lanes over the same route: five-weight broad India work and one-weight
+official-role residual work. Its page-count range grows immediately but requires two complete,
+matching generations before it shrinks. Fetch-only mode completes the same durable work while
+skipping pipeline ingestion, which is the production-host transport gate before shadow ingestion.
 
 ## Compatibility boundary
 
@@ -99,4 +102,3 @@ it is intentionally not claimed here before that source implementation is approv
 Their batch constants remain in configuration for that reason. Production with the dispatcher on
 does not use private ATS/Workday/JobSpy executors, positive recurring jitter, a whole-JobSpy
 wall-clock guard, or an inline second-phone retry.
-

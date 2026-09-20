@@ -63,7 +63,7 @@ jobs as deliverable). **Both default OFF.** A source can run ingest-only (`*_ENA
 | Workday | `WORKDAY_ENABLED` | `WORKDAY_DELIVER` | Registry-backed; 10-min tick. |
 | Niche (Unstop/Cutshort/Internshala) | `NICHE_ENABLED` | `NICHE_DELIVER` | Queue-backed; 2-min tick. See [niche-adapter](./niche-adapter.md). |
 | JobSpy (Indeed/LinkedIn/Naukri) | `JOBSPY_ENABLED` | `JOBSPY_DELIVER` | One switch, three sites. **LinkedIn and Naukri both use our own clients**, not the library — see [linkedin-adapter](./linkedin-adapter.md) and [sources-and-adapters](./sources-and-adapters.md). Only Indeed still calls jobspy. A proxy is required for LinkedIn/Naukri unless `JOBSPY_ALLOW_DIRECT=1`. |
-| Wellfound (headed browser) | `WELLFOUND_ENABLED` | `WELLFOUND_DELIVER` | DataDome; needs xvfb. Intended for the second server. |
+| Wellfound (browserless) | `WELLFOUND_ENABLED` | `WELLFOUND_DELIVER` | Durable `curl_cffi` broad/residual scans. `WELLFOUND_FETCH_ONLY=1` validates transport without Mongo writes. Direct-only and off by default. |
 | RSS / Google-Alerts | `RSS_ENABLED` (default **`1`**) | n/a | The one source ON by default. |
 
 Other switches:
@@ -73,6 +73,7 @@ Other switches:
 | `DELIVERY_ENABLED` | `0` | Global kill switch for the delivery worker, the single component that pushes to the bot. On a multi-server split, exactly one server sets this. |
 | `FRESH_MODE` | `1` | Scheduled runs fetch shallow. Set `0` for a one-off deep backfill. |
 | `CAPACITY_ALERT_ENABLED` | `1` | Atlas storage projection alert (admin-only). |
+| `WELLFOUND_FETCH_ONLY` | `0` | Fetch and complete durable Wellfound scans without pipeline/Mongo ingestion. Ignored for ingestion when `WELLFOUND_ENABLED=1`. |
 
 `NAUKRI_ENABLED`, `NAUKRI_DELIVER` and `NAUKRI_HEADLESS` were **removed 2026-08-08**. Naukri is no
 longer a browser source of its own; it is gated by `JOBSPY_ENABLED` / `JOBSPY_DELIVER`. Two
@@ -224,6 +225,7 @@ and `DISPATCHER_ENABLED=0` rollback.
 | `DISPATCH_GLOBAL_START_GAP_S` / `DISPATCH_HOST_START_GAP_S` | `0.05` / `0.25` | Minimum global and direct-host request-start gaps. |
 | `DISPATCH_ATS_HOST_INFLIGHT` / `DISPATCH_LEVER_HOST_INFLIGHT` | `4` / `2` | Per-vendor ATS in-flight ceilings. |
 | `DISPATCH_WORKDAY_TENANT_INFLIGHT` / `DISPATCH_AGGREGATOR_HOST_INFLIGHT` | `1` / `2` | Workday tenant and direct aggregator ceilings. |
+| `WELLFOUND_START_GAP_S` | `30` | One browserless Wellfound page start per 30 seconds; one request in flight. |
 | `DISPATCH_PHONE_REQUESTS_PER_HOUR` | `475` | Persisted fixed allowance per healthy phone; one request in flight per phone. |
 | legacy `*_TICK_*`, `*_MAX_*_PER_TICK`, `*_FETCH_WORKERS` | source-specific | Manual/rollback compatibility only while the dispatcher is enabled. |
 

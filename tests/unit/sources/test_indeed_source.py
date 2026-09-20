@@ -45,7 +45,8 @@ def test_fetch_maps_precise_dates_location_and_experience():
         return 200, _response([_raw()])
 
     rows, meta = indeed.fetch_target(_target(), lambda hashes: set(hashes), http=http,
-                                     results=100, hours=6)
+                                     results=100, hours=6,
+                                     now=datetime(2026, 9, 5, 9, tzinfo=timezone.utc))
     assert meta["verdict"] == OK and meta["sort"] == "DATE"
     assert len(rows) == 1 and rows[0]["location"] == "Bengaluru, Karnataka"
     assert rows[0]["published"].tzinfo is timezone.utc
@@ -65,8 +66,9 @@ def test_duplicate_keys_and_seen_cache_are_applied_before_emission():
 
 def test_a_small_requested_sample_is_not_mislabeled_as_the_platform_cap():
     rows, meta = indeed.fetch_target(
-        _target(), lambda hashes: set(hashes),
-        http=lambda payload: (200, _response([_raw()], cursor="more")), results=1)
+        _target("software engineer"), lambda hashes: set(hashes),
+        http=lambda payload: (200, _response([_raw()], cursor="more")), results=1,
+        now=datetime(2026, 9, 5, 9, tzinfo=timezone.utc))
     assert rows and meta["depth_limit_reached"] is True
     assert meta["platform_cap_reached"] is False and meta["cap_reached"] is False
 
@@ -112,7 +114,8 @@ def test_scan_mode_follows_one_cursor_per_work_unit():
         return 200, _response([_raw("a")], cursor="next")
 
     rows, meta = indeed.fetch_target(target, lambda hashes: set(hashes), http=http,
-                                     results=2)
+                                     results=2,
+                                     now=datetime(2026, 9, 5, 9, tzinfo=timezone.utc))
     assert rows and len(calls) == 1
     assert meta["next_continuation"]["cursor"] == "next"
     assert meta["next_continuation"]["offset"] == 1

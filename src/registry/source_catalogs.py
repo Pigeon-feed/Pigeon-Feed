@@ -1,0 +1,76 @@
+"""Small last-known-good source taxonomy snapshots in the named SQLite registry."""
+import hashlib
+import json
+import time
+
+from src.registry import db as rdb
+
+
+def load(name):
+    with rdb._lock:
+        row = rdb.connect().execute(
+            "SELECT value FROM registry_meta WHERE key=?", (f"source_catalog:{name}",)
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        return json.loads(row[0])
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def adopt(name, values, *, minimum, version, now=None):
+    values = sorted({str(value).strip() for value in values if str(value).strip()})
+    if len(values) < int(minimum):
+        raise ValueError(f"{name}: truncated catalog ({len(values)} < {minimum})")
+    fingerprint = hashlib.sha256("\n".join(values).encode()).hexdigest()
+    payload = {"name": name, "version": str(version), "fingerprint": fingerprint,
+               "count": len(values), "values": values,
+               "updated_at": int(now if now is not None else time.time())}
+    encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    with rdb._lock:
+        conn = rdb.connect()
+        conn.execute(
+            "INSERT INTO registry_meta(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (f"source_catalog:{name}", encoded),
+        )
+        conn.commit()
+    return payload
+
+
+def wellfound_page_count():
+    """Last accepted broad-ring size; one transient lower report cannot shrink it."""
+    state = load("wellfound_broad_pages") or {}
+    return int(state.get("known") or 0)
+
+
+def note_wellfound_complete_page_count(reported, *, now=None, shrink_confirmations=2):
+    reported = max(0, int(reported or 0))
+    if not reported:
+        return load("wellfound_broad_pages") or {}
+    prior = load("wellfound_broad_pages") or {}
+    known = int(prior.get("known") or 0)
+    candidate = int(prior.get("shrink_candidate") or 0)
+    confirmations = int(prior.get("shrink_confirmations") or 0)
+    if not known or reported >= known:
+        known, candidate, confirmations = reported, 0, 0
+    elif reported == candidate:
+        confirmations += 1
+        if confirmations >= int(shrink_confirmations):
+            known, candidate, confirmations = reported, 0, 0
+    else:
+        candidate, confirmations = reported, 1
+    payload = {"known": known, "shrink_candidate": candidate,
+               "shrink_confirmations": confirmations,
+               "updated_at": int(now if now is not None else time.time())}
+    encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    with rdb._lock:
+        conn = rdb.connect()
+        conn.execute(
+            "INSERT INTO registry_meta(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            ("source_catalog:wellfound_broad_pages", encoded),
+        )
+        conn.commit()
+    return payload

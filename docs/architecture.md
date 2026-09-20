@@ -1,9 +1,9 @@
 # Architecture
 
-> **Implementation status (2026-09-20):** categories and local embeddings are absent. Structured
+> **Implementation status (2026-09-21):** categories and local embeddings are absent. Structured
 > ingestion now resolves the versioned location, publication-time, and source-identity contracts
 > documented in [job truth contracts](job-truth-contracts.md) before costly processing. Coverage
-> widening remains staged work and nothing in this branch is deployed. Structured requests now
+> coverage backbones are implemented but not deployed. Structured requests now
 > run through the [continuous source dispatcher](continuous-source-dispatcher.md).
 
 The feed is a long-lived worker process ([`main.py`](../main.py)) that ingests India-relevant
@@ -52,7 +52,6 @@ the delivery worker pushes).
 | Job | Trigger | Executor | Gate |
 |---|---|---|---|
 | Structured source dispatcher | continuous durable due-work loop | shared request pool + one writer | `DISPATCHER_ENABLED` and per-source `*_ENABLED` |
-| Wellfound (until Phase 5 migration) | interval | blocking pool | `WELLFOUND_ENABLED` |
 | RSS discoverer | every 20 min | async | `RSS_ENABLED` (default on) |
 | Enrichment loop | foreground async | — | `RSS_ENABLED` |
 | Delivery worker | every 15 min | blocking pool | `DELIVERY_ENABLED` |
@@ -65,6 +64,12 @@ bootstrap/reconcile the SQLite catalogs, start the continuous dispatcher, then s
 (if it returns, the process — and the scheduler — dies, so its errors are caught *inside* the
 loop and retried). If RSS is off (structured-only run), the process idles on
 `asyncio.Event().wait()` to keep the scheduler alive.
+
+The aggregator manifests are source-native rather than role-query matrices: Naukri departments,
+Indeed's blank India stream, LinkedIn geographic shards, Internshala's native taxonomies,
+Cutshort's official broad pages, and Wellfound's India ring plus official role residuals. See
+[coverage backbones](coverage-backbones.md) and
+[Wellfound/Zappyhire](wellfound-and-zappyhire.md).
 
 ---
 

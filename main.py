@@ -236,10 +236,13 @@ async def main():
     # --- Aggregator catalogs: validate and atomically reconcile each real provider ONCE before
     # any request work is claimed. Last-known-good generations remain runnable if another
     # provider's candidate is invalid; adapters never mutate catalogs in their hot fetch path. ---
-    if Config.NICHE_ENABLED or Config.JOBSPY_ENABLED:
+    if (Config.NICHE_ENABLED or Config.JOBSPY_ENABLED or Config.WELLFOUND_ENABLED or
+            Config.WELLFOUND_FETCH_ONLY):
         from src.registry.catalogs import reconcile_code_catalogs
         reconcile_code_catalogs(include_niche=Config.NICHE_ENABLED,
-                                include_jobspy=Config.JOBSPY_ENABLED)
+                                include_jobspy=Config.JOBSPY_ENABLED,
+                                include_wellfound=(Config.WELLFOUND_ENABLED or
+                                                   Config.WELLFOUND_FETCH_ONLY))
 
     if Config.NICHE_ENABLED:
         from src.registry import listings as _listings
@@ -278,8 +281,8 @@ async def main():
                           misfire_grace_time=_grace(minutes=5),
                           coalesce=True, max_instances=1)
 
-    # --- Structured sources. Registry-backed work runs through one long-lived dispatcher;
-    # Wellfound remains on its bounded legacy schedule until its scan root is migrated.
+    # --- Structured sources. Registry-backed work, including browserless Wellfound, runs
+    # through one long-lived dispatcher.
     # Each runs fetch -> pipeline -> processed, fully isolated (a broken source can't
     # affect the others). All gated OFF by default (per-source *_ENABLED flags). ---
     # APScheduler's default misfire_grace_time is ONE SECOND, so a run that can't start within a
@@ -301,7 +304,7 @@ async def main():
         source_dispatcher = get_dispatcher()
         source_dispatcher.start()
     for spec in SOURCES:
-        if spec.enabled and (not dispatcher_enabled or spec.name == "wellfound"):
+        if spec.enabled and not dispatcher_enabled:
             grace = misfire_grace_seconds(spec)
             scheduler.add_job(run_source, trigger="interval", minutes=spec.tick_minutes,
                               id=f"src_{spec.name}", args=[spec], executor="blocking_pool",

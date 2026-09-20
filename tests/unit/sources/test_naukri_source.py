@@ -424,7 +424,9 @@ class TestWiring:
     def test_seeding_includes_department_targets(self):
         from src.sources.jobspy import seed_specs
         slugs = [s["slug"] for s in seed_specs(sites=["naukri"])]
-        assert any(s.startswith("dept:tech") for s in slugs)
+        assert {s.split("|", 1)[0] for s in slugs if s.startswith("dept:")} == {
+            f"dept:{department_id}" for department_id in nk.ALL_DEPARTMENTS
+        }
 
     def test_other_sites_get_no_department_targets(self):
         from src.sources.jobspy import seed_specs

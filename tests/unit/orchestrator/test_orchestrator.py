@@ -80,14 +80,15 @@ def test_enabled_sources_respects_config(mocker):
     assert [s.name for s in enabled_sources()] == ["niche"]
 
 
-def test_registry_has_all_five_sources():
+def test_legacy_registry_has_only_dispatcher_rollback_sources():
     # "naukri" was removed 2026-08-08: it stopped being a headed-browser source of its own and
     # moved inside the JobSpy tier, which already serves it alongside Indeed and LinkedIn.
-    assert {s.name for s in orchestrator.SOURCES} == {
-        "ats", "jobspy", "niche", "workday", "wellfound"}
+    # Wellfound is no longer a whole-source three-hour job. Its bounded page work exists only
+    # in the continuous dispatcher, so putting it here would create a duplicate fetch path.
+    assert {s.name for s in orchestrator.SOURCES} == {"ats", "jobspy", "niche", "workday"}
 
 
-def test_run_all_runs_only_enabled(mocker):
+def test_run_all_does_not_revive_dispatcher_only_wellfound(mocker):
     for spec in orchestrator.SOURCES:
         mocker.patch.object(orchestrator.Config, spec.enabled_flag, False, create=True)
     mocker.patch.object(orchestrator.Config, "WELLFOUND_ENABLED", True, create=True)
@@ -95,4 +96,4 @@ def test_run_all_runs_only_enabled(mocker):
 
     results = run_all(db=MagicMock())
 
-    assert list(results.keys()) == ["wellfound"]
+    assert results == {}

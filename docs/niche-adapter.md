@@ -1,11 +1,16 @@
 # Niche adapter (Unstop / Cutshort / Internshala)
 
-> **Discovery update (2026-09-05, implemented locally; not promoted):** the delivery-disabled
-> comparator can now measure Internshala's generic jobs/internships roots, Cutshort's limited
-> generic root, and Unstop's existing full feeds against established tech slugs. Production seeds
-> are unchanged until repeated overlap, freshness, and request-cost evidence passes. Query origin
-> remains provenance, not a job-role label. See
-> [multi-domain-source-expansion-plan](multi-domain-source-expansion-plan.md).
+> **Runtime update (2026-09-20):** the historical tick/misfire discussion later in this document
+> describes the path this adapter replaced. In production, roots and page continuations are
+> durable scan generations claimed by the
+> [continuous source dispatcher](continuous-source-dispatcher.md); there is no independent niche
+> scheduler burst.
+
+> **Coverage update (2026-09-20):** the durable catalog now follows each provider's own broad
+> navigation: Unstop jobs/internships, Internshala's complete jobs/internship taxonomy, and all 18
+> official Cutshort broad/tag roots. Narrow residuals remain delivery-disabled controls. Query
+> origin is retrieval provenance only; it is never a matcher category. See
+> [coverage backbones](coverage-backbones.md).
 
 The **niche** tier is the India-native, fresher/campus-heavy complement to the ATS tier
 (differentiation) and the JobSpy tier (Indeed/LinkedIn volume). Three platforms, all HTTP-only —
@@ -17,9 +22,9 @@ Files: [`src/adapters/niche.py`](../src/adapters/niche.py) (the `SourceAdapter` 
 | Platform | Transport | Corpus (measured 2026-07-29) | Date source |
 |---|---|---|---|
 | Unstop | public JSON API (`/api/public/opportunity/search-result`) | ~1,000 jobs + ~770 internships | `approved_date` |
-| Cutshort | official webpage JSON (`backend-api/webpage/jobs`) | historical ~470 unique across 18 skill slugs | native ObjectId creation clock; `postedDate` retained as refresh only |
-| Internshala `/jobs/` | server-rendered HTML, per tech-category slug | ~4,400 unique across 6 categories | `.detail-row-2` relative date |
-| Internshala `/internships/` | same markup, different tree | ~900+ across 24 slugs (page 1 alone) | `.detail-row-2` relative date |
+| Cutshort | official webpage JSON (`backend-api/webpage/jobs`) | 18 official broad/tag roots plus delivery-disabled controls | native ObjectId creation clock; `postedDate` retained as refresh only |
+| Internshala `/jobs/` | server-rendered HTML, native category taxonomy | provider-owned taxonomy, discovered from navigation | `.detail-row-2` relative date |
+| Internshala `/internships/` | same markup, native category taxonomy | provider-owned taxonomy, discovered from navigation | `.detail-row-2` relative date |
 
 All three are India-native, so the `is_india` gate is deliberately **not** applied — their
 "Remote" means India-remote and re-filtering would drop real jobs. See
@@ -153,6 +158,11 @@ eligibility filter → `Entry-level`, else `jobDetail.min_experience` → `"N+ y
 a deterministic hourly cache slot. `_cutshort_row` preserves native identity, both clocks, duties,
 and query provenance. Pagination advances while the API returns a full useful slate, bounded by
 `NICHE_CUTSHORT_MAX_PAGES`; a job found through several skills still collapses by URL.
+
+`fetch_cutshort_catalog()` reads the provider's official pageable job-category/tag index. A new
+catalog is adopted only after every page is valid and the traversal terminates normally; a partial
+response cannot retire known roots. The resulting fingerprint participates in the same atomic
+last-known-good provider reconciliation as the other durable query catalogs.
 
 **Internshala.** Every field gets its **own** `select_one`. This matters more than it looks: a
 comma-separated selector list returns the first element in *document order* matching any branch —
@@ -313,6 +323,15 @@ The old HTML path held Cutshort rows in `seen_listings` until a second request f
 official JSON path makes those continuation rows obsolete. On the first new run,
 `discard_unresolved_source("cutshort")` removes only unresolved legacy rows so the same openings
 can be rediscovered with native identity and trustworthy clocks. Resolved seen rows remain intact.
+
+### Native taxonomy lifecycle
+
+Internshala seeds are the union of the provider's native jobs and internships navigation trees
+plus the previous validated roots during migration. Cutshort uses its complete 18-root official
+index. This is a retrieval contract, not an occupation ontology: discovered slugs decide where the
+source is read, while the job's own title and bounded evidence decide who may receive it. Narrow
+residual queries stay in the catalog as delivery-disabled controls until the coverage comparator
+proves unique, fresh supply that the broad roots missed.
 
 **Misfire tolerance matters here in a way it does not for ATS/Workday.** APScheduler's default
 `misfire_grace_time` is one second, so a run that cannot be dispatched immediately — the blocking

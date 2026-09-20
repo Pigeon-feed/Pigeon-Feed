@@ -405,6 +405,8 @@ def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, h
 
     term, location = _split_slug(target.get("slug", ""))
     want = int(results if results is not None else results_for("linkedin"))
+    if not term or target.get("query_kind") in {"geography_backbone", "nationwide_control"}:
+        want = max(want, int(_cfg("LINKEDIN_BACKBONE_MAX_RESULTS", 200)))
     hours = int(hours if hours is not None else _cfg("JOBSPY_HOURS_OLD", 6))
     budget = int(detail_budget if detail_budget is not None
                  else _cfg("LINKEDIN_DETAIL_PER_TARGET", 5))

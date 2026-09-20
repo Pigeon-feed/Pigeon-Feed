@@ -112,7 +112,7 @@ def _job_type(raw):
         return "Part-time"
     if "contract" in low:
         return "Contract"
-    return "Full-time"
+    return None
 
 
 def _row(raw, location):
@@ -155,9 +155,11 @@ def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, h
     """Fetch one Indeed target.  Extra shared-client arguments are accepted and ignored."""
     from src.sources.jobspy import _split_slug, results_for
 
-    del proxy_url, detail_budget, now, pace_fn
+    del proxy_url, detail_budget, pace_fn
     term, location = _split_slug(target.get("slug", ""))
     requested = int(results if results is not None else results_for("indeed"))
+    if not term or target.get("query_kind") == "country_backbone":
+        requested = MAX_RESULTS
     want = min(max(requested, 0), MAX_RESULTS)
     hours = int(hours if hours is not None else _cfg("JOBSPY_HOURS_OLD", 6))
     timeout = float(_cfg("INDEED_TIMEOUT_SECONDS", 20))
@@ -226,8 +228,16 @@ def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, h
             except Exception:
                 pass
 
-    built = [row for row in (_row(raw, location) for raw in raw_jobs[:want]) if row]
-    meta["rows_seen"] = len(built)
+    built_all = [row for row in (_row(raw, location) for raw in raw_jobs[:want]) if row]
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    cutoff = current.astimezone(timezone.utc).timestamp() - max(0, hours) * 3600
+    built = [row for row in built_all
+             if row.get("published") is not None
+             and row["published"].timestamp() >= cutoff]
+    meta["rows_seen"] = len(built_all)
+    meta["rows_fresh_original"] = len(built)
     if one_page:
         consumed = int((continuation or {}).get("offset") or 0) + len(raw_jobs)
         can_continue = bool(cursor and consumed < want and consumed < MAX_RESULTS)

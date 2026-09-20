@@ -110,12 +110,13 @@ def start_due_generations(provider, limit=8, *, now=None):
     return started
 
 
-def claim(provider, limit, *, owner, now=None, lease_seconds=300):
+def claim(provider, limit, *, owner, now=None, lease_seconds=300, kind=None):
     timestamp = _now(now)
     providers = list(provider) if isinstance(provider, (list, tuple, set)) else [provider]
     if not providers or int(limit) <= 0:
         return []
     q = ",".join("?" for _ in providers)
+    kind_where = " AND t.kind=?" if kind is not None else ""
     with rdb._lock:
         conn = rdb.connect()
         conn.execute("BEGIN IMMEDIATE")
@@ -128,10 +129,11 @@ def claim(provider, limit, *, owner, now=None, lease_seconds=300):
                     FROM scan_work w
                     JOIN scan_generations g ON g.generation_id=w.generation_id
                     JOIN listing_targets t ON t.id=g.root_target_id
-                    WHERE w.provider IN ({q}) AND g.state='active'
+                    WHERE w.provider IN ({q}) AND g.state='active'{kind_where}
                       AND w.state IN ('pending','retry_wait') AND w.next_attempt_at<=?
                     ORDER BY g.deadline_at,w.next_attempt_at,w.created_at LIMIT ?""",
-                (*providers, timestamp, int(limit)),
+                (*providers, *((str(kind),) if kind is not None else ()),
+                 timestamp, int(limit)),
             ).fetchall()
             ids = [row["work_id"] for row in rows]
             if ids:

@@ -14,7 +14,7 @@ production, because neither raises and neither shows up in a job count you'd eye
 Every fetcher is driven through a stubbed HTTP layer; no network is touched.
 """
 import pytest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 
 from src.sources import ats
@@ -307,6 +307,7 @@ class TestSmartRecruitersPagination:
 
 
 class TestZappyhirePagination:
+    NOW = datetime.fromtimestamp(1_750_000_000, tz=timezone.utc) + timedelta(hours=1)
     def _hits(self, ids):
         return {"results": {"hits": [{"_source": {"title": "Engineer", "job": i},
                                       "sort": [1_750_000_000_000]} for i in ids]}}
@@ -318,14 +319,14 @@ class TestZappyhirePagination:
             ids = list(range(start, min(start + 50, 120)))
             return self._hits(ids) if ids else {"results": {"hits": []}}
         monkeypatch.setattr(ats, "_get_json", route)
-        _n, jobs, _e = ats.fetch_zappyhire("acme")
+        _n, jobs, _e = ats.fetch_zappyhire("acme", now=self.NOW)
         assert len(jobs) == 120, "hard-capped at the first page"
         assert len({j["url"] for j in jobs}) == 120
 
     def test_stops_when_api_ignores_page_param(self, monkeypatch):
         # A backend that replays page 1 forever must not spin to the page cap.
         monkeypatch.setattr(ats, "_get_json", lambda url, **k: self._hits(range(50)))
-        _n, jobs, _e = ats.fetch_zappyhire("acme")
+        _n, jobs, _e = ats.fetch_zappyhire("acme", now=self.NOW)
         assert len(jobs) == 50, "duplicate ids should have terminated the loop"
 
     def test_short_page_ends_the_loop(self, monkeypatch):
@@ -335,7 +336,7 @@ class TestZappyhirePagination:
             seen.append(url)
             return self._hits(range(10))
         monkeypatch.setattr(ats, "_get_json", route)
-        _n, jobs, _e = ats.fetch_zappyhire("acme")
+        _n, jobs, _e = ats.fetch_zappyhire("acme", now=self.NOW)
         assert len(jobs) == 10 and len(seen) == 1
 
     def test_dead_board_still_returns_none(self, monkeypatch):
@@ -387,30 +388,35 @@ class TestZappyhireNullSortSentinel:
         return {"results": {"hits": [{"_source": {"title": "Engineer", "job": i},
                                       "sort": s} for i, s in enumerate(sorts)]}}
 
-    def test_min_value_sentinel_is_no_date(self, monkeypatch):
+    NOW = datetime.fromtimestamp(1_750_000_000, tz=timezone.utc) + timedelta(hours=1)
+
+    def test_min_value_sentinel_stops_the_useful_window_without_inventing_a_job(self, monkeypatch):
         monkeypatch.setattr(ats, "_get_json",
                             lambda *a, **k: self._hits([[-9223372036854775808]]))
-        _n, jobs, _e = ats.fetch_zappyhire("acme")
-        assert jobs[0]["published"] is None, "sentinel must not become a fake date"
+        result = ats.fetch_zappyhire("acme", now=self.NOW)
+        assert result.jobs == []
+        assert result.metadata["stop_reason"] == "null_tail"
 
     def test_real_millis_still_parse(self, monkeypatch):
         monkeypatch.setattr(ats, "_get_json", lambda *a, **k: self._hits([[1_750_000_000_000]]))
-        _n, jobs, _e = ats.fetch_zappyhire("acme")
+        _n, jobs, _e = ats.fetch_zappyhire("acme", now=self.NOW)
         assert jobs[0]["published"] is not None
         assert jobs[0]["published"].year == 2025
 
     def test_seconds_valued_epoch_is_normalized_not_1970(self, monkeypatch):
         monkeypatch.setattr(ats, "_get_json", lambda *a, **k: self._hits([[1_750_000_000]]))
-        _n, jobs, _e = ats.fetch_zappyhire("acme")
+        _n, jobs, _e = ats.fetch_zappyhire("acme", now=self.NOW)
         assert jobs[0]["published"].year == 2025, "blind /1000 would have given 1970"
 
-    def test_missing_sort_is_no_date(self, monkeypatch):
+    def test_missing_sort_stops_the_useful_window(self, monkeypatch):
         monkeypatch.setattr(ats, "_get_json", lambda *a, **k: self._hits([[]]))
-        _n, jobs, _e = ats.fetch_zappyhire("acme")
-        assert jobs[0]["published"] is None
+        result = ats.fetch_zappyhire("acme", now=self.NOW)
+        assert result.jobs == [] and result.metadata["stop_reason"] == "null_tail"
 
     def test_mixed_board_keeps_the_datable_ones(self, monkeypatch):
         monkeypatch.setattr(ats, "_get_json", lambda *a, **k: self._hits(
             [[1_750_000_000_000], [-9223372036854775808], [1_760_000_000_000]]))
-        _n, jobs, _e = ats.fetch_zappyhire("acme")
-        assert [j["published"] is not None for j in jobs] == [True, False, True]
+        result = ats.fetch_zappyhire("acme", now=self.NOW)
+        assert len(result.jobs) == 2
+        assert result.outcome == "partial"
+        assert result.metadata["frontier_complete"] is False

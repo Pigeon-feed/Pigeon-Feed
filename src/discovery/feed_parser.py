@@ -10,7 +10,7 @@ from typing import List, Dict, Any, Optional
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from dateutil.parser import isoparse
-from src.config import logger
+from src.config import Config, logger
 from src.database.schemas import JobSchema, RssFeedSchema
 
 # --- HELPER / CLEANER FUNCTIONS ---
@@ -399,6 +399,11 @@ class JobFeedParser:
 
     async def _process_single_entry(self, entry: Dict[str, Any], feed: RssFeedSchema) -> Optional[JobSchema]:
         start_time = time.time()
+        # The structured source owns Wellfound identity, source time, duties and location.
+        # Keeping its old Google-Alerts copy active would create a weaker duplicate path.
+        if (feed.platform == "wellfound" and
+                (Config.WELLFOUND_ENABLED or Config.WELLFOUND_FETCH_ONLY)):
+            return None
         google_url = entry.get("link")
         if not google_url:
             return None

@@ -32,15 +32,15 @@ import sys
 import time
 
 # ============================== CONFIG (flip these) ==============================
-# Which sources to run this session. ATS, Workday, Niche and JobSpy are hardened (per-item
-# crash guard + empty-vs-unreachable health verdicts). The headed-browser ones are still
-# WORK-IN-PROGRESS and need the same treatment -- leave them False until each is finished.
+# Which sources to run this session. This one-shot harness intentionally covers the four
+# production families that expose a SourceSpec through the legacy orchestrator. Wellfound is
+# owned only by the continuous dispatcher; validate it with WELLFOUND_FETCH_ONLY=1 and the real
+# application entry point so its durable broad/residual scans and route gate are not bypassed.
 RUN = {
     "ats":       True,    # enabled for E2E test - 50 boards
     "workday":   False,
     "jobspy":    True,    # enabled for E2E test - few queries (naukri only)
     "niche":     True,    # enabled for E2E test
-    "wellfound": False,   # WIP - headed browser, not finished
 }
 BOARDS_PER_SOURCE   = 5      # registry sources: India boards to force-due (ATS = N per kind)
 WORKDAY_PROD_CATALOG = os.getenv("DEV_WORKDAY_PROD_CATALOG", "0") == "1"
@@ -58,9 +58,9 @@ WORKDAY_PAGES = int(os.getenv("DEV_WORKDAY_PAGES", "50"))
 NICHE_DRAIN_ALL     = False  # single tick only for quick E2E delivery test
 NICHE_PER_TICK      = int(os.getenv("DEV_NICHE_PER_TICK", "25"))
                              # targets per tick (prod default is 8; bigger just finishes sooner)
-NICHE_DETAIL_TICK   = int(os.getenv("DEV_NICHE_DETAIL_TICK", "25"))
-                             # Cutshort detail GETs per tick -- without these its jobs stay
-                             # unresolved and are never emitted (its listing carries no date)
+# Compatibility value for pre-Phase-3 registries. Cutshort now gets identity, immutable creation
+# time, refresh time, and duties from one official list response; no routine detail GET exists.
+NICHE_DETAIL_TICK   = int(os.getenv("DEV_NICHE_DETAIL_TICK", "0"))
 NICHE_MAX_TICKS     = 400    # safety rail on the drain loop
 # The seen-URL cache is DURABLE, which is the whole point of it -- so a second harness run
 # would correctly find nothing new and deliver nothing. Clear it so each E2E run starts cold.
@@ -141,11 +141,9 @@ if os.getenv("DEVELOPMENT_MODE") not in (None, "1"):
 os.environ["DEVELOPMENT_MODE"] = "1"
 os.environ["DELIVERY_ENABLED"] = "1" if DELIVER else "0"
 _ENABLE_FLAG = {"ats": "ATS_INGESTER_ENABLED", "workday": "WORKDAY_ENABLED",
-                "jobspy": "JOBSPY_ENABLED", "niche": "NICHE_ENABLED",
-                "wellfound": "WELLFOUND_ENABLED"}
+                "jobspy": "JOBSPY_ENABLED", "niche": "NICHE_ENABLED"}
 _DELIVER_FLAG = {"ats": "ATS_DELIVER", "workday": "WORKDAY_DELIVER",
-                 "jobspy": "JOBSPY_DELIVER", "niche": "NICHE_DELIVER",
-                 "wellfound": "WELLFOUND_DELIVER"}
+                 "jobspy": "JOBSPY_DELIVER", "niche": "NICHE_DELIVER"}
 for _name in SELECTED:
     os.environ[_ENABLE_FLAG[_name]] = "1"     # enable the source
     # In ingest-only mode, also mark new documents non-deliverable so a later worker cannot push

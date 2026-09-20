@@ -7,8 +7,9 @@ Telegram bot. Dev creds only; nothing touches prod.
 
 ## Prerequisites
 
-- **`feed/.venv`** (Python 3.12). No xvfb/browser needed for ATS/Workday/JobSpy (all plain
-  HTTP) — only Wellfound still needs a headed browser. Naukri stopped needing one 2026-08-08.
+- **`feed/.venv`** (Python 3.12). No xvfb/browser is needed for ATS, Workday, JobSpy, niche,
+  or Wellfound. Wellfound now reads structured Apollo state with `curl_cffi`; Naukri stopped
+  needing a browser on 2026-08-08.
 - **Dev Mongo** — connected via `DEVELOPMENT_MODE=1` (uses your `*_DEV` creds, skips OCI Vault).
   It already holds the seeded `ats_boards` catalog.
 - **A dev Telegram bot** you've subscribed to, with onboarding finished and at least one current,

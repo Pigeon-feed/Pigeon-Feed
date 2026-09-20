@@ -520,17 +520,16 @@ class TestTheSweepMeetsTheFreshnessTarget:
             f"{self._targets()} targets sweep in {hours:.1f}h on a fast phone, past the "
             f"{self.TARGET_HOURS}h the product tolerates. Adding terms is not free here.")
 
-    def test_the_slow_phone_case_is_known_and_pinned(self):
-        """Honesty rail, not a pass/fail on quality. At the 3.9s median measured on an
-        INTERMITTENT phone the sweep does NOT meet the target, and that is the argument for a
-        second reliable device rather than for more tuning. If this ever starts passing, the
-        cost model changed and the numbers in the doc need re-deriving."""
+    def test_the_reduced_geography_backbone_also_fits_a_slow_phone(self):
+        """The source-native geography backbone replaced the title-by-city explosion. Even
+        the measured 3.9s phone must now fit the target; residuals are delivery-disabled
+        controls and may not silently restore the old production demand."""
         from src.config import Config
         hours = self._sweep_hours(3.9, Config.JOBSPY_PROXY_CONCURRENCY,
                                   Config.JOBSPY_PROXIED_PER_TICK)
-        assert hours > self.TARGET_HOURS, (
-            f"a 3.9s phone now sweeps in {hours:.1f}h -- better than when this was written; "
-            f"re-derive docs/linkedin-adapter.md 4b")
+        assert hours <= self.TARGET_HOURS, (
+            f"the {self._targets()}-root geography manifest needs {hours:.1f}h on a slow "
+            f"phone, beyond the {self.TARGET_HOURS}h freshness target")
 
     def test_spacing_aware_pacing_buys_most_of_the_headroom(self):
         """Guard against a regression to sleeping a flat pace AFTER each request.

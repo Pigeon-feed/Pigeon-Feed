@@ -21,7 +21,7 @@ import hashlib
 import urllib.request
 import urllib.error
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
 from src.config import logger
@@ -56,6 +56,7 @@ class AtsFetchResult:
     outcome: str = "changed"
     failure_kind: str | None = None
     retry_after_at: int | None = None
+    metadata: dict | None = None
 
     def __iter__(self):
         # Preserve the established three-value source contract for tools/tests while exposing
@@ -672,7 +673,7 @@ def fetch_greythr(slug, etag=None):
 _ES_NULL_SORT = -(2 ** 63) + 1
 
 
-def fetch_zappyhire(slug, etag=None):
+def fetch_zappyhire(slug, etag=None, *, now=None):
     """Zappyhire (small Ernakulam ATS, India). Public jobsearch API.
     Zappyhire API does not support ETag — always full fetch.
 
@@ -685,7 +686,13 @@ def fetch_zappyhire(slug, etag=None):
     from src.config import Config
     page_size = 50
     max_pages = max(1, getattr(Config, "ATS_MAX_PAGES_PER_BOARD", 30))
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    floor_ms = int((current.astimezone(timezone.utc) - timedelta(hours=30)).timestamp() * 1000)
     jobs, seen_ids, truncated, reached = [], set(), False, False
+    complete, stop_reason, previous_ms = True, None, None
+    frontier_ms, frontier_id = None, None
     for page in range(1, max_pages + 1):
         d = _get_json(f"https://{slug}.zappyhire-multitenant-be-prod.zappyhire.com"
                       f"/api/jobs/jobsearch/?page={page}&page_size={page_size}")
@@ -693,10 +700,19 @@ def fetch_zappyhire(slug, etag=None):
             if d is None:
                 return None        # transport/parse failure on page 1 -> genuinely unhealthy
             reached = True         # the board answered; zero hits just means zero openings
-        hits = ((d or {}).get("results") or {}).get("hits") if isinstance(d, dict) else None
+        if d is None:
+            complete, stop_reason = False, "page_failed"
+            break
+        results = (d or {}).get("results") if isinstance(d, dict) else None
+        hits = results.get("hits") if isinstance(results, dict) else None
+        if hits is None:
+            complete, stop_reason = False, "schema_failed"
+            break
         if not hits:
+            stop_reason = "clean_eof"
             break
         new_on_page = 0
+        boundary_seen = null_tail = order_inversion = False
         for h in hits:
             if not isinstance(h, dict):
                 continue
@@ -718,7 +734,28 @@ def fetch_zappyhire(slug, etag=None):
             # throw: same answer (published=None, never a faked date), stated on purpose.
             sort = h.get("sort") or []
             raw_sort = sort[0] if sort and isinstance(sort[0], (int, float)) else None
-            pub = _epoch_or_iso(raw_sort) if raw_sort is not None and raw_sort > _ES_NULL_SORT else None
+            real_ms = int(raw_sort) if raw_sort is not None and raw_sort > _ES_NULL_SORT else None
+            if real_ms is None:
+                null_tail = True
+                continue
+            # The live API uses milliseconds, but fixtures and defensive parsing also accept
+            # seconds. Ordering, floor comparison and the persisted frontier must share one
+            # millisecond unit; otherwise a valid seconds timestamp looks 1,000x too old.
+            if abs(real_ms) < 100_000_000_000:
+                real_ms *= 1000
+            if previous_ms is not None and real_ms > previous_ms:
+                order_inversion = True
+            previous_ms = real_ms
+            if null_tail:
+                order_inversion = True
+            if real_ms < floor_ms:
+                boundary_seen = True
+                continue
+            if boundary_seen:
+                order_inversion = True
+            pub = _epoch_or_iso(real_ms)
+            if frontier_ms is None or real_ms > frontier_ms:
+                frontier_ms, frontier_id = real_ms, str(jid) if jid is not None else None
             jobs.append({"id": jid, "title": src.get("title", ""), "location": src.get("location") or "",
                          "url": _uniq_url(None, jid,
                                           lambda i: f"https://recruitcareers.zappyhire.com/{slug}?job={i}"),
@@ -726,10 +763,24 @@ def fetch_zappyhire(slug, etag=None):
                          "source_posted_value": raw_sort,
                          "publication_precision": "exact",
                          "publication_provenance": "zappyhire.sort_timestamp"})
-        if new_on_page == 0 or len(hits) < page_size:
-            break                 # replayed page or last page -> done
+        if order_inversion:
+            complete, stop_reason = False, "order_inversion"
+            break
+        if null_tail:
+            stop_reason = "null_tail"
+            break
+        if boundary_seen:
+            stop_reason = "useful_window_floor"
+            break
+        if new_on_page == 0:
+            complete, stop_reason = False, "repeated_page"
+            break
+        if len(hits) < page_size:
+            stop_reason = "short_page"
+            break
         if page == max_pages:
-            truncated = True      # hit the cap with a full page still coming
+            truncated = True
+            complete, stop_reason = False, "cap_before_floor"
     if truncated:
         logger.warning("zappyhire board hit the page cap — postings beyond it were not fetched",
                        extra={"service": "AtsSource", "operation": "fetch_zappyhire",
@@ -738,7 +789,14 @@ def fetch_zappyhire(slug, etag=None):
                               "max_pages": max_pages})
     if not reached:
         return None
-    return _slug_to_name(slug), jobs, None
+    outcome = ("partial" if not complete else "empty" if not jobs else "changed")
+    return AtsFetchResult(
+        _slug_to_name(slug), jobs, None, outcome=outcome,
+        failure_kind="transient" if not complete else None,
+        metadata={"zappy_frontier_ms": frontier_ms, "zappy_frontier_id": frontier_id,
+                  "frontier_complete": complete, "stop_reason": stop_reason,
+                  "scan_floor_ms": floor_ms},
+    )
 
 FETCHERS = {"gh": fetch_greenhouse, "lv": fetch_lever, "as": fetch_ashby, "sr": fetch_smartrecruiters,
             "wk": fetch_workable, "bz": fetch_breezy, "ke": fetch_keka, "zr": fetch_zoho, "gt": fetch_greythr,

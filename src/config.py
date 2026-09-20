@@ -193,6 +193,8 @@ class Config:
     # JOBSPY_ENABLED / JOBSPY_DELIVER with the other two boards. See src/sources/naukri.py.
 
     WELLFOUND_ENABLED = _flag("WELLFOUND_ENABLED")
+    # Independent shadow switch: fetch and validate the source contract without writing jobs.
+    WELLFOUND_FETCH_ONLY = _flag("WELLFOUND_FETCH_ONLY")
     WELLFOUND_DELIVER = _flag("WELLFOUND_DELIVER")
 
     # RSS discovery (Google Alerts -> pending -> enrichment). The one source ON by default.
@@ -246,6 +248,7 @@ class Config:
     DISPATCH_ATS_HOST_INFLIGHT = 4
     DISPATCH_LEVER_HOST_INFLIGHT = 2
     DISPATCH_AGGREGATOR_HOST_INFLIGHT = 2
+    WELLFOUND_START_GAP_S = 30.0
     DISPATCH_HOST_START_GAP_S = 0.25
     DISPATCH_WORKDAY_TENANT_INFLIGHT = 1
     DISPATCH_PHONE_REQUESTS_PER_HOUR = 475

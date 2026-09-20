@@ -464,7 +464,9 @@ class TestSeedingAndOrdering:
         for c in niche.INTERNSHALA_INTERNSHIP_CATS:
             assert ("internshala", "internships", c) in got
         for sk in niche.CUTSHORT_SKILLS:
-            assert ("cutshort", "skill", sk) in got
+            canonical = niche.CUTSHORT_CANONICAL_REPLACEMENTS.get(sk, sk)
+            assert (("cutshort", "skill", canonical) in got or
+                    ("cutshort", "skill", f"{canonical}-jobs") in got)
 
     def test_seed_starts_at_page_one_only(self):
         assert all(s["page"] == 1 for s in niche.seed_specs()), \
@@ -489,6 +491,18 @@ class TestSeedingAndOrdering:
 
     def test_cutshort_json_has_a_bounded_pagination_rail(self):
         assert niche.max_pages_for("cutshort", "skill") == 80
+
+    def test_cutshort_catalog_reader_requires_and_returns_the_complete_official_index(self):
+        def response(url):
+            page = int(url.split("page=")[1].split("&")[0])
+            rows = [{"slug": f"family-{page}-{i}-jobs"} for i in range(18)]
+            return _Resp({"data": rows, "pageCount": 2})
+
+        session = _Session([("backend-api/webpage/jobs", response)])
+        slugs, fingerprint = niche.fetch_cutshort_catalog(session, page_size=18)
+        assert len(slugs) == 36 and len(session.calls) == 2
+        assert all(slug.endswith("-jobs") for slug in slugs)
+        assert len(fingerprint) == 64
 
 
 class TestNoFallbackSlugsAreShipped:

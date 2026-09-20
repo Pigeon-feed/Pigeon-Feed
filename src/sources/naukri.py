@@ -154,7 +154,8 @@ DEPARTMENTS = {
 }
 
 # Every department ID exposed by Naukri's own facet response in the 2026-09-05 live probe.
-# ``dept:all`` is comparator-only for now; production still seeds only ``dept:tech``.
+# Production gives each department its own durable scan root; keyword searches are now
+# delivery-disabled residual controls rather than the coverage backbone.
 ALL_DEPARTMENTS = {
     1: "BFSI", 2: "Customer Success, Service & Operations", 3: "Data Science & Analytics",
     4: "Engineering - Hardware & Networks", 5: "Engineering - Software & QA",

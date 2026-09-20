@@ -60,8 +60,9 @@ if not url or not title or url in seen or not is_india(loc):
     continue
 ```
 
-The four **India-native** adapters (JobSpy-India, Naukri, Niche, Wellfound) do **not** apply it —
-their "Remote" means India-remote, and re-filtering would drop real India jobs. `is_india` uses
+JobSpy and Niche use India-scoped retrieval. Wellfound instead preserves structured locations,
+remote scope, and accepted remote countries and sends them through the shared tri-state location
+contract; blank geography is unknown, never invented as India. `is_india` uses
 word-boundary matching over India/Bharat keywords, 150+ cities, all 28 states + 8 UTs, IT
 neighborhoods/tech-parks, and global-remote patterns.
 
@@ -78,11 +79,10 @@ neighborhoods/tech-parks, and global-remote patterns.
 |---|---|---|---|---|
 | ATS (6 global + 4 India-native ATS) | `ats` | urllib JSON APIs | False | yes (job-level) |
 | Workday | `workday` | curl_cffi JSON (`wday/cxs`) | False | yes (job-level) |
-| JobSpy (Indeed/Naukri) | `jobspy` | `jobspy` library (DataFrame) | False | no (India-native) |
+| JobSpy (Indeed/LinkedIn/Naukri) | `jobspy` | native HTTP clients | False | retrieval-scoped |
 | LinkedIn | `jobspy` (same queue) | **our own guest-API client** | False | no (India-native) |
-| Naukri | `naukri` | headed stealth browser | True | no |
 | Niche (Unstop/Cutshort/Internshala) | `niche` | curl_cffi JSON/HTML | False (per-job `extra`) | no |
-| Wellfound | `wellfound` | headed stealth browser | True | no |
+| Wellfound | `wellfound` | curl_cffi + resolved Apollo state | False | shared tri-state contract |
 
 All six declare `needs_enrichment = False` — they run the **structured full gauntlet**. (The
 RSS path, which uses `needs_enrichment=True` and lands `pending` for the enrichment worker, is a
@@ -149,10 +149,12 @@ Transport is `curl_cffi` with Chrome impersonation. Boards from the registry; ou
 
 ### JobSpy ([`adapters/jobspy.py`](../src/adapters/jobspy.py))
 
-The T1 volume tier, queue-backed: a target is one **(term × location × site)** drawn from
-`listing_targets`, 44 terms × 12 locations × 3 sites. Indeed answers a plain IP; LinkedIn and
-Naukri are proxied. Separate per-tick budgets for proxied and non-proxied work, so a dead phone
-cannot starve the board that never needed one.
+The T1 volume tier is queue-backed, but coverage no longer depends on multiplying every role by
+every city. Indeed uses one blank-keyword, date-sorted India cursor stream. LinkedIn uses blank
+keyword state/UT geography shards plus a delivery-disabled nationwide comparator. Naukri uses all
+native departments. The old title searches remain delivery-disabled residual controls so their
+unique fresh yield can be measured without becoming production supply. Indeed is direct;
+LinkedIn/Naukri are phone-routed. See [coverage backbones](coverage-backbones.md).
 
 JobSpy and Niche record typed per-target outcomes and expose an overall
 `success|degraded|deferred` run verdict. A provider-local schema/policy failure stays on that
@@ -215,28 +217,31 @@ This 95.8% figure was a historical **technology-query coverage** measurement, no
 multi-domain coverage. The eight apparent misses were old-classifier false positives. It is
 retained as transport evidence only and must not be reused to calibrate the new matcher.
 
-**Coverage comes from two paths.** Naukri publishes its own department taxonomy
-(`functionAreaIdGid`), so a `dept:tech` target asks for "all fresh jobs in the four tech
-departments" -- coverage by construction rather than by vocabulary, and ~50x cheaper per job. It
-is not sufficient alone (only 75% of tech jobs carry one of those departments; the rest sit in
-`Other` or under `Consulting`), so the 146-term keyword matrix runs too. Union ≈99% of the
-population the two sample from.
+**Coverage comes from the complete native department taxonomy.** Every published
+`functionAreaIdGid` is its own durable scan root, including `Other`, consulting, finance, sales,
+healthcare, manufacturing, and teaching. This is coverage by employer-applied structure rather
+than by guessed role vocabulary. Keyword rows still exist only as delivery-disabled residual
+controls; they cannot silently recreate the old production query matrix.
 
 **One location, not twelve.** The city split exists to buy depth on a board that returns few rows
 per query. Naukri returns 100 and pages by freshness, and its India-wide feed was measured to
 already contain **217 of 217** of every city's fresh jobs across 3 terms x 6 cities. So
 `locations_for("naukri")` is `["India"]` -- 147 targets instead of 1,752, with nothing lost.
 
-### Wellfound (headed browser)
+### Wellfound (browserless, durable)
 
-Needs a **headed** stealth browser (`patchright`, a stealth Playwright) because DataDome blocks
-plain HTTP. Run under **xvfb** on the server. It reads `/role/l/{role}/india` SEO pages, walks
-the `__NEXT_DATA__` Apollo state, and dates from the `liveStartAt` epoch. OFF by default.
+[`sources/wellfound.py`](../src/sources/wellfound.py) uses the installed `curl_cffi` Chrome 124
+impersonation and follows only the resolved `Query.talent` Apollo graph. The priority backbone is
+the complete `/location/india?page=N` ring; the source-owned `/browse/tech-jobs` taxonomy supplies
+lower-weight residual role roots. Native ID, ID-slug URL, company, description, experience,
+locations, remote evidence, and `liveStartAt` survive into `RawJob`; missing job type stays unknown.
+The adapter is OFF by default and remains direct-or-disabled. See
+[Wellfound and Zappyhire](wellfound-and-zappyhire.md).
 
 ### Niche ([`adapters/niche.py`](../src/adapters/niche.py) + [`sources/niche.py`](../src/sources/niche.py))
 
 Unstop (public JSON), Cutshort (official webpage JSON), Internshala (server-rendered
-HTML, currently iterated over technology-oriented slugs). India-native, HTTP-only (one shared curl_cffi session,
+HTML over the versioned native jobs/internships taxonomies). India-native, HTTP-only (one shared curl_cffi session,
 no browser/proxy). `_pub` handles Unstop's `GMT+0530` stamp, ISO (naive = UTC), then
 relative-date, else `None`.
 
@@ -275,7 +280,9 @@ relative-date, else `None`.
   **structured public JSON APIs** (Greenhouse/Lever/Ashby/SmartRecruiters/Workable/Breezy/
   Workday, plus India-native ATS). Structured feeds give **stable source IDs → free dedup** and
   real posting dates, at a fraction of the cost/fragility of driving a headless browser + VLM
-  over rendered pages. Browsers are used only where there's no API (Naukri, Wellfound) and are
+  over rendered pages. Browser emulation is used only where a first-party HTTP surface requires
+  browser fingerprints; Naukri and Wellfound remain browserless HTTP clients and do not launch a
+  browser process. Browsers are used only where there is no HTTP alternative and are
   OFF by default.
 - **Fetch-only adapters ("strong seams, dumb fillings").** An adapter's entire job is
   `fetch() -> [RawJob]`. No DB, no classify, no push. The design budget is spent on the data

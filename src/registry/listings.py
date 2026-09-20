@@ -3,7 +3,7 @@
 Source-agnostic on purpose. An aggregator always has the same shape — some fetch returns a
 set of job URLs, most of which we processed last pass — so nothing here knows what Unstop or
 Internshala is. Niche is the first adopter; JobSpy (a target is one term x location query)
-and the headed-browser sources (a target is one listing page) fit unchanged.
+and other paginated sources (a target is one listing page) fit unchanged.
 
 Concurrency follows the board registry exactly: SQLite is single-writer, so the module-level
 RLock in `registry.db` serializes ALL access, reads included. That is cheap here because a
@@ -28,7 +28,8 @@ _COLS = ("id", "source", "kind", "slug", "page", "poll_tier", "floor_tier", "nex
          "rows_seen", "new_rows", "total_new", "visits", "added_at",
          "vocabulary_version", "target_state", "query_kind", "canonical_role_id",
          "provider", "fetch_outcome", "failure_kind", "health_state", "last_success_at",
-         "coverage_watermark_at", "retry_after_at", "catalog_generation")
+         "coverage_watermark_at", "retry_after_at", "catalog_generation",
+         "delivery_enabled")
 
 
 def _now():
@@ -341,18 +342,21 @@ def reconcile_provider_manifest(provider: str, specs, vocabulary_version: str, *
                         f"""INSERT INTO {TABLE}
                             (id, source, kind, slug, page, poll_tier, floor_tier,
                              next_poll_at, added_at, vocabulary_version, target_state,
-                             query_kind, canonical_role_id, provider, catalog_generation)
-                            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                             query_kind, canonical_role_id, provider, catalog_generation,
+                             delivery_enabled)
+                            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (tid, s["source"], s["kind"], s.get("slug", ""),
                          int(s.get("page", 1)), s.get("poll_tier", "fast"),
                          s.get("floor_tier", "floor"), seed_next_poll_at(tid, now), now,
                          vocabulary_version, s.get("state", "established"),
-                         s.get("query_kind"), s.get("canonical_role_id"), provider, generation),
+                         s.get("query_kind"), s.get("canonical_role_id"), provider, generation,
+                         1 if s.get("delivery_enabled", True) else 0),
                     )
                 else:
                     conn.execute(
                         f"""UPDATE {TABLE} SET vocabulary_version=?, target_state=?,
                             query_kind=?, canonical_role_id=?, provider=?, catalog_generation=?,
+                            delivery_enabled=?,
                             is_active=CASE WHEN last_status='unlisted' THEN 1 ELSE is_active END,
                             last_status=CASE WHEN last_status='unlisted' THEN NULL ELSE last_status END,
                             health_state=CASE WHEN health_state='config_quarantined'
@@ -365,7 +369,7 @@ def reconcile_provider_manifest(provider: str, specs, vocabulary_version: str, *
                             WHERE id=?""",
                         (vocabulary_version, s.get("state", "established"),
                          s.get("query_kind"), s.get("canonical_role_id"), provider,
-                         generation, now, tid),
+                         generation, 1 if s.get("delivery_enabled", True) else 0, now, tid),
                     )
             if removed_ids:
                 conn.executemany(

@@ -7,6 +7,7 @@ sets is_active=0 on the 8th consecutive one. So a live company with no current o
 must NOT return None, or the catalog silently prunes its own healthy long tail.
 """
 import pytest
+from datetime import datetime, timedelta, timezone
 
 from src.registry.tiering import apply_result
 from src.sources import ats
@@ -98,7 +99,7 @@ class TestEmptyVsUnreachable:
     def test_zappyhire_empty_board_is_alive(self, http):
         http(json_ret={"results": {"hits": []}})
         res = ats.fetch_zappyhire("acme")
-        assert res is not None and res[1] == []
+        assert res is not None and res.jobs == []
 
     def test_zappyhire_transport_failure_is_unhealthy(self, http):
         http(json_ret=None)
@@ -127,8 +128,9 @@ class TestMalformedElementsAreSkippedNotFatal:
     def test_zappyhire_null_entry(self, http):
         http(json_ret={"results": {"hits": [
             {"_source": {"title": "A", "job": 1}, "sort": [1_750_000_000_000]}, None]}})
-        res = ats.fetch_zappyhire("acme")
-        assert res is not None and len(res[1]) == 1
+        point = datetime.fromtimestamp(1_750_000_000, tz=timezone.utc)
+        res = ats.fetch_zappyhire("acme", now=point + timedelta(hours=1))
+        assert res is not None and len(res.jobs) == 1
 
 
 class TestGlobalFetchersUnchanged:

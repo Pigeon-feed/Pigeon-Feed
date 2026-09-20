@@ -21,7 +21,6 @@ from src.adapters.ats import AtsAdapter
 from src.adapters.jobspy import JobSpyAdapter
 from src.adapters.niche import NicheAdapter
 from src.adapters.workday import WorkdayAdapter
-from src.adapters.wellfound import WellfoundAdapter
 
 
 def _fresh() -> bool:
@@ -106,10 +105,6 @@ SOURCES: List[SourceSpec] = [
     # proxy pool and the tiering it never had here. Keeping both would have fetched Naukri twice
     # and cost a Chromium, an xvfb display and a second server for the privilege.
     #
-    # WIP browser sources. They keep a whole-run cadence until each is hardened and moved onto
-    # the queue (a target there is one listing page). `batch=None` means "adapter default".
-    SourceSpec("wellfound", lambda b: WellfoundAdapter(),
-               180.0, None, 100, "WELLFOUND_ENABLED", "WELLFOUND_DELIVER"),
 ]
 
 SOURCES_BY_NAME: Dict[str, SourceSpec] = {s.name: s for s in SOURCES}

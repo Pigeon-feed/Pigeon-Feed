@@ -20,6 +20,7 @@ from src.adapters.detail import DetailAdapter
 from src.adapters.jobspy import JobSpyAdapter
 from src.adapters.niche import NicheAdapter
 from src.adapters.workday import WorkdayAdapter
+from src.adapters.wellfound import WellfoundAdapter
 from src.config import Config, logger, run_context
 from src.database.db import Database
 from src.notifier.admin_alerts import try_admin_alert
@@ -40,6 +41,7 @@ class Unit:
     estimated_seconds: float = 4.0
     estimated_bytes: int = 512 * 1024
     byte_reservation: int = 0
+    ingest_enabled: bool = True
 
 
 @dataclass
@@ -103,7 +105,8 @@ class ContinuousDispatcher:
         # One-time migration: only page-one rows remain recurring roots. Continuations are
         # generated durably by the shared scan state machine.
         scans.migrate_page_targets(
-            ["unstop", "internshala", "cutshort", "indeed", "linkedin", "naukri"])
+            ["unstop", "internshala", "cutshort", "indeed", "linkedin", "naukri",
+             "wellfound"])
 
     # --------------------------------------------------------------- lifecycle
     def start(self):
@@ -161,7 +164,32 @@ class ContinuousDispatcher:
                 Lane("linkedin-detail", 5, lambda: self._claim_detail("linkedin"), 8),
                 Lane("naukri", 2, lambda: self._claim_jobspy("naukri"), 30),
             ])
+        if Config.WELLFOUND_ENABLED or Config.WELLFOUND_FETCH_ONLY:
+            lanes.extend([
+                Lane("wellfound-broad", 5, lambda: self._claim_wellfound("broad"), 45),
+                Lane("wellfound-role", 1, lambda: self._claim_wellfound("role"), 150),
+            ])
         return lanes
+
+    def _claim_wellfound(self, kind):
+        scans.start_due_generations("wellfound", 4)
+        rows = scans.claim("wellfound", 1, owner=self.owner, lease_seconds=300, kind=kind)
+        if not rows:
+            return None
+        selected = rows[0]
+        fetch_only = bool(Config.WELLFOUND_FETCH_ONLY and not Config.WELLFOUND_ENABLED)
+        adapter = WellfoundAdapter(claimed_scan_work=selected, claim_owner=self.owner,
+                                   fetch_only=fetch_only)
+        deliver = bool(Config.WELLFOUND_ENABLED and Config.WELLFOUND_DELIVER and
+                       int(selected.get("delivery_enabled", 1)))
+        return Unit(
+            f"wellfound-{kind}", "wellfound", adapter, deliver, "direct",
+            "listing:wellfound",
+            lambda: scans.release(selected["work_id"], owner=self.owner),
+            deadline_at=float(selected.get("deadline_at") or time.time()),
+            estimated_seconds=2.0, estimated_bytes=2 * 1024 * 1024,
+            ingest_enabled=not fetch_only,
+        )
 
     def _claim_board(self, kind):
         rows = boards.claim_due_boards(kind, 1, owner=self.owner, lease_seconds=300)
@@ -200,7 +228,8 @@ class ContinuousDispatcher:
             sources=[provider], max_targets=1, detail_budget=0,
             claimed_scan_work=row, claim_owner=self.owner,
         )
-        return Unit(provider, "niche", adapter, bool(Config.NICHE_DELIVER), "direct",
+        deliver = bool(Config.NICHE_DELIVER and int(row.get("delivery_enabled", 1)))
+        return Unit(provider, "niche", adapter, deliver, "direct",
                     f"listing:{provider}",
                     lambda: scans.release(row["work_id"], owner=self.owner),
                     deadline_at=float(row.get("deadline_at") or time.time()),
@@ -225,7 +254,8 @@ class ContinuousDispatcher:
             max_targets=1, proxied_per_tick=1, lane=provider,
             claimed_scan_work=row, claim_owner=self.owner, proxy_choice=proxy_choice,
         )
-        return Unit(provider, "jobspy", adapter, bool(Config.JOBSPY_DELIVER), route,
+        deliver = bool(Config.JOBSPY_DELIVER and int(row.get("delivery_enabled", 1)))
+        return Unit(provider, "jobspy", adapter, deliver, route,
                     route_key,
                     lambda: scans.release(row["work_id"], owner=self.owner),
                     deadline_at=float(row.get("deadline_at") or time.time()),
@@ -246,6 +276,9 @@ class ContinuousDispatcher:
         deliver = bool(Config.ATS_DELIVER if provider == "ats" else
                        Config.WORKDAY_DELIVER if provider == "workday" else
                        Config.JOBSPY_DELIVER)
+        if provider == "linkedin":
+            target = ((row.get("payload") or {}).get("target") or {})
+            deliver = bool(deliver and int(target.get("delivery_enabled", 1)))
         route = "phone" if provider == "linkedin" else "direct"
         if proxy_choice:
             route_key = f"phone:{proxy_choice[0]}:linkedin"
@@ -280,8 +313,10 @@ class ContinuousDispatcher:
             elif unit.route_key.startswith("ats:"):
                 limit = int(getattr(Config, "DISPATCH_ATS_HOST_INFLIGHT", 4))
             elif unit.route_key in {"direct:indeed", "listing:internshala",
-                                    "listing:unstop", "listing:cutshort"}:
-                limit = int(getattr(Config, "DISPATCH_AGGREGATOR_HOST_INFLIGHT", 2))
+                                    "listing:unstop", "listing:cutshort",
+                                    "listing:wellfound"}:
+                limit = (1 if unit.route_key == "listing:wellfound" else
+                         int(getattr(Config, "DISPATCH_AGGREGATOR_HOST_INFLIGHT", 2)))
             if self._inflight[unit.route_key] >= limit:
                 return False
         else:
@@ -303,11 +338,16 @@ class ContinuousDispatcher:
         """Charge one actual HTTP start to the unit's route and global contracts."""
         now = time.time() if now is None else float(now)
         if unit.route == "direct":
-            host_gap = float(getattr(Config, "DISPATCH_HOST_START_GAP_S", 0.25))
+            host_gap = float(
+                getattr(Config, "WELLFOUND_START_GAP_S", 30.0)
+                if unit.route_key == "listing:wellfound"
+                else getattr(Config, "DISPATCH_HOST_START_GAP_S", 0.25)
+            )
             if (unit.route_key.startswith("ats:") or
                     unit.route_key.startswith("workday:") or
                     unit.route_key in {"direct:indeed", "listing:internshala",
-                                       "listing:unstop", "listing:cutshort"}):
+                                       "listing:unstop", "listing:cutshort",
+                                       "listing:wellfound"}):
                 ok, _ = health.claim_rate_token(
                     "direct_host", unit.route_key, capacity=1,
                     refill_per_second=1.0 / max(host_gap, 0.001),
@@ -481,11 +521,15 @@ class ContinuousDispatcher:
                 return
             started = time.perf_counter()
             try:
-                stats = pipeline.ingest(
-                    fetched.raws,
-                    needs_enrichment=getattr(unit.adapter, "needs_enrichment", False),
-                    deliverable=unit.deliverable, db=self.db,
-                )
+                if unit.ingest_enabled:
+                    stats = pipeline.ingest(
+                        fetched.raws,
+                        needs_enrichment=getattr(unit.adapter, "needs_enrichment", False),
+                        deliverable=unit.deliverable, db=self.db,
+                    )
+                else:
+                    stats = {"fetched": len(fetched.raws), "candidates": 0, "written": 0,
+                             "delivered": 0, "fetch_only": len(fetched.raws)}
                 commit = getattr(unit.adapter, "commit", None)
                 if callable(commit):
                     commit(stats)

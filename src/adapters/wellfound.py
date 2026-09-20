@@ -1,5 +1,4 @@
-"""Wellfound adapter — wraps the headed-browser fetcher (startup/tech jobs, India).
-Company name is hidden in Wellfound search results, so it's left blank."""
+"""Durable, browserless Wellfound page adapter."""
 from typing import List, Optional
 
 from src.adapters.base import RawJob
@@ -9,26 +8,96 @@ class WellfoundAdapter:
     name = "wellfound"
     needs_enrichment = False
 
-    def __init__(self, roles: Optional[list] = None):
-        self.roles = roles
+    def __init__(self, *, claimed_scan_work=None, claim_owner: Optional[str] = None,
+                 fetch_only=False):
+        self.claimed_scan_work = claimed_scan_work
+        self.claim_owner = claim_owner
+        self.fetch_only = bool(fetch_only)
+        self._pending_seen = []
+        self._pending_scan = []
+        self.run_outcome = "success"
 
     def fetch(self) -> List[RawJob]:
-        from src.sources.wellfound import fetch_wellfound
-        rows = fetch_wellfound(roles=self.roles)
-        out = []
-        for r in rows:
-            title = (r.get("title") or "").strip()
-            url = r.get("url") or ""
-            if not title or not url:
-                continue
-            out.append(RawJob(
-                title=title,
-                url=url,
-                company="",
-                location=r.get("location") or "",
-                job_type=r.get("job_type") or "Full-time",
-                published=r.get("published"),   # already epoch->datetime in the fetcher
-                source="wellfound.com",
-                source_tag="wellfound:browser",
-            ))
-        return out
+        from src.registry import listings, scans, source_catalogs
+        from src.sources import wellfound
+
+        if self.claimed_scan_work is None:
+            return []
+        item = self.claimed_scan_work
+        continuation = dict(item.get("continuation") or {})
+        target = dict(item, id=item["root_target_id"],
+                      page=int(continuation.get("page") or 1),
+                      _scan_continuation=continuation,
+                      _scan_work_id=item["work_id"])
+        if target.get("kind") == "broad":
+            target["_known_page_count"] = source_catalogs.wellfound_page_count()
+        session = wellfound._session()
+        try:
+            rows, meta = wellfound.fetch_target(
+                session, target, lambda values: listings.filter_new("wellfound", values))
+        except wellfound.WellfoundError as exc:
+            scans.retry(item["work_id"], owner=self.claim_owner, outcome=exc.kind,
+                        error=str(exc))
+            self.run_outcome = "degraded"
+            return []
+        finally:
+            session.close()
+
+        if not self.fetch_only:
+            self._pending_seen.extend((row["url_hash"], row["url"]) for row in rows
+                                      if row.get("url_hash") and row.get("url"))
+        self._pending_scan.append((item["work_id"], target.get("kind"), meta))
+        return [job for job in (self._to_raw(row, target) for row in rows) if job is not None]
+
+    @staticmethod
+    def _to_raw(row, target):
+        title = str(row.get("title") or "").strip()
+        url = str(row.get("url") or "").strip()
+        company = str(row.get("company") or "").strip()
+        if not title or not url or not company:
+            return None
+        accepted = row.get("accepted_remote_locations") or []
+        return RawJob(
+            title=title, url=url, company=company,
+            location=row.get("location"), job_type=row.get("job_type"),
+            published=row.get("published"), experience=row.get("experience"),
+            experience_source="structured" if row.get("experience") else None,
+            source="wellfound.com", source_tag="wellfound:apollo",
+            role_evidence_raw=str(row.get("role_evidence_raw") or "")[:8000],
+            role_evidence_kind="description",
+            role_evidence_source=row.get("role_evidence_source"),
+            raw_title=title, raw_location=row.get("location"), location_source="source",
+            structured_places=row.get("structured_places"),
+            work_mode=row.get("work_mode"), remote_scope=row.get("remote_scope"),
+            allowed_country_codes=("IN",) if any("india" in str(v).lower() for v in accepted)
+                                  else (),
+            india_context=False,
+            source_listing_id=str(row.get("id")), source_account_id="wellfound",
+            identity_required=True, canonical_apply_url=url,
+            source_posted_value=(str(row.get("source_posted_value"))
+                                 if row.get("source_posted_value") is not None else None),
+            publication_precision="exact", publication_provenance="wellfound.liveStartAt",
+            retrieval_target_id=target.get("id"), retrieval_query=target.get("slug"),
+            retrieval_query_kind=target.get("query_kind"),
+            retrieval_vocabulary_version=target.get("vocabulary_version"),
+        )
+
+    def commit(self, stats=None):
+        from src.registry import listings, scans, source_catalogs
+        try:
+            if self._pending_seen:
+                listings.mark_seen("wellfound", self._pending_seen)
+            for work_id, kind, meta in self._pending_scan:
+                completed = scans.complete(
+                    work_id, owner=self.claim_owner,
+                    rows_seen=meta.get("rows_seen", 0), new_rows=meta.get("new_rows", 0),
+                    next_continuation=meta.get("next_continuation"),
+                    terminal_reason=meta.get("terminal_reason"),
+                )
+                if (completed and kind == "broad" and
+                        meta.get("next_continuation") is None):
+                    source_catalogs.note_wellfound_complete_page_count(
+                        meta.get("reported_page_count"))
+        finally:
+            self._pending_seen = []
+            self._pending_scan = []

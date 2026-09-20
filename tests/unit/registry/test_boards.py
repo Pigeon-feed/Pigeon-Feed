@@ -192,6 +192,38 @@ def test_record_results_empty_is_noop(reg):
     assert boards.record_board_results("ats", [], now=int(time.time())) == 0
 
 
+def test_zappy_frontier_advances_only_on_complete_monotonic_results(reg):
+    boards.bootstrap_from_mongo("ats", _catalog([_ats_doc("zp:acme")]))
+    conn = rdb.connect()
+    conn.execute(
+        "UPDATE ats_boards SET zappy_frontier_ms=1000,zappy_frontier_id='b' "
+        "WHERE id='zp:acme'"
+    )
+    conn.commit()
+    now = int(time.time()) + 400 * 3600
+
+    def board():
+        return dict(conn.execute("SELECT * FROM ats_boards WHERE id='zp:acme'").fetchone())
+
+    boards.record_board_results("ats", [{
+        "board": board(), "total": 1, "india_count": 1, "ok": True, "partial": True,
+        "zappy_frontier_ms": 2000, "zappy_frontier_id": "z",
+    }], now=now)
+    assert (board()["zappy_frontier_ms"], board()["zappy_frontier_id"]) == (1000, "b")
+
+    boards.record_board_results("ats", [{
+        "board": board(), "total": 1, "india_count": 1, "ok": True,
+        "zappy_frontier_ms": 999, "zappy_frontier_id": "z",
+    }], now=now + 1)
+    assert (board()["zappy_frontier_ms"], board()["zappy_frontier_id"]) == (1000, "b")
+
+    boards.record_board_results("ats", [{
+        "board": board(), "total": 1, "india_count": 1, "ok": True,
+        "zappy_frontier_ms": 1000, "zappy_frontier_id": "c",
+    }], now=now + 2)
+    assert (board()["zappy_frontier_ms"], board()["zappy_frontier_id"]) == (1000, "c")
+
+
 # ---------------------------------------------------------------- BigQuery upsert
 def test_upsert_seed_inserts_new_and_preserves_existing(reg):
     boards.bootstrap_from_mongo("ats", _catalog([_ats_doc("gh:stripe", checked_days_ago=3)]))
