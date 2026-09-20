@@ -19,6 +19,7 @@ Anchor to `now()` and offset FORWARD only, so no row this file writes can be old
 """
 from datetime import datetime, timezone, timedelta
 from tests.conftest import make_job
+from src.config import Config
 
 NOW = datetime.now(timezone.utc).replace(microsecond=0)
 
@@ -53,6 +54,15 @@ def test_new_cycle_after_gap_survives(mock_db):
     assert len(survivors) == 1 and reposts == 0
 
 
+def test_new_cycle_starts_only_after_strict_45_day_boundary(mock_db):
+    mock_db.dedup_and_ledger([_job("k1")], now=NOW)
+    later = NOW + timedelta(days=45, seconds=1)
+    survivors, reposts = mock_db.dedup_and_ledger([
+        _job("k1", published_time=later)
+    ], now=later)
+    assert len(survivors) == 1 and reposts == 0
+
+
 def test_gap_boundary_at_45_days_is_recent(mock_db):
     mock_db.dedup_and_ledger([_job("k1")], now=NOW)
     # exactly at the boundary: last_seen == cutoff -> still "recent" -> dropped
@@ -60,6 +70,11 @@ def test_gap_boundary_at_45_days_is_recent(mock_db):
         _job("k1", published_time=NOW + timedelta(days=45))
     ], now=NOW + timedelta(days=45))
     assert reposts == 1 and survivors == []
+
+
+def test_cleanup_ttl_has_headroom_beyond_delivery_gap():
+    assert Config.LEDGER_GAP_DAYS == 45
+    assert Config.SEEN_TTL_DAYS > Config.LEDGER_GAP_DAYS
 
 
 def test_ledger_records_appearances_and_advances_last_seen(mock_db):

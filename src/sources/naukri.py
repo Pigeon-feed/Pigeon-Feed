@@ -53,7 +53,7 @@ search row already carries everything:
 
   | field | LinkedIn | Naukri |
   |---|---|---|
-  | posting time | relative text, parsed | job-ID DDMMYY date + precise `createdDate` on same-day rows |
+  | activity time | relative text, parsed | precise `createdDate` source-activity clock |
   | experience | a SECOND request per job | `experienceText` / `minimumExperience` inline |
   | description | a SECOND request per job | `jobDescription` inline |
   | rows per request | 10 | **100** |
@@ -113,7 +113,7 @@ import html as _htmllib
 import math
 import re
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from src.config import Config, logger
 # These are the tier's HTTP contract rather than anything LinkedIn-specific: TransportError is a
@@ -183,9 +183,6 @@ _REFUSAL_STATUSES = {403, 429, 503}
 
 _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
-_INDIA_TZ = timezone(timedelta(hours=5, minutes=30))
-
-
 def _cfg(name, default):
     return getattr(Config, name, default)
 
@@ -321,9 +318,9 @@ def _placeholders(row):
 def _published(row, now=None):
     """Parse raw ``createdDate`` epoch millis -> ``(datetime_utc, raw_label)``.
 
-    This is the precise created/refreshed clock. ``_publication_clocks`` decides whether it is
-    also the original posting clock by comparing it with the stable job-ID date.
-    ``footerPlaceholderLabel`` is kept only as human-readable provenance, never parsed.
+    Naukri uses this as its current source-activity clock.  It is deliberately not called an
+    original publication time: recruiters can refresh an existing native listing.  The
+    ``footerPlaceholderLabel`` is retained only as human-readable provenance, never parsed.
     """
     cd = row.get("createdDate")
     label = row.get("footerPlaceholderLabel") or ""
@@ -343,29 +340,45 @@ def _published(row, now=None):
 
 
 def _publication_clocks(row):
-    """Return ``(original_published, source_refreshed_at)``.
+    """Return the one approved Naukri clock as ``(source_activity, None)``.
 
-    Live validation on 2026-09-05 disproved the earlier assumption that ``createdDate`` is
-    always the original posting clock. Naukri returned IDs beginning ``260526`` and ``141125``
-    with a current ``createdDate``. The ID's first six digits are DDMMYY (also true for every
-    current listing: ``050926...`` on 2026-09-05), while ``createdDate`` is bumped when an old
-    listing is refreshed or promoted.
+    Some native IDs happen to start with six digits that look like ``DDMMYY``.  That prefix is
+    opaque identity, not publication evidence.  Using it as a date rejected genuinely renewed
+    hiring and contradicted the central Naukri freshness policy.  ``createdDate`` is therefore
+    the sole 24-hour activity clock; the stable full ``jobId`` and global 45-day ledger decide
+    whether that activity belongs to the same continuous hiring cycle.
 
-    Keep the precise timestamp when both clocks name the same Indian calendar day. If the ID
-    names an earlier day, use midnight India time as a conservative original publication clock
-    and retain ``createdDate`` separately as the refresh clock.
+    The compatibility tuple remains because callers share the two-clock shape with other
+    sources.  Naukri intentionally has no inferred original/refresh pair.
     """
     created, _label = _published(row)
-    jid = str(row.get("jobId") or "")
-    if created is None or len(jid) < 6 or not jid[:6].isdigit():
-        return created, None
-    try:
-        id_day = datetime.strptime(jid[:6], "%d%m%y").replace(tzinfo=_INDIA_TZ)
-    except ValueError:
-        return created, None
-    if id_day.date() < created.astimezone(_INDIA_TZ).date():
-        return id_day.astimezone(timezone.utc), created
     return created, None
+
+
+def _activity_version(row):
+    """Stable representation of the source activity revision for the local seen cache."""
+    value = row.get("createdDate")
+    if value is None:
+        return ""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value).strip()
+    return str(int(number)) if number.is_integer() else str(number)
+
+
+def _observation_hash(row):
+    """Cache one native listing *activity version*, not its mutable display URL.
+
+    Stable ID alone is the Mongo ledger identity.  This shorter-lived SQLite cache includes the
+    activity version so a recruiter refresh reaches that ledger exactly once.  A missing native
+    ID still gets a deterministic cache key, but remains visible to the pipeline as
+    ``identity_unresolved`` and is never delivery eligible.
+    """
+    native_id = str(row.get("id") or "").strip()
+    activity = str(row.get("source_activity_version") or "").strip()
+    fallback = str(row.get("url") or "").strip()
+    return _job_id(f"naukri\0{native_id or fallback}\0{activity}")
 
 
 def _experience(row):
@@ -407,6 +420,7 @@ def _row(raw, location, now=None):
         "published": published,
         "posted_text": posted_text,
         "source_refreshed_at": source_refreshed_at,
+        "source_activity_version": _activity_version(raw),
         "job_type": "Full-time",     # Internship is decided, word-bounded, by the pipeline
         "experience": _experience(raw),
         # Naukri publishes `experienceText` / `minimumExperience` as structured fields, so this
@@ -625,11 +639,12 @@ def _fetch(filter_new, http, want, hours, term, location, now, continuation=None
         row = _row(raw, location, now=now)
         if row:
             built.append(row)
-    # Cheap first: hash the urls and ask the seen-cache before building anything else.
-    fresh_hashes = filter_new([_job_id(r["url"]) for r in built])
+    # Cheap first: let a changed Naukri activity version reach the global cycle ledger once.
+    # URL-only caching hid valid refreshes before the approved 45-day decision could run.
+    fresh_hashes = filter_new([_observation_hash(r) for r in built])
     rows = []
     for r in built:
-        h = _job_id(r["url"])
+        h = _observation_hash(r)
         if h not in fresh_hashes:
             continue
         r["url_hash"] = h

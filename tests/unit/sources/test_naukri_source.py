@@ -123,12 +123,12 @@ class TestParsing:
         """LinkedIn loses the date on ~98% of fresh jobs. Naukri must lose none."""
         assert all(nk._published(r)[0] is not None for r in ROWS)
 
-    def test_refreshed_old_job_uses_id_day_as_original_publication(self):
+    def test_refreshed_old_job_uses_created_date_as_source_activity(self):
         raw = dict(ROWS[0], jobId="141125032257",
                    createdDate=datetime(2026, 8, 8, 10, tzinfo=timezone.utc).timestamp() * 1000)
         published, refreshed = nk._publication_clocks(raw)
-        assert published == datetime(2025, 11, 13, 18, 30, tzinfo=timezone.utc)
-        assert refreshed == datetime(2026, 8, 8, 10, tzinfo=timezone.utc)
+        assert published == datetime(2026, 8, 8, 10, tzinfo=timezone.utc)
+        assert refreshed is None
 
     def test_same_day_id_keeps_the_precise_created_timestamp(self):
         raw = dict(ROWS[0], jobId="080826012390",
@@ -136,6 +136,21 @@ class TestParsing:
         published, refreshed = nk._publication_clocks(raw)
         assert published == datetime(2026, 8, 8, 10, tzinfo=timezone.utc)
         assert refreshed is None
+
+    def test_id_prefix_is_opaque_and_never_used_as_a_clock(self):
+        raw = dict(ROWS[0], jobId="not-a-date-but-stable",
+                   createdDate=datetime(2026, 8, 8, 10, tzinfo=timezone.utc).timestamp() * 1000)
+        row = nk._row(raw, "India")
+        assert row["published"] == datetime(2026, 8, 8, 10, tzinfo=timezone.utc)
+        assert row["source_activity_version"] == str(int(raw["createdDate"]))
+
+    def test_observation_hash_uses_id_and_activity_not_mutable_url(self):
+        base = {"id": "stable-id", "url": "https://naukri.example/old",
+                "source_activity_version": "1000"}
+        assert nk._observation_hash(base) == nk._observation_hash(
+            dict(base, url="https://naukri.example/new"))
+        assert nk._observation_hash(base) != nk._observation_hash(
+            dict(base, source_activity_version="2000"))
 
     def test_missing_created_date_is_none_not_a_guess(self):
         when, label = nk._published({"footerPlaceholderLabel": "3 Days Ago"})
@@ -322,6 +337,37 @@ class TestFetch:
         assert meta2["rows_seen"] == len(ROWS), "seen rows were still LOOKED at"
         assert meta2["new_rows"] == 0
         assert meta2["verdict"] == OK, "nothing new is not the same as nothing there"
+
+    def test_changed_activity_version_passes_local_cache_exactly_once(self):
+        seen = set()
+
+        def only_new(hashes):
+            fresh = set(hashes) - seen
+            seen.update(fresh)
+            return fresh
+
+        first_body = json.dumps({"jobDetails": [ROWS[0]]})
+        changed = dict(ROWS[0], createdDate=ROWS[0]["createdDate"] + 60_000,
+                       jdURL="/edited-display-url")
+        second_body = json.dumps({"jobDetails": [changed]})
+        target = {"slug": make_slug("x", "India")}
+
+        first, _ = nk.fetch_target(target, only_new, http=http_returning((200, first_body)),
+                                   hours=0, now=FIXTURE_NOW)
+        repeat, _ = nk.fetch_target(target, only_new, http=http_returning((200, first_body)),
+                                    hours=0, now=FIXTURE_NOW)
+        refreshed, _ = nk.fetch_target(target, only_new,
+                                       http=http_returning((200, second_body)),
+                                       hours=0, now=FIXTURE_NOW)
+        refreshed_repeat, _ = nk.fetch_target(target, only_new,
+                                              http=http_returning((200, second_body)),
+                                              hours=0, now=FIXTURE_NOW)
+
+        assert len(first) == 1
+        assert repeat == []
+        assert len(refreshed) == 1
+        assert refreshed[0]["id"] == first[0]["id"]
+        assert refreshed_repeat == []
 
     def test_freshness_cutoff_drops_old_rows(self):
         """Naukri's own `days` parameter does not filter -- days=1 returned the identical total
