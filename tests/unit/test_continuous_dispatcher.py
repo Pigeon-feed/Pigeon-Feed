@@ -173,6 +173,7 @@ def test_jobspy_without_healthy_phone_releases_work_and_throttles_no_attempt(mon
             return None, None
 
     monkeypatch.setattr("src.sources.proxy_pool.get_pool", lambda: NoPhone())
+    monkeypatch.setattr(Config, "JOBSPY_ALLOW_DIRECT", False, raising=False)
     labels = {"provider": "linkedin", "lane": "linkedin", "outcome": "no_attempt"}
     before = REGISTRY.get_sample_value("feed_work_units_total", labels) or 0
     assert dispatch._claim_jobspy("linkedin") is None
@@ -180,3 +181,26 @@ def test_jobspy_without_healthy_phone_releases_work_and_throttles_no_attempt(mon
     after = REGISTRY.get_sample_value("feed_work_units_total", labels) or 0
     assert released == [("scan-1", "dispatcher-test"), ("scan-1", "dispatcher-test")]
     assert after == before + 1, "an unavailable route is visible without log/metric storms"
+
+
+def test_jobspy_direct_measurement_claims_work_without_a_phone(monkeypatch):
+    dispatch = _dispatcher()
+    dispatch.owner = "dispatcher-test"
+    work = {"work_id": "scan-1", "deadline_at": time.time(), "delivery_enabled": 1}
+    monkeypatch.setattr("src.dispatch.continuous.scans.start_due_generations",
+                        lambda *args, **kwargs: 1)
+    monkeypatch.setattr("src.dispatch.continuous.scans.claim",
+                        lambda *args, **kwargs: [work])
+
+    class NoPhone:
+        @staticmethod
+        def choose(site=None):
+            return None, None
+
+    monkeypatch.setattr("src.sources.proxy_pool.get_pool", lambda: NoPhone())
+    monkeypatch.setattr(Config, "JOBSPY_ALLOW_DIRECT", True, raising=False)
+    unit = dispatch._claim_jobspy("linkedin")
+    assert unit is not None
+    assert unit.route == "direct"
+    assert unit.route_key == "direct:linkedin"
+    assert unit.adapter.proxy_choice is None

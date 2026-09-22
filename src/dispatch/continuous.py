@@ -326,11 +326,17 @@ class ContinuousDispatcher:
             from src.sources.proxy_pool import get_pool
             proxy_choice = get_pool().choose(site=provider)
             if not proxy_choice[1]:
-                scans.release(row["work_id"], owner=self.owner)
-                self._record_no_attempt(provider, provider, "no_healthy_phone")
-                return None
+                if bool(getattr(Config, "JOBSPY_ALLOW_DIRECT", False)):
+                    # Measurement-only residential fallback. Production leaves the switch OFF,
+                    # so a dead phone can never burn the fixed OCI datacenter address.
+                    route = "direct"
+                    proxy_choice = None
+                else:
+                    scans.release(row["work_id"], owner=self.owner)
+                    self._record_no_attempt(provider, provider, "no_healthy_phone")
+                    return None
         route_key = (f"phone:{proxy_choice[0]}:{provider}" if proxy_choice
-                     else "direct:indeed")
+                     else f"direct:{provider}")
         adapter = JobSpyAdapter(
             max_targets=1, proxied_per_tick=1, lane=provider,
             claimed_scan_work=row, claim_owner=self.owner, proxy_choice=proxy_choice,
@@ -345,12 +351,17 @@ class ContinuousDispatcher:
 
     def _claim_detail(self, provider):
         proxy_choice = None
+        route = "phone" if provider == "linkedin" else "direct"
         if provider == "linkedin":
             from src.sources.proxy_pool import get_pool
             proxy_choice = get_pool().choose(site="linkedin")
             if not proxy_choice[1]:
-                self._record_no_attempt("linkedin", "linkedin-detail", "no_healthy_phone")
-                return None
+                if bool(getattr(Config, "JOBSPY_ALLOW_DIRECT", False)):
+                    route = "direct"
+                    proxy_choice = None
+                else:
+                    self._record_no_attempt("linkedin", "linkedin-detail", "no_healthy_phone")
+                    return None
         rows = detail_work.claim(provider, 1, lease_seconds=300)
         if not rows:
             return None
@@ -361,9 +372,10 @@ class ContinuousDispatcher:
         if provider == "linkedin":
             target = ((row.get("payload") or {}).get("target") or {})
             deliver = bool(deliver and int(target.get("delivery_enabled", 1)))
-        route = "phone" if provider == "linkedin" else "direct"
         if proxy_choice:
             route_key = f"phone:{proxy_choice[0]}:linkedin"
+        elif provider == "linkedin":
+            route_key = "direct:linkedin"
         elif provider == "ats":
             board = (row.get("payload") or {}).get("board") or {}
             code = str(board.get("id") or "ats").split(":", 1)[0].lower()
@@ -408,7 +420,8 @@ class ContinuousDispatcher:
                 limit = int(getattr(Config, "DISPATCH_LEVER_HOST_INFLIGHT", 2))
             elif unit.route_key.startswith("ats:"):
                 limit = int(getattr(Config, "DISPATCH_ATS_HOST_INFLIGHT", 4))
-            elif unit.route_key in {"direct:indeed", "listing:internshala",
+            elif unit.route_key in {"direct:indeed", "direct:linkedin", "direct:naukri",
+                                    "listing:internshala",
                                     "listing:unstop", "listing:cutshort",
                                     "listing:wellfound"}:
                 limit = (1 if unit.route_key == "listing:wellfound" else
@@ -447,7 +460,8 @@ class ContinuousDispatcher:
             )
             if (unit.route_key.startswith("ats:") or
                     unit.route_key.startswith("workday:") or
-                    unit.route_key in {"direct:indeed", "listing:internshala",
+                    unit.route_key in {"direct:indeed", "direct:linkedin", "direct:naukri",
+                                       "listing:internshala",
                                        "listing:unstop", "listing:cutshort",
                                        "listing:wellfound"}):
                 claims.append({

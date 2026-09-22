@@ -267,7 +267,7 @@ and `DISPATCHER_ENABLED=0` rollback.
 | `ATS_SR_MAX_DETAIL_FETCHES` | `0` | Legacy compatibility only; SmartRecruiters now uses the shared ATS detail ledger. |
 | `JOBSPY_HOURS_OLD` | `48` | JobSpy's own recency filter. |
 | `NICHE_UNSTOP_MAX_PAGES` | `40` | Page-discovery rails. Not coverage settings — the tier policy keeps deep pages cheap; these only stop discovery growing without bound. |
-| `NICHE_UNSTOP_PAGE_SIZE` | `30` | Code-owned A29 contract. Promote to 100 only after the bounded live equivalence gate passes; it is not an environment override. |
+| `NICHE_UNSTOP_PAGE_SIZE` | `100` | Code-owned A29 contract. Promoted after repeated live 30-vs-100 windows showed equal-or-better fresh unique recall with about two-thirds fewer requests; it is not an environment override. |
 | `NICHE_INTERNSHALA_MAX_PAGES` | `100` | |
 | `NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES` | `20` | |
 | `NICHE_CUTSHORT_MAX_PAGES` | `80` | Safety rail for official Cutshort JSON pagination. |

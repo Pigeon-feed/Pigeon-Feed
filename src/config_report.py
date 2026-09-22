@@ -50,6 +50,9 @@ OTHER_SWITCHES: Tuple[str, ...] = (
     "FRESH_MODE",
     "REGISTRY_ALLOW_COLD_RECOVERY",
     "WELLFOUND_FETCH_ONLY",
+    # Test/measurement escape hatch for residential networks. Production leaves this OFF so
+    # LinkedIn/Naukri never burn the OCI datacenter IP when the phone routes are unavailable.
+    "JOBSPY_ALLOW_DIRECT",
     # NAUKRI_HEADLESS was removed 2026-08-08 with the headed-browser Naukri source. There is no
     # browser left to run headed or headless.
 )

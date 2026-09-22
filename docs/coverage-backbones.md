@@ -19,7 +19,7 @@ An incomplete or malformed refresh keeps that provider's last-known-good generat
 | LinkedIn | blank-keyword searches over 36 Indian state/UT shards | nationwide and named-role controls, delivery-disabled |
 | Internshala | complete native jobs and internships navigation taxonomies | retained validated narrow roots, delivery-disabled |
 | Cutshort | all 18 official broad/tag roots from the pageable catalog | narrow historical skill roots, delivery-disabled |
-| Unstop | native jobs and internships roots, 30 results per page | none required for initial backbone |
+| Unstop | native jobs and internships roots, 100 results per page | none required for initial backbone |
 
 LinkedIn is geographically sharded because its blank nationwide surface truncates before it
 represents the whole country. This is retrieval partitioning, not a location preference. Naukri's
@@ -64,6 +64,6 @@ check includes direct-request demand, LinkedIn/Naukri phone demand, Wellfound's 
 the fixed ATS/Workday/detail reserve. A catalog that does not fit the approved A22 envelopes is
 rejected rather than creating an impossible schedule.
 
-Unstop remains at the proven 30-row page contract. The source supports 100-row pages, but that
-setting may be promoted in code only after the A29 multi-window, fresh-native-ID equivalence gate
-passes. The two traversals are not run permanently in parallel.
+Unstop uses the measured 100-row page contract. Repeated live comparisons against 30-row paging
+passed the A29 multi-window, fresh-native-ID gate with equal-or-better recall and substantially fewer
+requests. The two traversals are not run permanently in parallel.

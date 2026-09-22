@@ -285,11 +285,10 @@ class Config:
     # detail calls are therefore zero; this legacy knob remains accepted but unused.
     NICHE_CUTSHORT_DETAIL_PER_TICK = 0
     NICHE_CUTSHORT_MAX_PAGES = 80
-    # A29: 100 stays opt-in until the recorded multi-window fresh-ID equivalence gate passes.
-    # A29: keep the measured production contract at 30 until the bounded live
-    # 30-vs-100 equivalence gate is passed.  This is deliberately code-owned,
-    # not an environment knob that can bypass the admission review.
-    NICHE_UNSTOP_PAGE_SIZE = 30
+    # Live 30-vs-100 comparisons on 2026-09-22 found identical-or-better fresh-ID
+    # recall at 100 with roughly two-thirds fewer requests.  This is code-owned so a
+    # deployment cannot silently override the measured contract.
+    NICHE_UNSTOP_PAGE_SIZE = 100
 
     # Legacy/manual JobSpy batch settings. Production claims Indeed independently from the two
     # phone providers and schedules each page/detail as one durable dispatcher work unit.
@@ -429,7 +428,7 @@ class Config:
     # the server IP is a fixed datacenter address, and getting it flagged costs us the source with
     # no way to rotate. Turned on only for measurement from a residential/mobile line, where the
     # IP is already dynamic -- which is how the dev harness tests these two boards.
-    JOBSPY_ALLOW_DIRECT = False
+    JOBSPY_ALLOW_DIRECT = _flag("JOBSPY_ALLOW_DIRECT", "0")
 
     # --- LinkedIn, our own client (src/sources/linkedin.py) ---
     # There is no "fall back to python-jobspy" switch, on purpose. jobspy reads the same guest

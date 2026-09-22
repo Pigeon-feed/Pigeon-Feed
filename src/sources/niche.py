@@ -160,11 +160,11 @@ def _unstop_page(session, opp, page, per_page=None):
     exposes no sort parameter, so no page is more valuable than another and every one of them
     has to be swept at the freshness target — see `floor_tier` in listing_tiers.py.
     """
-    # The 100-row layout is materially cheaper, but A29 requires a multi-window fresh-ID
-    # equivalence gate before production promotion.  Keep the proven 30-row contract until
-    # that external gate is recorded; the setting makes the eventual promotion explicit.
+    # A multi-window live gate on 2026-09-22 found 100-row paging non-inferior for fresh
+    # jobs, better for fresh internships, and about 3x cheaper in requests.  Keep this
+    # setting explicit so any future provider change can be rolled back to 30 deliberately.
     per_page = int(per_page if per_page is not None else
-                   _cfg("NICHE_UNSTOP_PAGE_SIZE", 30))
+                   _cfg("NICHE_UNSTOP_PAGE_SIZE", 100))
     if per_page not in {30, 100}:
         raise ValueError("NICHE_UNSTOP_PAGE_SIZE must be 30 or 100")
     r = _get(session, _UNSTOP_URL.format(opp=opp, per_page=per_page, page=page))
