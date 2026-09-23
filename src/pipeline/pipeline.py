@@ -25,7 +25,7 @@ from src.pipeline.categorize import _is_blocked
 from src.pipeline.ghost import hard_reject, dedup_key
 from src.pipeline.quality import quality_tier as compute_quality_tier
 from src.pipeline.role_evidence import extract_role_evidence
-from src.pipeline.experience import extract_experience_from_jd
+from src.pipeline.experience_contract import build_experience_facts
 from src.pipeline.normalize import (normalize_experience,
                                     experience_band, normalize_job_type,
                                     canonical_job_types)
@@ -55,6 +55,7 @@ def _prepare(raw, now):
         allowed_country_codes=getattr(raw, "allowed_country_codes", None),
         india_context=bool(getattr(raw, "india_context", False)),
         location_source=getattr(raw, "location_source", None),
+        detail_text=getattr(raw, "role_evidence_raw", ""),
     )
     freshness = evaluate_freshness(raw, now=now)
     identity = derive_identity(raw)
@@ -80,18 +81,17 @@ def to_schema(raw, *, status: str, expire_at: datetime,
     # Parsed ONCE. It used to be called twice -- for the field and again for the detail_status
     # decision -- which is wasted work on every row and two call sites that could disagree the
     # moment the function stops being pure. It now also feeds the dedup key.
-    evidence_experience = None
-    if not str(raw.experience or "").strip() and getattr(raw, "role_evidence_raw", ""):
-        evidence_experience = extract_experience_from_jd(raw.role_evidence_raw)
-    exp_norm = normalize_experience(raw.experience or evidence_experience, title)
-    # Where the surviving number came from. The adapter says what IT had; if the adapter had
-    # nothing and `normalize_experience` still produced a value, that value can only have come
-    # from `guess_experience(title)` -- the weakest evidence there is, and the one the audit
-    # showed disagreeing with the real description every single time it could be checked.
-    exp_source = getattr(raw, "experience_source", None)
-    if exp_norm and not exp_source:
-        exp_source = ("jd" if (str(raw.experience or "").strip() or evidence_experience)
-                      else "title")
+    experience = build_experience_facts(
+        jd_text=getattr(raw, "role_evidence_raw", ""),
+        source_value=raw.experience,
+        source_raw=getattr(raw, "experience_raw", None),
+        source_provenance=getattr(raw, "experience_source", None),
+        title=title,
+    )
+    exp_norm = normalize_experience(experience.normalized, title)
+    exp_source = experience.provenance
+    if exp_norm and exp_source == "unknown" and not str(raw.experience or "").strip():
+        exp_source = "title"
     raw_job_type = raw.job_type
     inferred_from_title = bool(title and canonical_job_types(None, title) == ["internship"])
     has_reported_type = isinstance(raw_job_type, str) and bool(raw_job_type.strip()) \
@@ -154,13 +154,22 @@ def to_schema(raw, *, status: str, expire_at: datetime,
         freshness_decision=freshness.decision,
         experience_required=exp_norm,
         experience_source=exp_source,
+        experience_raw=experience.raw,
+        experience_min=experience.minimum,
+        experience_max=experience.maximum,
+        experience_semantic=experience.semantic,
+        experience_provenance=exp_source,
+        experience_explicit_zero=experience.explicit_zero,
+        experience_conflict=experience.conflict,
+        experience_maximum_hard=experience.maximum_hard,
+        experience_display=experience.display,
         # Owed when the source says a description is still outstanding AND what we have is not
         # grounded in one. It used to require `not exp_norm`, so a row whose experience was
         # INFERRED FROM ITS TITLE counted as settled and the repair sweep never revisited it --
         # which is exactly the population the audit found to be wrong. A title guess is now a
         # placeholder, not an answer.
         detail_status=("pending" if getattr(raw, "detail_pending", False)
-                       and exp_source in (None, "title") else None),
+                       and exp_source in (None, "unknown", "title") else None),
         role_evidence_text=role_evidence.text,
         role_evidence_status=role_evidence.status,
         role_evidence_route=role_evidence.extraction_route,

@@ -26,6 +26,7 @@ class RawJob:
     job_type: Optional[str] = None
     published: Optional[datetime] = None   # real posted date, or None if unknown
     experience: Optional[str] = None
+    experience_raw: Optional[str] = None
     source: str = ""        # job domain, e.g. "greenhouse.io", "naukri.com"
     source_tag: str = ""    # provenance, e.g. "ats:greenhouse", "jobspy:indeed:India"
     extra: str = ""         # extra text (description/dept) to strengthen classification

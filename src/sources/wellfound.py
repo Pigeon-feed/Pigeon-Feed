@@ -174,6 +174,8 @@ def _job_row(node, company):
         "source_posted_value": node.get("liveStartAt"),
         "job_type": node.get("jobType") or None,
         "experience": _experience(node),
+        "experience_raw": _experience(node),
+        "experience_source": "structured_numeric" if _experience(node) else None,
         "role_evidence_raw": description[:8000],
         "role_evidence_source": "wellfound_description" if description else None,
         "src": "wellfound", "source_tag": "wellfound:apollo",

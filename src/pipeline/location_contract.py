@@ -24,6 +24,11 @@ _INDIA_REMOTE_RE = re.compile(r"\bremote\s*[-,/]?\s*(?:india|in)\b", re.I)
 _FOREIGN_REMOTE_RE = re.compile(
     r"\bremote\s*[-,/]?\s*(?:us|usa|united states|uk|canada|europe|emea|apac)\b", re.I,
 )
+_DETAIL_LOCATION_PATTERNS = (
+    re.compile(r"(?im)^\s*(?:job\s+)?location\s*[:\-]\s*([^\n.;|]{2,80})"),
+    re.compile(r"(?i)\bthis\s+(?:role|position)\s+is\s+(?:based|located)\s+in\s+([^\n.;|]{2,80})"),
+    re.compile(r"(?i)\b(?:role|position)\s+(?:based|located)\s+in\s+([^\n.;|]{2,80})"),
+)
 _COUNTRY_CODES = {
     "india": "IN", "in": "IN", "bharat": "IN",
     "united states": "US", "usa": "US", "us": "US",
@@ -172,14 +177,41 @@ def _scalar_places(raw: str) -> list[Place]:
     return foreign_places
 
 
+def _anchored_detail_location(detail_text: object) -> Optional[str]:
+    """Extract only an explicit job-location statement from already-fetched detail text.
+
+    This intentionally does not search for arbitrary city names: an employer office list or
+    travel requirement is not evidence that the opening is based there.
+    """
+    raw = str(detail_text or "")[:8000]
+    if not raw.strip():
+        return None
+    try:
+        from bs4 import BeautifulSoup
+        text = BeautifulSoup(raw, "html.parser").get_text("\n")
+    except Exception:
+        text = re.sub(r"<[^>]+>", " ", raw)
+    text = text.replace("\xa0", " ")
+    if re.search(r"(?i)\bremote\s+(?:within|in)\s+india\b", text):
+        return "Remote - India"
+    for pattern in _DETAIL_LOCATION_PATTERNS:
+        match = pattern.search(text)
+        if match:
+            return " ".join(match.group(1).split())[:120]
+    return None
+
+
 def parse_location(raw_location=None, *, structured_places=None, work_mode=None,
                    remote_scope=None, allowed_country_codes=None, india_context=False,
-                   location_source=None) -> LocationFacts:
+                   location_source=None, detail_text=None) -> LocationFacts:
     raw = str(raw_location).strip() if raw_location is not None and str(raw_location).strip() else None
     text = raw or ""
+    detail_location = _anchored_detail_location(detail_text)
     mode = str(work_mode or "").strip().lower()
     if mode not in {"onsite", "hybrid", "remote"}:
-        mode = "hybrid" if _HYBRID_RE.search(text) else "remote" if _REMOTE_RE.search(text) else "unknown"
+        mode_text = " ".join(value for value in (text, detail_location or "") if value)
+        mode = ("hybrid" if _HYBRID_RE.search(mode_text) else
+                "remote" if _REMOTE_RE.search(mode_text) else "unknown")
     scope = str(remote_scope or "").strip().lower() or None
     if mode == "remote" and not scope:
         if _GLOBAL_RE.search(text):
@@ -190,12 +222,21 @@ def parse_location(raw_location=None, *, structured_places=None, work_mode=None,
             scope = "restricted"
         else:
             scope = "india" if india_context else "unknown"
+    if mode == "remote" and detail_location and _INDIA_REMOTE_RE.search(detail_location):
+        scope = "india"
     allowed = tuple(sorted({str(c).upper() for c in (allowed_country_codes or ()) if c}))
 
     structured = _flatten_structured(structured_places)
     places = [p for p in (_structured_place(item) for item in structured) if p]
     if not places and raw and not _OPAQUE_RE.match(raw):
         places = _scalar_places(raw)
+    resolved_before_detail = any(p.resolution != "unresolved" for p in places)
+    if detail_location and not resolved_before_detail:
+        detail_places = _scalar_places(detail_location)
+        known = {p.place_id for p in places}
+        places.extend(p for p in detail_places if p.place_id not in known)
+        if mode == "remote" and "india" in detail_location.lower() and not scope:
+            scope = "india"
 
     country_codes = {p.country_code for p in places if p.country_code}
     has_india = "IN" in country_codes
@@ -232,7 +273,7 @@ def parse_location(raw_location=None, *, structured_places=None, work_mode=None,
     resolved_places = [p for p in places if p.resolution != "unresolved"]
     if unresolved and resolved_places:
         resolution = "partial"
-    elif unresolved or (eligibility == "unknown" and not resolved_places):
+    elif unresolved or not resolved_places:
         resolution = "unresolved"
     else:
         resolution = "resolved"
@@ -254,7 +295,7 @@ def parse_location(raw_location=None, *, structured_places=None, work_mode=None,
     for place in places:
         if place.display_name not in labels and place.resolution != "unresolved":
             labels.append(place.display_name)
-    if structured:
+    if structured or (detail_location and not resolved_before_detail):
         display = ", ".join(labels[:6])
         if len(labels) > 6:
             display += f" +{len(labels) - 6} more"
@@ -267,6 +308,8 @@ def parse_location(raw_location=None, *, structured_places=None, work_mode=None,
         # authoritative. The legacy renderer is no longer allowed to decide eligibility.
         from src.pipeline.normalize import _legacy_normalize_location
         display = _legacy_normalize_location(raw)
+    elif eligibility == "eligible" and reason == "native_board_context":
+        display = "India · location not specified"
     else:
         display = ""
 
@@ -275,6 +318,7 @@ def parse_location(raw_location=None, *, structured_places=None, work_mode=None,
         allowed_country_codes=allowed, location_scope=location_scope,
         india_eligibility=eligibility, india_eligibility_reason=reason,
         location_resolution=resolution,
-        location_source=(location_source or ("listing" if raw or structured else "missing")),
+        location_source=("job_description" if detail_location and not resolved_before_detail
+                         else location_source or ("listing" if raw or structured else "missing")),
         display=display,
     )

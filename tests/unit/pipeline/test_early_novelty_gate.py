@@ -43,7 +43,7 @@ def test_unchanged_listing_never_reparses_description(mock_db, mocker):
     first = ingest([_lever_job(now)], db=mock_db, now=now, deliverable=False)
     assert first["written"] == 1
 
-    parse = mocker.patch("src.pipeline.pipeline.extract_experience_from_jd",
+    parse = mocker.patch("src.pipeline.pipeline.build_experience_facts",
                          side_effect=AssertionError("unchanged evidence was reparsed"))
     second = ingest([_lever_job(now)], db=mock_db, now=now, deliverable=False)
 

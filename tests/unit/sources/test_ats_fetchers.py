@@ -291,6 +291,30 @@ def test_smartrecruiters_defers_duties_even_when_board_experience_is_present(mon
     assert "role_evidence_raw" not in jobs[0]
 
 
+def test_smartrecruiters_detail_preserves_label_vs_numeric_jd_provenance(monkeypatch):
+    label_only = {"jobAd": {"sections": {"jobDescription": {
+        "text": "Build payment APIs for merchants."
+    }}}}
+    monkeypatch.setattr(ats, "_get_json", lambda *_a, **_k: label_only)
+    update, status = ats.fetch_ats_detail({
+        "provider": "smartrecruiters", "slug": "acme", "id": "p1",
+        "experience_level": "Associate"})
+    assert status == "complete"
+    assert update["experience"] == "Entry-level"
+    assert update["experience_source"] == "board_label"
+
+    numeric = {"jobAd": {"sections": {"qualifications": {
+        "text": "Candidates must have at least 2 years of backend experience."
+    }}}}
+    monkeypatch.setattr(ats, "_get_json", lambda *_a, **_k: numeric)
+    update, status = ats.fetch_ats_detail({
+        "provider": "smartrecruiters", "slug": "acme", "id": "p1",
+        "experience_level": "Entry-level"})
+    assert status == "complete"
+    assert update["experience_source"] == "jd_numeric"
+    assert update["experience"] == "2+ years"
+
+
 def test_breezy_defers_missing_list_description_to_one_durable_detail(stub_http):
     stub_http({"breezy.hr": [{
         "_id": "p1", "name": "Backend Engineer",

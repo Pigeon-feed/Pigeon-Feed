@@ -93,8 +93,9 @@ class JobSchema(BaseModel):
     )
     experience_source: Optional[str] = Field(
         None,
-        description=("Where experience_required came from: jd | structured | board_label | "
-                     "title | None. 'title' means it was INFERRED from a seniority word and "
+        description=("Legacy mirror of experience_provenance: jd_numeric | "
+                     "structured_numeric | board_label | derived_context | title | unknown. "
+                     "'title' means it was INFERRED from a seniority word and "
                      "no description was read -- measured 2026-08-27, that inference agreed "
                      "with the real JD 0 times out of 72. Written so the value can be traced, "
                      "and so a later reader (or the bot) can weigh it differently."),
@@ -126,6 +127,15 @@ class JobSchema(BaseModel):
     dedup_key: Optional[str] = Field(
         None, description="Fuzzy key (company + normalized title + location) for cross-post dedup"
     )
+    experience_raw: Optional[str] = None
+    experience_min: Optional[float] = None
+    experience_max: Optional[float] = None
+    experience_semantic: str = "unknown"
+    experience_provenance: str = "unknown"
+    experience_explicit_zero: bool = False
+    experience_conflict: bool = False
+    experience_maximum_hard: bool = False
+    experience_display: Optional[str] = None
     source_listing_id: Optional[str] = None
     source_account_id: Optional[str] = None
     source_listing_key: Optional[str] = None

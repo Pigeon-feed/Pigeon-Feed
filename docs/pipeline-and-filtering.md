@@ -325,11 +325,17 @@ Two guards came with them, because widening a matcher widens its false positives
 Measured over the same 1,329 descriptions: coverage **63.0% → 66.7%**, 53 requirements newly
 found, 50 minimums corrected downward, 4 lost (three of them a company's age: 30+, 30+, 26+).
 
-**Provenance is now recorded.** `JobSchema.experience_source` says where the number came from:
-`jd` · `structured` (a board's own numeric range, e.g. Naukri) · `board_label` · `title` ·
-`None`. A `title` value is a placeholder, not an answer — it also marks the row
+**Canonical provenance is now recorded.** `experience_contract.py` writes the untouched bounded
+claim, exact fractional-year minimum/maximum, required/preferred semantics, zero/conflict/hard-max
+flags, and one of `jd_numeric` · `structured_numeric` · `board_label` · `derived_context` ·
+`title` · `unknown`. Missing provenance is `unknown`, never an assumed JD claim. A `title` value
+is a placeholder, not an answer — it also marks the row
 `detail_status="pending"` so the repair sweep revisits it, which it never did before (the old
 condition required an *empty* experience, so a title guess counted as settled).
+
+The bot receives these fields unchanged. Only `jd_numeric` and `structured_numeric` may hard-gate
+as employer numbers or appear on the card. Board labels and internship/fresher context remain
+separate evidence classes and cannot silently turn into numeric years.
 
 ---
 

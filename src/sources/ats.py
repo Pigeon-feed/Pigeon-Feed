@@ -565,7 +565,9 @@ def fetch_ats_detail(spec):
         if data is None:
             return None, "retry"
         text = data.get("content") or ""
-        return {"experience": extract_experience_from_jd(text),
+        experience = extract_experience_from_jd(text)
+        return {"experience": experience, "experience_raw": experience,
+                "experience_source": "jd_numeric" if experience else None,
                 "role_evidence_raw": text, "role_evidence_source": "greenhouse_description",
                 "structured_places": data.get("offices") or []}, "complete"
     if provider == "smartrecruiters":
@@ -579,7 +581,12 @@ def fetch_ats_detail(spec):
             if value:
                 parts.append(value)
         text = "\n".join(parts)
-        return {"experience": smartrecruiters_exp((spec or {}).get("experience_level"), text),
+        jd_experience = extract_experience_from_jd(text)
+        experience = jd_experience or smartrecruiters_exp(
+            (spec or {}).get("experience_level"), "")
+        return {"experience": experience, "experience_raw": experience,
+                "experience_source": ("jd_numeric" if jd_experience else
+                                      "board_label" if experience else None),
                 "role_evidence_raw": text,
                 "role_evidence_source": "smartrecruiters_description"}, "complete"
     if provider == "workable":
@@ -587,7 +594,9 @@ def fetch_ats_detail(spec):
         if data is None:
             return None, "retry"
         text = data.get("description") or data.get("full_description") or ""
-        return {"experience": extract_experience_from_jd(text),
+        experience = extract_experience_from_jd(text)
+        return {"experience": experience, "experience_raw": experience,
+                "experience_source": "jd_numeric" if experience else None,
                 "role_evidence_raw": text, "role_evidence_source": "workable_description"}, "complete"
     if provider == "breezy":
         text = _get_text(f"https://{slug}.breezy.hr/p/{ident}", timeout=20)
@@ -605,7 +614,9 @@ def fetch_ats_detail(spec):
             text = str(node) if node else text
         except Exception:
             pass
-        return {"experience": extract_experience_from_jd(text),
+        experience = extract_experience_from_jd(text)
+        return {"experience": experience, "experience_raw": experience,
+                "experience_source": "jd_numeric" if experience else None,
                 "role_evidence_raw": text,
                 "role_evidence_source": "breezy_public_job_page"}, "complete"
     return None, "permanent"

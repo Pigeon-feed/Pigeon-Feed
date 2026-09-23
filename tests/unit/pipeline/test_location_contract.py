@@ -12,7 +12,8 @@ def test_board_context_proves_country_but_does_not_invent_a_place():
     facts = parse_location(None, india_context=True, location_source="board_context")
     assert facts.india_eligibility == "eligible"
     assert facts.india_eligibility_reason == "native_board_context"
-    assert facts.places == () and facts.display == ""
+    assert facts.places == () and facts.display == "India · location not specified"
+    assert facts.location_resolution == "unresolved"
 
 
 def test_structured_country_scopes_salt_lake_before_indian_alias_matching():
@@ -56,3 +57,22 @@ def test_remote_scope_is_independent_from_physical_place():
     assert global_remote.remote_scope == "global"
     assert restricted.india_eligibility == "ineligible"
     assert restricted.remote_scope == "restricted"
+
+
+def test_anchored_detail_location_is_reused_without_scanning_unrelated_city_text():
+    anchored = parse_location(
+        None, detail_text="Our offices include Mumbai. This role is based in Bengaluru."
+    )
+    unrelated = parse_location(
+        None, detail_text="Travel to Pune and collaborate with our Mumbai office."
+    )
+    assert [place.city_id for place in anchored.places] == ["bengaluru"]
+    assert anchored.location_source == "job_description"
+    assert unrelated.india_eligibility == "unknown" and unrelated.places == ()
+
+
+def test_detail_remote_within_india_sets_remote_country_scope():
+    facts = parse_location(None, detail_text="This role is Remote within India.")
+    assert facts.work_mode == "remote"
+    assert facts.remote_scope == "india"
+    assert facts.india_eligibility == "eligible"

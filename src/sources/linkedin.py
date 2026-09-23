@@ -328,7 +328,8 @@ def _apply_detail(row, detail):
         # because the requirement lives in a Qualifications section far down the page.
         from_jd = extract_experience_from_jd(desc)
         if from_jd:
-            row["experience"], row["experience_source"] = from_jd, "jd"
+            row["experience"], row["experience_raw"] = from_jd, from_jd
+            row["experience_source"] = "jd_numeric"
         row["extra"] = desc[:400]
         row["role_evidence_raw"] = desc[:8000]
         row["role_evidence_source"] = "linkedin_description"
@@ -343,7 +344,8 @@ def _apply_detail(row, detail):
         from src.pipeline.experience import smartrecruiters_exp
         mapped = smartrecruiters_exp(sen)
         if mapped:
-            row["experience"], row["experience_source"] = mapped, "board_label"
+            row["experience"], row["experience_raw"] = mapped, mapped
+            row["experience_source"] = "board_label"
     emp = (detail.get("employment_type") or "").strip()
     if emp:
         row["job_type"] = emp

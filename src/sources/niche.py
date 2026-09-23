@@ -147,7 +147,10 @@ def _unstop_row(j, opp):
             "company": (j.get("organisation") or {}).get("name", ""),
             "location": loc,
             "url": j.get("seo_url") or j.get("public_url", ""),
-            "exp": exp, "published": published, "extra": _unstop_workfunction(j),
+            "exp": exp, "experience_raw": exp,
+            "experience_source": ("derived_context" if exp == "Entry-level" else
+                                  "structured_numeric" if exp else None),
+            "published": published, "extra": _unstop_workfunction(j),
             "role_evidence_raw": str(evidence_raw)[:8000],
             "role_evidence_source": "unstop_listing_details",
             "src": "unstop", "india_context": True,
@@ -453,6 +456,9 @@ def _cutshort_row(j):
             "company": cd.get("name") or cd.get("companyName") or "",
             "location": ", ".join(str(l) for l in (j.get("locations") or [])),
             "url": j.get("publicUrl", ""), "exp": _cutshort_exp(j.get("expRange")),
+            "experience_raw": _cutshort_exp(j.get("expRange")),
+            "experience_source": ("structured_numeric"
+                                  if _cutshort_exp(j.get("expRange")) else None),
             "published": created, "source_created_at": created,
             "source_refreshed_at": refreshed, "source_posted_value": refreshed_raw,
             "job_type": None,
@@ -643,6 +649,9 @@ def _internshala_card(c, internship=False):
             "location": _txt(c.select_one(".row-1-item.locations")) or "",
             "url": url,
             "exp": "Entry-level" if internship else _internshala_exp(c),
+            "experience_raw": "Entry-level" if internship else _internshala_exp(c),
+            "experience_source": ("derived_context" if internship else
+                                  "structured_numeric" if _internshala_exp(c) else None),
             "job_type": "Internship" if internship else None,
             "published": m.group(0) if m else None,
             "extra": "", "src": "internshala", "india_context": True,

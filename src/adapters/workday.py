@@ -313,6 +313,8 @@ class WorkdayAdapter:
                 title=job.get("title") or "", url=job.get("url") or "",
                 company=board.get("company_name", ""), location=loc, job_type=None,
                 published=published, experience=job.get("experience"),
+                experience_raw=job.get("experience_raw") or job.get("experience"),
+                experience_source=job.get("experience_source"),
                 source="myworkdayjobs.com", source_tag=board.get("host", "workday"),
                 role_evidence_raw=(job.get("role_evidence_raw") or "")[:8000],
                 role_evidence_source=job.get("role_evidence_source"),

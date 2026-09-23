@@ -545,6 +545,7 @@ class JobSpyAdapter:
             # publishes no structured experience field, so without this 64% of its jobs would
             # reach the scorer with nothing at all. See _row_to_dict.
             experience=r.get("experience"),
+            experience_raw=r.get("experience_raw") or r.get("experience"),
             experience_source=r.get("experience_source"),
             source=SITE_SOURCE.get(site, site),
             source_tag=r.get("source_tag") or f"jobspy:{site}",

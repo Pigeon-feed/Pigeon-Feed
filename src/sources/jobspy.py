@@ -586,7 +586,8 @@ def _row_to_dict(r, site, location):
         # after truncation would have found only 7.7% of the gap -- the requirement almost
         # always sits in a "Qualifications" section far past the 400th character.
         "experience": jd_exp,
-        "experience_source": "jd" if jd_exp else None,
+        "experience_raw": jd_exp,
+        "experience_source": "jd_numeric" if jd_exp else None,
         # The whole JD used to go through the classifier and the scam regex for every row.
         # Truncated like the niche tier: the first 400 characters carry the signal.
         "extra": desc[:400],

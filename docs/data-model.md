@@ -31,7 +31,13 @@ The pipeline is the **single writer** of this collection. Key fields:
 | `source_url` | str | Original source tag (debugging). |
 | `source` | str | Origin domain/platform, e.g. `greenhouse`, `naukri.com`. Drives `quality_tier`. |
 | `published_time`, `deliverable_until` | datetime \| **None** | Approved source clock and persisted source-policy deadline. Never `now()` as a guess. |
-| `experience_required` | str \| None | Normalized band. |
+| `experience_required` | str \| None | Legacy normalized display/ranking mirror; never sufficient evidence by itself. |
+| `experience_raw` | str \| None | Bounded source claim retained for audit. |
+| `experience_min`, `experience_max` | float \| None | Exact parsed years, including fractional years for month claims. |
+| `experience_semantic` | str | `required`, `preferred`, or `unknown`. |
+| `experience_provenance` | str | `jd_numeric`, `structured_numeric`, `board_label`, `derived_context`, `title`, or `unknown`. Missing provenance is always `unknown`. |
+| `experience_explicit_zero`, `experience_conflict`, `experience_maximum_hard` | bool | Eligibility evidence flags consumed by the bot's non-overridable gate. |
+| `experience_display` | str \| None | Exact employer numeric/no-experience claim for the card; omitted for labels, inference, unknowns, or conflicts. |
 | `dedup_key` | str | Legacy fuzzy candidate key for diagnostics/shadow comparison only; never a hard source identity. |
 | `source_listing_key` | str | `source-listing/v1` identity scoped by source and tenant/account. Unique sparse index. |
 | `opening_id`, `campaign_episode_id`, `delivery_identity` | str \| None | Evidence-backed cluster IDs and the stable user-facing duplicate identity. |

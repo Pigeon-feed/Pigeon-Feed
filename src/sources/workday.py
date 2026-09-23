@@ -209,8 +209,11 @@ def fetch_workday_jd_detail(session, host, tenant, site, external_path, timeout=
             if isinstance(country, dict) and country.get("alpha2Code"):
                 places.append({"country_code": country.get("alpha2Code"),
                                "name": requisition_location.get("descriptor")})
+        experience = extract_experience_from_jd(jd) if jd else None
         return {
-            "experience": extract_experience_from_jd(jd) if jd else None,
+            "experience": experience,
+            "experience_raw": experience,
+            "experience_source": "jd_numeric" if experience else None,
             "role_evidence_raw": str(jd)[:8000] if jd else "",
             "role_evidence_source": "workday_description" if jd else None,
             "structured_places": places,

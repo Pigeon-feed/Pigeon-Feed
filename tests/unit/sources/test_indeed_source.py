@@ -51,7 +51,7 @@ def test_fetch_maps_precise_dates_location_and_experience():
     assert len(rows) == 1 and rows[0]["location"] == "Bengaluru, Karnataka"
     assert rows[0]["published"].tzinfo is timezone.utc
     assert rows[0]["source_refreshed_at"].tzinfo is timezone.utc
-    assert rows[0]["experience_source"] == "jd"
+    assert rows[0]["experience_source"] == "jd_numeric"
     assert "2 years experience" in rows[0]["role_evidence_raw"]
     assert rows[0]["role_evidence_source"] == "indeed_description"
     assert "sort: DATE" in calls[0]["query"]

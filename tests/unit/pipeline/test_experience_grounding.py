@@ -127,15 +127,15 @@ class TestExperienceProvenanceIsRecorded:
 
     def test_a_jd_derived_value_is_marked_jd(self):
         s = self._schema(experience="5+ years", experience_source="jd")
-        assert (s.experience_required, s.experience_source) == ("5+ years", "jd")
+        assert (s.experience_required, s.experience_source) == ("5+ years", "jd_numeric")
 
     def test_a_board_range_is_marked_structured(self):
         s = self._schema(experience="6-11 Yrs", experience_source="structured")
-        assert (s.experience_required, s.experience_source) == ("6-11 years", "structured")
+        assert (s.experience_required, s.experience_source) == ("6-11 years", "structured_numeric")
 
-    def test_an_adapter_value_with_no_stated_source_reads_as_jd(self):
+    def test_an_adapter_value_with_no_stated_source_is_unknown(self):
         s = self._schema(experience="4+ years")
-        assert s.experience_source == "jd"
+        assert s.experience_source == "unknown"
 
     def test_a_title_inference_is_marked_title(self):
         s = self._schema(title="Senior Backend Engineer")
@@ -143,7 +143,7 @@ class TestExperienceProvenanceIsRecorded:
 
     def test_nothing_at_all_records_no_source(self):
         s = self._schema(title="Software Engineer")
-        assert (s.experience_required, s.experience_source) == (None, None)
+        assert (s.experience_required, s.experience_source) == (None, "unknown")
 
     def test_a_title_inference_still_counts_as_owed(self):
         """The repair sweep keys on detail_status. It used to require an EMPTY experience, so a

@@ -423,9 +423,10 @@ def _row(raw, location, now=None):
         "source_activity_version": _activity_version(raw),
         "job_type": "Full-time",     # Internship is decided, word-bounded, by the pipeline
         "experience": _experience(raw),
+        "experience_raw": _experience(raw),
         # Naukri publishes `experienceText` / `minimumExperience` as structured fields, so this
         # is the board's own number, not something read out of prose.
-        "experience_source": ("structured" if _experience(raw) else None),
+        "experience_source": ("structured_numeric" if _experience(raw) else None),
         "extra": _clean(raw.get("jobDescription"))[:400],
         "role_evidence_raw": _clean(raw.get("jobDescription"))[:8000],
         "role_evidence_source": "naukri_inline_description",

@@ -266,9 +266,11 @@ class NicheAdapter:
             job_type=r.get("job_type"),
             published=_pub(r.get("published")),
             experience=r.get("exp"),
+            experience_raw=r.get("experience_raw") or r.get("exp"),
             # A niche board states the requirement on the card itself (Internshala's chip,
             # Unstop's field), so a value here is the board's own structured claim.
-            experience_source=("structured" if r.get("exp") else None),
+            experience_source=(r.get("experience_source") or
+                               ("structured_numeric" if r.get("exp") else None)),
             source=SRC_DOMAIN.get(tag, tag),
             source_tag=f"niche:{tag}",
             extra=(r.get("extra") or "")[:400],

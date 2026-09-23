@@ -61,7 +61,9 @@ class WellfoundAdapter:
             title=title, url=url, company=company,
             location=row.get("location"), job_type=row.get("job_type"),
             published=row.get("published"), experience=row.get("experience"),
-            experience_source="structured" if row.get("experience") else None,
+            experience_raw=row.get("experience_raw") or row.get("experience"),
+            experience_source=(row.get("experience_source") or
+                               ("structured_numeric" if row.get("experience") else None)),
             source="wellfound.com", source_tag="wellfound:apollo",
             role_evidence_raw=str(row.get("role_evidence_raw") or "")[:8000],
             role_evidence_kind="description",
