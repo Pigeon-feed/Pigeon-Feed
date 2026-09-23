@@ -12,7 +12,9 @@ The final release soak must exercise the production entry points and include:
 
 - ATS, Workday, JobSpy, niche, **and Wellfound** through the continuous dispatcher;
 - feed delivery enabled against the development bot;
-- the development Telegram bot sending to an explicitly approved development test user;
+- the development Telegram bot sending to the two existing development users plus purpose-built
+  synthetic development users for role/location/experience scenarios, with a hard maximum of 100
+  synthetic members;
 - the feed constrained to the OCI shape: 1 OCPU, 1 GiB RAM, and 2 GiB swap;
 - the bot constrained to the Render shape: 512 MiB RAM;
 - durable intake, matcher stages, final decisions, outbox enqueue, send-time rechecks, and Telegram

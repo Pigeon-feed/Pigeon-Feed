@@ -34,6 +34,7 @@ from src.pipeline.freshness import evaluate as evaluate_freshness
 from src.pipeline.identity import (CLUSTER_VERSION, FINGERPRINT_VERSION,
                                    cluster_identities, derive as derive_identity,
                                    summary_fingerprint)
+from src.sources.description_capabilities import evidence_metric_platform
 
 
 def _job_id(url: str) -> str:
@@ -101,6 +102,13 @@ def to_schema(raw, *, status: str, expire_at: datetime,
         kind=getattr(raw, "role_evidence_kind", "description"),
         pending=bool(getattr(raw, "role_evidence_pending", False)),
     )
+    evidence_route = ((role_evidence.extraction_route or "").rsplit(":", 1)[-1]
+                      if role_evidence.extraction_route else role_evidence.status)
+    metrics.role_evidence_outcomes.labels(
+        evidence_metric_platform(getattr(raw, "role_evidence_source", None) or raw.source),
+        role_evidence.status,
+        evidence_route,
+    ).inc()
     # The selected row is now known to be new/material.  Only here scan the duties for a
     # content fingerprint and campaign identity.
     clusters = cluster_identities(raw, identity, location_facts.payload())
@@ -158,6 +166,10 @@ def to_schema(raw, *, status: str, expire_at: datetime,
         role_evidence_route=role_evidence.extraction_route,
         role_evidence_hash=role_evidence.content_hash,
         role_evidence_version=role_evidence.version,
+        role_evidence_unavailable_reason=(
+            str(getattr(raw, "role_evidence_unavailable_reason", None))[:96]
+            if getattr(raw, "role_evidence_unavailable_reason", None) else None
+        ),
         status=status,
         updated_at=now,
         delivered=(delivered or location_facts.india_eligibility != "eligible" or

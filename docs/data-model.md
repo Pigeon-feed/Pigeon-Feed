@@ -41,6 +41,7 @@ The pipeline is the **single writer** of this collection. Key fields:
 | `role_evidence_status` | str | `pending` \| `available` \| `unavailable`; an empty value never impersonates completed extraction. |
 | `role_evidence_route` | str \| None | Source and deterministic extraction route, for example `workday_description:responsibility_section`. |
 | `role_evidence_hash`, `role_evidence_version` | str \| None | Content-addressed identity and extractor version for hosted embedding/verifier caches. |
+| `role_evidence_unavailable_reason` | str \| None | At most 96 characters explaining a declared title-only fallback, such as a source with no description endpoint. |
 | `status` | str | `pending` → `processing` → `processed` → (`failed`). Drives the pipeline handoff. |
 | `delivered` | bool | `True` once the delivery worker has pushed it (or `True` at write time if the source is ingest-only). |
 | `first_seen` | datetime | Earliest ingest of this role. |

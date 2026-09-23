@@ -227,12 +227,13 @@ class TestUnstopTarget:
         rows, _d, _m = niche.fetch_target(s, _target("unstop", "jobs"), all_new)
         assert rows[0]["location"] == "Remote"
 
-    def test_extra_carries_workfunction_and_skills(self):
+    def test_extra_keeps_workfunction_but_never_required_skill_tags(self):
         row = _unstop_row(1, workfunction=[{"name": "AI Engineering"}],
                           required_skills=[{"skill": "PyTorch"}])
         s = _Session([("unstop.com", _unstop_page([row]))])
         rows, _d, _m = niche.fetch_target(s, _target("unstop", "jobs"), all_new)
-        assert "AI Engineering" in rows[0]["extra"] and "PyTorch" in rows[0]["extra"]
+        assert rows[0]["extra"] == "AI Engineering"
+        assert "PyTorch" not in rows[0]["extra"]
 
     def test_malformed_rows_are_skipped_not_fatal(self):
         s = _Session([("unstop.com", _unstop_page([_unstop_row(1), "junk", None]))])
@@ -295,6 +296,15 @@ class TestCutshortTarget:
         assert rows[0]["source_created_at"] is not None
         assert rows[0]["source_refreshed_at"] is not None
         assert rows[0]["role_evidence_source"] == "cutshort_listing_json"
+
+    def test_skill_tags_never_enter_extra_or_role_evidence(self):
+        row = _cs_job(1, allSkills=["UI Design", "UX Design"],
+                      sanitizedComment="Responsibilities: Build Android services.")
+        s = _Session([("cutshort.io", _Resp(payload={"jobs": [row]}))])
+        rows, _deferred, _meta = niche.fetch_target(
+            s, _target("cutshort", "skill", "design"), all_new)
+        assert rows[0]["extra"] == ""
+        assert rows[0]["role_evidence_raw"] == "Responsibilities: Build Android services."
 
     def test_a_full_fresh_json_page_continues(self):
         s = _Session([("cutshort.io",
@@ -401,6 +411,18 @@ class TestCutshortDateResolution:
 # --------------------------------------------------------------------------- internshala
 
 class TestInternshalaTarget:
+    def test_about_job_is_evidence_and_skill_chips_are_not_collected(self):
+        page = _cards(1, skills="UI Design UX Design").replace(
+            "We launched this product 2 weeks ago and now need help.",
+            "Responsibilities: Build Android services and maintain release pipelines.",
+        )
+        s = _Session([("internshala.com", _Resp(text=page))])
+        rows, _d, _m = niche.fetch_target(
+            s, _target("internshala", "jobs", "information-technology-jobs"), all_new)
+        assert rows[0]["extra"] == ""
+        assert "Build Android services" in rows[0]["role_evidence_raw"]
+        assert rows[0]["role_evidence_source"] == "internshala_about_job"
+
     def test_company_is_not_glued_to_the_title(self):
         """`.company-name, .company` returned the first DOM-order match of the UNION -- the
         outer `.company` container -- producing 'Full Stack DeveloperInfoware' for every card."""

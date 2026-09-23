@@ -185,6 +185,9 @@ class JobSchema(BaseModel):
     role_evidence_route: Optional[str] = None
     role_evidence_hash: Optional[str] = None
     role_evidence_version: Optional[str] = None
+    role_evidence_unavailable_reason: Optional[str] = Field(
+        None, description="Bounded source reason when matching must fall back to title-only"
+    )
 
     # --- Phase 1 delivery / retention ---
     delivered: bool = Field(

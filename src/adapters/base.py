@@ -36,6 +36,7 @@ class RawJob:
     role_evidence_kind: str = "description"  # description | structured_role_signal
     role_evidence_source: Optional[str] = None
     role_evidence_pending: bool = False
+    role_evidence_unavailable_reason: Optional[str] = None
     # WHERE `experience` came from, so a stored number can be traced back to its evidence:
     #   "jd"          read out of the job description text
     #   "structured"  a numeric range the board publishes (Naukri's minimum/maximumExperience)

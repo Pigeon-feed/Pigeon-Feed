@@ -93,6 +93,7 @@ def job_payload(doc: Dict) -> Dict:
         "role_evidence_route": doc.get("role_evidence_route"),
         "role_evidence_hash": doc.get("role_evidence_hash"),
         "role_evidence_version": doc.get("role_evidence_version"),
+        "role_evidence_unavailable_reason": doc.get("role_evidence_unavailable_reason"),
     }
     return payload
 

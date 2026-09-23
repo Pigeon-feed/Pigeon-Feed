@@ -118,6 +118,11 @@ gate_rejected = Counter(
 jobs_deliverability = Counter(
     "feed_jobs_deliverability_total", "Deliverability verdict at write time",
     ["source", "platform", "verdict"])       # verdict: fresh | too_old | no_date
+role_evidence_outcomes = Counter(
+    "feed_role_evidence_outcomes_total",
+    "Bounded occupation-evidence extraction outcomes",
+    ["platform", "status", "route"],
+)
 # Labelled by PLATFORM, not source: per-vendor staleness is the actionable version of this
 # (ashby averaged 736h when measured, zappyhire 1h) and `platform` implies `source` anyway.
 # ~20 vendors x 9 buckets is a few hundred series, which is within the cardinality rule.

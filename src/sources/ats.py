@@ -27,6 +27,7 @@ from email.utils import parsedate_to_datetime
 from src.config import logger
 from src.database.db import Database
 from src.pipeline.experience import extract_experience_from_jd, smartrecruiters_exp
+from src.sources.description_capabilities import title_only_reason
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
 _CTX = ssl.create_default_context()
@@ -588,6 +589,25 @@ def fetch_ats_detail(spec):
         text = data.get("description") or data.get("full_description") or ""
         return {"experience": extract_experience_from_jd(text),
                 "role_evidence_raw": text, "role_evidence_source": "workable_description"}, "complete"
+    if provider == "breezy":
+        text = _get_text(f"https://{slug}.breezy.hr/p/{ident}", timeout=20)
+        if text is None:
+            return None, "retry"
+        # The public page is stable but tenants use different wrappers. Keep the most specific
+        # description container when present; the v3 evidence extractor safely handles the
+        # bounded page as a fallback and will return unavailable instead of employer prose.
+        try:
+            from bs4 import BeautifulSoup
+            soup = BeautifulSoup(text, "html.parser")
+            node = (soup.select_one(".description") or
+                    soup.select_one("[class*='job-description']") or
+                    soup.select_one("article") or soup.select_one("main"))
+            text = str(node) if node else text
+        except Exception:
+            pass
+        return {"experience": extract_experience_from_jd(text),
+                "role_evidence_raw": text,
+                "role_evidence_source": "breezy_public_job_page"}, "complete"
     return None, "permanent"
 
 def _bz_part(v):
@@ -611,7 +631,6 @@ def fetch_breezy(slug, etag=None):
         else:
             loc_str = str(loc)
         jt = j.get("type")
-        desc = j.get("description") or ""
         jobs.append({"id": j.get("_id") or j.get("id"), "title": j.get("name", ""), "location": loc_str,
                      "structured_places": [loc] if isinstance(loc, dict) else [],
                      "work_mode": "remote" if (j.get("is_remote") or
@@ -624,8 +643,8 @@ def fetch_breezy(slug, etag=None):
                      "source_posted_value": j.get("published_date"),
                      "publication_precision": "exact",
                      "publication_provenance": "breezy.published_date",
-                     "role_evidence_raw": desc,
-                     "role_evidence_source": "breezy_description"})
+                     "_detail_spec": {"provider": "breezy", "slug": slug,
+                                      "id": j.get("_id") or j.get("id")}})
     return AtsFetchResult(_slug_to_name(slug), jobs, new_etag)
 
 _KEKA_GUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -657,7 +676,9 @@ def fetch_keka(slug, etag=None):
                                       lambda i: f"https://{slug}.keka.com/careers/jobdetails/{i}"),
                      "job_type": j.get("jobType"), "published": _epoch_or_iso(j.get("publishedOn")),
                      "source_posted_value": j.get("publishedOn"),
-                     "publication_precision": "exact", "publication_provenance": "keka.publishedOn"})
+                     "publication_precision": "exact", "publication_provenance": "keka.publishedOn",
+                     "role_evidence_raw": j.get("description") or "",
+                     "role_evidence_source": "keka_description"})
     return _slug_to_name(slug), jobs, None
 
 def _post_json_body(url, payload, timeout=15):
@@ -737,7 +758,9 @@ def fetch_zoho(slug, etag=None):
                      "job_type": j.get("Job_Type"),
                      "published": _zoho_date(j.get("Date_Opened"), order),
                      "source_posted_value": j.get("Date_Opened"),
-                     "publication_precision": "day", "publication_provenance": "zoho.Date_Opened"})
+                     "publication_precision": "day", "publication_provenance": "zoho.Date_Opened",
+                     "role_evidence_raw": j.get("Job_Description") or "",
+                     "role_evidence_source": "zoho_job_description"})
     return _slug_to_name(slug), jobs, None
 
 def fetch_greythr(slug, etag=None):
@@ -757,7 +780,9 @@ def fetch_greythr(slug, etag=None):
              "source_posted_value": j.get("published_on_career_page"),
              "publication_precision": "exact",
              "publication_provenance": "greythr.published_on_career_page",
-             "india_context": True} for j in raw]
+             "india_context": True,
+             "role_evidence_raw": j.get("description") or "",
+             "role_evidence_source": "greythr_description"} for j in raw]
     return _slug_to_name(slug), jobs, None
 
 # Elasticsearch sorts documents missing the sort field to Long.MIN_VALUE; it means
@@ -854,7 +879,9 @@ def fetch_zappyhire(slug, etag=None, *, now=None):
                          "job_type": src.get("job_type"), "published": pub,
                          "source_posted_value": raw_sort,
                          "publication_precision": "exact",
-                         "publication_provenance": "zappyhire.sort_timestamp"})
+                         "publication_provenance": "zappyhire.sort_timestamp",
+                         "role_evidence_source": "zappyhire_title_only",
+                         "role_evidence_unavailable_reason": title_only_reason("zappyhire")})
         if order_inversion:
             complete, stop_reason = False, "order_inversion"
             break

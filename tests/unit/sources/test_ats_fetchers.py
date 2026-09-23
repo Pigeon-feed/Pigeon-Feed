@@ -291,6 +291,53 @@ def test_smartrecruiters_defers_duties_even_when_board_experience_is_present(mon
     assert "role_evidence_raw" not in jobs[0]
 
 
+def test_breezy_defers_missing_list_description_to_one_durable_detail(stub_http):
+    stub_http({"breezy.hr": [{
+        "_id": "p1", "name": "Backend Engineer",
+        "location": {"city": "Pune", "country": {"name": "India"}},
+        # Live list payloads normally omit this. Even if a tenant supplies a teaser it is not
+        # trusted as duties; the public job page is the declared selective-detail source.
+        "description": "UI Design UX Design",
+        "published_date": "2026-09-20T10:00:00Z",
+    }]})
+    _name, jobs, _etag = ats.fetch_breezy("acme")
+    assert jobs[0]["_detail_spec"] == {
+        "provider": "breezy", "slug": "acme", "id": "p1"}
+    assert "role_evidence_raw" not in jobs[0]
+
+
+def test_breezy_detail_extracts_the_public_job_description(stub_http):
+    stub_http({"__html__": (
+        "<html><nav>Employer links</nav><div class='job-description'>"
+        "<h2>Responsibilities</h2><ul><li>Build payment APIs.</li></ul>"
+        "<h2>Qualifications</h2><p>Five years.</p></div></html>"
+    )})
+    update, status = ats.fetch_ats_detail(
+        {"provider": "breezy", "slug": "acme", "id": "p1"})
+    assert status == "complete"
+    assert "Build payment APIs" in update["role_evidence_raw"]
+    assert update["role_evidence_source"] == "breezy_public_job_page"
+
+
+def test_inline_india_ats_sources_map_their_existing_description_fields(stub_http):
+    stub_http({
+        "__html__": "portal 12345678-1234-1234-1234-123456789abc here",
+        "embedjobs": [{"id": "k1", "title": "Engineer",
+                       "description": "Responsibilities: Build Keka APIs."}],
+        "zohorecruit.com": {"data": [{
+            "id": "z1", "Posting_Title": "Engineer", "Date_Opened": "03/19/2026",
+            "Job_Description": "Responsibilities: Build Zoho APIs.",
+        }]},
+        "greythr.com": {"data": [{
+            "id": "g1", "title": "Engineer",
+            "description": "Responsibilities: Build greytHR APIs.",
+        }]},
+    })
+    assert ats.fetch_keka("acme")[1][0]["role_evidence_raw"].endswith("Keka APIs.")
+    assert ats.fetch_zoho("acme")[1][0]["role_evidence_raw"].endswith("Zoho APIs.")
+    assert ats.fetch_greythr("acme")[1][0]["role_evidence_raw"].endswith("greytHR APIs.")
+
+
 # --------------------------------------------------------------- pagination
 class TestSmartRecruitersPagination:
     """limit=100 with no offset loop truncated 62 of 97 India boards (85% of postings)."""

@@ -114,14 +114,15 @@ _UNSTOP_URL = ("https://unstop.com/api/public/opportunity/search-result"
                "?opportunity={opp}&per_page={per_page}&oppstatus=open&page={page}")
 
 
-def _unstop_extra(j):
-    """Skill/work-function text for RawJob.extra, so the classifier can judge the job on real
-    signal instead of the title alone. Unstop has NO server-side tech filter (category=,
-    specialization= and course= are all ignored — the row count never changes), so this text is
-    the only thing that separates a VLSI internship from a telecalling role."""
+def _unstop_workfunction(j):
+    """Keep the platform's occupation field, never its user-facing skill tags.
+
+    `required_skills` is an adversarial source of false role evidence: a job can mention UI,
+    Python, or sales as a supporting skill without being that occupation.  `workfunction` is a
+    structured occupation supplied by the employer and remains useful non-evidence metadata.
+    """
     wf = [(w or {}).get("name") or "" for w in (j.get("workfunction") or []) if isinstance(w, dict)]
-    sk = [(s or {}).get("skill") or "" for s in (j.get("required_skills") or []) if isinstance(s, dict)]
-    return " ".join(x for x in wf + sk if x)[:400]
+    return " ".join(x for x in wf if x)[:400]
 
 
 def _unstop_row(j, opp):
@@ -146,7 +147,7 @@ def _unstop_row(j, opp):
             "company": (j.get("organisation") or {}).get("name", ""),
             "location": loc,
             "url": j.get("seo_url") or j.get("public_url", ""),
-            "exp": exp, "published": published, "extra": _unstop_extra(j),
+            "exp": exp, "published": published, "extra": _unstop_workfunction(j),
             "role_evidence_raw": str(evidence_raw)[:8000],
             "role_evidence_source": "unstop_listing_details",
             "src": "unstop", "india_context": True,
@@ -456,7 +457,7 @@ def _cutshort_row(j):
             "source_refreshed_at": refreshed, "source_posted_value": refreshed_raw,
             "job_type": None,
             "role_evidence_raw": duties, "role_evidence_source": "cutshort_listing_json",
-            "extra": " ".join(j.get("allSkills") or [])[:400], "src": "cutshort",
+            "extra": "", "src": "cutshort",
             "india_context": True}
 
 
@@ -635,7 +636,7 @@ def _internshala_card(c, internship=False):
     # full card text can match a date phrase inside the job description ("...launched 2 weeks
     # ago..."). The row also trails badges ("3 weeks agoFresher Job"), hence the leading match.
     m = _IS_DATE_RE.search(_txt(c.select_one(".detail-row-2")))
-    skills = " ".join(_txt(x) for x in c.select(".job_skills .job_skill, .job_skills span"))
+    duties = _txt(c.select_one(".about_job"))
     return {"id": (c.get("internshipid") or c.get("data-internship-id") or
                     c.get("data-id")), "title": title,
             "company": _txt(c.select_one(".company-name")),
@@ -644,7 +645,9 @@ def _internshala_card(c, internship=False):
             "exp": "Entry-level" if internship else _internshala_exp(c),
             "job_type": "Internship" if internship else None,
             "published": m.group(0) if m else None,
-            "extra": skills[:400], "src": "internshala", "india_context": True,
+            "extra": "", "src": "internshala", "india_context": True,
+            "role_evidence_raw": duties[:8000],
+            "role_evidence_source": "internshala_about_job",
             "source_posted_value": m.group(0) if m else None}
 
 

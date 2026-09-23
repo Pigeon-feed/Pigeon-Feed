@@ -83,6 +83,7 @@ class AtsAdapter:
                 source_tag=board.get("board_url") or f"ats:{code}",
                 role_evidence_raw=(j.get("role_evidence_raw") or "")[:8000],
                 role_evidence_source=j.get("role_evidence_source"),
+                role_evidence_unavailable_reason=j.get("role_evidence_unavailable_reason"),
                 raw_title=title, raw_location=loc, location_source="source",
                 structured_places=j.get("structured_places"), work_mode=j.get("work_mode"),
                 remote_scope=j.get("remote_scope"),

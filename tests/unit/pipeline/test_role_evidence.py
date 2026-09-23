@@ -37,7 +37,7 @@ def test_action_lines_are_a_role_neutral_fallback_for_unsectioned_text():
     assert got.status == "available"
     assert "design dashboards" in got.text
     assert "Benefits" not in got.text
-    assert got.extraction_route.endswith(":action_lines")
+    assert got.extraction_route.endswith(":action_fallback")
 
 
 def test_action_fallback_rejects_salary_accommodation_and_employer_boilerplate():
@@ -76,6 +76,57 @@ def test_evidence_is_bounded_hashed_and_deterministic():
     assert len(first.text) <= ROLE_EVIDENCE_MAX_CHARS
     assert first.content_hash == second.content_hash
     assert first.version == ROLE_EVIDENCE_VERSION
+
+
+def test_encoded_and_double_encoded_html_is_parsed_before_tags_are_removed():
+    raw = (
+        "&amp;lt;h2&amp;gt;Responsibilities&amp;lt;/h2&amp;gt;"
+        "&amp;lt;ul&amp;gt;&amp;lt;li&amp;gt;Build payment APIs.&amp;lt;/li&amp;gt;"
+        "&amp;lt;li&amp;gt;Maintain ledgers.&amp;lt;/li&amp;gt;&amp;lt;/ul&amp;gt;"
+    )
+    got = extract_role_evidence(raw)
+    assert got.text == "Build payment APIs.\nMaintain ledgers."
+    assert "<" not in got.text and "&amp;" not in got.text
+
+
+def test_malformed_markup_lists_breaks_and_scripts_become_stable_plain_text():
+    raw = ("<h3>Roles &amp; Responsibilities</h3><ul><li>Build APIs<br>Own uptime"
+           "<li>Partner with support</ul><script>Build malware</script>")
+    first = extract_role_evidence(raw)
+    second = extract_role_evidence(first.text)
+    assert first.text == "Build APIs\nOwn uptime\nPartner with support"
+    assert "malware" not in first.text
+    assert second.text == first.text
+
+
+def test_typo_heading_and_nonverb_bullets_are_valid_inside_a_duties_section():
+    got = extract_role_evidence(
+        "Roles & Responsibilites\nPayment API ownership\nOn-call rotation\n"
+        "Qualifications\nFive years of experience"
+    )
+    assert got.text == "Payment API ownership\nOn-call rotation"
+
+
+def test_duties_section_removes_compensation_and_accommodation_boilerplate():
+    got = extract_role_evidence(
+        "Responsibilities\nBuild APIs\nSalary range INR 20 lakhs per year\n"
+        "We support reasonable accommodation requests\nMaintain PostgreSQL\nBenefits\nLunch"
+    )
+    assert got.text == "Build APIs\nMaintain PostgreSQL"
+
+
+def test_fallback_accepts_candidate_duties_but_rejects_company_action_prose():
+    candidate = extract_role_evidence("You will build APIs and maintain PostgreSQL.")
+    company = extract_role_evidence(
+        "We build payment products and develop a better future for global customers."
+    )
+    assert candidate.status == "available"
+    assert company.status == "unavailable" and company.text is None
+
+
+def test_raw_input_is_bounded_before_decoding_and_extraction():
+    got = extract_role_evidence("x" * 8000 + "Responsibilities: Build hidden APIs.")
+    assert got.status == "unavailable"
 
 
 def test_pipeline_persists_the_complete_evidence_contract():

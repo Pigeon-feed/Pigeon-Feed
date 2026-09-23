@@ -24,8 +24,8 @@ The code boundaries are:
 
 - [`registry/detail_work.py`](../src/registry/detail_work.py): enqueue, lease/reclaim, exponential
   retry, terminal states, and counters.
-- [`sources/ats.py`](../src/sources/ats.py): cheap Greenhouse, SmartRecruiters and Workable list
-  rows plus `fetch_ats_detail()`.
+- [`sources/ats.py`](../src/sources/ats.py): cheap Greenhouse, SmartRecruiters, Workable and
+  Breezy list rows plus `fetch_ats_detail()`.
 - [`adapters/ats.py`](../src/adapters/ats.py): free gates, durable debt creation, and the temporary
   bounded compatibility drain.
 - [`sources/workday.py`](../src/sources/workday.py) and
@@ -67,10 +67,18 @@ is now zero.
 
 ### ATS and Workday
 
-Greenhouse, SmartRecruiters, Workable, and Workday create durable detail units only after the
-cheap list facts pass. Lever and Ashby already carry usable duties in their list response, so they
-do not need this second request. Workday's relative list label is only an early rejection hint;
-the final stored publication time is the detail response's `startDate`.
+Greenhouse, SmartRecruiters, Workable, Breezy, and Workday create durable detail units only after
+the cheap list facts pass. Breezy uses its stable public job page because its list JSON normally
+contains no duties. Lever and Ashby already carry usable duties in their list response, while
+Keka, Zoho Recruit, and greytHR now map the description fields already present in their list
+payloads; none of those sources buys a second request. Workday's relative list label is only an
+early rejection hint; the final stored publication time is the detail response's `startDate`.
+
+The complete scheduled-platform contract lives in
+[`sources/description_capabilities.py`](../src/sources/description_capabilities.py): every one of
+the 18 platforms is explicitly `inline`, `selective_detail`, or `title_only`. An unknown platform
+has no permissive default. Zappyhire is the one declared title-only source and persists the bounded
+reason `source_has_no_description_endpoint`.
 
 Large listing chains are durable too. [`registry/board_scans.py`](../src/registry/board_scans.py)
 owns one page at a time for Workday, Lever, and SmartRecruiters. Each successful page commits its
@@ -118,6 +126,20 @@ Descriptions that necessarily arrive with a list row are retained as bounded raw
 experience extraction, role-evidence parsing, content hashing and full schema construction occur
 only after the bulk source-listing decision says `new` or `material_revision`. An unchanged open
 listing therefore costs one bulk observation update and no semantic parsing.
+
+Role evidence uses deterministic `role-evidence/v3`. Raw input is capped at 8,000 characters,
+HTML entities are decoded to stability, markup is parsed rather than regex-stripped, executable
+content is removed, and exact lines are de-duplicated in order. Explicit responsibilities/duties
+sections win. Without a section, only candidate-directed or imperative duty sentences survive;
+generic employer, compensation, accommodation, qualification, and benefits prose cannot become
+matching evidence. Output remains capped at 1,600 characters. The bounded
+`feed_role_evidence_outcomes_total{platform,status,route}` metric exposes available, pending, and
+unavailable results without job-level label cardinality.
+
+Internshala skill chips, Cutshort `allSkills`, and Unstop `required_skills` are deliberately not
+role evidence. Internshala `.about_job`, Cutshort `sanitizedComment`, and Unstop description/detail
+text are the corresponding genuine-duty inputs. `RawJob.extra` remains part of the general source
+contract, but these UI skill tags no longer populate it.
 
 These are memory-safety rails, not job-count limiters. Every valid item in every reachable page is
 still eligible to flow onward.
