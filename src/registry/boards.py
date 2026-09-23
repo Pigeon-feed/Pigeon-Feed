@@ -458,7 +458,39 @@ def reconcile_from_mongo(kind, mongo_col, now=None):
     catalog_rows = {d.get("_id"): d for d in mongo_col.find({}, identity_projection)}
     mongo_ids = set(catalog_rows)
     with rdb._lock:
-        existing = {r[0] for r in rdb.connect().execute(f"SELECT id FROM {table}").fetchall()}
+        conn = rdb.connect()
+        existing = {r[0] for r in conn.execute(f"SELECT id FROM {table}").fetchall()}
+        existing_active = int(conn.execute(
+            f"SELECT COUNT(*) FROM {table} WHERE is_active=1"
+        ).fetchone()[0])
+
+    # A13's 24-hour recovery rail is also the admission boundary for a warm catalog change.
+    # Without this preflight, a healthy retained registry could grow past the only board count
+    # that the approved 1,800-first-visits/hour plan can cover, bypassing the cold-start guard
+    # entirely.  Validate the complete candidate before *any* insert, activation, retirement,
+    # identity update, or fingerprint write so rejection preserves the exact last-known-good
+    # schedule.  Workday has no separately approved fixed board-count ceiling; its load remains
+    # governed by the shared dispatcher and is deliberately not assigned a guessed limit here.
+    candidate_active = sum(1 for doc in catalog_rows.values()
+                           if doc.get("is_active") is not False)
+    if kind == "ats" and candidate_active > RECOVERY_MAX_ACTIVE_BOARDS:
+        logger.error("Registry reconcile candidate rejected by capacity admission", extra={
+            "service": "Registry", "event_category": "reconcile", "kind": kind,
+            "status": "rejected_capacity", "candidate_active": candidate_active,
+            "active_limit": RECOVERY_MAX_ACTIVE_BOARDS,
+            "existing_active": existing_active, "mongo_total": len(mongo_ids),
+        })
+        return {
+            "changed": False,
+            "added": 0,
+            "retired": 0,
+            "reactivated": 0,
+            "deactivated": 0,
+            "mongo_total": len(mongo_ids),
+            "candidate_active": candidate_active,
+            "active_limit": RECOVERY_MAX_ACTIVE_BOARDS,
+            "status": "rejected_capacity",
+        }
     new_ids = mongo_ids - existing
     removed = existing - mongo_ids
 

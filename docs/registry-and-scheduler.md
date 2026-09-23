@@ -186,6 +186,12 @@ refresh** (which updates Mongo from a laptop) reach the running server with **no
 - **On change:** ADD boards new in Mongo (as `new` probation, first poll spread across
   `REGISTRY_SEED_SPREAD_H` so a big batch doesn't all come due at once), RETIRE boards dropped
   from Mongo (`is_active=0`), and LEAVE existing boards' polling state untouched.
+- **Capacity admission before mutation.** An ATS candidate with more than 43,200 active boards is
+  rejected before inserts, reactivations, retirements, identity updates, or fingerprint writes.
+  The retained SQLite schedule therefore remains the exact last-known-good generation and the
+  unchanged rejected fingerprint is reconsidered on the next durable reconciliation. This is the
+  same 24-hour/1,800-first-visits-per-hour boundary used by deliberate cold recovery. Workday is
+  not assigned an invented board-count limit; it remains governed by the shared dispatcher.
 - **Truncation guard.** Retirement is skipped if the catalog looks truncated (< 50% of the
   known board count) — a half-written import can't nuke the registry.
 

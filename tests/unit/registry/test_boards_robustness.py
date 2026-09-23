@@ -152,6 +152,63 @@ class TestReconcileDiffStillCorrect:
         assert boards.reconcile_from_mongo("ats", col)["changed"] is False
 
 
+class TestReconcileCapacityAdmission:
+    def test_over_capacity_candidate_is_rejected_before_any_mutation(
+            self, reg, monkeypatch):
+        monkeypatch.setattr(boards, "RECOVERY_MAX_ACTIVE_BOARDS", 2)
+        col = _col([_doc(1), _doc(2)])
+        boards.bootstrap_from_mongo("ats", col)
+        conn = rdb.connect()
+        conn.execute(
+            "UPDATE ats_boards SET poll_tier='fast', next_poll_at=12345 "
+            "WHERE id='gh:c1'"
+        )
+        conn.commit()
+        fingerprint_before = boards._meta_get(boards._fp_key("ats"))
+
+        # This candidate also edits retained identity and retires an existing row.  Capacity
+        # rejection must prevent all three mutation types, not merely skip the new insert.
+        col.update_one({"_id": "gh:c1"}, {"$set": {"company_name": "Changed"}})
+        col.update_one({"_id": "gh:c2"}, {"$set": {"is_active": False}})
+        col.insert_many([_doc(3), _doc(4)])
+        col.database["registry_meta"].insert_one(
+            {"_id": "ats_boards_version", "version": "too-large"}
+        )
+
+        result = boards.reconcile_from_mongo("ats", col, now=999)
+
+        assert result["status"] == "rejected_capacity"
+        assert result["candidate_active"] == 3
+        assert result["active_limit"] == 2
+        assert boards.count_boards("ats") == 2
+        retained = dict(conn.execute(
+            "SELECT company_name,poll_tier,next_poll_at,is_active FROM ats_boards "
+            "WHERE id='gh:c1'"
+        ).fetchone())
+        deactivated = dict(conn.execute(
+            "SELECT is_active,last_status FROM ats_boards WHERE id='gh:c2'"
+        ).fetchone())
+        assert retained == {"company_name": None, "poll_tier": "fast",
+                            "next_poll_at": 12345, "is_active": 1}
+        assert deactivated == {"is_active": 1, "last_status": None}
+        assert boards._meta_get(boards._fp_key("ats")) == fingerprint_before
+
+    def test_candidate_at_capacity_is_adopted(self, reg, monkeypatch):
+        monkeypatch.setattr(boards, "RECOVERY_MAX_ACTIVE_BOARDS", 2)
+        col = _col([_doc(1)])
+        boards.bootstrap_from_mongo("ats", col)
+        col.insert_one(_doc(2))
+        col.database["registry_meta"].insert_one(
+            {"_id": "ats_boards_version", "version": "at-limit"}
+        )
+
+        result = boards.reconcile_from_mongo("ats", col)
+
+        assert result["changed"] is True
+        assert result["added"] == 1
+        assert boards.count_boards("ats") == 2
+
+
 class TestTechHeavyIsRecomputedNotGuessed:
     """_hps_from_board used `poll_tier == "fast"` as a stand-in for tech_heavy, which is
     circular (the tier is derived from the HPS it feeds). tech_heavy flips the resulting
