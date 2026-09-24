@@ -41,6 +41,7 @@ The pipeline is the **single writer** of this collection. Key fields:
 | `dedup_key` | str | Legacy fuzzy candidate key for diagnostics/shadow comparison only; never a hard source identity. |
 | `source_listing_key` | str | `source-listing/v1` identity scoped by source and tenant/account. Unique sparse index. |
 | `opening_id`, `campaign_episode_id`, `delivery_identity` | str \| None | Evidence-backed cluster IDs and the stable user-facing duplicate identity. |
+| `delivery_episode_id`, `delivery_episode_state` | str \| None | Idempotent return-after-gap transition. `pending` is never visible to the delivery sweep; `ready` is durably elected. |
 | `places`, `work_mode`, `remote_scope`, `india_eligibility` | structured | Authoritative `job-location/v1` facts; scalar `location` is display-only. |
 | `quality_tier` | str | Source-trust label: `verified_ats` \| `likely_real`. |
 | `role_evidence_text` | str \| None | At most 1,600 cleaned, role-neutral source characters selected from duties/responsibilities or structured work-function evidence. Never tailored to a user or role. |
@@ -69,7 +70,10 @@ decides role relevance from job evidence.
 
 `source_listings` is the durable exact-listing observation state used by the cheap novelty gate.
 It keeps the latest source facts, last successfully processed fingerprint, bounded revision history,
-and last bounded decision. `delivery_identities` remembers evidence-backed opening/campaign
+last bounded decision, and the pending/active delivery-episode transition. A same-ID material edit
+updates storage but never grants immediate delivery. A return after the 45-day absence is first
+recreated as a blocked `pending` job, then atomically elected and made `ready`; failed transitions
+remain pending and retryable. `delivery_identities` remembers evidence-backed opening/campaign
 occurrences across native listing IDs. `identity_decisions` retains non-new decisions for 90 days,
 including unresolved/terminal observations and protected review evidence. See
 [job truth contracts](job-truth-contracts.md).
@@ -78,7 +82,8 @@ including unresolved/terminal observations and protected review evidence. See
 
 A small compatibility collection that **outlives the shorter `jobs` TTL**. New rows prefer the
 exact `source_listing_key`; legacy rows fall back to `dedup_key`. Written by `dedup_and_ledger`
-(best-effort): for every key seen in a run it upserts `{last_seen: now}`,
+(best-effort) only after the corresponding durable insert/revision succeeds: it upserts
+`{last_seen: now}`,
 `$inc repost_count`, `$setOnInsert first_seen`. A separate **TTL index on `last_seen`**
 (`SEEN_TTL_DAYS`, default 60d) forgets a key not seen for that long, so its next appearance
 counts as new. The gap logic itself (drop within `LEDGER_GAP_DAYS`, keep after) lives in

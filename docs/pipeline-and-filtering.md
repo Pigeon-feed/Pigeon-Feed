@@ -44,8 +44,12 @@ For each `RawJob`, in order:
    `dedup_key`.
 6. **Exact identity/campaign handling.** Stable listing edits update one document; only
    evidence-backed campaigns share a delivery identity. Company + title never deletes a job.
-7. **Bulk write** new listings or material revisions (`db.add_jobs`) and submit deliverable rows to
-   the one batched pusher.
+7. **Disposition-aware write** (`db.add_jobs`). New durable rows, stored revisions, and same-ID
+   returns after the 45-day absence are distinct outcomes. A revision preserves delivery state and
+   cannot enter immediate delivery. A return uses one persistent, retryable episode transition.
+8. **Durable handoff.** Only genuinely inserted or newly elected episode rows that are still fresh
+   and applicable to the source are submitted to the non-blocking pusher. One bounded Mongo read
+   enforces that every handed-off ID still exists; the sweep remains the recovery authority.
 
 It returns and logs a canonical `pipeline_ingest_complete` event including `fetched`,
 `candidates`, `deduped`, `written`, `reposts`, `dropped_scam`, embedding counts, and

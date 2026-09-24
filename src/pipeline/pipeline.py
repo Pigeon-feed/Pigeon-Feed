@@ -397,11 +397,14 @@ def ingest(raws: List, *, needs_enrichment: bool = False,
     per_platform_written = {}
     inserted_ids = set()
     accepted_ids = set()
+    revised_ids = set()
+    new_episode_ids = set()
     with metrics.pipeline_stage_seconds.labels("write").time():
         try:
             written = db.add_jobs(
                 survivors, per_platform=per_platform_written, inserted_ids=inserted_ids,
-                accepted_ids=accepted_ids,
+                accepted_ids=accepted_ids, revised_ids=revised_ids,
+                new_episode_ids=new_episode_ids,
             )
         except TypeError:
             try:
@@ -415,12 +418,29 @@ def ingest(raws: List, *, needs_enrichment: bool = False,
                 accepted_ids = set(inserted_ids)
     mark_processed = getattr(db, "mark_source_listings_processed", None)
     if callable(mark_processed):
-        mark_processed([s for s in survivors if str(s.id) in accepted_ids], now=now)
+        processed_ids = accepted_ids | revised_ids
+        mark_processed([s for s in survivors if str(s.id) in processed_ids], now=now)
+    material_revision_ids = {
+        str(s.id) for s in survivors
+        if getattr(s, "listing_decision", None) == "material_revision"
+    }
+    metrics.listing_storage_dispositions.labels("inserted").inc(len(inserted_ids))
+    metrics.listing_storage_dispositions.labels("material_revision_stored").inc(
+        len(revised_ids))
+    metrics.listing_storage_dispositions.labels("material_revision_suppressed").inc(
+        len(material_revision_ids))
+    metrics.listing_storage_dispositions.labels("revision_missing").inc(
+        len(material_revision_ids - revised_ids))
+    metrics.listing_storage_dispositions.labels("new_delivery_episode").inc(
+        len(new_episode_ids))
     record_seen = getattr(db, "record_seen_jobs", None)
     if callable(record_seen):
-        # Record every candidate observed in this committed ingest, including rows rejected as
-        # recent reposts. Stale/unknown-date rows update observation only; see Database.
-        record_seen(schemas, now=now)
+        # Advance the cross-source delivery clock only for rows whose durable storage action
+        # succeeded. A failed insert/episode must remain retryable, and an exact repeat poll must
+        # not keep a campaign alive forever. Cheap observation state already lives in
+        # source_listings and was written during classification.
+        ledger_ids = accepted_ids | revised_ids
+        record_seen([s for s in survivors if str(s.id) in ledger_ids], now=now)
 
     # per-experience breakdown of what we actually wrote (survivors)
     per_experience = {}
@@ -477,6 +497,25 @@ def ingest(raws: List, *, needs_enrichment: bool = False,
             verdict = "not_delivered_source"
         deliverability.setdefault(p, {})
         deliverability[p][verdict] = deliverability[p].get(verdict, 0) + 1
+
+    # Defence in depth at the irreversible handoff: permission from add_jobs is necessary but
+    # the durable row is authoritative. One bounded read catches contract regressions without
+    # returning to per-job database round trips.
+    durable_collection = getattr(db, "jobs", None)
+    if pushable and durable_collection is not None:
+        push_ids = [str(s.id) for s in pushable]
+        durable_ids = {
+            str(row["_id"]) for row in durable_collection.find(
+                {"_id": {"$in": push_ids}}, {"_id": 1})
+        }
+        missing = [s for s in pushable if str(s.id) not in durable_ids]
+        if missing:
+            metrics.listing_storage_dispositions.labels(
+                "push_without_durable_job").inc(len(missing))
+            logger.error("Immediate delivery blocked for non-durable jobs", extra={
+                "event": "push_without_durable_job", "service": "Pipeline",
+                "count": len(missing), "sample_job_id": str(missing[0].id)})
+            pushable = [s for s in pushable if str(s.id) in durable_ids]
 
     stats = {
         "fetched": len(raws),

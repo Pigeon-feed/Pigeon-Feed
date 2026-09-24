@@ -7,20 +7,24 @@
 > [multi-domain-source-expansion-plan](multi-domain-source-expansion-plan.md) and the bot's
 > [personalization plan](../../bot/docs/personalization-implementation-plan.md).
 
-Delivery is a **separate, paced worker** ([`src/delivery/worker.py`](../src/delivery/worker.py))
-that is the **only** component that pushes jobs to the bot. The old in-fetcher push (jobs
-posted the moment they were scraped) was removed — ingestion and delivery are now fully
-decoupled through `jobs.status`.
+Delivery has two triggers behind one durable contract. The non-blocking immediate pusher
+([`src/delivery/pusher.py`](../src/delivery/pusher.py)) is a latency optimization for rows whose
+database write just proved delivery permission. The paced sweep
+([`src/delivery/worker.py`](../src/delivery/worker.py)) is the durability authority and recovers
+anything the in-memory handoff loses. Adapters never post directly, and neither trigger may send a
+row that is absent from Mongo.
 
 Gated by `DELIVERY_ENABLED` (default OFF). Scheduled every 15 minutes.
 
 ---
 
-## How it works (`deliver_pending`)
+## How the durable sweep works (`deliver_pending`)
 
 1. **Query** processed, undelivered jobs whose persisted `deliverable_until` has not passed, whose
    `job-location/v1` verdict is India-eligible, and whose source identity is resolved. Legacy rows
-   temporarily use the old 24-hour `published_time` fallback. A legacy `quality_tier != "low_signal"`
+   temporarily use the old 24-hour `published_time` fallback. A `delivery_episode_state=pending`
+   transition is also excluded until its durable episode election finishes. A legacy
+   `quality_tier != "low_signal"`
    clause remains but only filters *legacy* docs — the pipeline no longer produces
    `low_signal` (ghost retired).
 2. **Materialize the batch first** (`list(...)`), oldest-fresh-first (`sort published_time
@@ -39,6 +43,20 @@ Gated by `DELIVERY_ENABLED` (default OFF). Scheduled every 15 minutes.
 **Oldest-fresh-first** deliberately doesn't starve jobs about to age past their source-policy
 boundary. **Stale, unknown-date, unknown-location, and unresolved-identity jobs are never
 delivered**; their observation/decision state remains available for repair and audit.
+
+### Storage disposition is not delivery permission
+
+[`Database.add_jobs`](../src/database/db.py) reports genuinely inserted rows, stored material
+revisions, and durably elected new episodes separately. Only a new insert or elected episode may
+use the immediate pusher. A title/location/content edit of the same source listing is stored in
+place while preserving `delivered`; it never becomes a second alert. If the ten-day job row is
+already gone, a non-upserting revision matches nothing and cannot be handed off.
+
+A same source listing returning after more than 45 days uses a persistent episode ID. The job is
+first written with delivery blocked, one observer atomically claims the source transition, and the
+job becomes `ready` only after that claim. A crash or failed Mongo write leaves the transition
+retryable. The immediate handoff performs one final bounded durable-ID read; any missing row is
+blocked and counted as the `push_without_durable_job` invariant violation.
 
 ---
 

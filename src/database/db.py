@@ -1,6 +1,9 @@
 from pymongo import MongoClient, ASCENDING, DESCENDING, ReturnDocument, UpdateOne
+from pymongo.errors import DuplicateKeyError
 from datetime import datetime, timezone, timedelta
+import hashlib
 import time
+from types import SimpleNamespace
 from typing import Optional, List, Dict
 from src.config import logger, Config
 from src.database.schemas import RssFeedSchema, JobSchema
@@ -331,7 +334,8 @@ class Database:
             for row in self.source_listings.find(
                     {"source_listing_key": {"$in": keys[offset:offset + 500]}},
                     {"source_listing_key": 1, "last_processing_fingerprint": 1,
-                     "summary_fingerprint": 1}):
+                     "summary_fingerprint": 1, "last_observed_at": 1,
+                     "episode_number": 1, "pending_episode_id": 1}):
                 existing[row["source_listing_key"]] = row
 
         delivery_ids = list({s.get("delivery_identity") for s in stubs
@@ -377,35 +381,66 @@ class Database:
                         decision = "new"
                         if delivery_identity:
                             active_delivery.add(delivery_identity)
-                elif previous.get("last_processing_fingerprint") == stub.get("summary_fingerprint"):
-                    decision = "unchanged"
                 else:
-                    decision = "material_revision"
+                    last_observed = previous.get("last_observed_at")
+                    if last_observed is not None and last_observed.tzinfo is None:
+                        last_observed = last_observed.replace(tzinfo=timezone.utc)
+                    # A transition is not complete until add_jobs has durably recreated the
+                    # job and committed this pending episode. Observation alone must not turn a
+                    # failed transition into an ordinary revision on its next retry.
+                    if previous.get("pending_episode_id"):
+                        decision = "new_episode"
+                    elif last_observed is not None and last_observed < now - gap:
+                        decision = "new_episode"
+                    elif previous.get("last_processing_fingerprint") == stub.get(
+                            "summary_fingerprint"):
+                        decision = "unchanged"
+                    else:
+                        decision = "material_revision"
             decisions[observation_key] = decision
             if key:
+                set_fields = {
+                    "source": stub.get("source"),
+                    "source_account_id": stub.get("source_account_id"),
+                    "source_listing_id": stub.get("source_listing_id"),
+                    "summary_fingerprint": stub.get("summary_fingerprint"),
+                    "content_fingerprint": stub.get("content_fingerprint"),
+                    "opening_id": stub.get("opening_id"),
+                    "campaign_episode_id": stub.get("campaign_episode_id"),
+                    "delivery_identity": stub.get("delivery_identity"),
+                    "raw_title": stub.get("raw_title"),
+                    "raw_location": stub.get("raw_location"),
+                    "raw_url": stub.get("raw_url"),
+                    "raw_job_type": stub.get("raw_job_type"),
+                    "work_mode": stub.get("work_mode"),
+                    "source_posted_value": stub.get("source_posted_value"),
+                    "identity_status": stub.get("identity_status"),
+                    "india_eligibility": stub.get("india_eligibility"),
+                    "freshness_decision": stub.get("freshness_decision"),
+                    "last_observed_at": now,
+                    "last_decision": decision,
+                }
+                if decision == "new_episode":
+                    pending = previous.get("pending_episode_id") if previous else None
+                    if pending:
+                        set_fields["pending_episode_id"] = pending
+                        from src import metrics
+                        metrics.listing_storage_dispositions.labels(
+                            "episode_transition_retried").inc()
+                    else:
+                        seed = "|".join((
+                            str(key),
+                            str(previous.get("last_observed_at") if previous else ""),
+                            str(stub.get("summary_fingerprint") or ""),
+                        ))
+                        set_fields["pending_episode_id"] = "episode:" + hashlib.sha256(
+                            seed.encode("utf-8")
+                        ).hexdigest()
                 operations.append(UpdateOne(
                     {"source_listing_key": key},
-                    {"$set": {
-                        "source": stub.get("source"),
-                        "source_account_id": stub.get("source_account_id"),
-                        "source_listing_id": stub.get("source_listing_id"),
-                        "summary_fingerprint": stub.get("summary_fingerprint"),
-                        "content_fingerprint": stub.get("content_fingerprint"),
-                        "opening_id": stub.get("opening_id"),
-                        "campaign_episode_id": stub.get("campaign_episode_id"),
-                        "delivery_identity": stub.get("delivery_identity"),
-                        "raw_title": stub.get("raw_title"),
-                        "raw_location": stub.get("raw_location"),
-                        "raw_url": stub.get("raw_url"),
-                        "raw_job_type": stub.get("raw_job_type"),
-                        "work_mode": stub.get("work_mode"),
-                        "source_posted_value": stub.get("source_posted_value"),
-                        "identity_status": stub.get("identity_status"),
-                        "india_eligibility": stub.get("india_eligibility"),
-                        "freshness_decision": stub.get("freshness_decision"),
-                        "last_observed_at": now,
-                        "last_decision": decision,
-                    }, "$setOnInsert": {"first_observed_at": now, "current_state": "open"}},
+                    {"$set": set_fields,
+                     "$setOnInsert": {"first_observed_at": now, "current_state": "open",
+                                      "episode_number": 1}},
                     upsert=True,
                 ))
             if decision not in {"new", "unchanged"}:
@@ -448,6 +483,8 @@ class Database:
                 update = {"$set": {"last_processing_fingerprint": fingerprint,
                                     "last_processed_at": now,
                                     "last_decision": decision}}
+                # new_episode is committed atomically with its durable job transition in
+                # add_jobs. Repeating it here would double-increment revision history.
                 if decision in {"new", "material_revision"}:
                     update["$inc"] = {"revision_number": 1}
                     update["$push"] = {"revision_history": {"$each": [{
@@ -456,10 +493,8 @@ class Database:
                         "content_fingerprint": getattr(schema, "content_fingerprint", None),
                         "decision": decision,
                     }], "$slice": -20}}
-                ops.append(UpdateOne(
-                    {"source_listing_key": key},
-                    update,
-                ))
+                if decision != "new_episode":
+                    ops.append(UpdateOne({"source_listing_key": key}, update))
             delivery_identity = getattr(schema, "delivery_identity", None)
             if delivery_identity:
                 delivery_ops.append(UpdateOne(
@@ -487,7 +522,9 @@ class Database:
 
     def add_jobs(self, jobs: List[JobSchema], per_platform: Optional[dict] = None,
                  inserted_ids: Optional[set] = None,
-                 accepted_ids: Optional[set] = None) -> int:
+                 accepted_ids: Optional[set] = None,
+                 revised_ids: Optional[set] = None,
+                 new_episode_ids: Optional[set] = None) -> int:
         """Bulk insert new jobs if they don't already exist (based on job_url).
 
         `per_platform`, when given, is filled in with the count of rows ACTUALLY INSERTED per
@@ -507,27 +544,38 @@ class Database:
             batch = jobs[i:i+BATCH_SIZE]
             operations = []
             op_source = []          # parallel to `operations`: which source each op came from
-            revision_ids = []
+            op_job_ids = []
+            revisions = []
+            episodes = []
             for job in batch:
                 job_dict = self._dump_model(job)
                 if job_dict.get("_id"):
                     if job_dict.get("listing_decision") == "material_revision":
-                        mutable = dict(job_dict)
-                        for field in ("_id", "first_seen", "added_at", "delivered"):
-                            mutable.pop(field, None)
-                        operations.append(UpdateOne({"_id": job_dict["_id"]},
-                                                    {"$set": mutable}, upsert=False))
-                        revision_ids.append(str(job_dict["_id"]))
+                        revisions.append((job, job_dict))
+                    elif job_dict.get("listing_decision") == "new_episode":
+                        episodes.append((job, job_dict))
                     else:
                         operations.append(UpdateOne(
                             {"_id": job_dict["_id"]},
                             {"$setOnInsert": job_dict},
                             upsert=True
                         ))
-                    op_source.append(str(job_dict.get("source") or "?"))
+                        op_source.append(str(job_dict.get("source") or "?"))
+                        op_job_ids.append(str(job_dict["_id"]))
 
             if operations:
-                result = self.jobs.bulk_write(operations, ordered=False)
+                try:
+                    result = self.jobs.bulk_write(operations, ordered=False)
+                except TypeError:
+                    # mongomock may lag pymongo's UpdateOne signature. Keep production on one
+                    # unordered bulk command while preserving real write semantics in tests.
+                    upserted_ids = {}
+                    for index, op in enumerate(operations):
+                        one = self.jobs.update_one(op._filter, op._doc, upsert=op._upsert)
+                        if getattr(one, "upserted_id", None) is not None:
+                            upserted_ids[index] = one.upserted_id
+                    result = SimpleNamespace(
+                        upserted_count=len(upserted_ids), upserted_ids=upserted_ids)
                 total_inserted += result.upserted_count
                 if per_platform is not None:
                     try:
@@ -541,11 +589,144 @@ class Database:
                             "service": "Database", "operation": "add_jobs"})
                 if inserted_ids is not None:
                     for idx in (result.upserted_ids or {}):
-                        inserted_ids.add(str(batch[int(idx)].id))
+                        inserted_ids.add(op_job_ids[int(idx)])
                 if accepted_ids is not None:
                     for idx in (result.upserted_ids or {}):
-                        accepted_ids.add(str(batch[int(idx)].id))
-                    accepted_ids.update(revision_ids)
+                        accepted_ids.add(op_job_ids[int(idx)])
+
+            # A material revision is storage-only. Preserve delivery state and never use a
+            # successful/missing update as immediate-push permission.
+            for _job, job_dict in revisions:
+                mutable = dict(job_dict)
+                for field in ("_id", "first_seen", "added_at", "delivered",
+                              "delivery_episode_id"):
+                    mutable.pop(field, None)
+                result = self.jobs.update_one({"_id": job_dict["_id"]}, {"$set": mutable})
+                if getattr(result, "matched_count", 0) and revised_ids is not None:
+                    revised_ids.add(str(job_dict["_id"]))
+
+            # A genuine return after the gap is a new delivery episode. The episode ID was
+            # durably elected by source-listing classification; conditional update/upsert makes
+            # concurrent observations elect one accepted writer.
+            for job, job_dict in episodes:
+                listing = self.source_listings.find_one(
+                    {"source_listing_key": job_dict.get("source_listing_key")},
+                    {"pending_episode_id": 1},
+                ) or {}
+                episode_id = str(listing.get("pending_episode_id") or "")
+                if not episode_id:
+                    logger.error("New delivery episode missing durable identity", extra={
+                        "event": "delivery_episode_identity_missing", "service": "Database"})
+                    continue
+                delivery_suppressed = bool(job_dict.get("delivered"))
+                job_dict["delivery_episode_id"] = episode_id
+                # Keep the row invisible to the ordinary delivery sweep until the source
+                # transition is durably elected. This closes the cross-collection crash gap.
+                job_dict["delivery_episode_state"] = "pending"
+                job_dict["delivered"] = True
+                setattr(job, "delivery_episode_id", episode_id)
+                setattr(job, "delivery_episode_state", "pending")
+                mutable = dict(job_dict)
+                mutable.pop("_id", None)
+                try:
+                    updated = self.jobs.update_one(
+                        {"_id": job_dict["_id"], "delivery_episode_id": {"$ne": episode_id}},
+                        {"$set": mutable}, upsert=False,
+                    )
+                    if not getattr(updated, "matched_count", 0):
+                        try:
+                            self.jobs.update_one(
+                                {"_id": job_dict["_id"]},
+                                {"$setOnInsert": job_dict}, upsert=True,
+                            )
+                        except DuplicateKeyError:
+                            # Another observer installed the same stable-ID episode.
+                            pass
+                except Exception:
+                    from src import metrics
+                    metrics.listing_storage_dispositions.labels(
+                        "episode_transition_failed").inc()
+                    raise
+
+                durable = self.jobs.find_one(
+                    {"_id": job_dict["_id"], "delivery_episode_id": episode_id},
+                    {"_id": 1, "delivery_episode_state": 1},
+                )
+                if not durable:
+                    from src import metrics
+                    metrics.listing_storage_dispositions.labels(
+                        "episode_transition_failed").inc()
+                    logger.error("New delivery episode was not durably recreated", extra={
+                        "event": "delivery_episode_write_missing", "service": "Database"})
+                    continue
+
+                claim = self.source_listings.update_one(
+                    {"source_listing_key": job_dict.get("source_listing_key"),
+                     "pending_episode_id": episode_id,
+                     "episode_transition_claim_id": {"$ne": episode_id}},
+                    {"$set": {"episode_transition_claim_id": episode_id,
+                              "episode_transition_claimed_at": datetime.now(timezone.utc)}},
+                )
+                claim_won = bool(getattr(claim, "modified_count", 0))
+                listing_state = self.source_listings.find_one(
+                    {"source_listing_key": job_dict.get("source_listing_key")},
+                    {"pending_episode_id": 1, "episode_transition_claim_id": 1},
+                ) or {}
+                if (listing_state.get("pending_episode_id") != episode_id
+                        or listing_state.get("episode_transition_claim_id") != episode_id):
+                    continue
+
+                # Any retry may finish an elected transition, but only the atomic claimant is
+                # returned as immediate-delivery permission. The pending-state predicate makes
+                # completion idempotent and prevents a late retry from resetting a sent row.
+                self.jobs.update_one(
+                    {"_id": job_dict["_id"], "delivery_episode_id": episode_id,
+                     "delivery_episode_state": "pending"},
+                    {"$set": {"delivery_episode_state": "ready",
+                              "delivered": delivery_suppressed}},
+                )
+                ready = self.jobs.find_one(
+                    {"_id": job_dict["_id"], "delivery_episode_id": episode_id,
+                     "delivery_episode_state": "ready"}, {"_id": 1})
+                if not ready:
+                    from src import metrics
+                    metrics.listing_storage_dispositions.labels(
+                        "episode_transition_failed").inc()
+                    continue
+
+                finalized = self.source_listings.update_one(
+                    {"source_listing_key": job_dict.get("source_listing_key"),
+                     "pending_episode_id": episode_id,
+                     "episode_transition_claim_id": episode_id},
+                    {"$set": {"active_episode_id": episode_id,
+                              "last_processing_fingerprint": job_dict.get(
+                                  "summary_fingerprint"),
+                              "last_processed_at": datetime.now(timezone.utc),
+                              "last_decision": "new_episode"},
+                     "$unset": {"pending_episode_id": "",
+                                "episode_transition_claim_id": ""},
+                     "$inc": {"episode_number": 1, "revision_number": 1},
+                     "$push": {"revision_history": {"$each": [{
+                         "observed_at": datetime.now(timezone.utc),
+                         "summary_fingerprint": job_dict.get("summary_fingerprint"),
+                         "content_fingerprint": job_dict.get("content_fingerprint"),
+                         "decision": "new_episode",
+                     }], "$slice": -20}}},
+                )
+                if not getattr(finalized, "modified_count", 0):
+                    continue
+                if not claim_won:
+                    # A recovery completed another process's durable claim. The normal delivery
+                    # worker owns it; do not mint a second immediate handoff.
+                    continue
+                total_inserted += 1
+                if per_platform is not None:
+                    source = str(job_dict.get("source") or "?")
+                    per_platform[source] = per_platform.get(source, 0) + 1
+                if accepted_ids is not None:
+                    accepted_ids.add(str(job_dict["_id"]))
+                if new_episode_ids is not None:
+                    new_episode_ids.add(str(job_dict["_id"]))
 
         return total_inserted
 

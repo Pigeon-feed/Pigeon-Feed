@@ -73,6 +73,7 @@ def deliver_pending(db=None, client=None, max_deliver: Optional[int] = None,
     grace = now - timedelta(minutes=float(getattr(Config, "DELIVER_DETAIL_GRACE_MINUTES", 20)))
     deliverable_q = {
         "status": "processed", "delivered": {"$ne": True},
+        "delivery_episode_state": {"$ne": "pending"},
         "quality_tier": {"$ne": "low_signal"},
         "$and": [
             {"$or": [

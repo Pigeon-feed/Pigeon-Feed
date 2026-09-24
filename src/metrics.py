@@ -49,6 +49,11 @@ jobs_fetched = Counter("feed_jobs_fetched_total", "Raw items fetched pre-pipelin
 jobs_deduped = Counter("feed_jobs_deduped_total", "Items dropped as DB duplicates", ["source"])
 jobs_dropped = Counter("feed_jobs_dropped_total", "Items dropped in the gauntlet", ["source", "reason"])
 jobs_written = Counter("feed_jobs_written_total", "Jobs written to Mongo", ["source", "platform"])
+listing_storage_dispositions = Counter(
+    "feed_listing_storage_dispositions_total",
+    "Durable listing write outcomes separated from delivery permission",
+    ["disposition"],
+)
 jobs_written_experience = Counter("feed_jobs_written_experience_total", "Jobs written by experience band", ["source", "experience_band"])
 reposts_total = Counter("feed_reposts_total", "Repost (age-laundering) hits", ["source"])
 # ONE TICK of one source, recorded by the orchestrator. `source` is the adapter name and

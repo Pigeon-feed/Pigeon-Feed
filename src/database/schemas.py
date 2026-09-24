@@ -156,6 +156,8 @@ class JobSchema(BaseModel):
     summary_fingerprint: Optional[str] = None
     summary_fingerprint_version: Optional[str] = None
     listing_decision: Optional[str] = None
+    delivery_episode_id: Optional[str] = None
+    delivery_episode_state: Optional[str] = None
     revision_number: int = 1
 
     # --- Quality (source-trust label; reposts live in the seen_jobs ledger now) ---
