@@ -126,6 +126,10 @@ class Config:
     _current_api_key_index = 0
 
     MONGO_URI = _secret("MONGO_URI", "MONGO_URI_DEV")
+    # A connected socket that stops making progress must not hold the dispatcher's single
+    # ingest writer forever.  This is deliberately a code-owned runtime contract, not a
+    # production-only environment tuning knob.
+    MONGO_SOCKET_TIMEOUT_MS = 20_000
     TELEGRAM_BOT_TOKEN = _secret("TELEGRAM_BOT_TOKEN", "TELEGRAM_BOT_TOKEN_DEV")
     TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 

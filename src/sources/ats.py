@@ -110,6 +110,12 @@ def _retry_after(value):
 def _get_text_with_etag(url, timeout=20, etag=None):
     """Return data, validator, explicit outcome, failure class, and Retry-After."""
     try:
+        # The dispatcher has already admitted the first HTTP start for this work unit.
+        # `before_request()` consumes that allowance and sends every pagination, metadata,
+        # or retry request back through the same durable route broker.  Omitting this hook
+        # lets ETag-aware vendors bypass the global/host pacing contract entirely.
+        from src.dispatch.request_gate import before_request
+        before_request()
         headers = {"User-Agent": UA}
         if etag:
             headers["If-None-Match"] = etag

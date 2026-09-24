@@ -26,6 +26,7 @@ class Database:
             cls._instance = super(Database, cls).__new__(cls)
             mongo_options = {
                 "serverSelectionTimeoutMS": 5000,
+                "socketTimeoutMS": Config.MONGO_SOCKET_TIMEOUT_MS,
             }
             cls._instance.client = MongoClient(Config.MONGO_URI, **mongo_options)
             try:

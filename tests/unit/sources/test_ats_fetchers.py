@@ -21,6 +21,33 @@ from io import BytesIO
 from src.sources import ats
 
 
+def test_etag_http_returns_every_hidden_request_to_dispatch_broker(monkeypatch):
+    """The outer claim pays for request one; page/metadata requests pay separately."""
+    broker_calls = []
+
+    class Response:
+        status = 200
+        headers = {"ETag": '"v1"'}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        @staticmethod
+        def read(_size=-1):
+            return b"{}"
+
+    monkeypatch.setattr(ats.urllib.request, "urlopen", lambda *_a, **_k: Response())
+    from src.dispatch.request_gate import request_scope
+    with request_scope(lambda: broker_calls.append("admitted"), first_already_admitted=True):
+        assert ats._get_text_with_etag("https://example.test/page/1")[2] == "changed"
+        assert ats._get_text_with_etag("https://example.test/page/2")[2] == "changed"
+
+    assert broker_calls == ["admitted"]
+
+
 def test_lever_walks_4056_rows_as_17_bounded_pages(monkeypatch):
     calls = []
 
