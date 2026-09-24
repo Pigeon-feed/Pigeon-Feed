@@ -30,6 +30,21 @@ WANTED = {
         "process_resident_memory_bytes", "process_open_fds",
     ),
 }
+BOT_LABELLED = (
+    "bot_alerts_sent_total_telegram_delivered",
+    "bot_alerts_sent_total_telegram_failed",
+    "bot_alerts_sent_total_telegram_suppressed",
+    "bot_alerts_sent_total_synthetic_delivered",
+    "bot_alerts_sent_total_synthetic_failed",
+    "bot_alerts_sent_total_synthetic_suppressed",
+)
+SNAPSHOT_FIELDS = (
+    "users_total", "users_ready", "users_real", "users_synthetic",
+    "pending_total", "terminal_total", "oldest_ready_age_seconds",
+    "pushed_telegram", "pushed_synthetic", "quota_closed", "quota_cooling",
+    "quota_disabled_config", "shadow_done", "shadow_dead", "delivery_queued",
+    "delivery_dead",
+)
 
 
 def sh(*args, timeout=25):
@@ -97,16 +112,56 @@ def metrics(url, wanted):
         if base in wanted:
             try:
                 out[base] = out.get(base, 0.0) + float(value)
+                if base == "bot_alerts_sent_total":
+                    labels = dict(re.findall(r'(\w+)="([^"]*)"', name))
+                    channel = labels.get("channel") or labels.get("surface")
+                    status = labels.get("status")
+                    if channel and status:
+                        key = f"{base}_{channel}_{status}"
+                        out[key] = out.get(key, 0.0) + float(value)
             except ValueError:
                 pass
     return out
 
 
+def matcher_snapshot(container="pigeon_bot_soak"):
+    raw = sh("docker", "exec", container, "python", "-m", "tools.soak_snapshot", "--json",
+             timeout=60)
+    for line in reversed(raw.splitlines()):
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            data = json.loads(line)
+            return {
+                "users_total": data.get("users_total", 0),
+                "users_ready": data.get("users_ready", 0),
+                "users_real": data.get("users_real", 0),
+                "users_synthetic": data.get("users_synthetic", 0),
+                "pending_total": data.get("pending_total", 0),
+                "terminal_total": data.get("terminal_total", 0),
+                "oldest_ready_age_seconds": data.get("oldest_ready_age_seconds", 0),
+                "pushed_telegram": data.get("pushed", {}).get("telegram", 0),
+                "pushed_synthetic": data.get("pushed", {}).get("synthetic", 0),
+                "quota_closed": data.get("quota_states", {}).get("closed", 0),
+                "quota_cooling": data.get("quota_states", {}).get("cooling", 0),
+                "quota_disabled_config": data.get("quota_states", {}).get(
+                    "disabled_config", 0),
+                "shadow_done": data.get("shadow", {}).get("done", 0),
+                "shadow_dead": data.get("shadow", {}).get("dead", 0),
+                "delivery_queued": data.get("delivery", {}).get("queued", 0),
+                "delivery_dead": data.get("delivery", {}).get("dead", 0),
+            }
+        except Exception:
+            continue
+    return {}
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--hours", type=float, default=2.0)
+    parser.add_argument("--hours", type=float, default=6.0)
     parser.add_argument("--interval", type=float, default=30.0)
     parser.add_argument("--out", default="soak_samples.csv")
+    parser.add_argument("--snapshot-every", type=int, default=10)
     args = parser.parse_args()
 
     resource = ("mem_bytes", "mem_limit", "mem_pct", "cpu_pct", "swap_bytes", "oom_kills",
@@ -115,9 +170,12 @@ def main():
     for service in SERVICES:
         columns += [f"{service}_{name}" for name in resource]
         columns += [f"{service}_{name}" for name in WANTED[service]]
+    columns += [f"bot_{name}" for name in BOT_LABELLED]
+    columns += [f"bot_snapshot_{name}" for name in SNAPSHOT_FIELDS]
 
     started = time.time()
     count = 0
+    last_snapshot = {}
     with open(args.out, "w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()
@@ -134,6 +192,10 @@ def main():
                 limit = values.get("mem_limit", 0)
                 values["mem_pct"] = round(100 * values.get("mem_bytes", 0) / limit, 1) if limit else 0
                 row.update({f"{service}_{key}": value for key, value in values.items()})
+            if count % max(1, args.snapshot_every) == 0:
+                last_snapshot = matcher_snapshot()
+            row.update({f"bot_snapshot_{key}": value
+                        for key, value in last_snapshot.items()})
             writer.writerow(row)
             handle.flush()
             count += 1
