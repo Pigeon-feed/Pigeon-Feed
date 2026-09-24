@@ -13,9 +13,14 @@ canonical role and never calls Groq, Voyage, or a local embedding model. For eac
 2. deterministically extracts up to 1,600 role-neutral characters from the source's duties/
    responsibilities section;
 3. stores evidence text, status, route, content hash, and extractor version;
-4. writes the processed job and submits it through the one existing batched delivery worker.
+4. computes the shared versioned occupation-card library keys and performs one fail-open local
+   SQLite lookup;
+5. attaches a validated exact/structural card envelope on a hit, otherwise changes nothing; and
+6. writes the processed job and submits it through the one existing batched delivery worker.
 
-The bot owns target-free occupation extraction, hosted embeddings, retrieval, reranking, hard
+The feed never generates a semantic answer. Its permanent library contains only cards already
+validated by the bot and synchronized back through Mongo. The bot owns target-free occupation
+extraction, hosted embeddings, retrieval, reranking, hard
 applicability, deduplication, ordering, and Telegram delivery. Query text, slugs, adapters, and
 source families are discovery provenance only and must never become matcher labels.
 
@@ -26,6 +31,14 @@ ONNX Runtime, the local embedding module/config/schema fields, model-cache Docke
 preload, inline embedding, and embedding backlog were removed. The pipeline writes and delivers a
 job even when responsibility evidence is unavailable; the bot's card policy then explicitly sees
 title-only/weak evidence rather than a fabricated summary.
+
+The permanent library is [`src/occupation_card_library.py`](../src/occupation_card_library.py), a
+separate WAL-mode SQLite file on the persistent volume. Only canonical exact and exact reordered
+evidence-unit multiset matches are authoritative. Lookup/corruption/lock failures send the ordinary
+payload and never block intake. Five-minute maintenance imports at most 64 pending Mongo cards,
+commits SQLite before acknowledgement, and replays safely after a crash. Daily integrity,
+free-space, checkpoint, and SQLite Backup API work protect the accumulated optimization; reviewed
+quarantine/supersede operations retain the correction history.
 
 Delivery is one HTTP request per ingest batch (up to 5,000 jobs at the bot boundary), not one
 request per job. A bot `accepted_id` means the durable matcher owns that job. Failed/deferred IDs

@@ -68,6 +68,7 @@ _CANDIDATE_DIRECTED = re.compile(
 @dataclass(frozen=True)
 class RoleEvidence:
     text: Optional[str]
+    units: tuple[str, ...]
     status: str
     extraction_route: Optional[str]
     content_hash: Optional[str]
@@ -165,6 +166,7 @@ def extract_role_evidence(raw_text: object, *, source: Optional[str] = None,
     if not text:
         return RoleEvidence(
             text=None,
+            units=(),
             status="pending" if pending else "unavailable",
             extraction_route=None,
             content_hash=None,
@@ -173,6 +175,7 @@ def extract_role_evidence(raw_text: object, *, source: Optional[str] = None,
     prefix = (source or "source").strip().lower().replace(" ", "_")
     return RoleEvidence(
         text=text,
+        units=tuple(line for line in text.splitlines() if line.strip()),
         status="available",
         extraction_route=f"{prefix}:{route}",
         content_hash=digest,

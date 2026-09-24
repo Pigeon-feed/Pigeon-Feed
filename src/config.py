@@ -162,6 +162,17 @@ class Config:
     # Local SQLite: the board catalog plus live polling state, and the listing queue.
     # MUST sit on a Docker volume in prod, or a redeploy wipes the schedule.
     REGISTRY_DB_PATH = os.getenv("REGISTRY_DB_PATH", "data/registry.db")
+    # Permanent occupation-card memory has a separate connection/lock and must live on the
+    # persistent OCI volume in production (set this to /app/data/occupation_cards.db there).
+    OCCUPATION_CARD_LIBRARY_PATH = os.getenv(
+        "OCCUPATION_CARD_LIBRARY_PATH", "data/occupation_cards.db"
+    )
+    OCCUPATION_CARD_LIBRARY_BACKUP_PATH = os.getenv(
+        "OCCUPATION_CARD_LIBRARY_BACKUP_PATH", "data/backups/occupation_cards.db"
+    )
+    OCCUPATION_CARD_LIBRARY_MIN_FREE_MB = _int_env(
+        "OCCUPATION_CARD_LIBRARY_MIN_FREE_MB", 2048
+    )
     # A production-empty registry is exceptional and must be explicitly authorized once.
     # Development/test databases are intentionally disposable, so they opt in by default.
     REGISTRY_ALLOW_COLD_RECOVERY = _flag(

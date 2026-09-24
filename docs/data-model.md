@@ -196,8 +196,10 @@ lease. Deploys therefore do not reset six-hour/daily work. See
   and removes a moving part. Retention was cut 14 → 10 days because repost memory moved to the
   longer-lived `seen_jobs` ledger, so the `jobs` docs don't need to live as long.
 - **No semantic model on the feed.** The local BGE/ONNX dependency and job-vector fields were
-  removed in the hosted matcher cutover. The feed stores deterministic bounded role evidence;
-  the bot owns cached Groq/Voyage semantics. See
+  removed in the hosted matcher cutover. The feed stores deterministic bounded role evidence and
+  may reuse an already validated card from its permanent local SQLite library; it never creates or
+  guesses that card. The bot owns Groq/Voyage semantics and asynchronously returns validated cold
+  results through Mongo. See
   [the matcher feed contract](./job-centric-matcher-feed-contract-2026-09-09.md).
 - **`quality_tier` is source-trust only.** The old `verified/likely/low/ghost` scheme and its
   brittle ghost heuristics were retired; the field now carries just `verified_ats` /

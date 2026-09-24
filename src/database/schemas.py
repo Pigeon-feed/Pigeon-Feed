@@ -189,6 +189,10 @@ class JobSchema(BaseModel):
     role_evidence_text: Optional[str] = Field(
         None, description="At most 1,600 role-neutral source characters describing duties"
     )
+    role_evidence_units: List[str] = Field(
+        default_factory=list,
+        description="Ordered bounded evidence units used for conservative structural card reuse",
+    )
     role_evidence_status: str = Field(
         default="unavailable", description="pending | available | unavailable"
     )

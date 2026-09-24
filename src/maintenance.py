@@ -101,6 +101,16 @@ def run_registry_snapshot():
     return True
 
 
+def run_occupation_card_sync():
+    from src.occupation_card_library import sync_pending_from_mongo
+    return sync_pending_from_mongo(limit=64)
+
+
+def run_occupation_card_backup():
+    from src.occupation_card_library import verify_and_backup
+    return verify_and_backup()
+
+
 def _run_capacity_check_once():
     """Warn before Atlas M0 exceeds its projected TTL steady state."""
     if not getattr(Config, "CAPACITY_ALERT_ENABLED", True):
@@ -166,6 +176,12 @@ def task_definitions():
          "priority": 0, "lease_seconds": 60, "handler": run_registry_snapshot},
         {"task_name": "job_janitor", "schedule_version": "v1", "interval_seconds": 86400,
          "priority": 100, "lease_seconds": 900, "handler": run_janitor},
+        {"task_name": "occupation_card_sync", "schedule_version": "v1",
+         "interval_seconds": 300, "priority": 90, "lease_seconds": 120,
+         "handler": run_occupation_card_sync},
+        {"task_name": "occupation_card_backup", "schedule_version": "v1",
+         "interval_seconds": 86400, "priority": 105, "lease_seconds": 300,
+         "handler": run_occupation_card_backup},
     ]
     if Config.ATS_INGESTER_ENABLED or Config.WORKDAY_ENABLED:
         interval = max(60, int(float(getattr(Config, "REGISTRY_RECONCILE_H", 6)) * 3600))

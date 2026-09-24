@@ -98,12 +98,23 @@ def job_payload(doc: Dict) -> Dict:
         "retrieval_vocabulary_version": doc.get("retrieval_vocabulary_version"),
         "retrieval_role_id": doc.get("retrieval_role_id"),
         "role_evidence_text": doc.get("role_evidence_text"),
+        "role_evidence_units": doc.get("role_evidence_units") or [],
         "role_evidence_status": doc.get("role_evidence_status"),
         "role_evidence_route": doc.get("role_evidence_route"),
         "role_evidence_hash": doc.get("role_evidence_hash"),
         "role_evidence_version": doc.get("role_evidence_version"),
         "role_evidence_unavailable_reason": doc.get("role_evidence_unavailable_reason"),
     }
+    # This is a sub-millisecond local optimization. Missing/corrupt/locked SQLite must never
+    # block intake, so lookup_envelope is deliberately fail-open.
+    try:
+        from src.occupation_card_library import lookup_envelope
+        envelope = lookup_envelope(doc)
+        if envelope is not None:
+            payload["occupation_card_envelope"] = envelope
+    except Exception:
+        logger.exception("Occupation-card envelope lookup failed open", extra={
+            "event": "occupation_library_lookup_failed", "service": "Delivery"})
     return payload
 
 

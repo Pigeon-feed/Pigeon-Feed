@@ -171,6 +171,7 @@ def to_schema(raw, *, status: str, expire_at: datetime,
         detail_status=("pending" if getattr(raw, "detail_pending", False)
                        and exp_source in (None, "unknown", "title") else None),
         role_evidence_text=role_evidence.text,
+        role_evidence_units=list(role_evidence.units),
         role_evidence_status=role_evidence.status,
         role_evidence_route=role_evidence.extraction_route,
         role_evidence_hash=role_evidence.content_hash,
