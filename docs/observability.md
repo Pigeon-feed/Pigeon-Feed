@@ -212,6 +212,14 @@ Alerting ownership is **deliberately split** so a single failure doesn't double-
   (`time() - max by (source)(feed_source_last_success_timestamp_seconds) > 3*3600`) catches a
   source that's silently stalled without tripping the breaker.
 
+Mandatory-detail telemetry is bounded by provider/outcome only. Exact state gauges expose
+pending, leased, retry-wait, complete-with-experience, complete-checked-unstated, posting-gone,
+and freshness-expired counts. Additional gauges expose oldest open age, completed-within-five-
+minutes ratio, late-at-twenty-minutes ratio, rolling LinkedIn debts/page, and current phone-class
+allocations. Histograms provide completion latency (including p50/p95 queries); counters record
+schema/ingestion failures, freshness expiry, and actual LinkedIn-query/LinkedIn-detail/Naukri
+starts. No job identity, URL, title, or company is a metric label.
+
 The app fires on the trip; the Grafana rule is the cross-run backstop — the observability query
 doc is kept as the single source of truth for who owns which alert.
 

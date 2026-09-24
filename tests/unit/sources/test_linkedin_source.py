@@ -61,6 +61,43 @@ def _distinct_page(n):
     return re.sub(r"\d{10}", lambda m: str(int(m.group()) + n * 1000), SEARCH_HTML)
 
 
+class TestDurableDetailOutcomes:
+    @pytest.mark.parametrize("status", [404, 410])
+    def test_a_removed_posting_is_terminal_gone(self, li, status):
+        row, outcome = li.fetch_detail(
+            {"id": "123"}, http=lambda *_: (status, ""))
+        assert row is None and outcome == "gone"
+
+    @pytest.mark.parametrize("status", [403, 429])
+    def test_route_refusals_stay_retryable(self, li, status):
+        row, outcome = li.fetch_detail(
+            {"id": "123"}, http=lambda *_: (status, ""))
+        assert row is None and outcome == f"blocked_{status}"
+
+    def test_transport_and_other_http_failures_are_distinct_retry_debt(self, li):
+        assert li.fetch_detail({"id": "123"}, http=lambda *_: (503, "")) == (
+            None, "retry_http")
+
+        def timeout(*_):
+            raise TimeoutError("phone unavailable")
+
+        assert li.fetch_detail({"id": "123"}, http=timeout) == (
+            None, "retry_transport")
+
+    def test_200_with_a_parsed_description_is_complete_even_without_experience(self, li):
+        row, outcome = li.fetch_detail(
+            {"id": "123", "title": "Backend Engineer"},
+            http=lambda *_: (200, DETAIL_HTML.replace("3-5 years", "experience welcome")),
+        )
+        assert outcome == "complete"
+        assert row["detail_pending"] is False
+        assert row.get("role_evidence_raw") and row.get("extra")
+
+    def test_200_without_a_parseable_description_is_schema_debt(self, li):
+        assert li.fetch_detail({"id": "123"}, http=lambda *_: (200, "<html></html>")) == (
+            None, "schema_failure")
+
+
 class TestTheCardCarriesWhatJobspyLost:
     """Each of these is a field measured present on the live board and absent from jobspy."""
 

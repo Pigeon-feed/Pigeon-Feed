@@ -92,10 +92,27 @@ jobs_delivered = Counter("feed_jobs_delivered_total", "Delivery outcomes", ["sta
 errors_total = Counter("feed_errors_total", "Errors by component", ["service", "kind"])
 work_units = Counter("feed_work_units_total", "Dispatcher work-unit outcomes",
                      ["provider", "lane", "outcome"])
+detail_work_transitions = Counter(
+    "feed_detail_work_transitions_total", "Durable detail-work outcomes",
+    ["provider", "outcome"],
+)
+detail_expired_without_evidence = Counter(
+    "feed_detail_expired_without_evidence_total",
+    "Jobs whose mandatory detail evidence expired before completion", ["provider"],
+)
+phone_starts = Counter(
+    "feed_phone_starts_total", "Admitted phone starts by protected work class", ["kind"],
+)
 work_unit_seconds = Histogram(
     "feed_work_unit_duration_seconds", "Fetch plus ingest duration for one durable work unit",
     ["provider", "lane"], buckets=(.05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60, 120, 300,
                                    float("inf")))
+detail_completion_seconds = Histogram(
+    "feed_detail_completion_seconds", "Detail debt creation to terminal completion",
+    ["provider", "outcome"],
+    buckets=(30, 60, 120, 300, 600, 1200, 1800, 3600, 7200, 21600, 86400,
+             float("inf")),
+)
 
 # --- The supply funnel above the pipeline -----------------------------------
 # The India gate runs INSIDE the ATS and Workday adapters, before
@@ -180,6 +197,28 @@ embed_failures_total = Counter("feed_embed_failures_total",
 # at 200 and a genuine backlog of 5,000 still displayed 200 -- the one number that had to be
 # uncapped was the only one that was capped.
 delivery_queue_depth = Gauge("feed_delivery_queue_depth", "processed+undelivered+fresh awaiting delivery")
+detail_queue_state = Gauge(
+    "feed_detail_queue_state", "Exact durable detail units by provider and bounded state",
+    ["provider", "state"],
+)
+detail_oldest_pending_age = Gauge(
+    "feed_detail_oldest_pending_age_seconds", "Age of oldest open detail debt", ["provider"],
+)
+detail_within_five_ratio = Gauge(
+    "feed_detail_within_five_minutes_ratio", "Share of terminal detail work completed in 5m",
+    ["provider"],
+)
+detail_late_ratio = Gauge(
+    "feed_detail_late_twenty_minutes_ratio", "Share of terminal detail work completing at 20m+",
+    ["provider"],
+)
+phone_detail_debts_per_page = Gauge(
+    "feed_phone_detail_debts_per_linkedin_page", "Rolling LinkedIn detail debts per search page",
+)
+phone_capacity_allocation = Gauge(
+    "feed_phone_capacity_allocation_per_hour", "Dynamic protected phone starts per hour",
+    ["kind"],
+)
 
 # --- Registry gauges --------------------------------------------------------
 # The board catalog lives in Mongo, but every polling VERDICT (has_india, poll_tier,
@@ -278,6 +317,7 @@ def refresh_registry_gauges() -> bool:
     try:
         with _registry_snapshot_lock:
             _publish_registry_snapshot(snapshot, time.monotonic() - started)
+            _publish_detail_snapshot()
         return True
     except Exception:
         return False
@@ -287,6 +327,28 @@ def _clear(metric):
     clear = getattr(metric, "clear", None)
     if clear:
         clear()
+
+
+def _publish_detail_snapshot():
+    """Publish C11's bounded detail lifecycle without job-level labels."""
+    from src.registry import detail_work
+    _clear(detail_queue_state)
+    states = (
+        "pending", "leased", "retry_wait", "complete_with_experience",
+        "complete_checked_unstated", "posting_gone", "freshness_expired",
+    )
+    for provider in ("ats", "workday", "linkedin"):
+        snapshot = detail_work.flow_snapshot(provider)
+        for state in states:
+            detail_queue_state.labels(provider, state).set(
+                snapshot["states"].get(state, 0))
+        detail_oldest_pending_age.labels(provider).set(
+            snapshot["oldest_age_seconds"])
+        detail_within_five_ratio.labels(provider).set(
+            snapshot["within_five_ratio"])
+        detail_late_ratio.labels(provider).set(snapshot["late_ratio"])
+        if provider == "linkedin":
+            phone_detail_debts_per_page.set(snapshot["debts_per_page"])
 
 
 def _publish_registry_snapshot(snapshot, duration):

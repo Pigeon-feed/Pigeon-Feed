@@ -62,15 +62,10 @@ def deliver_pending(db=None, client=None, max_deliver: Optional[int] = None,
     # the pipeline no longer PRODUCES low_signal/likely_ghost (ghost retired, framework §9.5) — so
     # this gate now only filters LEGACY docs; per-user quality is the bot's source_bar.
     t0 = time.perf_counter()
-    # A job still OWED its description is held back briefly. Its experience is unknown, and the
-    # bot's scorer reads unknown as MATCH-ALL -- so sending it now means a fresher and a
-    # ten-year engineer both receive it, and one of them opens something out of their league.
-    # The enrichment sweep runs every few minutes, so the wait is short.
-    #
-    # It is a GRACE PERIOD, not a gate: past it the job is delivered anyway, unplaced. Being
-    # slightly less well targeted beats never being sent, and this source's whole value is being
-    # early. `$or` keeps every doc that never owed anything (detail_status missing or null).
-    grace = now - timedelta(minutes=float(getattr(Config, "DELIVER_DETAIL_GRACE_MINUTES", 20)))
+    # C11: description-grounded experience is a hard precondition, not a 20-minute grace.
+    # The continuous dispatcher normally holds these rows before Mongo ingestion. This query is
+    # the rollback safety rail for dispatcher-off mode: a still-pending row can never reach the
+    # bot merely because its enrichment route stayed unavailable for twenty minutes.
     deliverable_q = {
         "status": "processed", "delivered": {"$ne": True},
         "delivery_episode_state": {"$ne": "pending"},
@@ -92,9 +87,7 @@ def deliver_pending(db=None, client=None, max_deliver: Optional[int] = None,
                 {"identity_contract_version": {"$exists": False}},
                 {"identity_status": "resolved"},
             ]},
-            {"$or": [{"detail_status": {"$ne": "pending"}},
-                     {"first_seen": {"$lte": grace}},
-                     {"first_seen": {"$exists": False}}]},
+            {"detail_status": {"$ne": "pending"}},
         ],
     }
     # Oversample, then INTERLEAVE BY SOURCE.

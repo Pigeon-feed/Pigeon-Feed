@@ -154,6 +154,7 @@ def to_schema(raw, *, status: str, expire_at: datetime,
         freshness_decision=freshness.decision,
         experience_required=exp_norm,
         experience_source=exp_source,
+        experience_checked=bool(getattr(raw, "experience_checked", False)),
         experience_raw=experience.raw,
         experience_min=experience.minimum,
         experience_max=experience.maximum,
@@ -169,7 +170,8 @@ def to_schema(raw, *, status: str, expire_at: datetime,
         # which is exactly the population the audit found to be wrong. A title guess is now a
         # placeholder, not an answer.
         detail_status=("pending" if getattr(raw, "detail_pending", False)
-                       and exp_source in (None, "unknown", "title") else None),
+                       and exp_source not in {"jd_numeric", "structured_numeric",
+                                              "jd", "structured"} else None),
         role_evidence_text=role_evidence.text,
         role_evidence_units=list(role_evidence.units),
         role_evidence_status=role_evidence.status,

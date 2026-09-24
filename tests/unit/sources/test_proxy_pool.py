@@ -43,6 +43,17 @@ class TestPriorityNotRoundRobin:
         pool.report("proxy_1", BLOCKED, now=NOW)
         assert pool.choose(now=NOW) == ("proxy_2", P2)
 
+    def test_capacity_inspection_does_not_consume_the_half_open_probe(self):
+        from src.registry import health
+        one = ProxyPool([P1])
+        health.record("device", "proxy_1", state="open", now=100,
+                      cooldown_until=200, reason_code="transport")
+        assert one.healthy_labels(now=150) == []
+        assert one.healthy_labels(now=201) == ["proxy_1"]
+        assert health.get("device", "proxy_1")["state"] == "open"
+        assert one.choose(now=201) == ("proxy_1", P1)
+        assert health.get("device", "proxy_1")["state"] == "half_open"
+
     def test_returns_to_the_first_once_its_cooldown_expires(self, pool):
         pool.report("proxy_1", BLOCKED, now=NOW)
         later = NOW + Config.PROXY_BLOCKED_COOLDOWN_S + 1

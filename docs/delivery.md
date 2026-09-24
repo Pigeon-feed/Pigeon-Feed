@@ -60,20 +60,17 @@ blocked and counted as the `push_without_durable_job` invariant violation.
 
 ---
 
-### The grace period for a row that still owes its description
+### A row that still owes its description is not deliverable
 
-`deliver_pending` holds back a job with `detail_status: "pending"` until it is
-`DELIVER_DETAIL_GRACE_MINUTES` (20) old. Such a row has an unknown experience, and the bot's
+`deliver_pending` always excludes a job with `detail_status: "pending"`. Such a row has an unknown experience, and the bot's
 scorer reads unknown as **match-all** — so sending it immediately means a fresher and a ten-year
 engineer both receive it, and one of them opens something out of their league.
 
-It is a **grace period, not a gate**. Past the window the job is delivered anyway, unplaced:
-slightly worse targeting beats never being sent, and being early is the whole value of the
-aggregator tier. The enrichment sweep runs every 4 minutes, so it usually wins the race.
-
-The clause is `$or` over `detail_status != pending`, `first_seen <= grace`, and `first_seen`
-missing — the last one because **every other source sets no `detail_status` at all** and must be
-unaffected.
+This is now a hard evidence gate in both dispatcher-on and rollback modes. The compatibility
+enrichment sweep may turn it into a checked row; elapsed time never does. If evidence cannot be
+obtained before the actual freshness boundary, the job expires without delivery. The Mongo query
+uses `detail_status != pending`; Mongo's `$ne` includes documents where the field is absent, so
+sources that never owed detail remain unaffected.
 
 ## The feed↔bot contract
 
@@ -92,7 +89,7 @@ identity), source-listing/opening/campaign fields, all structured location/fresh
 M1 canonical set, e.g. `["full_time", "internship"]`), `experience_required`, `salary_range`,
 `job_summary`, `tech_stack_must_have[]`, `tech_stack_good_to_have[]`, `source`, `quality_tier`,
 `staffing_shell` (M4 blocklist mark, never drops), bounded role-evidence text/status/route/hash/
-version, discovery provenance, and `published_time`. No local vector is sent. A non-200 or transport error returns `False` (the job
+version, `experience_checked`, discovery provenance, and `published_time`. No local vector is sent. A non-200 or transport error returns `False` (the job
 stays undelivered and is retried next tick).
 
 **Batch response contract.** Intake protocol v2 returns explicit identity sets:

@@ -1,6 +1,6 @@
 # Bounded discovery and mandatory detail work
 
-> **Status (2026-09-20):** implemented for ATS, Workday, LinkedIn, and Cutshort. Mandatory ATS,
+> **Status (2026-09-24):** implemented for ATS, Workday, LinkedIn, and Cutshort. Mandatory ATS,
 > Workday, and LinkedIn details are now independent units in the
 > [continuous dispatcher](continuous-source-dispatcher.md). The adapters retain a bounded drain
 > only for the explicit dispatcher-off/manual compatibility path.
@@ -23,7 +23,7 @@ bounded list page
 The code boundaries are:
 
 - [`registry/detail_work.py`](../src/registry/detail_work.py): enqueue, lease/reclaim, exponential
-  retry, terminal states, and counters.
+  freshness-bounded retry, explicit terminal states, flow sampling, and counters.
 - [`sources/ats.py`](../src/sources/ats.py): cheap Greenhouse, SmartRecruiters, Workable and
   Breezy list rows plus `fetch_ats_detail()`.
 - [`adapters/ats.py`](../src/adapters/ats.py): free gates, durable debt creation, and the temporary
@@ -32,14 +32,23 @@ The code boundaries are:
   [`adapters/workday.py`](../src/adapters/workday.py): list/detail split with the final Workday
   `startDate`, locations and duties accepted only from the detail response.
 - [`adapters/detail.py`](../src/adapters/detail.py): exactly one claimed ATS, Workday, or LinkedIn
-  detail debt; success flows to the single writer, while retry/permanent/freshness outcomes settle
-  only that item.
+  detail debt; success flows to the single writer, while route retry, posting-gone, schema,
+  ingestion, and freshness outcomes affect only that item.
 
 `detail_work` is keyed by provider + stable source listing identity + a content fingerprint. A
 completed unchanged listing is therefore not fetched again, while a real revision creates a new
 unit. Claims have leases, so a process death makes work reclaimable. A failure affects only its
-own row; retries back off and stop after six attempts. Terminal states are `complete`,
-`complete_empty`, `permanent_failure`, and `freshness_expired`.
+own row. A timeout, connection failure, 403, or 429 remains recoverable beyond six attempts and
+backs off only until the posting's real `deliverable_until` boundary. LinkedIn completion is
+explicitly `complete_with_experience` or `complete_checked_unstated`; an HTTP 200 with a usable
+description but no numeric requirement is a successful check, not a fetch failure. HTTP 404/410
+settles as `posting_gone`; crossing the useful boundary settles as `freshness_expired`.
+
+Claims normally serve seven fresh never-attempted debts for each old/retry debt. This prevents an
+outage backlog from consuming new jobs' useful lifetime without starving durable recovery. At 20
+minutes an item becomes visibly late and raises a throttled admin alert, but is still never sent
+without the required check. A downstream Mongo/pipeline failure returns the fetched work to
+`retry_wait`; settlement happens only after ingestion, so crash replay remains idempotent.
 
 The Mongo `source_listings` ledger is checked once for the whole retained list batch before detail
 debt is written. That durable check survives loss of the local SQLite volume. It also advances
@@ -107,6 +116,13 @@ checks it immediately before phone HTTP; older legacy queue rows derive the same
 their stored source clock and expire closed when it cannot be proven. The content fingerprint
 includes title, location, work mode, job type, source clock, and target URL, so a material listing
 revision can create new work while an unchanged listing remains suppressed.
+
+Each successful LinkedIn search page records how many new detail debts it created, including a
+zero-debt page. The dispatcher uses the rolling debts/page ratio, recent completions, oldest debt,
+and currently healthy phone count to reserve approximately one LinkedIn search start for every
+`k` detail starts. A small LinkedIn-search floor and a separate Naukri share remain protected.
+Open phone/platform circuits are checked before a detail row is claimed, so one route outage does
+not burn an attempt on every queued job.
 
 ## Response-memory rules
 

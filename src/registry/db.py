@@ -268,11 +268,21 @@ CREATE TABLE IF NOT EXISTS detail_work (
   next_attempt_at INTEGER NOT NULL DEFAULT 0,
   lease_until INTEGER,
   last_error TEXT,
+  late_alerted_at INTEGER,
+  completed_at INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_detail_work_due
   ON detail_work (provider, state, next_attempt_at, created_at);
+CREATE TABLE IF NOT EXISTS detail_flow_samples (
+  sample_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  provider TEXT NOT NULL,
+  recorded_at INTEGER NOT NULL,
+  debts_created INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS ix_detail_flow_recent
+  ON detail_flow_samples (provider, recorded_at);
 """
 
 _SCAN_DDL = """

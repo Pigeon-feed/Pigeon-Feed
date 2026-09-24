@@ -111,6 +111,7 @@ class JobSpyAdapter:
         prox_attempts = prox_errors = 0
         fresh_rows = []
         linkedin_detail_candidates = []
+        linkedin_pages_ok = 0
         # Each target is one durable dispatcher unit.  There is no private executor or
         # whole-source deadline: a unit finishes independently or its lease expires.
         results = []
@@ -121,6 +122,8 @@ class JobSpyAdapter:
         for target, rows, meta, proxy_label in results:
             attempted += 1
             site = target["kind"]
+            if site == "linkedin" and meta.get("verdict") in (js.OK, js.EMPTY):
+                linkedin_pages_ok += 1
             if js.needs_proxy(site):
                 prox_attempts += 1
                 if meta.get("verdict") in (js.PROXY_ERROR, js.BROKEN):
@@ -204,7 +207,8 @@ class JobSpyAdapter:
             # graph rather than a log line you have to go looking for.
             metrics.record_target_poll("jobspy", SITE_SOURCE.get(site, site), verdict)
 
-        self._enqueue_linkedin_details(linkedin_detail_candidates)
+        self._enqueue_linkedin_details(linkedin_detail_candidates,
+                                       successful_pages=linkedin_pages_ok)
 
         for site, agg in per_site.items():
             metrics.record_listing_rows("jobspy", SITE_SOURCE.get(site, site),
@@ -283,25 +287,34 @@ class JobSpyAdapter:
             "fingerprint": fingerprint, "payload": payload, "row": row,
         })
 
-    def _enqueue_linkedin_details(self, candidates):
-        if not candidates:
-            return
+    def _enqueue_linkedin_details(self, candidates, *, successful_pages=0):
         from src.database.db import Database
         from src.registry import detail_work
 
-        try:
-            needed = Database().filter_detail_candidates(candidates)
-        except Exception:
-            logger.exception("LinkedIn detail novelty lookup failed open", extra={
-                "event": "linkedin_detail_novelty_failed", "service": "JobSpy"})
-            needed = {item["source_listing_key"] for item in candidates}
+        if candidates:
+            try:
+                needed = Database().filter_detail_candidates(candidates)
+            except Exception:
+                logger.exception("LinkedIn detail novelty lookup failed open", extra={
+                    "event": "linkedin_detail_novelty_failed", "service": "JobSpy"})
+                needed = {item["source_listing_key"] for item in candidates}
+        else:
+            needed = set()
+        created = 0
         for item in candidates:
             if item["source_listing_key"] in needed:
-                detail_work.enqueue("linkedin", item["source_listing_key"],
-                                    item["fingerprint"], item["payload"])
+                _, was_created = detail_work.enqueue(
+                    "linkedin", item["source_listing_key"], item["fingerprint"],
+                    item["payload"], return_created=True)
+                created += int(was_created)
             else:
                 row = item["row"]
                 self._pending_seen.append((row["url_hash"], row["url"]))
+        # One sample per successful search page keeps the rolling ratio honest even when a
+        # page creates no detail work. Dispatcher units currently fetch one page, while this
+        # also preserves the correct denominator for compatibility runs that fetch several.
+        for page in range(max(0, int(successful_pages))):
+            detail_work.record_page("linkedin", created if page == 0 else 0)
 
     # ------------------------------------------------------------------ helpers
 

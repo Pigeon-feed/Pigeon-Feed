@@ -153,6 +153,9 @@ class TestExperienceProvenanceIsRecorded:
         assert s.detail_status == "pending"
         s2 = self._schema(experience="5+ years", experience_source="jd", detail_pending=True)
         assert s2.detail_status is None
+        weak = self._schema(experience="Entry-level", experience_source="board_label",
+                            detail_pending=True)
+        assert weak.detail_status == "pending"
 
 
 class TestTheShapesARequirementIsWrittenIn:

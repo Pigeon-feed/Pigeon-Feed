@@ -126,7 +126,8 @@ store — that caches the last-reconciled fingerprint.)
 
 ### `detail_status` — a row that still owes its job description
 
-`pending | done | unavailable | (absent)`. Set when a source needed a second request to place the
+`pending | done | unavailable | (absent)`. This Mongo field belongs to the dispatcher-off
+compatibility path. It is set when a source needed a second request to place the
 experience and could not make it — a slow or benched proxy, a refused detail fetch.
 
 It exists because **an unknown experience is not neutral**: the bot's scorer reads it as
@@ -137,12 +138,20 @@ on identical code minutes apart: **85.0% of jobs banded on a healthy proxy, 65.3
 benched.**
 
 `src/pipeline/enrich_detail.py` settles the debt on a 4-minute sweep, and the delivery worker
-holds a `pending` row for `DELIVER_DETAIL_GRACE_MINUTES` before sending it anyway. `done` means
+excludes a `pending` row for its entire useful lifetime. `done` means
 the description was READ — including when it genuinely states no requirement, because re-reading
 it would never change that. `unavailable` means there is nothing to fetch (no id, or a 404/410).
 
 **Absent means nothing was ever owed**, which is every other source, so any query filtering on it
 must tolerate a missing field.
+
+With the continuous dispatcher enabled, mandatory detail normally stays in SQLite and the job is
+not inserted into Mongo yet. `detail_work` records `pending`, `leased`, `retry_wait`,
+`complete_with_experience`, `complete_checked_unstated`, `posting_gone`, or
+`freshness_expired`, plus attempt/readiness/lease/late/completion timestamps. Route failures retry
+until the stored freshness boundary rather than becoming permanent after a fixed attempt count.
+`detail_flow_samples` keeps only one rolling hour of bounded LinkedIn page/debt counts for dynamic
+phone allocation.
 
 ## SQLite registry (`data/registry.db`)
 
@@ -179,7 +188,8 @@ one last-known-good version/fingerprint/generation per provider. `health_scopes`
 bounded current safety state for `provider`, `device`, `phone_route`, and `contract`; it is not an
 unbounded request log.
 
-`detail_work`, `scan_generations`, and `scan_work` are restart-safe continuation ledgers for
+`detail_work`, `detail_flow_samples`, `scan_generations`, and `scan_work` are restart-safe or
+bounded-flow ledgers for
 mandatory job details and complete paginated traversals. `maintenance_tasks` gives each named
 housekeeping task an anchored due boundary, last success, typed failure retry, and fenced short
 lease. Deploys therefore do not reset six-hour/daily work. See

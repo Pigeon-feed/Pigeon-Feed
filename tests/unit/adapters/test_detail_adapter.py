@@ -1,6 +1,16 @@
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 from src.adapters.detail import DetailAdapter
+
+
+def _linkedin_work(key="li-1"):
+    return {"work_key": key, "payload": {
+        "deliverable_until": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        "job": {"id": "1", "url": "https://linkedin.com/jobs/view/1",
+                "url_hash": "h", "title": "Backend Engineer"},
+        "target": {"kind": "linkedin", "delivery_enabled": 1},
+    }}
 
 
 def test_expired_workday_detail_is_settled_before_any_http_call(mocker):
@@ -65,3 +75,63 @@ def test_linkedin_detail_candidate_runs_free_truth_gates_first():
     third = []
     adapter._prepare_linkedin_detail(changed_url, target, out, third)
     assert third[0]["fingerprint"] != candidates[0]["fingerprint"]
+
+
+def test_200_without_numeric_experience_emits_checked_unstated_once(mocker):
+    work = _linkedin_work()
+    row = dict(work["payload"]["job"], description="Build reliable backend services",
+               detail_pending=False)
+    mocker.patch("src.sources.linkedin.fetch_detail", return_value=(row, "complete"))
+    mocker.patch("src.sources.proxy_pool.get_pool").return_value.report.return_value = None
+    raw = SimpleNamespace(experience_source="unknown", experience_checked=False)
+    mocker.patch("src.adapters.jobspy.JobSpyAdapter._to_raw", return_value=raw)
+    settle = mocker.patch("src.registry.detail_work.settle")
+    mark_seen = mocker.patch("src.registry.listings.mark_seen")
+    adapter = DetailAdapter("linkedin", claimed_work=work,
+                            proxy_choice=("proxy_1", "http://proxy"))
+
+    assert adapter.fetch() == [raw]
+    assert raw.experience_checked is True
+    settle.assert_not_called()
+    adapter.commit({"written": 1})
+    settle.assert_called_once_with("li-1", "complete_checked_unstated")
+    mark_seen.assert_called_once()
+
+
+def test_404_closes_detail_without_emitting_or_marking_it_as_a_route_failure(mocker):
+    work = _linkedin_work()
+    mocker.patch("src.sources.linkedin.fetch_detail", return_value=(None, "gone"))
+    pool = mocker.patch("src.sources.proxy_pool.get_pool").return_value
+    settle = mocker.patch("src.registry.detail_work.settle")
+    mark_seen = mocker.patch("src.registry.listings.mark_seen")
+
+    assert DetailAdapter("linkedin", claimed_work=work,
+                         proxy_choice=("proxy_1", "http://proxy")).fetch() == []
+    settle.assert_called_once_with("li-1", "posting_gone")
+    mark_seen.assert_called_once()
+    pool.report.assert_called_once_with("proxy_1", "ok", site="linkedin")
+
+
+def test_downstream_ingestion_failure_reschedules_the_fetched_detail(mocker):
+    work = _linkedin_work()
+    adapter = DetailAdapter("linkedin", claimed_work=work)
+    adapter.work = work
+    adapter._terminal_state = "complete_checked_unstated"
+    retry = mocker.patch("src.registry.detail_work.retry", return_value="retry_wait")
+
+    assert adapter.fail_ingestion(RuntimeError("mongo write failed")) is True
+    retry.assert_called_once_with("li-1", error="ingestion:RuntimeError")
+    assert adapter.work is None
+
+
+def test_retry_that_reaches_freshness_boundary_is_closed_in_seen_ledger(mocker):
+    work = _linkedin_work()
+    mocker.patch("src.sources.linkedin.fetch_detail", return_value=(None, "blocked_429"))
+    mocker.patch("src.sources.proxy_pool.get_pool").return_value.report.return_value = None
+    mocker.patch("src.registry.detail_work.retry", return_value="freshness_expired")
+    mark_seen = mocker.patch("src.registry.listings.mark_seen")
+
+    assert DetailAdapter("linkedin", claimed_work=work,
+                         proxy_choice=("proxy_1", "http://proxy")).fetch() == []
+    mark_seen.assert_called_once_with(
+        "jobspy", [("h", "https://linkedin.com/jobs/view/1")])

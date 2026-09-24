@@ -107,6 +107,12 @@ class TestSeparateBudgets:
                              max_targets=0, proxied_per_tick=1)
         assert calls[0]["proxy"] is not None
 
+    def test_successful_zero_debt_linkedin_page_is_in_the_ratio_denominator(self, mocker):
+        record = mocker.patch("src.registry.detail_work.record_page")
+        JobSpyAdapter(claimed_targets=[])._enqueue_linkedin_details(
+            [], successful_pages=1)
+        record.assert_called_once_with("linkedin", 0)
+
 
 class TestProxyPriorityAndFallback:
     def test_the_first_proxy_is_used_by_default(self):

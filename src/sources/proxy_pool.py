@@ -248,7 +248,20 @@ class ProxyPool:
         """
         now = now if now is not None else time.time()
         with self._lock:
-            return [p.label for p in self._proxies if p.healthy(now, site)]
+            from src.registry import health
+
+            def cooling(scope_type, scope_id):
+                # Capacity inspection must not claim a half-open probe. `choose()` owns that
+                # state transition; doing it here could reserve the only probe and then make
+                # the immediately following choose see it as unavailable.
+                row = health.get(scope_type, scope_id)
+                return bool(row and row.get("state") == "open" and
+                            float(row.get("cooldown_until") or 0) > now)
+
+            return [p.label for p in self._proxies
+                    if p.healthy(now, site)
+                    and not cooling("device", p.label)
+                    and not (site and cooling("phone_route", f"{p.label}:{site}"))]
 
     def all_benched(self, now=None):
         """True when every configured proxy is cooling down. The caller degrades to the

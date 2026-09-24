@@ -58,3 +58,61 @@ def test_retry_does_not_schedule_past_delivery_boundary(tmp_path, monkeypatch):
     state = detail_work.retry(key, error="timeout", now=120, base_seconds=60)
     assert state == "freshness_expired"
     assert detail_work.counts("workday") == {"freshness_expired": 1}
+
+
+def test_route_failures_remain_recoverable_beyond_six_attempts(tmp_path, monkeypatch):
+    _db(tmp_path, monkeypatch)
+    boundary = datetime.fromtimestamp(20_000, tz=timezone.utc).isoformat()
+    key = detail_work.enqueue(
+        "linkedin", "li:1", "fp", {"deliverable_until": boundary}, now=100)
+    due = 101
+    for attempt in range(8):
+        assert detail_work.claim("linkedin", 1, now=due)
+        assert detail_work.retry(key, error="blocked_429", now=due,
+                                 base_seconds=1) == "retry_wait"
+        row = rdb.connect().execute(
+            "SELECT attempts,next_attempt_at,state FROM detail_work WHERE work_key=?",
+            (key,)).fetchone()
+        assert row["attempts"] == attempt + 1
+        assert row["state"] == "retry_wait"
+        due = int(row["next_attempt_at"])
+    assert detail_work.counts("linkedin") == {"retry_wait": 1}
+
+
+def test_recovery_prefers_fresh_debt_but_does_not_starve_old_retry(tmp_path, monkeypatch):
+    _db(tmp_path, monkeypatch)
+    old = detail_work.enqueue("linkedin", "li:old", "old", {}, now=100)
+    assert detail_work.claim("linkedin", 1, now=101)
+    detail_work.retry(old, now=102, base_seconds=1)
+    fresh = [detail_work.enqueue("linkedin", f"li:{i}", f"fp{i}", {}, now=2_000 + i)
+             for i in range(8)]
+
+    claimed = []
+    for offset in range(8):
+        row = detail_work.claim("linkedin", 1, now=2_100 + offset)[0]
+        claimed.append(row["work_key"])
+        detail_work.settle(row["work_key"], "complete_checked_unstated",
+                           now=2_100 + offset)
+
+    assert claimed[0] in fresh
+    assert old in claimed, "the durable 7:1 recovery turn must still drain old retry debt"
+
+
+def test_enqueue_can_report_whether_it_created_new_debt(tmp_path, monkeypatch):
+    _db(tmp_path, monkeypatch)
+    first, created = detail_work.enqueue(
+        "linkedin", "li:1", "fp", {}, now=100, return_created=True)
+    second, recreated = detail_work.enqueue(
+        "linkedin", "li:1", "fp", {}, now=101, return_created=True)
+    assert first == second
+    assert created is True and recreated is False
+
+
+def test_twenty_minute_late_alert_is_durable_and_one_shot(tmp_path, monkeypatch):
+    _db(tmp_path, monkeypatch)
+    key = detail_work.enqueue("linkedin", "li:late", "fp", {}, now=100)
+    first = detail_work.claim("linkedin", 1, now=1_301)[0]
+    assert first["work_key"] == key and first["late_alert_due"] is True
+    detail_work.release(key, now=1_302)
+    second = detail_work.claim("linkedin", 1, now=1_303)[0]
+    assert second["late_alert_due"] is False

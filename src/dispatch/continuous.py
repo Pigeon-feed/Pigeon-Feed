@@ -67,6 +67,56 @@ class Lane:
     blocked_until: float = 0.0
 
 
+@dataclass(frozen=True)
+class PhoneAllocation:
+    """Hourly starts reserved for each phone-backed work class."""
+
+    total: int
+    linkedin_query: int
+    linkedin_detail: int
+    naukri: int
+    healthy_phones: int
+    effective_debts_per_page: float
+
+
+def calculate_phone_allocation(healthy_phones, debts_per_page, *, pending=0,
+                               retry_wait=0, oldest_age_seconds=0,
+                               completed_recent=0, pages_recent=0,
+                               per_phone=475, naukri_share=0.15,
+                               search_floor_share=0.05):
+    """Compute a stable, work-conserving C11 phone-capacity envelope.
+
+    Search produces detail debt, so LinkedIn's budget is split close to 1:k where ``k`` is
+    observed debts/page. Recent completion deficit and an aging queue increase ``k``; they can
+    never consume the protected Naukri share or the small LinkedIn discovery floor.
+    """
+    phones = max(0, int(healthy_phones))
+    total = max(0, int(phones * max(0, int(per_phone))))
+    if total == 0:
+        return PhoneAllocation(0, 0, 0, 0, phones, 0.0)
+    naukri = max(1, min(total, int(total * max(0.0, min(0.9, naukri_share)))))
+    linkedin = max(0, total - naukri)
+    open_debt = max(0, int(pending)) + max(0, int(retry_wait))
+    observed = max(0.0, float(debts_per_page or 0.0))
+    pages = max(0, int(pages_recent))
+    if pages:
+        arrival = observed * pages
+        deficit_per_page = max(0.0, arrival - max(0, int(completed_recent))) / pages
+        observed += min(5.0, deficit_per_page)
+    if oldest_age_seconds >= 1200:
+        observed = max(observed, 15.0)
+    elif oldest_age_seconds >= 300:
+        observed = max(observed, 10.0)
+    if not open_debt and observed <= 0:
+        return PhoneAllocation(total, linkedin, 0, naukri, phones, 0.0)
+    observed = max(1.0, observed)
+    search_floor = max(1, int(total * max(0.0, search_floor_share)))
+    query = max(search_floor, int(linkedin / (1.0 + observed)))
+    query = min(linkedin, query)
+    detail = max(0, linkedin - query)
+    return PhoneAllocation(total, query, detail, naukri, phones, observed)
+
+
 class ByteBudget:
     """Non-blocking weighted reservation; workers never wait on admission gates."""
 
@@ -104,6 +154,8 @@ class ContinuousDispatcher:
         self._futures = {}
         self._inflight = defaultdict(int)
         self._last_no_attempt = {}
+        self._phone_allocation_cached_at = 0.0
+        self._phone_allocation_cached = None
         self.bytes = ByteBudget(int(getattr(Config, "DISPATCH_DECODED_BYTES",
                                             32 * 1024 * 1024)))
         self._lanes = self._build_lanes()
@@ -366,6 +418,20 @@ class ContinuousDispatcher:
         if not rows:
             return None
         row = rows[0]
+        if row.get("late_alert_due"):
+            now = time.time()
+            alert_key = ("detail", provider, "late_alert")
+            if now - self._last_no_attempt.get(alert_key, 0) >= 300:
+                self._last_no_attempt[alert_key] = now
+                snapshot = detail_work.flow_snapshot(provider)
+                try_admin_alert(lambda client: client.send_admin_alert(
+                    "<b>Detail work is late</b>\n\n"
+                    f"Provider: <code>{provider}</code>\n"
+                    f"Oldest open debt: <b>{snapshot['oldest_age_seconds'] // 60}m</b>\n"
+                    f"Pending: <b>{snapshot['pending']}</b>; retry: "
+                    f"<b>{snapshot['retry_wait']}</b>.\n"
+                    "Delivery remains blocked until evidence is checked or freshness expires."
+                ))
         deliver = bool(Config.ATS_DELIVER if provider == "ats" else
                        Config.WORKDAY_DELIVER if provider == "workday" else
                        Config.JOBSPY_DELIVER)
@@ -392,6 +458,35 @@ class ContinuousDispatcher:
                     deadline_at=float(row.get("next_attempt_at") or time.time()),
                     estimated_seconds=4.0 if route == "phone" else 2.0,
                     estimated_bytes=256 * 1024, provider=provider)
+
+    def _phone_allocation(self, *, now=None):
+        now = time.time() if now is None else float(now)
+        refresh = float(getattr(Config, "DISPATCH_PHONE_ALLOCATION_REFRESH_S", 10.0))
+        cached = getattr(self, "_phone_allocation_cached", None)
+        cached_at = float(getattr(self, "_phone_allocation_cached_at", 0.0))
+        if cached is not None and now - cached_at < refresh:
+            return cached
+        from src.sources.proxy_pool import get_pool
+        phones = len(get_pool().healthy_labels(now=now))
+        snapshot = detail_work.flow_snapshot("linkedin", now=now)
+        allocation = calculate_phone_allocation(
+            phones, snapshot["debts_per_page"], pending=snapshot["pending"],
+            retry_wait=snapshot["retry_wait"],
+            oldest_age_seconds=snapshot["oldest_age_seconds"],
+            completed_recent=snapshot["completed_recent"], pages_recent=snapshot["pages"],
+            per_phone=int(getattr(Config, "DISPATCH_PHONE_REQUESTS_PER_HOUR", 475)),
+            naukri_share=float(getattr(Config, "DISPATCH_NAUKRI_PROTECTED_SHARE", 0.15)),
+            search_floor_share=float(getattr(
+                Config, "DISPATCH_LINKEDIN_SEARCH_FLOOR_SHARE", 0.05)),
+        )
+        self._phone_allocation_cached = allocation
+        self._phone_allocation_cached_at = now
+        metrics.phone_detail_debts_per_page.set(snapshot["debts_per_page"])
+        for kind, value in (("linkedin_query", allocation.linkedin_query),
+                            ("linkedin_detail", allocation.linkedin_detail),
+                            ("naukri", allocation.naukri)):
+            metrics.phone_capacity_allocation.labels(kind).set(value)
+        return allocation
 
     def _record_no_attempt(self, provider, lane, reason):
         now = time.time()
@@ -485,6 +580,18 @@ class ContinuousDispatcher:
                 "min_start_gap_seconds": float(
                     getattr(Config, "JOBSPY_PROXY_PACE_SECONDS", 1.6)),
                 "rolling_window_seconds": 3600, "rolling_max_starts": int(hourly),
+            })
+            allocation = self._phone_allocation(now=now)
+            work_class = ("linkedin_detail" if unit.lane == "linkedin-detail" else
+                          "naukri" if unit.lane == "naukri" else "linkedin_query")
+            class_hourly = float(getattr(allocation, work_class))
+            if class_hourly <= 0:
+                return False, min(60.0, float(
+                    getattr(Config, "DISPATCH_PHONE_ALLOCATION_REFRESH_S", 10.0)))
+            claims.append({
+                "scope_type": "contract", "scope_id": f"phone-class:{work_class}",
+                "capacity": 1, "refill_per_second": class_hourly / 3600.0,
+                "min_start_gap_seconds": 3600.0 / class_hourly,
             })
             if provider == "naukri":
                 cap = float((getattr(Config, "PROXY_SITE_HOURLY_CAP", {}) or {}).get(
@@ -617,6 +724,10 @@ class ContinuousDispatcher:
                 float(unit.estimated_bytes) / (512 * 1024))
         lane.virtual_finish += cost / max(float(lane.weight), 0.01)
         lane.last_served_at = time.time()
+        if unit.route == "phone":
+            kind = ("linkedin_detail" if unit.lane == "linkedin-detail" else
+                    "naukri" if unit.lane == "naukri" else "linkedin_query")
+            metrics.phone_starts.labels(kind).inc()
 
     def _collect_finished(self, force=False):
         progressed = False
@@ -732,6 +843,9 @@ class ContinuousDispatcher:
                     "lane": unit.lane, "source": unit.source_name,
                     "error_type": type(exc).__name__,
                 })
+                fail_ingestion = getattr(unit.adapter, "fail_ingestion", None)
+                if callable(fail_ingestion):
+                    fail_ingestion(exc)
                 try_admin_alert(lambda client: client.send_source_down_alert(
                     unit.source_name, 1, None, str(exc)[:300]))
             finally:

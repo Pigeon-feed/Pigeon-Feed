@@ -48,6 +48,9 @@ class RawJob:
     # title, and re-fetching those descriptions showed the guess agreeing 0 times out of 72.
     # Without this field there is no way to tell such a row from one the JD actually stated.
     experience_source: Optional[str] = None
+    # True only when a source description/detail was successfully read. It may still state no
+    # numeric requirement; that is a checked unknown, not a fetch failure.
+    experience_checked: bool = False
     # True when this row NEEDED its job description to place the experience and could not
     # get it -- a slow or benched proxy, a refused detail request. Without this the row is
     # written with an unknown experience, the scorer reads unknown as MATCH-ALL, and it is

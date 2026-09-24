@@ -263,6 +263,11 @@ class Config:
     DISPATCH_HOST_START_GAP_S = 0.25
     DISPATCH_WORKDAY_TENANT_INFLIGHT = 1
     DISPATCH_PHONE_REQUESTS_PER_HOUR = 475
+    # C11: protected shares are recalculated from healthy phones and observed LinkedIn
+    # detail debt. They are capacity reservations, never notification-volume limits.
+    DISPATCH_NAUKRI_PROTECTED_SHARE = 0.15
+    DISPATCH_LINKEDIN_SEARCH_FLOOR_SHARE = 0.05
+    DISPATCH_PHONE_ALLOCATION_REFRESH_S = 10.0
     DISPATCH_IDLE_SLEEP_S = 0.01
     DISPATCH_DECODED_BYTES = 32 * 1024 * 1024
     DISPATCH_PROCESSOR_CPU_DUTY = 0.10
@@ -504,7 +509,6 @@ class Config:
     DETAIL_ENRICH_MINUTES = 4          # how often the sweep runs
     # How long delivery waits for that sweep before sending a job unplaced. A GRACE PERIOD, not
     # a gate: past it the job goes anyway, because being early is this source's whole value.
-    DELIVER_DETAIL_GRACE_MINUTES = 20
 
     # --- Proxy health (src/sources/proxy_pool.py) ---
     # Consecutive failures before a proxy is benched, and how long it sits out. A block earns a

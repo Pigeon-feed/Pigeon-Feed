@@ -127,6 +127,9 @@ class JobSchema(BaseModel):
     dedup_key: Optional[str] = Field(
         None, description="Fuzzy key (company + normalized title + location) for cross-post dedup"
     )
+    experience_checked: bool = Field(
+        False, description="True when mandatory source detail was read successfully"
+    )
     experience_raw: Optional[str] = None
     experience_min: Optional[float] = None
     experience_max: Optional[float] = None

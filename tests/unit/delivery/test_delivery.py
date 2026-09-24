@@ -23,7 +23,7 @@ def test_job_payload_maps_fields():
                      "retrieval_target_id": "jobspy:indeed:backend|India:1",
                      "retrieval_query": "backend|India", "retrieval_query_kind": "keyword",
                      "retrieval_vocabulary_version": "queries/v1",
-                     "retrieval_role_id": "query.backend"})
+                     "retrieval_role_id": "query.backend", "experience_checked": True})
     assert p["id"] == "j1"
     assert p["title"] == "SE"
     assert p["tech_stack_must_have"] == ["python"]
@@ -39,6 +39,7 @@ def test_job_payload_maps_fields():
     assert p["retrieval_query_kind"] == "keyword"
     assert p["retrieval_vocabulary_version"] == "queries/v1"
     assert p["retrieval_role_id"] == "query.backend"
+    assert p["experience_checked"] is True
 
 
 def test_a_naive_published_time_still_serialises():
@@ -163,14 +164,14 @@ def test_bot_client_no_url_returns_false(mocker):
     assert BotClient().post_job_alert({"id": "x"}) is False
 
 
-class TestAJobStillOwedItsDescriptionWaitsBriefly:
+class TestAJobStillOwedItsDescriptionNeverLeavesPending:
     """A LinkedIn row whose job description a fetch tick could not reach has an UNKNOWN
     experience, and the bot's scorer reads unknown as MATCH-ALL -- so sending it immediately
     means a fresher and a ten-year engineer both receive it, and one opens something out of
     their league.
 
-    The enrichment sweep runs every few minutes, so the wait is short. It is a GRACE PERIOD, not
-    a gate: past it the job goes anyway, because being early is this source's whole value.
+    C11 makes this a hard evidence gate. Route failure may delay or expire the job, but elapsed
+    time alone can never turn unknown experience into a deliverable row.
     """
 
     def _query(self, mocker, now=NOW):
@@ -180,34 +181,15 @@ class TestAJobStillOwedItsDescriptionWaitsBriefly:
         deliver_pending(db=db, client=MagicMock(), now=now, max_age_hours=24)
         return db.jobs.find.call_args[0][0]
 
-    @staticmethod
-    def _detail_clauses(query):
-        return query["$and"][-1]["$or"]
-
-    def test_pending_rows_are_excluded_until_the_grace_expires(self, mocker):
-        from src.config import Config
+    def test_pending_rows_are_excluded_without_an_age_escape(self, mocker):
         q = self._query(mocker)
-        clauses = self._detail_clauses(q)
-        assert {"detail_status": {"$ne": "pending"}} in clauses, \
-            "a row still owed its JD must not be delivered as match-all straight away"
-        cut = next(c["first_seen"]["$lte"] for c in clauses if "first_seen" in c
-                   and "$lte" in c["first_seen"])
-        assert (NOW - cut).total_seconds() == Config.DELIVER_DETAIL_GRACE_MINUTES * 60, \
-            "grace must be the configured window"
-
-    def test_the_grace_is_not_a_gate(self, mocker):
-        """Past the window the job is delivered anyway. Slightly worse targeting beats never
-        sending it at all."""
-        q = self._query(mocker)
-        clauses = self._detail_clauses(q)
-        assert any("first_seen" in c and "$lte" in c["first_seen"] for c in clauses), \
-            "there must be an escape clause on age, or an unenriched job is stuck forever"
+        assert q["$and"][-1] == {"detail_status": {"$ne": "pending"}}
+        assert not any("first_seen" in str(clause) for clause in q["$and"][-1:])
 
     def test_a_job_that_never_owed_anything_is_unaffected(self, mocker):
-        """Every other source sets no detail_status at all. Those docs must still deliver, so
-        the clause has to tolerate a MISSING field, not just a non-pending one."""
+        """Mongo's `$ne` deliberately matches a missing field, preserving every other source."""
         q = self._query(mocker)
-        assert {"first_seen": {"$exists": False}} in self._detail_clauses(q)
+        assert q["$and"][-1] == {"detail_status": {"$ne": "pending"}}
 
     def test_the_freshness_and_quality_gates_are_untouched(self, mocker):
         q = self._query(mocker)

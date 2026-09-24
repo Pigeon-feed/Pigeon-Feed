@@ -66,6 +66,7 @@ def job_payload(doc: Dict) -> Dict:
         # cannot tell the two apart and would either drop jobs a user could apply to, or
         # trust every guess.
         "experience_source": doc.get("experience_source"),
+        "experience_checked": bool(doc.get("experience_checked")),
         "experience_raw": doc.get("experience_raw"),
         "experience_min": doc.get("experience_min"),
         "experience_max": doc.get("experience_max"),

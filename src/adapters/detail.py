@@ -35,7 +35,9 @@ class DetailAdapter:
                 return self._fetch_workday()
             return self._fetch_linkedin()
         except Exception as exc:
-            detail_work.retry(self.work["work_key"], error=type(exc).__name__)
+            state = detail_work.retry(self.work["work_key"], error=type(exc).__name__)
+            if self.provider == "linkedin" and state == "freshness_expired":
+                self._settle_linkedin_seen(self.work.get("payload") or {})
             self.work = None
             self.run_outcome = "degraded"
             return []
@@ -79,6 +81,7 @@ class DetailAdapter:
             source=ATS_SOURCE.get(code, code), source_tag=board.get("board_url") or f"ats:{code}",
             role_evidence_raw=str(job.get("role_evidence_raw") or "")[:8000],
             role_evidence_source=job.get("role_evidence_source"), raw_title=title,
+            experience_checked=True,
             raw_location=str(job.get("location") or ""), location_source="source",
             structured_places=job.get("structured_places"), work_mode=job.get("work_mode"),
             remote_scope=job.get("remote_scope"), allowed_country_codes=job.get("allowed_country_codes"),
@@ -94,7 +97,9 @@ class DetailAdapter:
             retrieval_target_id=str(board.get("id") or ""), retrieval_query=board.get("slug"),
             retrieval_query_kind="board_feed", retrieval_vocabulary_version="ats-board-catalog/v1",
         )
-        self._terminal_state = "complete" if raw.role_evidence_raw else "complete_empty"
+        self._terminal_state = ("complete_with_experience"
+                                if raw.experience_source == "jd_numeric"
+                                else "complete_checked_unstated")
         return [raw]
 
     def _fetch_workday(self):
@@ -131,7 +136,8 @@ class DetailAdapter:
             company=board.get("company_name", ""), location=loc, job_type=None,
             published=published, experience=job.get("experience"),
             experience_raw=job.get("experience_raw") or job.get("experience"),
-            experience_source=job.get("experience_source"), source="myworkdayjobs.com",
+            experience_source=job.get("experience_source"), experience_checked=True,
+            source="myworkdayjobs.com",
             source_tag=board.get("host", "workday"),
             role_evidence_raw=str(job.get("role_evidence_raw") or "")[:8000],
             role_evidence_source=job.get("role_evidence_source"), raw_title=job.get("title") or "",
@@ -145,7 +151,9 @@ class DetailAdapter:
             retrieval_query_kind="board_feed",
             retrieval_vocabulary_version="workday-board-catalog/v1",
         )
-        self._terminal_state = "complete" if raw.role_evidence_raw else "complete_empty"
+        self._terminal_state = ("complete_with_experience"
+                                if raw.experience_source == "jd_numeric"
+                                else "complete_checked_unstated")
         return [raw]
 
     def _fetch_linkedin(self):
@@ -172,26 +180,53 @@ class DetailAdapter:
         )
         label = (self.proxy_choice or (None, None))[0]
         if label:
-            get_pool().report(label, "blocked" if status == "blocked" else
-                              "ok" if status == "complete" else "error")
-        if status in {"retry", "blocked"}:
+            get_pool().report(label, "blocked" if status.startswith("blocked_") else
+                              "ok" if status in {"complete", "schema_failure", "gone"}
+                              else "error",
+                              site="linkedin")
+        if status.startswith("retry_") or status.startswith("blocked_"):
             state = detail_work.retry(self.work["work_key"], error=status)
-            if state == "permanent_failure":
+            if state == "freshness_expired":
                 self._settle_linkedin_seen(payload)
             self.work = None
             self.run_outcome = "degraded"
             return []
-        if status == "permanent" or not row:
-            detail_work.settle(self.work["work_key"], "permanent_failure")
+        if status == "schema_failure":
+            from src import metrics
+            metrics.detail_work_transitions.labels("linkedin", "schema_failure").inc()
+            state = detail_work.retry(self.work["work_key"], error=status)
+            if state == "freshness_expired":
+                self._settle_linkedin_seen(payload)
+            self.work = None
+            self.run_outcome = "degraded"
+            return []
+        if status == "gone":
+            detail_work.settle(self.work["work_key"], "posting_gone")
             self._settle_linkedin_seen(payload)
             self.work = None
+            return []
+        if not row:
+            state = detail_work.retry(self.work["work_key"], error="empty_detail_result")
+            if state == "freshness_expired":
+                self._settle_linkedin_seen(payload)
+            self.work = None
+            self.run_outcome = "degraded"
             return []
         target = payload.get("target") or {}
         raw = JobSpyAdapter()._to_raw(row, target)
         if raw is None:
-            self._terminal_state = "complete_empty"
+            from src import metrics
+            metrics.detail_work_transitions.labels("linkedin", "schema_failure").inc()
+            state = detail_work.retry(self.work["work_key"], error="raw_schema_invalid")
+            if state == "freshness_expired":
+                self._settle_linkedin_seen(payload)
+            self.work = None
+            self.run_outcome = "degraded"
             return []
-        self._terminal_state = "complete"
+        raw.experience_checked = True
+        self._terminal_state = ("complete_with_experience"
+                                if raw.experience_source == "jd_numeric"
+                                else "complete_checked_unstated")
         self._linkedin_seen = (row.get("url_hash"), row.get("url"))
         return [raw]
 
@@ -210,3 +245,20 @@ class DetailAdapter:
                 from src.registry import listings
                 listings.mark_seen("jobspy", [self._linkedin_seen])
         self.work = None
+
+    def fail_ingestion(self, error):
+        """Keep successfully fetched evidence durable when downstream ingestion fails.
+
+        The lease is retried instead of merely released, making the ingestion failure visible
+        and preventing a hot loop. A replay that wrote Mongo before crashing is harmless: the
+        idempotent pipeline observes the unchanged listing and this adapter then settles once.
+        """
+        if self.work is None:
+            return False
+        from src import metrics
+        metrics.detail_work_transitions.labels(self.provider, "ingestion_failure").inc()
+        detail_work.retry(
+            self.work["work_key"], error=f"ingestion:{type(error).__name__}")
+        self.work = None
+        self.run_outcome = "degraded"
+        return True

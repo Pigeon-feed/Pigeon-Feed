@@ -1,6 +1,6 @@
 # Continuous structured-source dispatcher
 
-> **Status (2026-09-20):** implemented and locally verified; not deployed. Coverage-backbone
+> **Status (2026-09-24):** implemented and locally verified; not deployed. Coverage-backbone
 > expansion and provider-first production gauges are later phases.
 
 Structured source acquisition is no longer a set of overlapping APScheduler ticks. One process
@@ -61,7 +61,8 @@ The values live in [`src/config.py`](../src/config.py):
 | Indeed/Internshala/Unstop/Cutshort | 2 per provider; starts at least 250 ms apart |
 | Wellfound | 1 in flight; one start per 30 seconds; broad/residual weights 5:1 |
 | each healthy phone | 1 in flight; 475 requests/hour plus the configured pace gap |
-| Naukri on each phone | its separate persisted per-route hourly cap |
+| phone work classes | dynamic LinkedIn-query/detail reservations plus a protected Naukri share |
+| Naukri on each phone | its separate persisted per-route hourly safety cap |
 
 Tokens and last-start times are claimed atomically through
 [`health.claim_rate_bundle`](../src/registry/health.py). A global denial therefore cannot consume a
@@ -70,6 +71,12 @@ fresh/full token bucket cannot exceed the stated hourly cap. A restart cannot fo
 cooldown or obtain a fresh burst. The old shared adaptive throttle and half-speed restart ramp were
 removed. A block or transport error cools only its proven provider, device, or phone-platform
 route; healthy routes continue at their fixed safe contracts.
+
+The total phone envelope is recomputed from healthy phones. Successful LinkedIn pages publish a
+rolling detail-debts/page ratio. Together with open debt, recent completions, and oldest-debt age,
+that ratio splits the LinkedIn share close to `1:k` search-to-detail starts. The controller never
+removes the configured LinkedIn discovery floor or Naukri reservation. These are acquisition
+capacity allocations, not limits on how many relevant jobs a user may receive.
 
 ## Fairness and schedule truth
 
@@ -95,6 +102,12 @@ backlog cannot hide it. LinkedIn search pages and their required detail requests
 lanes. A job that needs detail is withheld from ingestion until that durable detail request reaches
 a usable terminal result; the old Mongo-wide enrichment sweep is disabled while the dispatcher is
 active.
+
+A LinkedIn route is selected before its durable detail row is claimed. A route circuit therefore
+pauses the lane without incrementing every job's attempts. After recovery, the detail ledger uses
+a durable seven-fresh-to-one-old turn so live work leads while retry debt still drains. The
+writer settles a successful detail only after `pipeline.ingest`; an ingestion exception reschedules
+that same detail, and replay after a write-before-settle crash is duplicate-safe.
 
 ## Continuation lifecycle
 
@@ -129,3 +142,7 @@ runtime side effect.
 Their batch constants remain in configuration for that reason. Production with the dispatcher on
 does not use private ATS/Workday/JobSpy executors, positive recurring jitter, a whole-JobSpy
 wall-clock guard, or an inline second-phone retry.
+
+The rollback delivery query now enforces the same evidence safety: `detail_status=pending` never
+becomes deliverable merely because 20 minutes elapsed. The compatibility enrichment sweep may
+repair it; otherwise the ordinary freshness boundary expires it without delivery.

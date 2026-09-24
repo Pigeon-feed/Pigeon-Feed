@@ -561,18 +561,21 @@ def fetch_detail(row, proxy_url=None, http=None, pace_fn=None):
         request = http
     try:
         status, body = request(DETAIL_URL.format(row.get("id")), None)
-        if status == 404:
-            return None, "permanent"
+        if status in {404, 410}:
+            return None, "gone"
         if status in {403, 429}:
-            return None, "blocked"
+            return None, f"blocked_{status}"
         if status != 200:
-            return None, "retry"
+            return None, "retry_http"
+        parsed = _parse_detail(body)
+        if not parsed.get("description"):
+            return None, "schema_failure"
         updated = dict(row)
-        _apply_detail(updated, _parse_detail(body))
+        _apply_detail(updated, parsed)
         updated["detail_pending"] = False
         return updated, "complete"
     except Exception:
-        return None, "retry"
+        return None, "retry_transport"
     finally:
         if session is not None:
             try:

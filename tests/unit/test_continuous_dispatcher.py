@@ -2,12 +2,15 @@ import os
 import tempfile
 import time
 from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from prometheus_client import REGISTRY
 
 from src.config import Config
-from src.dispatch.continuous import ByteBudget, ContinuousDispatcher, Lane, Unit
+from src.dispatch.continuous import (
+    ByteBudget, ContinuousDispatcher, Lane, Unit, calculate_phone_allocation,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -204,3 +207,74 @@ def test_jobspy_direct_measurement_claims_work_without_a_phone(monkeypatch):
     assert unit.route == "direct"
     assert unit.route_key == "direct:linkedin"
     assert unit.adapter.proxy_choice is None
+
+
+def test_detail_route_circuit_prevents_claiming_and_burning_queue_items(monkeypatch):
+    dispatch = _dispatcher()
+    claimed = []
+
+    class OpenCircuit:
+        @staticmethod
+        def choose(site=None):
+            assert site == "linkedin"
+            return None, None
+
+    monkeypatch.setattr("src.sources.proxy_pool.get_pool", lambda: OpenCircuit())
+    monkeypatch.setattr("src.dispatch.continuous.detail_work.claim",
+                        lambda *args, **kwargs: claimed.append(True))
+    monkeypatch.setattr(Config, "JOBSPY_ALLOW_DIRECT", False, raising=False)
+    assert dispatch._claim_detail("linkedin") is None
+    assert claimed == [], "an open route must pause before an item attempt is consumed"
+
+
+def test_one_linkedin_refusal_opens_route_before_the_next_queued_item(monkeypatch):
+    from src.registry import db as rdb, detail_work
+    from src.sources.proxy_pool import ProxyPool
+
+    pool = ProxyPool(["http://phone"])
+    monkeypatch.setattr("src.sources.proxy_pool.get_pool", lambda: pool)
+    monkeypatch.setattr(Config, "JOBSPY_ALLOW_DIRECT", False, raising=False)
+    monkeypatch.setattr("src.sources.linkedin.fetch_detail",
+                        lambda *args, **kwargs: (None, "blocked_429"))
+    boundary = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+    for index in range(3):
+        detail_work.enqueue("linkedin", f"li:{index}", f"fp:{index}", {
+            "deliverable_until": boundary,
+            "job": {"id": str(index), "url": f"https://linkedin/jobs/{index}",
+                    "url_hash": f"h{index}"},
+            "target": {"kind": "linkedin", "delivery_enabled": 1},
+        })
+    dispatch = _dispatcher()
+    first = dispatch._claim_detail("linkedin")
+    assert first is not None
+    assert first.adapter.fetch() == []
+
+    before = list(rdb.connect().execute(
+        "SELECT work_key,attempts,state FROM detail_work ORDER BY work_key"))
+    assert dispatch._claim_detail("linkedin") is None
+    after = list(rdb.connect().execute(
+        "SELECT work_key,attempts,state FROM detail_work ORDER BY work_key"))
+    assert [tuple(row) for row in after] == [tuple(row) for row in before]
+    assert sum(row["attempts"] for row in after) == 1
+
+
+@pytest.mark.parametrize("debts", [5, 10, 15])
+def test_dynamic_phone_allocation_keeps_up_with_observed_detail_arrivals(debts):
+    allocation = calculate_phone_allocation(
+        1, debts, pending=100, completed_recent=debts * 10, pages_recent=10)
+    assert allocation.total == 475
+    assert allocation.naukri > 0
+    assert allocation.linkedin_query > 0
+    assert allocation.linkedin_detail >= allocation.linkedin_query * debts
+    assert (allocation.linkedin_query + allocation.linkedin_detail + allocation.naukri ==
+            allocation.total)
+
+
+def test_phone_allocation_tracks_phone_health_and_protects_naukri():
+    one = calculate_phone_allocation(1, 15, pending=100)
+    two = calculate_phone_allocation(2, 15, pending=100)
+    none = calculate_phone_allocation(0, 15, pending=100)
+    assert two.total == one.total * 2
+    assert two.linkedin_detail > one.linkedin_detail
+    assert one.naukri > 0 and two.naukri > one.naukri
+    assert none == type(none)(0, 0, 0, 0, 0, 0.0)
