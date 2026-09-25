@@ -96,6 +96,7 @@ def test_wellfound_startup_uses_lkg_and_refresh_adopts_catalog_and_manifest_atom
     assert refreshed["manifest"]["total"] == 402
     accepted = source_catalogs.load("wellfound_roles")
     assert accepted["values"] == sorted(roles)
+    assert source_catalogs.load_attempt("wellfound_roles")["outcome"] == "accepted"
 
     with rdb._lock:
         conn = rdb.connect()
@@ -122,6 +123,38 @@ def test_wellfound_startup_uses_lkg_and_refresh_adopts_catalog_and_manifest_atom
     with pytest.raises(ValueError, match="truncated catalog"):
         catalogs.refresh_wellfound_catalog(now=3)
     assert source_catalogs.load("wellfound_roles") == accepted
+    attempt = source_catalogs.load_attempt("wellfound_roles")
+    assert attempt["outcome"] == "rejected" and attempt["attempted_at"] == 3
+
+
+def test_wellfound_successful_refresh_adds_and_retires_only_role_residuals(
+        tmp_path, monkeypatch):
+    _registry(tmp_path, monkeypatch)
+    from src.registry import catalogs
+    from src.sources import wellfound
+
+    original = [f"role-{i}" for i in range(400)]
+    replacement = original[1:] + ["role-new"]
+    monkeypatch.setattr(wellfound, "fetch_role_catalog",
+                        lambda: (original, "a" * 64, {"status": 200,
+                                                       "generic_path_count": 400,
+                                                       "accepted_unique_count": 400}))
+    first = catalogs.refresh_wellfound_catalog(now=10)
+    assert first["manifest"]["total"] == 401
+
+    monkeypatch.setattr(wellfound, "fetch_role_catalog",
+                        lambda: (replacement, "b" * 64, {"status": 200,
+                                                          "generic_path_count": 400,
+                                                          "accepted_unique_count": 400}))
+    second = catalogs.refresh_wellfound_catalog(now=20)
+    assert second["manifest"]["added"] == 1
+    assert second["manifest"]["retired"] == 1
+    with rdb._lock:
+        conn = rdb.connect()
+        active = {row[0] for row in conn.execute(
+            "SELECT slug FROM listing_targets WHERE provider='wellfound' AND is_active=1"
+        ).fetchall()}
+    assert "india" in active and "role-new" in active and "role-0" not in active
 
 
 def test_capacity_rejection_preserves_last_known_good_manifest(tmp_path, monkeypatch):

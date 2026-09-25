@@ -5,6 +5,9 @@ import hashlib
 import json
 import re
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
+
+from bs4 import BeautifulSoup
 
 from src.sources.coverage_catalogs import COVERAGE_CATALOG_VERSION
 from src.sources.http_limits import ensure_bounded
@@ -12,14 +15,16 @@ from src.sources.http_limits import ensure_bounded
 BASE = "https://wellfound.com"
 ROLE_CATALOG_URL = f"{BASE}/browse/tech-jobs"
 _NEXT_DATA_RE = re.compile(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S)
-_ROLE_RE = re.compile(r'href=["\'](?:https://wellfound\.com)?/role/l/([^/"\']+)/india')
 _JOB_REF_RE = re.compile(r"JobListingSearchResult")
+_ROLE_SLUG_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?")
+_RESERVED_ROLE_COMPONENTS = {"browse", "jobs", "l", "location", "login", "signup"}
 
 
 class WellfoundError(RuntimeError):
-    def __init__(self, kind, message):
+    def __init__(self, kind, message, *, diagnostics=None):
         super().__init__(message)
         self.kind = kind
+        self.diagnostics = dict(diagnostics or {})
 
 
 def _session():
@@ -27,20 +32,60 @@ def _session():
     return creq.Session(impersonate="chrome124")
 
 
-def _get(session, url, timeout=25):
+def _get(session, url, timeout=25, *, include_meta=False):
     try:
         response = session.get(url, timeout=timeout)
         ensure_bounded(response)
     except Exception as exc:
-        raise WellfoundError("transport_failed", f"{type(exc).__name__}: {exc}") from exc
+        raise WellfoundError("transport_failed", f"{type(exc).__name__}: {exc}",
+                             diagnostics={"status": 0}) from exc
     status = int(getattr(response, "status_code", 0) or 0)
+    text = response.text or ""
+    final = urlsplit(str(getattr(response, "url", None) or url))
+    headers = getattr(response, "headers", {}) or {}
+    diagnostics = {
+        "status": status,
+        "final_host": str(final.hostname or "")[:120],
+        "final_path": str(final.path or "/")[:240],
+        "content_type": str(headers.get("content-type") or "")[:120],
+        "body_bytes": len(text.encode("utf-8", "replace")),
+        "has_next_data": bool(_NEXT_DATA_RE.search(text)),
+        "response_fingerprint": hashlib.sha256(text.encode("utf-8", "replace")).hexdigest(),
+    }
     if status in {403, 429}:
-        raise WellfoundError("rate_limited" if status == 429 else "blocked", f"HTTP {status}")
+        raise WellfoundError("rate_limited" if status == 429 else "blocked", f"HTTP {status}",
+                             diagnostics=diagnostics)
     if status >= 500:
-        raise WellfoundError("transport_failed", f"HTTP {status}")
+        raise WellfoundError("transport_failed", f"HTTP {status}", diagnostics=diagnostics)
     if status != 200:
-        raise WellfoundError("schema_failed", f"HTTP {status}")
-    return response.text or ""
+        raise WellfoundError("schema_failed", f"HTTP {status}", diagnostics=diagnostics)
+    return (text, diagnostics) if include_meta else text
+
+
+def parse_role_catalog(text, *, final_host="wellfound.com"):
+    """Parse current and legacy official role links without treating URLs as matching truth."""
+    generic, legacy = set(), set()
+    for anchor in BeautifulSoup(text or "", "html.parser").find_all("a", href=True):
+        href = str(anchor.get("href") or "").strip()
+        if not href:
+            continue
+        parsed = urlsplit(href)
+        if parsed.netloc and (parsed.hostname or "").casefold() != str(final_host).casefold():
+            continue
+        parts = [part.casefold() for part in parsed.path.split("/") if part]
+        slug = None
+        target = None
+        if len(parts) == 2 and parts[0] == "role":
+            slug, target = parts[1], generic
+        elif len(parts) == 4 and parts[:2] == ["role", "l"]:
+            slug, target = parts[2], legacy
+        if (not slug or slug in _RESERVED_ROLE_COMPONENTS
+                or not _ROLE_SLUG_RE.fullmatch(slug)):
+            continue
+        target.add(slug)
+    roles = sorted(generic | legacy)
+    return roles, {"generic_path_count": len(generic), "legacy_path_count": len(legacy),
+                   "accepted_unique_count": len(roles)}
 
 
 def _next_data(text):
@@ -222,10 +267,13 @@ def fetch_role_catalog(session=None):
     owned = session is None
     session = session or _session()
     try:
-        roles = sorted(set(_ROLE_RE.findall(_get(session, ROLE_CATALOG_URL))))
+        text, diagnostics = _get(session, ROLE_CATALOG_URL, include_meta=True)
+        roles, parsed = parse_role_catalog(text, final_host="wellfound.com")
+        diagnostics.update(parsed)
         if len(roles) < 400:
-            raise WellfoundError("schema_failed", f"truncated role catalog: {len(roles)}")
-        return roles, hashlib.sha256("\n".join(roles).encode()).hexdigest()
+            raise WellfoundError("schema_failed", f"truncated role catalog: {len(roles)}",
+                                 diagnostics=diagnostics)
+        return roles, hashlib.sha256("\n".join(roles).encode()).hexdigest(), diagnostics
     finally:
         if owned:
             session.close()

@@ -287,8 +287,24 @@ maintenance_runs = Counter("feed_maintenance_runs_total", "Maintenance outcomes"
 maintenance_run_seconds = Histogram(
     "feed_maintenance_run_duration_seconds", "Maintenance task wall time", ["task"],
     buckets=(.01, .05, .1, .25, .5, 1, 2.5, 5, 15, 30, 60, 300, 900, float("inf")))
+wellfound_catalog_refreshes = Counter(
+    "feed_wellfound_catalog_refreshes_total", "Wellfound role-catalog refresh outcomes",
+    ["outcome", "reason"],
+)
+wellfound_catalog_age = Gauge(
+    "feed_wellfound_catalog_age_seconds", "Age of the accepted Wellfound role catalog",
+)
+wellfound_catalog_last_attempt = Gauge(
+    "feed_wellfound_catalog_last_attempt_timestamp_seconds",
+    "Timestamp of the last Wellfound catalog refresh attempt",
+)
+wellfound_catalog_refresh_state = Gauge(
+    "feed_wellfound_catalog_refresh_state", "Last bounded Wellfound catalog refresh outcome",
+    ["outcome", "reason"],
+)
 
 _registry_snapshot_lock = threading.Lock()
+_wellfound_catalog_warning_day = None
 
 
 def refresh_registry_gauges() -> bool:
@@ -413,8 +429,45 @@ def _publish_registry_snapshot(snapshot, duration):
         maintenance_overdue.labels(task=task).set(max(0, now - int(row["next_due_at"])))
         maintenance_last_success.labels(task=task).set(int(row["last_success_at"] or 0))
         maintenance_failure_streak.labels(task=task).set(int(row["failure_count"] or 0))
+    _publish_wellfound_catalog_snapshot(now)
     registry_snapshot_duration.set(float(duration))
     registry_snapshot_completed.set(now)
+
+
+def _publish_wellfound_catalog_snapshot(now):
+    """Expose accepted age separately from last attempt; warn once/day after eight days."""
+    global _wellfound_catalog_warning_day
+    from src.registry import source_catalogs
+
+    accepted = source_catalogs.load("wellfound_roles") or {}
+    updated_at = int(accepted.get("updated_at") or 0)
+    age = max(0, int(now) - updated_at) if updated_at else -1
+    wellfound_catalog_age.set(age)
+    attempt = source_catalogs.load_attempt("wellfound_roles") or {}
+    wellfound_catalog_last_attempt.set(int(attempt.get("attempted_at") or 0))
+    _clear(wellfound_catalog_refresh_state)
+    if attempt:
+        wellfound_catalog_refresh_state.labels(
+            str(attempt.get("outcome") or "unknown")[:32],
+            str(attempt.get("reason") or "unknown")[:64],
+        ).set(1)
+    if age >= 8 * 86400:
+        day = int(now) // 86400
+        if day != _wellfound_catalog_warning_day:
+            _wellfound_catalog_warning_day = day
+            from src.config import logger
+            logger.warning("Wellfound role catalog is stale", extra={
+                "event": "wellfound_catalog_stale", "service": "Registry",
+                "catalog_age_seconds": age, "warn_after_seconds": 8 * 86400,
+                "release_fail_after_seconds": 14 * 86400,
+                "last_attempt_outcome": str(attempt.get("outcome") or "missing")[:32],
+                "last_attempt_reason": str(attempt.get("reason") or "missing")[:64],
+            })
+
+
+def record_wellfound_catalog_refresh(outcome, reason):
+    """Event counter kept separate from the last-attempt gauge."""
+    wellfound_catalog_refreshes.labels(str(outcome)[:32], str(reason)[:64]).inc()
 
 
 # The niche adapter stores its VENDOR in `listing_targets.source` (unstop/cutshort/internshala)

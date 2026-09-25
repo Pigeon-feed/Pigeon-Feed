@@ -27,6 +27,7 @@ WANTED = {
         "feed_source_runs_total", "feed_target_polls_total", "feed_embedding_backlog",
         "feed_delivery_queue_depth", "feed_jobs_delivered_total", "feed_work_units_total",
         "feed_queue_units", "feed_queue_oldest_due_age_seconds",
+        "feed_wellfound_catalog_age_seconds",
         "process_resident_memory_bytes", "process_open_fds",
     ),
     "bot": (

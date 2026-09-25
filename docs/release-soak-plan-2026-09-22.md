@@ -33,8 +33,20 @@ tests are complete. It is not used to design or calibrate unfinished matcher beh
 
 ### Immutable evidence bundle
 
-The D03 monitor owns one new run directory and never appends to an earlier CSV. Start it in the
-foreground after the Compose services are healthy:
+After the Compose services are healthy, force D04's named Wellfound catalog path once through its
+normal persisted request gate and parse one representative India residual page:
+
+```powershell
+docker compose -p pigeon_release_soak -f compose.soak.yaml exec -T server `
+  python -m tools.release_soak_preflight
+```
+
+The command is development-only, requires a ≥400-role atomic adoption, and exits nonzero if either
+the current catalog or `/role/l/<slug>/india` parser contract fails. It does not wait for the normal
+weekly refresh interval.
+
+The D03 monitor then owns one new run directory and never appends to an earlier CSV. Start it in the
+foreground:
 
 ```powershell
 .\.venv\Scripts\python.exe tests\soak\monitor.py --hours 6 --interval 30

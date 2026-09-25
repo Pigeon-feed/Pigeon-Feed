@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import time
 
 from src.config import Config, logger
 from src.registry import db as rdb
@@ -212,19 +213,65 @@ def refresh_wellfound_catalog(*, now=None):
     from src.sources import wellfound
     from src.sources.coverage_catalogs import COVERAGE_CATALOG_VERSION
 
-    roles, fingerprint = wellfound.fetch_role_catalog()
-    accepted = source_catalogs.candidate(
-        "wellfound_roles", roles, minimum=400,
-        version=f"{COVERAGE_CATALOG_VERSION}:wellfound:{fingerprint[:12]}", now=now,
+    attempted_at = int(now if now is not None else time.time())
+    diagnostics = {}
+    try:
+        fetched = wellfound.fetch_role_catalog()
+        if len(fetched) == 3:
+            roles, fingerprint, diagnostics = fetched
+        else:  # Backward-compatible seam for tests/operator fakes.
+            roles, fingerprint = fetched
+        accepted = source_catalogs.candidate(
+            "wellfound_roles", roles, minimum=400,
+            version=f"{COVERAGE_CATALOG_VERSION}:wellfound:{fingerprint[:12]}", now=now,
+        )
+        specs = wellfound.seed_specs(accepted["values"])
+        result = reconcile_provider_candidate(
+            "wellfound", specs, accepted["version"], now=now,
+            min_expected=401, required_kinds=_REQUIRED_KINDS["wellfound"],
+            metadata_updates={
+                "source_catalog:wellfound_roles": source_catalogs.encode(accepted),
+            },
+        )
+    except Exception as exc:
+        diagnostics = dict(getattr(exc, "diagnostics", None) or diagnostics)
+        reason = str(getattr(exc, "kind", None) or type(exc).__name__).lower()[:64]
+        source_catalogs.note_attempt(
+            "wellfound_roles", outcome="rejected", reason=reason,
+            diagnostics=diagnostics, now=attempted_at,
+        )
+        try:
+            from src import metrics
+            metrics.record_wellfound_catalog_refresh("rejected", reason)
+        except Exception:
+            pass
+        logger.warning("Wellfound role catalog candidate rejected", extra={
+            "event": "wellfound_catalog_refresh", "service": "Registry",
+            "outcome": "rejected", "reason": reason,
+            **{key: diagnostics.get(key) for key in (
+                "status", "final_host", "final_path", "content_type", "body_bytes",
+                "has_next_data", "generic_path_count", "legacy_path_count",
+                "accepted_unique_count", "response_fingerprint")},
+        })
+        raise
+    source_catalogs.note_attempt(
+        "wellfound_roles", outcome="accepted", reason="none",
+        diagnostics={**diagnostics, "accepted_unique_count": accepted["count"]},
+        now=attempted_at,
     )
-    specs = wellfound.seed_specs(accepted["values"])
-    result = reconcile_provider_candidate(
-        "wellfound", specs, accepted["version"], now=now,
-        min_expected=401, required_kinds=_REQUIRED_KINDS["wellfound"],
-        metadata_updates={
-            "source_catalog:wellfound_roles": source_catalogs.encode(accepted),
-        },
-    )
+    try:
+        from src import metrics
+        metrics.record_wellfound_catalog_refresh("accepted", "none")
+    except Exception:
+        pass
+    logger.info("Wellfound role catalog adopted", extra={
+        "event": "wellfound_catalog_refresh", "service": "Registry",
+        "outcome": "accepted", "reason": "none", "roles": accepted["count"],
+        **{key: diagnostics.get(key) for key in (
+            "status", "final_host", "final_path", "content_type", "body_bytes",
+            "has_next_data", "generic_path_count", "legacy_path_count",
+            "response_fingerprint")},
+    })
     return {"catalog": accepted, "manifest": result}
 
 

@@ -146,6 +146,12 @@ def evaluate(run_dir):
     bot_missing = [row for row in samples if row.get("bot_health_error")]
     check("bot HTTP health stayed healthy", not bot_unhealthy and not bot_missing,
           f"unhealthy={len(bot_unhealthy)} missing={len(bot_missing)}")
+    catalog_ages = [number(row, "feed_feed_wellfound_catalog_age_seconds", -1)
+                    for row in samples]
+    check("Wellfound catalog stayed inside the 14-day release bound",
+          bool(catalog_ages) and catalog_ages[-1] >= 0 and max(catalog_ages) <= 14 * 86400,
+          f"latest={catalog_ages[-1] if catalog_ages else -1:.0f}s "
+          f"peak={max(catalog_ages) if catalog_ages else -1:.0f}s")
 
     feed_counts = Counter(str(event.get("event") or "") for event in logs["feed"])
     bot_counts = Counter(str(event.get("event") or "") for event in logs["bot"])

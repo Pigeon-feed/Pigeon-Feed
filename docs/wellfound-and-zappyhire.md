@@ -20,8 +20,16 @@ Both share one direct route: one request in flight and at least 30 seconds betwe
 Each successful page writes exactly one continuation; terminal pages close the generation. A
 restart reclaims the lease instead of restarting page one.
 
-The official role taxonomy is adopted only when at least 400 valid roles are present. A failed or
-partial refresh keeps the last-known-good catalog. Broad page-count growth is accepted
+The official role taxonomy is parsed from exact generic `/role/<slug>` anchors on the browse page;
+legacy `/role/l/<slug>/<location>` anchors remain a compatibility input, while off-host, reserved
+and deeper paths are rejected. The generic catalog URL does not replace the residual fetch route:
+India residual pages still use `/role/l/<slug>/india`.
+
+The taxonomy is adopted only when at least 400 valid roles are present. A failed, login/challenge or
+partial refresh keeps the last-known-good catalog. Each attempt persists bounded status, final
+host/path, content type, byte size, route-shape counts and a schema fingerprint separately from the
+accepted catalog's age. Metrics warn after eight days without an accepted refresh; the release
+soak fails at fourteen days. Broad page-count growth is accepted
 immediately; a smaller count needs two matching complete generations before pages are retired, so
 a transient truncated response cannot silently shrink coverage.
 

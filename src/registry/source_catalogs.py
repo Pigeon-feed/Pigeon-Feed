@@ -47,6 +47,50 @@ def adopt(name, values, *, minimum, version, now=None):
     return payload
 
 
+def load_attempt(name):
+    """Return bounded metadata for the last catalog attempt, independently of the LKG."""
+    with rdb._lock:
+        row = rdb.connect().execute(
+            "SELECT value FROM registry_meta WHERE key=?",
+            (f"source_catalog_attempt:{name}",),
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        value = json.loads(row[0])
+        return value if isinstance(value, dict) else None
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def note_attempt(name, *, outcome, reason="none", diagnostics=None, now=None):
+    """Persist one low-cardinality attempt record without changing the accepted catalog."""
+    diagnostics = diagnostics or {}
+    payload = {
+        "name": str(name), "attempted_at": int(now if now is not None else time.time()),
+        "outcome": str(outcome)[:32], "reason": str(reason)[:64],
+        "status": int(diagnostics.get("status") or 0),
+        "final_host": str(diagnostics.get("final_host") or "")[:120],
+        "final_path": str(diagnostics.get("final_path") or "")[:240],
+        "content_type": str(diagnostics.get("content_type") or "")[:120],
+        "body_bytes": max(0, int(diagnostics.get("body_bytes") or 0)),
+        "has_next_data": bool(diagnostics.get("has_next_data")),
+        "generic_path_count": max(0, int(diagnostics.get("generic_path_count") or 0)),
+        "legacy_path_count": max(0, int(diagnostics.get("legacy_path_count") or 0)),
+        "accepted_unique_count": max(0, int(diagnostics.get("accepted_unique_count") or 0)),
+        "response_fingerprint": str(diagnostics.get("response_fingerprint") or "")[:64],
+    }
+    with rdb._lock:
+        conn = rdb.connect()
+        conn.execute(
+            "INSERT INTO registry_meta(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (f"source_catalog_attempt:{name}", encode(payload)),
+        )
+        conn.commit()
+    return payload
+
+
 def wellfound_page_count():
     """Last accepted broad-ring size; one transient lower report cannot shrink it."""
     state = load("wellfound_broad_pages") or {}

@@ -65,6 +65,59 @@ def test_role_catalog_requires_a_complete_native_taxonomy(mocker):
     assert caught.value.kind == "schema_failed"
 
 
+def test_role_catalog_accepts_current_relative_and_absolute_paths_with_legacy_compatibility():
+    current = "".join(
+        f'<a href="/role/role-{index}">Role {index}</a>' for index in range(405)
+    )
+    text = current + """
+        <a href="https://wellfound.com/role/software-engineer?ref=browse">Software</a>
+        <a href="/role/l/backend-engineer/india">Backend legacy</a>
+        <a href="https://evil.example/role/injected">Off host</a>
+        <a href="/role/software-engineer/jobs">Too deep</a>
+        <a href="?role=query-only">Query only</a>
+        <a href="/role/l">Reserved</a>
+    """
+    roles, diagnostics = wellfound.parse_role_catalog(text)
+    assert "software-engineer" in roles and "backend-engineer" in roles
+    assert "injected" not in roles
+    assert diagnostics == {"generic_path_count": 406, "legacy_path_count": 1,
+                           "accepted_unique_count": 407}
+
+
+def test_fetch_role_catalog_returns_bounded_schema_diagnostics(mocker):
+    text = "".join(f'<a href="/role/role-{index}">x</a>' for index in range(401))
+    response = type("R", (), {
+        "status_code": 200, "text": text,
+        "url": "https://wellfound.com/browse/tech-jobs",
+        "headers": {"content-type": "text/html; charset=utf-8"},
+    })()
+    session = mocker.Mock()
+    session.get.return_value = response
+    roles, fingerprint, diagnostics = wellfound.fetch_role_catalog(session)
+    assert len(roles) == 401 and len(fingerprint) == 64
+    assert diagnostics["status"] == 200
+    assert diagnostics["final_host"] == "wellfound.com"
+    assert diagnostics["generic_path_count"] == 401
+    assert diagnostics["legacy_path_count"] == 0
+    assert diagnostics["accepted_unique_count"] == 401
+    assert len(diagnostics["response_fingerprint"]) == 64
+
+
+@pytest.mark.parametrize("text", [
+    '<html><title>Log in</title><a href="/login">Login</a></html>',
+    '<html><title>Challenge</title><a href="/role/software-engineer">one</a></html>',
+])
+def test_login_challenge_or_truncated_catalog_never_replaces_lkg(mocker, text):
+    response = type("R", (), {"status_code": 200, "text": text,
+                               "url": "https://wellfound.com/login", "headers": {}})()
+    session = mocker.Mock()
+    session.get.return_value = response
+    with pytest.raises(wellfound.WellfoundError) as caught:
+        wellfound.fetch_role_catalog(session)
+    assert caught.value.kind == "schema_failed"
+    assert caught.value.diagnostics["accepted_unique_count"] < 400
+
+
 def test_seed_has_one_priority_backbone_and_official_residuals():
     specs = wellfound.seed_specs(["backend-engineer", "accountant"])
     assert specs[0]["kind"] == "broad" and specs[0]["poll_tier"] == "hot"

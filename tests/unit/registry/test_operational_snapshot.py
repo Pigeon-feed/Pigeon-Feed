@@ -81,6 +81,22 @@ def test_wellfound_scan_work_is_split_by_broad_and_role_roots(reg):
     assert data["queue"][("wellfound", "generation_role", "active")] == 1
 
 
+def test_wellfound_catalog_age_and_attempt_outcome_are_independently_visible(reg):
+    from src.registry import source_catalogs
+    source_catalogs.adopt("wellfound_roles", [f"role-{i}" for i in range(400)],
+                          minimum=400, version="v1", now=500)
+    source_catalogs.note_attempt("wellfound_roles", outcome="rejected",
+                                 reason="schema_failed", now=900)
+    data = snapshot.build(now=1000)
+    metrics._publish_registry_snapshot(data, 0.01)
+    assert REGISTRY.get_sample_value("feed_wellfound_catalog_age_seconds") == 500
+    assert REGISTRY.get_sample_value(
+        "feed_wellfound_catalog_last_attempt_timestamp_seconds") == 900
+    assert REGISTRY.get_sample_value(
+        "feed_wellfound_catalog_refresh_state",
+        {"outcome": "rejected", "reason": "schema_failed"}) == 1
+
+
 def test_large_board_page_and_generation_debt_are_visible(reg):
     from src.registry import board_scans
     reg.execute(
