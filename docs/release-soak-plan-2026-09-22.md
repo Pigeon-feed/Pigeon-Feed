@@ -31,6 +31,35 @@ does not replace the required production-host transport check; both results must
 The final release soak happens only after the applicable B/C implementation and deterministic
 tests are complete. It is not used to design or calibrate unfinished matcher behavior.
 
+### Immutable evidence bundle
+
+The D03 monitor owns one new run directory and never appends to an earlier CSV. Start it in the
+foreground after the Compose services are healthy:
+
+```powershell
+.\.venv\Scripts\python.exe tests\soak\monitor.py --hours 6 --interval 30
+```
+
+It prints the created `temp_files/soak-runs/<run-id>` directory. That directory contains one
+manifest, exclusive samples CSV, and bounded feed/bot log artifacts. The manifest records the run
+ID, command, commits, image/container identities, intended timing, terminal state, and monitor exit
+code. Ctrl-C or an evidence failure permanently marks that run invalid; a retry always creates a
+new directory.
+
+Generate the verdict only from the completed directory:
+
+```powershell
+.\.venv\Scripts\python.exe tests\soak\report.py `
+  --run-dir temp_files\soak-runs\<run-id>
+```
+
+The monitor distinguishes unavailable evidence from a legitimate numeric zero. A container exit
+invalidates the run immediately; three consecutive missing required samples invalidate it. A bot
+503 remains recorded so recovery can be diagnosed, but any unhealthy interval fails the release
+report. A valid report additionally requires at least 98% scheduled/resource coverage, unique
+monotonic timestamps, stable container identities, no gap over two intervals, no OOM and no
+unexplained unhealthy service interval.
+
 ## Two-hour local source/load rehearsal — allowed before B/C completion
 
 A two-hour rehearsal is useful before the final soak, but it has a narrower verdict. It may prove:
@@ -162,6 +191,11 @@ processed only 509 of 2,739 admitted jobs during the window. The next final soak
 documented clean/reconciled registry, use the intended production provider tier or an equivalent
 capacity fixture, and require matcher backlog age/depth to converge rather than merely proving that
 some Telegram messages were sent.
+
+The later five-hour discovery run on 24 September is also not release evidence: its original
+resource monitor silently wrote zeroes when Docker access failed, two monitor processes then wrote
+one CSV, and the bot remained HTTP-unhealthy after `matcher_advance` died. Those observations drove
+the immutable D03 bundle above; none of the older CSV files may be combined with a future run.
 
 ## Rehearsal tooling corrections — completed
 
