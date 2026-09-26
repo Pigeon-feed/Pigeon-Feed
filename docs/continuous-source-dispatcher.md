@@ -134,8 +134,27 @@ therefore always runs within a bounded time, while for the first two seconds fre
 whatever fits. The hold follows the oldest waiter that is still short of bytes; a waiter paused by
 a route gap does not keep bytes idle. When a lane's waiter list is full, the next byte-blocked unit
 stays at the lane head as before. A clean stop releases every waiter's lease. Never-served lanes use their first-ready time for the service-gap guarantee,
-so startup traffic cannot starve a newly introduced low-weight lane. The single processor measures
-its CPU time and sleeps as required to stay within `DISPATCH_PROCESSOR_CPU_DUTY` (10% by default).
+so startup traffic cannot starve a newly introduced low-weight lane.
+
+### The writer: CPU duty, backstop, health and handoff
+
+The single processor (writer) sleeps as required to keep its **own** CPU within
+`DISPATCH_PROCESSOR_CPU_DUTY` (15%), measured with `time.thread_time()`. Until 2026-09-27 it used
+`time.process_time()` at 10%, which charged the writer for every fetch thread, the broker and the
+pusher; the load lab showed that alone capped the feed at about 4.5k units/h (15.1k/h with the
+thread clock at 30 ms Mongo latency). Because the thread clock no longer limits the rest of the
+process, a backstop pauses the writer (at most 2 s per unit) while the whole process used more
+than `DISPATCH_PROCESS_CPU_CEILING` (0.5) CPU-seconds per second over the last minute; the OCI
+host is burstable, so watch `feed_host_cpu_ratio{mode="steal"}` before raising either value.
+
+The Mongo `source_health` document is written at most every `DISPATCH_HEALTH_COALESCE_S` (30 s)
+per source while its (ok, outcome) repeats. A failure and every change are written at once, so the
+breaker streak is identical; deferred writes are flushed when due and on stop. In dispatcher mode
+nothing reads the document between writes (alerts and Grafana use the Prometheus gauges, which
+still update per unit). The broker no longer blocks when the writer's two-slot handoff is full
+(`DISPATCH_HANDOFF_PUT_TIMEOUT_S=0`): the finished fetch stays in flight and is handed over on
+the next pass, 10 ms later. Every value here is Vault-readable; `CLOCK=process`, `DUTY=0.10`,
+`CEILING=0`, `HEALTH_COALESCE_S=0` and `HANDOFF_PUT_TIMEOUT_S=0.1` restore the old behaviour.
 
 ### A fetch that raises
 

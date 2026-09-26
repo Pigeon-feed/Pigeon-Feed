@@ -111,6 +111,10 @@ dispatch_handoff_wait_seconds = Counter(
     "feed_dispatch_handoff_wait_seconds_total",
     "Time the broker spent waiting to hand a finished fetch to the writer",
 )
+process_cpu_ratio = Gauge(
+    "feed_process_cpu_ratio",
+    "Feed process CPU-seconds per second over the writer's backstop window",
+)
 host_cpu_ratio = Gauge(
     "feed_host_cpu_ratio", "Host CPU share over the last sample interval (all cores)",
     ["mode"],                         # mode: busy | steal

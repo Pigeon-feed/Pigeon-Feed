@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import queue
 import threading
+from collections import deque
 import time
 import uuid
 from collections import defaultdict
@@ -183,6 +184,12 @@ class ContinuousDispatcher:
         # short backoff before the cap is reached again.
         self._board_fetch_errors = {}
         self._host_cpu_sampled_at = 0.0
+        # Health coalescing: source -> ((ok, outcome), monotonic time written); pending holds
+        # the newest skipped write per source so it can be flushed later.
+        self._health_written = {}
+        self._health_pending = {}
+        # (monotonic, process CPU seconds) samples for the whole-process CPU backstop.
+        self._process_cpu_samples = deque()
         self.bytes = ByteBudget(int(getattr(Config, "DISPATCH_DECODED_BYTES",
                                             32 * 1024 * 1024)))
         self._lanes = self._build_lanes()
@@ -216,6 +223,7 @@ class ContinuousDispatcher:
         self.executor.shutdown(wait=False, cancel_futures=False)
         if self.processor:
             self.processor.join(timeout=max(0.0, timeout / 2))
+        self._flush_health(max_age=0.0)
         # A lane may have claimed one ready unit that never reached admission.  Do not make a
         # clean deploy wait for its lease to expire before another process can resume it.
         for lane in self._lanes:
@@ -929,6 +937,9 @@ class ContinuousDispatcher:
                  if lane.ready is not None and lane.blocked_until > now]
         waits.extend(unit.retry_at - now for lane in self._lanes
                      for unit in lane.byte_waiters)
+        # A finished fetch waiting for room in the handoff is handed over on the next pass.
+        if any(future.done() for future in getattr(self, "_futures", {})):
+            waits.append(0.01)
         # Wake when the first idle lane may be claimed again, not on a fixed poll.
         waits.extend(lane.idle_until - now for lane in self._lanes
                      if lane.ready is None and lane.idle_until > now)
@@ -955,9 +966,14 @@ class ContinuousDispatcher:
             if not future.done():
                 continue
             waited = time.perf_counter()
+            put_timeout = (2.0 if force else
+                           float(getattr(Config, "DISPATCH_HANDOFF_PUT_TIMEOUT_S", 0.0)))
             try:
                 fetched = future.result()
-                self.handoff.put(fetched, timeout=0.1 if not force else 2.0)
+                if put_timeout > 0:
+                    self.handoff.put(fetched, timeout=put_timeout)
+                else:
+                    self.handoff.put_nowait(fetched)
             except queue.Full:
                 metrics.dispatch_handoff_wait_seconds.inc(time.perf_counter() - waited)
                 continue
@@ -975,10 +991,11 @@ class ContinuousDispatcher:
             except queue.Empty:
                 metrics.dispatch_writer_seconds.labels("idle").inc(
                     time.perf_counter() - idle_started)
+                self._flush_health()
                 continue
             wall_started = time.perf_counter()
             metrics.dispatch_writer_seconds.labels("idle").inc(wall_started - idle_started)
-            cpu_started = time.process_time()
+            cpu_started = self._cpu_clock()
             self._process(fetched)
             self.handoff.task_done()
             busy_done = time.perf_counter()
@@ -987,21 +1004,101 @@ class ContinuousDispatcher:
             metrics.dispatch_writer_seconds.labels("duty_sleep").inc(
                 time.perf_counter() - busy_done)
 
+    @staticmethod
+    def _cpu_clock():
+        """The writer's CPU clock: its own thread (default) or, as before, the whole process."""
+        if str(getattr(Config, "DISPATCH_PROCESSOR_CPU_CLOCK", "thread")).lower() == "process":
+            return time.process_time()
+        return time.thread_time()
+
     def _respect_processor_cpu_duty(self, cpu_started, wall_started):
-        """Keep parsing/writes inside the accepted single-core CPU duty envelope."""
-        duty = float(getattr(Config, "DISPATCH_PROCESSOR_CPU_DUTY", 0.10))
-        if duty <= 0 or duty >= 1:
-            return
-        cpu_used = max(0.0, time.process_time() - cpu_started)
-        wall_used = max(0.0, time.perf_counter() - wall_started)
-        required_wall = cpu_used / duty
-        delay = required_wall - wall_used
+        """Keep the writer inside its CPU duty, and the whole process under the backstop."""
+        delay = 0.0
+        duty = float(getattr(Config, "DISPATCH_PROCESSOR_CPU_DUTY", 0.15))
+        if 0 < duty < 1:
+            cpu_used = max(0.0, self._cpu_clock() - cpu_started)
+            wall_used = max(0.0, time.perf_counter() - wall_started)
+            delay = cpu_used / duty - wall_used
+        delay = max(delay, self._process_cpu_backstop_delay())
         deadline = time.monotonic() + max(0.0, delay)
         while not self.stop_event.is_set():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             self.stop_event.wait(min(remaining, 60.0))
+
+    def _process_cpu_backstop_delay(self, *, now=None, process_cpu=None):
+        """Seconds to pause so the process's CPU rate over the window falls to the ceiling.
+
+        The thread-clock duty caps only the writer.  Fetch parsing, the broker and the pusher
+        are otherwise uncapped, and the OCI host is burstable, so this keeps the whole feed
+        near a known share of one core.  At most 2 s per unit, so the writer never stalls long.
+        """
+        ceiling = float(getattr(Config, "DISPATCH_PROCESS_CPU_CEILING", 0.5))
+        now = time.monotonic() if now is None else float(now)
+        process_cpu = time.process_time() if process_cpu is None else float(process_cpu)
+        samples = self.__dict__.setdefault("_process_cpu_samples", deque())
+        samples.append((now, process_cpu))
+        window = float(getattr(Config, "DISPATCH_PROCESS_CPU_WINDOW_S", 60.0))
+        while len(samples) > 2 and now - samples[1][0] >= window:
+            samples.popleft()
+        span = now - samples[0][0]
+        if span < min(10.0, window):
+            return 0.0
+        used = max(0.0, process_cpu - samples[0][1])
+        metrics.process_cpu_ratio.set(used / span)
+        if ceiling <= 0 or used / span <= ceiling:
+            return 0.0
+        return min(2.0, used / ceiling - span)
+
+    # --------------------------------------------------------------- source health
+    def _record_health(self, source, *, ok, outcome, counts):
+        """Write source health, skipping unchanged repeats inside the coalescing interval.
+
+        A failure (breaker streak) and any change of (ok, outcome) are written at once; only a
+        repeat of the same healthy or partial state is deferred.  Nothing in dispatcher mode
+        reads this document between writes (alerts and Grafana use the Prometheus gauges).
+        """
+        interval = float(getattr(Config, "DISPATCH_HEALTH_COALESCE_S", 30.0))
+        state = (bool(ok), str(outcome))
+        now = time.monotonic()
+        written = self.__dict__.setdefault("_health_written", {})
+        pending = self.__dict__.setdefault("_health_pending", {})
+        last = written.get(source)
+        repeat_ok = bool(ok) or str(outcome) in {"degraded", "deferred"}
+        if (interval > 0 and repeat_ok and last is not None and last[0] == state
+                and now - last[1] < interval):
+            pending[source] = (ok, outcome, counts, now)
+            return False
+        self.db.record_source_health(source, ok=ok, outcome=outcome, counts=counts)
+        written[source] = (state, now)
+        pending.pop(source, None)
+        return True
+
+    def _flush_health(self, max_age=None):
+        """Write deferred health whose interval has passed (or all of it when max_age=0)."""
+        pending = getattr(self, "_health_pending", None)
+        if not pending:
+            return 0
+        interval = float(getattr(Config, "DISPATCH_HEALTH_COALESCE_S", 30.0))
+        max_age = interval if max_age is None else float(max_age)
+        now = time.monotonic()
+        written = 0
+        for source, (ok, outcome, counts, _at) in list(pending.items()):
+            last = self._health_written.get(source)
+            if last is not None and now - last[1] < max_age:
+                continue
+            try:
+                self.db.record_source_health(source, ok=ok, outcome=outcome, counts=counts)
+            except Exception:
+                logger.warning("Deferred source-health write failed", exc_info=True, extra={
+                    "event": "source_health_flush_failed", "service": "Dispatcher",
+                    "source": source})
+                continue
+            self._health_written[source] = ((bool(ok), str(outcome)), now)
+            pending.pop(source, None)
+            written += 1
+        return written
 
     def _process(self, fetched):
         unit = fetched.unit
@@ -1053,8 +1150,8 @@ class ContinuousDispatcher:
                 metrics.work_unit_seconds.labels(provider=provider, lane=unit.lane).observe(
                     fetched.fetch_ms / 1000.0 + time.perf_counter() - started)
                 healthy = typed in {"success", "empty_success"}
-                self.db.record_source_health(unit.source_name, ok=healthy, outcome=outcome,
-                                             counts=stats)
+                self._record_health(unit.source_name, ok=healthy, outcome=outcome,
+                                    counts=stats)
                 metrics.record_ingest(unit.source_name, stats)
                 # A partial unit is not an adapter failure (source health keeps its streak),
                 # so it is counted as "partial", not "error".

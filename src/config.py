@@ -304,7 +304,25 @@ class Config:
     # this long gives its claim back (the board stays due and is claimed again), so its lease
     # can never expire while it waits and cause a second, duplicate fetch of the same board.
     DISPATCH_BYTE_WAITER_MAX_S = 240.0
-    DISPATCH_PROCESSOR_CPU_DUTY = 0.10
+    # Writer CPU duty (2026-09-27 load lab + review).  The duty used to be measured with
+    # time.process_time(), i.e. the whole process: fetch threads, broker and pusher CPU made the
+    # writer sleep too, capping the feed at ~4.5k units/h.  "thread" measures the writer's own
+    # CPU.  0.15 is deliberately below the lab's 0.25: most of the gain is the clock, and the OCI
+    # host is burstable (steal).  Kill switches: CLOCK=process and DUTY=0.10 restore the old rule.
+    DISPATCH_PROCESSOR_CPU_CLOCK = (os.getenv("DISPATCH_PROCESSOR_CPU_CLOCK") or "thread").strip()
+    DISPATCH_PROCESSOR_CPU_DUTY = _float_env("DISPATCH_PROCESSOR_CPU_DUTY", 0.15)
+    # Whole-process backstop: the writer slows down while the feed process as a whole used more
+    # than this many CPU-seconds per second over the last minute.  0 = off.
+    DISPATCH_PROCESS_CPU_CEILING = _float_env("DISPATCH_PROCESS_CPU_CEILING", 0.5)
+    DISPATCH_PROCESS_CPU_WINDOW_S = 60.0
+    # Source health (the Mongo `source_health` doc) is written at most this often per source
+    # while nothing changes.  A failure, or any change of (ok, outcome), is written at once, so the
+    # breaker streak is unchanged.  Saves one Mongo upsert per unit.  0 = write every unit.
+    DISPATCH_HEALTH_COALESCE_S = _float_env("DISPATCH_HEALTH_COALESCE_S", 30.0)
+    # How long the broker may block handing a finished fetch to a busy writer.  It blocked
+    # 0.1 s per finished unit, which stalled every start 13-50% of the time in the load lab.
+    # 0 = never block (retry on the next pass).  Kill switch: 0.1.
+    DISPATCH_HANDOFF_PUT_TIMEOUT_S = _float_env("DISPATCH_HANDOFF_PUT_TIMEOUT_S", 0.0)
     # A fetch that raises (a parser bug, an unexpected payload) used to release its unit with
     # no backoff, so the same unit was claimed and failed again at the route limit (load lab:
     # one page 336 times in 8.5 minutes).  With this ON the unit alone backs off and counts an

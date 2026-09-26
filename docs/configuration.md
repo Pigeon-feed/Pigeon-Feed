@@ -230,7 +230,11 @@ and `DISPATCHER_ENABLED=0` rollback.
 | `DISPATCH_WORKDAY_TENANT_INFLIGHT` / `DISPATCH_AGGREGATOR_HOST_INFLIGHT` | `1` / `2` | Workday tenant and direct aggregator ceilings. |
 | `WELLFOUND_START_GAP_S` | `30` | One browserless Wellfound page start per 30 seconds; one request in flight. |
 | `DISPATCH_PHONE_REQUESTS_PER_HOUR` | `475` | Persisted fixed allowance per healthy phone; one request in flight per phone. |
-| `DISPATCH_PROCESSOR_CPU_DUTY` | `0.10` | Maximum measured CPU duty of the single parse/write lane. |
+| `DISPATCH_PROCESSOR_CPU_CLOCK` | `thread` (env/Vault) | What the writer duty measures: `thread` = the writer's own CPU; `process` = the whole process (the old rule, which capped the feed at ~4.5k units/h). |
+| `DISPATCH_PROCESSOR_CPU_DUTY` | `0.15` (env/Vault) | Maximum CPU duty of the single parse/write lane (was `0.10` on the process clock). |
+| `DISPATCH_PROCESS_CPU_CEILING` | `0.5` (env/Vault) | Backstop: the writer pauses (max 2 s per unit) while the whole process used more CPU-seconds per second than this over `DISPATCH_PROCESS_CPU_WINDOW_S` (60 s). `0` = off. |
+| `DISPATCH_HEALTH_COALESCE_S` | `30` (env/Vault) | Repeated identical source-health writes are deferred up to this long per source; failures and changes are written at once. `0` = every unit. |
+| `DISPATCH_HANDOFF_PUT_TIMEOUT_S` | `0` (env/Vault) | How long the broker may block handing a result to a busy writer. `0` = never (was 0.1 s, which stalled starts 13-50% of the time under load). |
 | `DISPATCH_IDLE_LANE_BACKOFF_S` | `1.0` (env/Vault) | Kill switch at `0`. A lane whose claim was empty is not claimed again for this long (was every pass: ~233 registry transactions/s while idle). New work on an idle lane starts at most this much later. |
 | `DISPATCH_IDLE_SLEEP_S` | `0.05` | Broker sleep when no timer is pending (was `0.01`, but code clamped it to 0.05). |
 | `DISPATCH_HOST_CPU_SAMPLE_S` | `15` | How often host busy/steal is sampled into `feed_host_cpu_ratio`. |

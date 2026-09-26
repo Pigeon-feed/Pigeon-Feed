@@ -653,7 +653,9 @@ def test_claims_and_picks_are_counted_by_lane_and_reason(monkeypatch):
     assert _sample("feed_dispatch_picks_total", lane="m-busy", reason="floor") == floor_before + 1
 
 
-def test_handoff_wait_is_counted_when_the_writer_is_behind():
+def test_handoff_wait_is_counted_when_the_writer_is_behind(monkeypatch):
+    """Kill-switch value 0.1 s: the old blocking put, which the wait counter measures."""
+    monkeypatch.setattr(Config, "DISPATCH_HANDOFF_PUT_TIMEOUT_S", 0.1, raising=False)
     import queue as queue_mod
     from concurrent.futures import Future
     dispatch = _dispatcher()
@@ -694,3 +696,174 @@ def test_writer_time_is_split_into_busy_and_duty_sleep(monkeypatch):
     dispatch._process_loop()
     assert _sample("feed_dispatch_writer_seconds_total", state="busy") >= busy + 0.015
     assert _sample("feed_dispatch_writer_seconds_total", state="duty_sleep") >= sleep + 0.025
+
+
+# ------------------------------------------------------------------ writer: clock, backstop
+def _burn_cpu(seconds):
+    end = time.process_time() + seconds
+    while time.process_time() < end:
+        pass
+
+
+def _duty_delay(dispatch, monkeypatch, burn_elsewhere):
+    import threading
+    waits = []
+    monkeypatch.setattr(dispatch.stop_event, "wait", lambda t: waits.append(t) or False)
+    monkeypatch.setattr(dispatch, "_process_cpu_backstop_delay", lambda: 0.0)
+    wall = time.perf_counter()
+    cpu = dispatch._cpu_clock()
+    worker = threading.Thread(target=_burn_cpu, args=(burn_elsewhere,))
+    worker.start()
+    worker.join()
+    dispatch._respect_processor_cpu_duty(cpu, wall)
+    return sum(waits)
+
+
+def test_fetch_thread_cpu_does_not_make_the_writer_sleep(monkeypatch):
+    """The old process-wide clock charged the writer for every thread's CPU (~4.5k units/h)."""
+    monkeypatch.setattr(Config, "DISPATCH_PROCESSOR_CPU_CLOCK", "thread", raising=False)
+    monkeypatch.setattr(Config, "DISPATCH_PROCESSOR_CPU_DUTY", 0.15, raising=False)
+    assert _duty_delay(_dispatcher(), monkeypatch, 0.2) < 0.2
+
+
+def test_process_clock_kill_switch_restores_the_old_rule(monkeypatch):
+    monkeypatch.setattr(Config, "DISPATCH_PROCESSOR_CPU_CLOCK", "process", raising=False)
+    monkeypatch.setattr(Config, "DISPATCH_PROCESSOR_CPU_DUTY", 0.10, raising=False)
+    assert _duty_delay(_dispatcher(), monkeypatch, 0.2) > 1.0
+
+
+def test_the_writer_own_cpu_still_obeys_its_duty(monkeypatch):
+    monkeypatch.setattr(Config, "DISPATCH_PROCESSOR_CPU_CLOCK", "thread", raising=False)
+    monkeypatch.setattr(Config, "DISPATCH_PROCESSOR_CPU_DUTY", 0.15, raising=False)
+    dispatch = _dispatcher()
+    waits = []
+    monkeypatch.setattr(dispatch.stop_event, "wait", lambda t: waits.append(t) or False)
+    monkeypatch.setattr(dispatch, "_process_cpu_backstop_delay", lambda: 0.0)
+    wall, cpu = time.perf_counter(), dispatch._cpu_clock()
+    _burn_cpu(0.1)                                  # the writer thread's own work
+    dispatch._respect_processor_cpu_duty(cpu, wall)
+    assert sum(waits) >= 0.4                        # 0.1 / 0.15 - 0.1 = about 0.57 s
+
+
+def test_process_cpu_backstop(monkeypatch):
+    monkeypatch.setattr(Config, "DISPATCH_PROCESS_CPU_CEILING", 0.5, raising=False)
+    monkeypatch.setattr(Config, "DISPATCH_PROCESS_CPU_WINDOW_S", 60.0, raising=False)
+    dispatch = _dispatcher()
+    assert dispatch._process_cpu_backstop_delay(now=0, process_cpu=0) == 0.0
+    assert dispatch._process_cpu_backstop_delay(now=5, process_cpu=5) == 0.0     # too short
+    assert dispatch._process_cpu_backstop_delay(now=60, process_cpu=20) == 0.0   # 0.33 < 0.5
+    assert dispatch._process_cpu_backstop_delay(now=61, process_cpu=45) == 2.0   # 0.74: capped
+    monkeypatch.setattr(Config, "DISPATCH_PROCESS_CPU_CEILING", 0.0, raising=False)
+    assert dispatch._process_cpu_backstop_delay(now=62, process_cpu=60) == 0.0   # switched off
+
+
+def test_backstop_window_slides(monkeypatch):
+    monkeypatch.setattr(Config, "DISPATCH_PROCESS_CPU_CEILING", 0.5, raising=False)
+    monkeypatch.setattr(Config, "DISPATCH_PROCESS_CPU_WINDOW_S", 60.0, raising=False)
+    dispatch = _dispatcher()
+    dispatch._process_cpu_backstop_delay(now=0, process_cpu=0)
+    dispatch._process_cpu_backstop_delay(now=30, process_cpu=29)    # a busy first half-minute
+    delay = None
+    for second in range(31, 200, 10):
+        delay = dispatch._process_cpu_backstop_delay(now=second, process_cpu=29)
+    assert delay == 0.0                                              # the burst aged out
+
+
+# ------------------------------------------------------------------ health coalescing
+class _HealthDb:
+    def __init__(self, fail=False):
+        self.calls, self.fail = [], fail
+
+    def record_source_health(self, source, ok, outcome=None, counts=None, **_kw):
+        if self.fail:
+            raise RuntimeError("mongo down")
+        self.calls.append((source, ok, outcome))
+        return {}
+
+
+def _health_dispatcher(monkeypatch, interval=30.0):
+    monkeypatch.setattr(Config, "DISPATCH_HEALTH_COALESCE_S", interval, raising=False)
+    dispatch = _dispatcher()
+    dispatch.db = _HealthDb()
+    return dispatch
+
+
+def test_repeated_success_is_written_once_per_interval(monkeypatch):
+    dispatch = _health_dispatcher(monkeypatch)
+    for _ in range(5):
+        dispatch._record_health("ats", ok=True, outcome="success", counts={})
+    assert dispatch.db.calls == [("ats", True, "success")]
+    assert "ats" in dispatch._health_pending
+
+
+def test_every_failure_and_every_change_is_written_at_once(monkeypatch):
+    """The breaker streak must count every failure, and a recovery must reset it at once."""
+    dispatch = _health_dispatcher(monkeypatch)
+    sequence = [(True, "success"), (False, "transient_failure"), (False, "transient_failure"),
+                (True, "success"), (True, "success"), (False, "degraded"), (False, "degraded")]
+    for ok, outcome in sequence:
+        dispatch._record_health("naukri", ok=ok, outcome=outcome, counts={})
+    assert [(ok, outcome) for _s, ok, outcome in dispatch.db.calls] == [
+        (True, "success"), (False, "transient_failure"), (False, "transient_failure"),
+        (True, "success"), (False, "degraded")]
+
+
+def test_sources_are_coalesced_independently(monkeypatch):
+    dispatch = _health_dispatcher(monkeypatch)
+    for source in ("ats", "workday", "ats", "workday"):
+        dispatch._record_health(source, ok=True, outcome="success", counts={})
+    assert [call[0] for call in dispatch.db.calls] == ["ats", "workday"]
+
+
+def test_a_repeat_after_the_interval_is_written(monkeypatch):
+    dispatch = _health_dispatcher(monkeypatch, interval=30.0)
+    dispatch._record_health("ats", ok=True, outcome="success", counts={})
+    state, at = dispatch._health_written["ats"]
+    dispatch._health_written["ats"] = (state, at - 31)
+    dispatch._record_health("ats", ok=True, outcome="success", counts={"n": 2})
+    assert len(dispatch.db.calls) == 2 and "ats" not in dispatch._health_pending
+
+
+def test_pending_health_is_flushed_when_due_and_on_stop(monkeypatch):
+    dispatch = _health_dispatcher(monkeypatch, interval=30.0)
+    dispatch._record_health("ats", ok=True, outcome="success", counts={})
+    dispatch._record_health("ats", ok=True, outcome="success", counts={"n": 2})
+    assert dispatch._flush_health() == 0                 # not due yet
+    assert dispatch._flush_health(max_age=0.0) == 1      # what stop() does
+    assert len(dispatch.db.calls) == 2 and dispatch._health_pending == {}
+
+
+def test_health_flush_failure_keeps_the_pending_write(monkeypatch):
+    dispatch = _health_dispatcher(monkeypatch)
+    dispatch._record_health("ats", ok=True, outcome="success", counts={})
+    dispatch._record_health("ats", ok=True, outcome="success", counts={})
+    dispatch.db.fail = True
+    assert dispatch._flush_health(max_age=0.0) == 0
+    assert "ats" in dispatch._health_pending
+
+
+def test_health_coalescing_kill_switch_writes_every_unit(monkeypatch):
+    dispatch = _health_dispatcher(monkeypatch, interval=0.0)
+    for _ in range(3):
+        dispatch._record_health("ats", ok=True, outcome="success", counts={})
+    assert len(dispatch.db.calls) == 3
+
+
+# ------------------------------------------------------------------ non-blocking handoff
+def test_a_full_handoff_does_not_block_the_broker(monkeypatch):
+    monkeypatch.setattr(Config, "DISPATCH_HANDOFF_PUT_TIMEOUT_S", 0.0, raising=False)
+    import queue as queue_mod
+    from concurrent.futures import Future
+    dispatch = _dispatcher()
+    dispatch.handoff = queue_mod.Queue(maxsize=1)
+    dispatch.handoff.put("full")
+    future = Future()
+    future.set_result("fetched")
+    dispatch._futures = {future: _unit()}
+    started = time.perf_counter()
+    assert dispatch._collect_finished() is False
+    assert time.perf_counter() - started < 0.05
+    assert future in dispatch._futures                    # kept, handed over next pass
+    assert dispatch._next_wake_delay() == pytest.approx(0.01)
+    dispatch.handoff.get()
+    assert dispatch._collect_finished() is True and dispatch._futures == {}
