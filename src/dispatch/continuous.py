@@ -784,20 +784,33 @@ class ContinuousDispatcher:
             if not self._collect_finished(force=True):
                 self.stop_event.wait(0.05)
 
+    def _multi_start_attempts(self):
+        configured = int(getattr(Config, "DISPATCH_MULTI_START_ATTEMPTS", 0))
+        return configured if configured > 0 else max(1, 2 * len(self._lanes))
+
     def _dispatch_once(self):
-        """One broker pass: collect results, start byte waiters, then one lane head."""
+        """One broker pass: collect results, start byte waiters, then lane heads.
+
+        A refused head (route full, start gap not due, no bytes) is parked and the pass goes on
+        to the next lane, up to ``_multi_start_attempts()`` selections.  Parked heads carry a
+        ``blocked_until`` and empty lanes an ``idle_until``, so neither is selected or claimed
+        again within the same pass; every start still passes every admission gate.
+        """
         self._maybe_sample_host_cpu()
         progressed = self._collect_finished()
         if self._admit_byte_waiters():
             progressed = True
-        if len(self._futures) < self.max_workers:
+        for _attempt in range(self._multi_start_attempts()):
+            if len(self._futures) >= self.max_workers:
+                break
             unit = self._next_unit()
-            if unit is not None:
-                if self._admit(unit):
-                    self._start(unit)
-                    progressed = True
-                else:
-                    self._park(unit)
+            if unit is None:
+                break
+            if self._admit(unit):
+                self._start(unit)
+                progressed = True
+            else:
+                self._park(unit)
         return progressed
 
     def _maybe_sample_host_cpu(self):

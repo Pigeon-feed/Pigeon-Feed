@@ -136,6 +136,18 @@ a route gap does not keep bytes idle. When a lane's waiter list is full, the nex
 stays at the lane head as before. A clean stop releases every waiter's lease. Never-served lanes use their first-ready time for the service-gap guarantee,
 so startup traffic cannot starve a newly introduced low-weight lane.
 
+### Several starts per broker pass
+
+A broker pass keeps selecting after a refusal, up to `DISPATCH_MULTI_START_ATTEMPTS` selections
+(automatic = 2 x lanes). Before 2026-09-27 a pass started at most one unit, so a head refused by its
+route (in-flight full, start gap not due) or by bytes ended the pass while other lanes could have
+started; the load lab measured 10.4k -> 16-17k units/h on a cold start from this alone. Every start
+still passes every admission gate: the refused head is parked with `blocked_until` and an empty lane
+has `idle_until`, so neither is selected or claimed again in the same pass. A property test runs
+the real token contracts under multi-start and checks Wellfound (one per 30 s, one in flight), each
+phone (one in flight, 1.6 s apart), ATS vendor in-flight and 0.25 s gaps, and the global and direct
+contracts at grant time. `DISPATCH_MULTI_START_ATTEMPTS=1` restores one start per pass.
+
 ### The writer: CPU duty, backstop, health and handoff
 
 The single processor (writer) sleeps as required to keep its **own** CPU within

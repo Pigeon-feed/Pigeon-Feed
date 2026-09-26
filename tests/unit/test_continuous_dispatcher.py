@@ -867,3 +867,171 @@ def test_a_full_handoff_does_not_block_the_broker(monkeypatch):
     assert dispatch._next_wake_delay() == pytest.approx(0.01)
     dispatch.handoff.get()
     assert dispatch._collect_finished() is True and dispatch._futures == {}
+
+
+# ------------------------------------------------------------------ multi-start
+def _recording_dispatcher(monkeypatch):
+    dispatch = _dispatcher()
+    started = []
+
+    def start(unit):
+        dispatch._mark_started(unit)
+        started.append(unit)
+    monkeypatch.setattr(dispatch, "_start", start)
+    monkeypatch.setattr("src.dispatch.continuous.health.claim_rate_bundle",
+                        lambda *args, **kwargs: (True, 0.0))
+    return dispatch, started
+
+
+def test_a_refused_head_does_not_end_the_pass(monkeypatch):
+    """Load lab: one start per pass let a refused head stop every other lane."""
+    monkeypatch.setattr(Config, "DISPATCH_MULTI_START_ATTEMPTS", 0, raising=False)
+    dispatch, started = _recording_dispatcher(monkeypatch)
+    dispatch._inflight["listing:wellfound"] = 1            # Wellfound route already full
+    wellfound = Lane("wellfound-broad", 5,
+                     lambda: _unit("wellfound-broad", route_key="listing:wellfound"), 45)
+    indeed = Lane("indeed", 2, lambda: _unit("indeed"), 20)
+    dispatch._lanes = [wellfound, indeed]
+    dispatch._dispatch_once()
+    assert [unit.lane for unit in started][:1] == ["indeed"]
+    assert wellfound.ready is not None and wellfound.ready.blocked_on == "route"
+
+
+def test_selections_per_pass_are_bounded(monkeypatch):
+    monkeypatch.setattr(Config, "DISPATCH_MULTI_START_ATTEMPTS", 0, raising=False)
+    dispatch, started = _recording_dispatcher(monkeypatch)
+    claims = []
+
+    def claim():
+        claims.append(1)
+        return _unit("indeed")
+    dispatch._lanes = [Lane(f"l{i}", 1, claim, 30) for i in range(3)]
+    dispatch._dispatch_once()
+    assert len(started) == 2 * 3                          # automatic: 2 x lanes
+    assert len(claims) <= 2 * 3 + 3
+
+
+def test_multi_start_stops_at_the_worker_ceiling(monkeypatch):
+    monkeypatch.setattr(Config, "DISPATCH_MULTI_START_ATTEMPTS", 50, raising=False)
+    dispatch, started = _recording_dispatcher(monkeypatch)
+    dispatch.max_workers = 4
+    monkeypatch.setattr(dispatch, "_start",
+                        lambda unit: (dispatch._futures.__setitem__(object(), unit),
+                                      started.append(unit)))
+    dispatch._lanes = [Lane("l", 1, lambda: _unit("indeed"), 30)]
+    dispatch._dispatch_once()
+    assert len(started) == 4
+
+
+def test_multi_start_kill_switch_starts_one_unit_per_pass(monkeypatch):
+    monkeypatch.setattr(Config, "DISPATCH_MULTI_START_ATTEMPTS", 1, raising=False)
+    dispatch, started = _recording_dispatcher(monkeypatch)
+    dispatch._lanes = [Lane(f"l{i}", 1, lambda: _unit("indeed"), 30) for i in range(3)]
+    dispatch._dispatch_once()
+    assert len(started) == 1
+
+
+def test_an_idle_pass_claims_each_empty_lane_once(monkeypatch):
+    monkeypatch.setattr(Config, "DISPATCH_MULTI_START_ATTEMPTS", 0, raising=False)
+    monkeypatch.setattr(Config, "DISPATCH_IDLE_LANE_BACKOFF_S", 1.0, raising=False)
+    dispatch, _started = _recording_dispatcher(monkeypatch)
+    lanes = [_counting_lane(f"e{i}") for i in range(14)]
+    dispatch._lanes = [lane for lane, _calls in lanes]
+    for _ in range(50):
+        dispatch._dispatch_once()
+    assert all(len(calls) == 1 for _lane, calls in lanes)
+
+
+def test_every_route_envelope_holds_under_multi_start(monkeypatch):
+    """Property test on the REAL token contracts (durable SQLite rate bundles).
+
+    Many lanes compete for the same routes for ~3 s with multi-start on.  Every recorded start
+    must respect: Wellfound one per 30 s and one in flight, each phone one in flight and 1.6 s
+    apart, ATS vendor in-flight limits and 0.25 s per-host gap, the 0.05 s global gap and the
+    direct request rate.
+    """
+    import random
+    from src.dispatch.continuous import PhoneAllocation
+    monkeypatch.setattr(Config, "DISPATCH_MULTI_START_ATTEMPTS", 0, raising=False)
+    monkeypatch.setattr(Config, "DISPATCH_IDLE_LANE_BACKOFF_S", 0.0, raising=False)
+    rng = random.Random(7)
+    dispatch = _dispatcher()
+    monkeypatch.setattr(dispatch, "_phone_allocation",
+                        lambda now=None: PhoneAllocation(950, 300, 500, 142, 2, 1.0))
+    starts, live, grants = [], [], []
+    from src.registry import health as health_mod
+    real_bundle = health_mod.claim_rate_bundle
+
+    def recording_bundle(claims, now=None):
+        allowed, wait = real_bundle(claims, now=now)
+        if allowed:
+            grants.append((now, [claim["scope_id"] for claim in claims]))
+        return allowed, wait
+    monkeypatch.setattr("src.dispatch.continuous.health.claim_rate_bundle", recording_bundle)
+
+    def start(unit):
+        dispatch._mark_started(unit)
+        starts.append((time.time(), unit.route, unit.route_key))
+        live.append((time.time() + rng.uniform(0.05, 0.6), unit))
+    monkeypatch.setattr(dispatch, "_start", start)
+
+    def finish_some():
+        now = time.time()
+        for item in [item for item in live if item[0] <= now]:
+            live.remove(item)
+            dispatch._mark_finished(item[1])
+            dispatch.bytes.release(item[1].byte_reservation)
+
+    def phone(lane, label, provider):
+        return lambda: Unit(lane, lane, object(), False, "phone",
+                            f"phone:{label}:{provider}", lambda: None, provider=provider)
+    lanes = [
+        Lane("wellfound-broad", 5, lambda: _unit("wellfound-broad",
+                                                 route_key="listing:wellfound"), 45),
+        Lane("wellfound-role", 1, lambda: _unit("wellfound-role",
+                                                route_key="listing:wellfound"), 150),
+        Lane("linkedin", 4, phone("linkedin", "p1", "linkedin"), 10),
+        Lane("linkedin-detail", 5, phone("linkedin-detail", "p2", "linkedin"), 8),
+        Lane("naukri", 2, phone("naukri", rng.choice(["p1", "p2"]), "naukri"), 30),
+        Lane("indeed", 2, lambda: _unit("indeed", route_key="direct:indeed"), 20),
+        Lane("internshala", 2, lambda: _unit("internshala",
+                                             route_key="listing:internshala"), 20),
+    ]
+    for vendor in ("gh", "lv", "as", "wk"):
+        lanes.append(Lane(f"ats-{vendor}", 6,
+                          lambda v=vendor: _unit("ats", route_key=f"ats:{v}",
+                                                 estimated_bytes=4 * 1024 * 1024), 10))
+    dispatch._lanes = lanes
+    peak = defaultdict(int)
+    ends = time.time() + 3.0
+    while time.time() < ends:
+        finish_some()
+        dispatch._dispatch_once()
+        for key, value in dispatch._inflight.items():
+            peak[key] = max(peak[key], value)
+        time.sleep(0.005)
+
+    def times(pred):
+        return sorted(at for at, route, key in starts if pred(route, key))
+
+    def min_gap(values):
+        return min((b - a for a, b in zip(values, values[1:])), default=float("inf"))
+    tolerance = 0.002
+    assert len(times(lambda r, k: k == "listing:wellfound")) <= 1
+    assert peak["listing:wellfound"] <= 1
+    for label in ("p1", "p2"):
+        assert min_gap(times(lambda r, k, l=label: k.startswith(f"phone:{l}:"))) >= 1.6 - tolerance
+        assert peak[f"phone:{label}"] <= 1
+    for vendor, limit in (("gh", 4), ("as", 4), ("wk", 4), ("lv", 2)):
+        assert peak[f"ats:{vendor}"] <= limit
+        assert min_gap(times(lambda r, k, v=vendor: k == f"ats:{v}")) >= 0.25 - tolerance
+    everything = times(lambda r, k: True)
+    # Global smoothing and the direct rate are token contracts: check them at grant time.  The
+    # recorded start time adds the admission bookkeeping, a few ms of noise per start.
+    granted = sorted(at for at, scopes in grants if "dispatcher:global-start" in scopes)
+    assert min_gap(granted) >= Config.DISPATCH_GLOBAL_START_GAP_S - 1e-6
+    direct_grants = sorted(at for at, scopes in grants if "dispatcher:direct" in scopes)
+    assert min_gap(direct_grants) >= 1.0 / Config.DISPATCH_DIRECT_REQUESTS_PER_SECOND - 1e-6
+    direct = times(lambda r, k: r == "direct")
+    assert len(direct) <= 3.0 * Config.DISPATCH_DIRECT_REQUESTS_PER_SECOND + 2
+    assert len(everything) >= 20, "multi-start should keep the routes busy"

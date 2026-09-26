@@ -288,6 +288,10 @@ class Config:
     # broker ran ~233 SQLite claim transactions per second while idle (load lab).  New work on
     # an idle lane starts at most this much later.  Kill switch: 0 = claim on every pass.
     DISPATCH_IDLE_LANE_BACKOFF_S = _float_env("DISPATCH_IDLE_LANE_BACKOFF_S", 1.0)
+    # Selections per broker pass.  One start per pass let a refused lane head (route full, start
+    # gap not due) end the pass while other lanes could start (load lab cold start: 10.4k ->
+    # 16-17k units/h).  0 = automatic (2 x number of lanes); 1 = the old single start.
+    DISPATCH_MULTI_START_ATTEMPTS = _int_env("DISPATCH_MULTI_START_ATTEMPTS", 0)
     # How often the dispatcher samples host CPU (busy, steal) from /proc/stat.
     DISPATCH_HOST_CPU_SAMPLE_S = 15.0
     DISPATCH_DECODED_BYTES = 32 * 1024 * 1024
