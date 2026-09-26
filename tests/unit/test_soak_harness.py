@@ -153,3 +153,22 @@ def test_report_rejects_interrupted_manifest(tmp_path):
     run_dir = _write_bundle(tmp_path, state="invalid/interrupted")
     with pytest.raises(ValueError, match="did not complete"):
         report.validate_bundle(run_dir)
+
+
+def test_age_gauges_report_the_worst_lane_not_a_sum(monkeypatch):
+    """Release soak: 16,120 s "oldest due age" was the sum of 14 lane ages."""
+    body = "\n".join([
+        "# TYPE feed_queue_oldest_due_age_seconds gauge",
+        'feed_queue_oldest_due_age_seconds{provider="a",lane="x"} 100.0',
+        'feed_queue_oldest_due_age_seconds{provider="b",lane="y"} 700.0',
+        'feed_queue_oldest_due_age_seconds{provider="c",lane="z"} 0.0',
+        'feed_queue_units{provider="a",lane="x",state="runnable"} 3.0',
+        'feed_queue_units{provider="b",lane="y",state="runnable"} 4.0',
+    ])
+    monkeypatch.setattr(monitor, "http_get", lambda url, timeout=5: (200, body, ""))
+    values, error, status = monitor.metrics(
+        "http://feed/metrics",
+        ("feed_queue_oldest_due_age_seconds", "feed_queue_units"))
+    assert (error, status) == ("", 200)
+    assert values["feed_queue_oldest_due_age_seconds"] == 700.0
+    assert values["feed_queue_units"] == 7.0

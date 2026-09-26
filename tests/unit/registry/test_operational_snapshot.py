@@ -123,3 +123,19 @@ def test_enabled_flags_are_independent_across_provider_families(reg, monkeypatch
     assert data["enabled"][("indeed", "listing")] == 1
     assert data["enabled"][("linkedin", "detail")] == 1
     assert data["enabled"][("internshala", "listing")] == 0
+
+
+def test_finished_detail_rows_are_terminal_and_do_not_age_the_queue(reg):
+    """Release soak: only four terminal names were hard-coded here, so rows finished as
+    complete_with_experience / complete_checked_unstated / posting_gone counted as runnable
+    and their old next_attempt_at drove the oldest-due age."""
+    from src.registry import detail_work
+    for index, state in enumerate(sorted(detail_work.TERMINAL)):
+        key = detail_work.enqueue("linkedin", f"li:{index}", "fp", {"n": index}, now=100)
+        detail_work.settle(key, state, now=150)
+    open_key = detail_work.enqueue("linkedin", "li:open", "fp", {"n": "open"}, now=900)
+    data = snapshot.build(now=1000)
+    assert data["queue"][("linkedin", "detail", "terminal")] == len(detail_work.TERMINAL)
+    assert data["queue"][("linkedin", "detail", "runnable")] == 1
+    assert data["oldest_due"][("linkedin", "detail")] == 100
+    assert open_key

@@ -209,7 +209,12 @@ def metrics(url, wanted):
         if base not in wanted:
             continue
         try:
-            out[base] = out.get(base, 0.0) + float(value)
+            if base.endswith("_age_seconds"):
+                # An age gauge is per lane; the worst lane is the answer.  A sum of 14 lane
+                # ages is not an age of anything (16,120 s was reported that way).
+                out[base] = max(out.get(base, float("-inf")), float(value))
+            else:
+                out[base] = out.get(base, 0.0) + float(value)
             if base == "bot_alerts_sent_total":
                 labels = dict(re.findall(r'(\w+)="([^"]*)"', name))
                 channel = labels.get("channel") or labels.get("surface")

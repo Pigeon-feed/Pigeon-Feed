@@ -52,6 +52,11 @@ read approximately every 60 seconds. It covers:
 
 The snapshot distinguishes `runnable`, `leased`, `retry_wait`, `not_due`, and `terminal`. Oldest due
 age is calculated from `next_poll_at`/`next_attempt_at`, so a never-polled target is truthfully late.
+Detail rows use the ledger's own `detail_work.TERMINAL` set for both the state and the oldest-due
+filter. A hand-copied list once missed `complete_with_experience`, `complete_checked_unstated` and
+`posting_gone`, so finished rows counted as runnable and their old retry time became the oldest
+due age. `feed_queue_oldest_due_age_seconds` is one gauge per lane; the soak monitor reports the
+largest lane value (the worst lane), never a sum across lanes.
 The full value set is built before metrics are changed. If the read fails, the previous complete
 snapshot stays exposed and `feed_registry_snapshot_completed_timestamp_seconds` ages. Successful
 replacement clears vanished bounded label children, preventing a target from appearing in both its

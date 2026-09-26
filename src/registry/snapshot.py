@@ -168,15 +168,18 @@ def build(*, now=None):
         legacy["oldest_due"][adapter] = (
             max(0, now - total["min_due"]) if total["min_due"] is not None else 0)
 
-    # Required detail debt.
-    terminal = "state IN ('complete','complete_empty','permanent_failure','freshness_expired')"
+    # Required detail debt.  The terminal set comes from the ledger itself: a hand-copied list
+    # missed complete_with_experience / complete_checked_unstated / posting_gone, so finished
+    # rows counted as runnable and their old next_attempt_at became the "oldest due" age.
+    from src.registry.detail_work import TERMINAL as DETAIL_TERMINAL
+    terminal_list = ",".join(f"'{state}'" for state in sorted(DETAIL_TERMINAL))
+    terminal = f"state IN ({terminal_list})"
     detail_state = _state_sql("next_attempt_at", active="1", terminal=terminal,
                               lease="lease_until",
                               retry="CASE WHEN state='retry_wait' THEN next_attempt_at ELSE 0 END")
     for row in conn.execute(
             f"SELECT provider,{detail_state} state,COUNT(*) n,"
-            "MIN(CASE WHEN next_attempt_at<=:now AND state NOT IN "
-            "('complete','complete_empty','permanent_failure','freshness_expired') "
+            f"MIN(CASE WHEN next_attempt_at<=:now AND state NOT IN ({terminal_list}) "
             "THEN next_attempt_at END) due_at FROM detail_work GROUP BY 1,2", {"now": now}):
         add_queue(row["provider"], "detail", row["state"], row["n"], row["due_at"])
 
