@@ -760,6 +760,16 @@ class ContinuousDispatcher:
             return next((unit for unit in units if unit.blocked_on == "bytes" and
                          now - unit.byte_wait_since >= grace), None)
 
+        max_wait = float(getattr(Config, "DISPATCH_BYTE_WAITER_MAX_S", 240.0))
+        for lane, unit in list(waiting):
+            if now - unit.byte_wait_since >= max_wait:
+                lane.byte_waiters.remove(unit)
+                waiting.remove((lane, unit))
+                unit.release()
+                logger.warning("Byte waiter released before its lease expired", extra={
+                    "event": "dispatcher_byte_waiter_released", "service": "Dispatcher",
+                    "lane": unit.lane, "provider": unit.provider,
+                    "waited_s": round(now - unit.byte_wait_since, 1)})
         holder = holder_of(unit for _lane, unit in waiting)
         for lane, unit in waiting:
             if len(self._futures) >= self.max_workers:

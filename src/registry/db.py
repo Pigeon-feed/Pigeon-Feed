@@ -464,6 +464,10 @@ def bootstrap_schema(conn=None):
         conn.execute("ALTER TABLE board_scan_generations ADD COLUMN terminal_result TEXT")
     except sqlite3.OperationalError:
         pass
+    # Must run for BOTH board tables on every start.  becfa70 accidentally nested this loop
+    # inside the `except` above, so an existing production registry never gained these
+    # columns on ats_boards and the recovery query below failed at startup.
+    for table in (ATS_TABLE, WORKDAY_TABLE):
         for column, ddl in (("recovery_pending", "INTEGER NOT NULL DEFAULT 0"),
                             ("first_observed_at", "INTEGER"),
                             ("lease_owner", "TEXT"),
@@ -529,19 +533,29 @@ def bootstrap_schema(conn=None):
         )
     # A classification-contract change needs one real observation. Release those first visits
     # at exactly 1,800/hour (one every two seconds), not as an all-at-once startup wave.
+    # Vendors (ATS) / hosts (Workday) are interleaved across the window, as in cold recovery:
+    # `ORDER BY id` alone put every Ashby board first and made the other vendors wait hours.
     from src.registry.contracts import INDIA_CLASSIFICATION_VERSION
     recovery_now = int(time.time())
-    for table in (ATS_TABLE, WORKDAY_TABLE):
+    for table, group_column in ((ATS_TABLE, "ats"), (WORKDAY_TABLE, "host")):
         pending = conn.execute(
-            f"SELECT id FROM {table} WHERE is_active=1 AND recovery_pending=0 "
+            f"SELECT id, LOWER(COALESCE({group_column},'')) FROM {table} "
+            "WHERE is_active=1 AND recovery_pending=0 "
             "AND COALESCE(classification_version,'')!=? ORDER BY id",
             (INDIA_CLASSIFICATION_VERSION,),
         ).fetchall()
-        for index, row in enumerate(pending):
+        sizes = {}
+        for _id, group in pending:
+            sizes[group] = sizes.get(group, 0) + 1
+        window = len(pending) * 2
+        seen = {}
+        for board_id, group in pending:
+            position = seen.get(group, 0)
+            seen[group] = position + 1
             conn.execute(
                 f"UPDATE {table} SET recovery_pending=1, etag=NULL, validator_scope=NULL, "
                 "next_poll_at=? WHERE id=?",
-                (recovery_now + index * 2, row[0]),
+                (recovery_now + int(window * position / sizes[group]), board_id),
             )
     conn.commit()
 

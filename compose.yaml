@@ -2,7 +2,7 @@ services:
   server:
     container_name: pigeon_feed
     restart: always
-    # CI/CD: the OCI server PULLS this pre-built arm64 image (built by GitHub Actions) so it
+    # CI/CD: the OCI server PULLS this pre-built amd64 image (built by GitHub Actions) so it
     # never builds on the 1GB box. `build:` stays for local dev (`docker compose build`).
     image: ghcr.io/pigeon-feed/pigeon-feed:${IMAGE_TAG:-latest}
     build:
@@ -25,8 +25,10 @@ services:
     logging:
       driver: "json-file"
       options:
-        max-size: "10m"
-        max-file: "3"
+        # ~5 MB/h at INFO in the release soak: 50 MB x 5 keeps about two days on the box
+        # (10 MB x 3 kept only ~6 hours; older lines exist only in Loki).
+        max-size: "50m"
+        max-file: "5"
 
   # Phase 3c: promtail RETIRED. Log shipping (and metrics scraping) is now handled by the
   # host-native Grafana Alloy service (/etc/alloy/config.alloy) — see feed/config.alloy.

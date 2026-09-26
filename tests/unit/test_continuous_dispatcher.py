@@ -444,3 +444,21 @@ def test_degraded_unit_without_adapter_cause_still_names_its_target(monkeypatch,
     record = next(r for r in caplog.records
                   if getattr(r, "event", "") == "dispatcher_unit_degraded")
     assert record.target_id == "acme/external" and record.failure_kind == "unknown"
+
+
+def test_a_long_byte_waiter_returns_its_claim_before_the_lease_expires(monkeypatch):
+    """Board leases (300 s) are not renewed. A waiter that kept its claim longer could be
+    claimed again by the dispatcher and fetched twice."""
+    released = []
+    ashby = Unit("ats", "ats", object(), False, "direct", "ats:as",
+                 lambda: released.append("as"), estimated_bytes=8)
+    dispatch, started = _byte_lane_dispatcher(monkeypatch, 10, [ashby])
+    assert dispatch.bytes.try_acquire(6)
+    dispatch._dispatch_once()
+    lane = dispatch._lanes[0]
+    assert lane.byte_waiters == [ashby]
+
+    ashby.byte_wait_since -= Config.DISPATCH_BYTE_WAITER_MAX_S + 1
+    dispatch._admit_byte_waiters()
+    assert lane.byte_waiters == [] and released == ["as"] and started == []
+    assert Config.DISPATCH_BYTE_WAITER_MAX_S < 300

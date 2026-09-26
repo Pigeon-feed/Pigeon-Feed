@@ -283,6 +283,10 @@ class Config:
     # unit cannot starve behind a stream of small ones.
     DISPATCH_LANE_BYTE_WAITERS = 2
     DISPATCH_BYTE_HOLD_AFTER_S = 2.0
+    # Board claims hold a 300 s lease that nothing renews.  A unit still waiting for bytes after
+    # this long gives its claim back (the board stays due and is claimed again), so its lease
+    # can never expire while it waits and cause a second, duplicate fetch of the same board.
+    DISPATCH_BYTE_WAITER_MAX_S = 240.0
     DISPATCH_PROCESSOR_CPU_DUTY = 0.10
     PROVIDER_BREAKER_EVIDENCE_WINDOW_S = 300
     JOBSPY_CATCHUP_MAX_HOURS = 14 * 24

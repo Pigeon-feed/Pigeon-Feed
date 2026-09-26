@@ -2,7 +2,7 @@
 
 CI runs on every push/PR (`.github/workflows/ci.yml`): requirements-drift check + full test
 suite. Deploy is **manual** (`.github/workflows/deploy.yml`, `workflow_dispatch`): build a
-linux/arm64 image → push to GHCR → SSH to the OCI box → `docker compose pull && up` gated on
+linux/amd64 image → push to GHCR → SSH to the OCI box → `docker compose pull && up` gated on
 the `/metrics` healthcheck.
 
 ## One-time setup
@@ -23,9 +23,11 @@ the `/metrics` healthcheck.
 - Docker + `docker compose` v2 installed; the SSH user is in the `docker` group.
 - The repo cloned at `OCI_DEPLOY_DIR` (the deploy does a best-effort `git pull` to keep
   `compose.yaml` current) with a `.env` alongside it.
-- `.env` holds runtime config NOT in OCI Vault: `LOKI_URL/LOKI_USER/LOKI_PASSWORD` (if any
-  still used), `METRICS_PORT` (default 9109), and the enable flags (below). Feed self-hydrates
-  its secrets (Mongo/Groq/etc.) from OCI Vault at runtime via Instance Principal.
+- The container does **not** read `.env`: `compose.yaml` passes only `OCI_SECRET_ID`,
+  `DEVELOPMENT_MODE`, `METRICS_PORT` and `REGISTRY_DB_PATH`, and `.dockerignore` excludes `.env`.
+  Every secret, every enable flag and every `PROXY_URL_*` must be in the OCI Vault bundle, which
+  the feed loads at startup via Instance Principal. The Vault parser reads one `KEY=VALUE` per
+  line, so a list (for example Groq keys) must be one comma-separated line, never multi-line.
 - Make the GHCR package readable by `GHCR_USER`, or make it public.
 
 ## Deploy
@@ -34,7 +36,7 @@ pushes `:latest` + `:<sha>`, deploys `:<sha>`, and fails if the container isn't 
 
 ## Post-deploy (manual, per-release as needed)
 
-**1. Enable flags** (in `.env` / OCI Vault, then re-run the deploy or `docker compose up -d`).
+**1. Enable flags** (in the OCI Vault bundle, then re-run the deploy).
 All default OFF so a deploy is inert until set:
 - `DELIVERY_ENABLED=1` + per-source `*_ENABLED` / `*_DELIVER` (ATS_INGESTER_ENABLED, JOBSPY_ENABLED, …).
 - Phase 2: nothing to flip (quality gate + embedding are always-on best-effort).
@@ -51,18 +53,30 @@ the live DB (dev first):
 `LOKI_*` env, then `systemctl restart alloy`. Promtail is already retired from `compose.yaml`.
 
 **4. Board registry (ATS/Workday SQLite polling engine)** — lives on the `registry_data`
-Docker volume at `/app/data/registry.db` (auto-created by `docker compose`), so a redeploy does
-NOT wipe it. On first run with `ATS_INGESTER_ENABLED` / `WORKDAY_ENABLED` set, it
+Docker volume at `/app/data/registry.db`, so a redeploy does NOT wipe it. The volume is
+`external` in `compose.yaml`; the deploy workflow finds the live volume name and exports it as
+`REGISTRY_VOLUME_NAME`. On first run with `ATS_INGESTER_ENABLED` / `WORKDAY_ENABLED` set, it
 **auto-bootstraps** from the existing Mongo `ats_boards` / `workday_boards` catalog — no manual
 migration. BigQuery is the (future) quarterly seed refresh: run the BigQuery SQL, export it, then
 `python -m src.registry.import <kind> <file>` into the registry (the import CLI is finalized once
-the export format is decided — `upsert_seed` already implements the semantics). If the volume is
-ever lost, the registry simply re-bootstraps from Mongo on next start (the board catalog is safe
-in Mongo; only the live polling schedule re-warms over a few days).
+the export format is decided — `upsert_seed` already implements the semantics). The deploy preflight refuses to replace
+the container if the live volume is missing, empty or corrupt.
+
+**First deploy of this release on an existing registry:** startup adds new columns and gives
+every active board one recovery visit, released at 1,800 boards/hour with vendors interleaved.
+With ~20k active ATS boards that takes ~11 hours (~21 h at 38k), so ATS freshness is below normal
+for that window and `feed_registry_oldest_check_age_seconds` can look red. Deploy at a quiet time.
+
+**If the volume is lost (cold registry):** the feed refuses to start (`cold_registry_detected`)
+so an empty registry is never adopted by accident. To recover deliberately: set
+`REGISTRY_ALLOW_COLD_RECOVERY=1` in Vault, deploy/restart once, wait for
+`Cold registry recovery authorized` in the logs, then remove the flag again. Recovery releases
+1,800 first visits per hour, vendors interleaved.
 
 ## Notes
-- The image is built **arm64** (QEMU on the x86 runner) — the first build is slow but cached
-  (`type=gha`). Deleting torch/sentence-transformers (done) keeps it lean.
+- The image is built **linux/amd64** (the OCI box is x86_64) and cached (`type=gha`). Deleting torch/sentence-transformers (done) keeps it lean.
 - The server **pulls** the image; it never builds on the 2 GB box.
 - Rollback: re-run the deploy workflow pointing at an earlier tag, or on the box
-  `IMAGE_TAG=<old-sha> docker compose up -d`.
+  `REGISTRY_VOLUME_NAME=$(docker inspect pigeon_feed --format '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{.Name}}{{end}}{{end}}') IMAGE_TAG=<old-sha> docker compose up -d`.
+  Without `REGISTRY_VOLUME_NAME`, compose fails with "external volume not found" (safe, but
+  the rollback does not happen). The older image ignores the extra registry columns.
