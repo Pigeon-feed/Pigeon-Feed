@@ -235,6 +235,8 @@ and `DISPATCHER_ENABLED=0` rollback.
 | `DISPATCH_PROCESS_CPU_CEILING` | `0.5` (env/Vault) | Backstop: the writer pauses (max 2 s per unit) while the whole process used more CPU-seconds per second than this over `DISPATCH_PROCESS_CPU_WINDOW_S` (60 s). `0` = off. |
 | `DISPATCH_HEALTH_COALESCE_S` | `30` (env/Vault) | Repeated identical source-health writes are deferred up to this long per source; failures and changes are written at once. `0` = every unit. |
 | `DISPATCH_HANDOFF_PUT_TIMEOUT_S` | `0` (env/Vault) | How long the broker may block handing a result to a busy writer. `0` = never (was 0.1 s, which stalled starts 13-50% of the time under load). |
+| `DISPATCH_SELECTOR` | `wfq` (env/Vault) | Lane selection: `wfq` = weighted fair queueing (shares follow lane weights, 1 cost per unit); `deadline` = the old earliest-deadline rule (kill switch). |
+| `DISPATCH_URGENT_EXPIRY_S` | `0` (env/Vault) | Optional: scan/board-page work expiring within this many seconds may win, at most every other pick. `0` = off (never exercised in the load lab). |
 | `DISPATCH_MULTI_START_ATTEMPTS` | `0` (env/Vault) | Lane selections per broker pass after refusals. `0` = automatic (2 x lanes); `1` = the old one start per pass (kill switch). |
 | `DISPATCH_IDLE_LANE_BACKOFF_S` | `1.0` (env/Vault) | Kill switch at `0`. A lane whose claim was empty is not claimed again for this long (was every pass: ~233 registry transactions/s while idle). New work on an idle lane starts at most this much later. |
 | `DISPATCH_IDLE_SLEEP_S` | `0.05` | Broker sleep when no timer is pending (was `0.01`, but code clamped it to 0.05). |

@@ -292,6 +292,15 @@ class Config:
     # gap not due) end the pass while other lanes could start (load lab cold start: 10.4k ->
     # 16-17k units/h).  0 = automatic (2 x number of lanes); 1 = the old single start.
     DISPATCH_MULTI_START_ATTEMPTS = _int_env("DISPATCH_MULTI_START_ATTEMPTS", 0)
+    # Lane selection.  "wfq": weighted fair queueing on each lane's virtual finish (one unit =
+    # cost 1, so shares follow lane weights).  "deadline": the old rule, earliest deadline first,
+    # which let every overdue board/detail unit beat every scan unit (scan units carry a future
+    # expiry) and pinned scan lanes at their service-gap floors.  Kill switch: "deadline".
+    DISPATCH_SELECTOR = (os.getenv("DISPATCH_SELECTOR") or "wfq").strip().lower()
+    # Scan/board-page work expiring within this many seconds may jump the WFQ order, at most on
+    # every other pick.  0 = off (default): never exercised by the load lab, and after a cold
+    # start many generations expire together.
+    DISPATCH_URGENT_EXPIRY_S = _float_env("DISPATCH_URGENT_EXPIRY_S", 0.0)
     # How often the dispatcher samples host CPU (busy, steal) from /proc/stat.
     DISPATCH_HOST_CPU_SAMPLE_S = 15.0
     DISPATCH_DECODED_BYTES = 32 * 1024 * 1024

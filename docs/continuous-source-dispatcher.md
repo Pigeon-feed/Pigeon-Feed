@@ -27,7 +27,7 @@ attached to the smallest durable unit instead of blocking a whole provider batch
 
 ```text
 SQLite due indexes
-  -> deadline/service-gap/weighted lane selection
+  -> service-gap floor, then weighted fair queueing (WFQ) lane selection
   -> route + byte admission
   -> shared request executor (max 32)
   -> two-result handoff
@@ -68,26 +68,26 @@ The values live in [`src/config.py`](../src/config.py):
 | ATS vendor | 4 in flight; Lever 2; starts at least 250 ms apart |
 | Workday tenant | 1 in flight; starts at least 250 ms apart |
 | Indeed/Internshala/Unstop/Cutshort | 2 per provider; starts at least 250 ms apart |
-| Wellfound | 1 in flight; one start per 30 seconds; broad/residual weights 5:1 |
+| Wellfound | 1 in flight; one start per 30 seconds; broad/role weights 5:5 |
 
-### Wellfound role-lane capacity (open founder decision)
+### Wellfound role-lane capacity (resolved 2026-09-27)
 
 The 30-second Wellfound start gap is a fixed safety envelope (DataDome-protected site; no
 production transport soak has been run yet), so it was not changed. Its capacity numbers:
 
 - 120 Wellfound page starts per hour in total, shared by the broad and role lanes;
-- the 5:1 weights give the role lane about 1/6 of the starts (about 20/hour), and its 150-second
-  service gap guarantees at most about 24/hour when broad work is always ready;
+- under the old deadline-first selector the weights were only a tie-break, and the role lane lived
+  on its 150-second service gap (about 24/hour); even under WFQ, 5:1 weights would give it about
+  20/hour whenever broad also had work;
 - 515 official role roots on the 24-hour cadence need about 21.5 page-one starts per hour, before
   any continuation pages;
 - after the release-soak cold start, 508 role pages were pending. With about 0-2.5 spare starts
   per hour, that queue cannot drain while the broad lane is busy.
 
-The role lane uses all 120 starts per hour whenever the broad lane has nothing due (lanes without
-ready work do not block others), so the shortfall shows mainly after cold starts and broad
-generation boundaries. Options for the founder: raise the role weight (moves starts from broad to
-role; total site traffic unchanged), shorten the role service gap, or accept a longer role cadence.
-Shortening the 30-second gap itself needs production evidence that Wellfound tolerates it.
+Resolution: the WFQ selector makes weights real, and broad and role now have equal weights (5:5).
+When both have work each gets about 60 of the 120 starts per hour, above either lane's ~36/hour
+demand; when one is empty the other takes the whole route. Total Wellfound traffic is unchanged.
+Shortening the 30-second gap itself still needs production evidence that Wellfound tolerates it.
 | each healthy phone | 1 in flight; 475 requests/hour plus the configured pace gap |
 | phone work classes | dynamic LinkedIn-query/detail reservations plus a protected Naukri share |
 | Naukri on each phone | its separate persisted per-route hourly safety cap |
@@ -113,11 +113,24 @@ generation. Page one is the only recurring root. Page two and later are continua
 that generation, not independently scheduled targets. One root cannot overlap itself, and a
 restart resumes the outstanding continuation.
 
-The selector combines:
+The selector (`DISPATCH_SELECTOR=wfq`, since 2026-09-27) combines:
 
-1. the unit's durable due/deadline time;
-2. a maximum service gap per lane, so a large queue cannot starve a smaller provider;
-3. weighted virtual finish cost, including expected request time and decoded bytes.
+1. a maximum service gap per lane (the floor), checked first, so a large queue cannot starve a
+   smaller provider;
+2. weighted fair queueing: the ready lane with the smallest virtual finish wins; each start adds
+   `1 / weight` to its lane. A lane that was empty re-joins at the current system virtual time, so
+   idle time is not saved up for a burst; only fair-share picks move system virtual time;
+3. an optional expiry override (`DISPATCH_URGENT_EXPIRY_S`, default 0 = off): scan or board-page
+   work expiring within the window may win, at most on every other pick.
+
+Why not the due/deadline time: board and detail units carry a past due time while scan and
+continuation units carry a future expiry, so deadline-first gave every pick to boards and pinned
+every scan lane at its floor (soak: Naukri exactly 120/h, Wellfound role 24/h). Intended shares
+when every lane has work and its route allows a start (weights): ATS 6, LinkedIn detail 5,
+Wellfound broad 5, Wellfound role 5, LinkedIn search 4, ATS detail 3, Workday 2, Workday detail 2,
+Internshala 2, Indeed 2, Naukri 2, Unstop 1, Cutshort 1. Route envelopes still cap each lane
+(Wellfound 120/h, phones 475/h each, Naukri's protected share), so a weight never raises traffic
+to a site. `DISPATCH_SELECTOR=deadline` restores the old rule and cost exactly.
 
 A unit refused by a rate or route gate remains attached to its lane until the exact next-ready
 time; it is not released and reclaimed in a polling loop. Other runnable lanes are inspected in the
@@ -208,7 +221,7 @@ widens its search window back to that watermark (bounded at 14 days), so a trans
 actually recovered. Legacy independently scheduled deep-page rows are retired once during
 dispatcher startup.
 
-Wellfound has two dispatcher lanes over the same route: five-weight broad India work and one-weight
+Wellfound has two dispatcher lanes over the same route, with equal weights: broad India work and
 official-role residual work. Its page-count range grows immediately but requires two complete,
 matching generations before it shrinks. Fetch-only mode completes the same durable work while
 skipping pipeline ingestion, which is the production-host transport gate before shadow ingestion.

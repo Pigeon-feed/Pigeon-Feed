@@ -54,6 +54,9 @@ class Unit:
     # exception counts once a fetch returns normally.
     retry: Optional[Callable[[str], Optional[str]]] = None
     on_fetch_ok: Optional[Callable[[], None]] = None
+    # When this unit's scan generation stops being useful (scan and board pages only; recurring
+    # boards and detail work have none).  Used only by the optional urgent-expiry override.
+    expire_at: Optional[float] = None
 
 
 @dataclass
@@ -184,6 +187,9 @@ class ContinuousDispatcher:
         # short backoff before the cap is reached again.
         self._board_fetch_errors = {}
         self._host_cpu_sampled_at = 0.0
+        # WFQ system virtual time: the tag of the last lane picked by fair-share order.
+        self._vtime = 0.0
+        self._last_pick_urgent = False
         # Health coalescing: source -> ((ok, outcome), monotonic time written); pending holds
         # the newest skipped write per source so it can be flushed later.
         self._health_written = {}
@@ -262,7 +268,9 @@ class ContinuousDispatcher:
         if Config.WELLFOUND_ENABLED or Config.WELLFOUND_FETCH_ONLY:
             lanes.extend([
                 Lane("wellfound-broad", 5, lambda: self._claim_wellfound("broad"), 45),
-                Lane("wellfound-role", 1, lambda: self._claim_wellfound("role"), 150),
+                # Equal weights: both lanes share one 120/h route; at 5:1 the role lane got
+                # ~20/h whenever broad also had work, below its ~36/h demand (515 roots/24 h).
+                Lane("wellfound-role", 5, lambda: self._claim_wellfound("role"), 150),
             ])
         return lanes
 
@@ -286,6 +294,7 @@ class ContinuousDispatcher:
             ingest_enabled=not fetch_only,
             provider="wellfound",
             retry=self._scan_retry(selected["work_id"]),
+            expire_at=float(selected.get("deadline_at") or 0) or None,
         )
 
     def _claim_board(self, kind):
@@ -318,7 +327,8 @@ class ContinuousDispatcher:
                 estimated_seconds=2.0,
                 estimated_bytes=4 * 1024 * 1024,
                 provider=provider,
-                retry=self._board_page_retry(page["work_id"]))
+                retry=self._board_page_retry(page["work_id"]),
+                expire_at=float(page.get("deadline_at") or 0) or None)
 
         rows = boards.claim_due_boards(kind, 1, owner=self.owner, lease_seconds=300)
         if not rows:
@@ -361,7 +371,8 @@ class ContinuousDispatcher:
                 estimated_seconds=2.0,
                 estimated_bytes=4 * 1024 * 1024,
                 provider=provider,
-                retry=self._board_page_retry(page["work_id"]))
+                retry=self._board_page_retry(page["work_id"]),
+                expire_at=float(page.get("deadline_at") or 0) or None)
 
         if kind == "ats":
             # Every tenant of one ATS vendor reaches the same public API host.  Company-slug
@@ -416,7 +427,8 @@ class ContinuousDispatcher:
                     lambda: scans.release(row["work_id"], owner=self.owner),
                     deadline_at=float(row.get("deadline_at") or time.time()),
                     estimated_seconds=2.0, estimated_bytes=1024 * 1024,
-                    provider=provider, retry=self._scan_retry(row["work_id"]))
+                    provider=provider, retry=self._scan_retry(row["work_id"]),
+                    expire_at=float(row.get("deadline_at") or 0) or None)
 
     def _claim_jobspy(self, provider):
         route = "direct" if provider == "indeed" else "phone"
@@ -452,7 +464,8 @@ class ContinuousDispatcher:
                     deadline_at=float(row.get("deadline_at") or time.time()),
                     estimated_seconds=5.0 if route == "phone" else 2.0,
                     estimated_bytes=1024 * 1024, provider=provider,
-                    retry=self._scan_retry(row["work_id"]))
+                    retry=self._scan_retry(row["work_id"]),
+                    expire_at=float(row.get("deadline_at") or 0) or None)
 
     def _claim_detail(self, provider):
         proxy_choice = None
@@ -917,6 +930,9 @@ class ContinuousDispatcher:
                 if lane.ready is not None:
                     lane.ready_since = now
                     lane.idle_until = 0.0
+                    # A lane that was empty re-joins at the current virtual time: idle time is
+                    # not saved up as credit for a burst.
+                    lane.virtual_finish = max(lane.virtual_finish, getattr(self, "_vtime", 0.0))
                     metrics.dispatch_claims.labels(lane=lane.name, result="hit").inc()
                 else:
                     lane.idle_until = now + idle_backoff
@@ -929,10 +945,22 @@ class ContinuousDispatcher:
             return None
         starved = [lane for lane in ready
                    if now - (lane.last_served_at or lane.ready_since) >= lane.max_service_gap]
+        wfq = self._selector() == "wfq"
         if starved:
             lane = max(starved,
                        key=lambda item: now - (item.last_served_at or item.ready_since))
             metrics.dispatch_picks.labels(lane=lane.name, reason="floor").inc()
+        elif wfq:
+            lane = self._urgent_lane(ready, now)
+            if lane is not None:
+                metrics.dispatch_picks.labels(lane=lane.name, reason="urgent").inc()
+            else:
+                lane = min(ready, key=lambda item: (item.virtual_finish, item.name))
+                # Only fair-share picks move system virtual time.  Floor and urgent picks are
+                # out of order; letting them move it would push every lane that turns busy
+                # later up to an inflated time and cost it its share.
+                self._vtime = max(getattr(self, "_vtime", 0.0), lane.virtual_finish)
+                metrics.dispatch_picks.labels(lane=lane.name, reason="order").inc()
         else:
             lane = min(ready, key=lambda item: (
                 float(item.ready.deadline_at or float("inf")), item.virtual_finish))
@@ -942,6 +970,27 @@ class ContinuousDispatcher:
         lane.ready_since = 0.0
         lane.blocked_until = 0.0
         return unit
+
+    @staticmethod
+    def _selector():
+        return str(getattr(Config, "DISPATCH_SELECTOR", "wfq")).lower()
+
+    def _urgent_lane(self, ready, now):
+        """Optional override: the lane whose scan work expires first, if within the window.
+
+        Off by default.  Even when on, it wins at most every other pick, so a batch of
+        generations expiring together cannot starve recurring boards and detail work.
+        """
+        window = float(getattr(Config, "DISPATCH_URGENT_EXPIRY_S", 0.0))
+        if window <= 0 or getattr(self, "_last_pick_urgent", False):
+            self._last_pick_urgent = False
+            return None
+        urgent = [lane for lane in ready
+                  if lane.ready.expire_at and 0 < lane.ready.expire_at - now <= window]
+        if not urgent:
+            return None
+        self._last_pick_urgent = True
+        return min(urgent, key=lambda item: item.ready.expire_at)
 
     def _next_wake_delay(self):
         """Sleep until work can change instead of polling a blocked durable head."""
@@ -963,9 +1012,23 @@ class ContinuousDispatcher:
     def _note_lane_started(self, unit):
         lane = next((item for item in self._lanes if item.name == unit.lane), None)
         if lane is None:
+            # A unit whose lane name matches no lane is never charged, so under WFQ its lane
+            # would win every pick.  Every claim builds units with its own lane name; say so
+            # loudly (once per name) if that ever stops being true.
+            warned = self.__dict__.setdefault("_unmatched_lane_warned", set())
+            if unit.lane not in warned:
+                warned.add(unit.lane)
+                logger.warning("Started unit matches no dispatcher lane", extra={
+                    "event": "dispatcher_unit_lane_unmatched", "service": "Dispatcher",
+                    "lane": unit.lane})
             return
-        cost = (1.0 + float(unit.estimated_seconds) / 4.0 +
-                float(unit.estimated_bytes) / (512 * 1024))
+        if self._selector() == "wfq":
+            # One unit costs 1, so fair shares follow lane weights.  Byte and time estimates
+            # are admission reservations, not the work a unit costs the pipeline.
+            cost = 1.0
+        else:
+            cost = (1.0 + float(unit.estimated_seconds) / 4.0 +
+                    float(unit.estimated_bytes) / (512 * 1024))
         lane.virtual_finish += cost / max(float(lane.weight), 0.01)
         lane.last_served_at = time.time()
         if unit.route == "phone":

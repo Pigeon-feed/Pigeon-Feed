@@ -96,7 +96,9 @@ def test_blocked_lane_does_not_hide_another_ready_lane(monkeypatch):
     assert dispatch._next_unit() is runnable
 
 
-def test_weighted_cost_penalizes_large_slow_units():
+def test_weighted_cost_penalizes_large_slow_units(monkeypatch):
+    """The old (kill-switch) selector charges bytes and time; WFQ charges 1 per unit."""
+    monkeypatch.setattr(Config, "DISPATCH_SELECTOR", "deadline", raising=False)
     dispatch = _dispatcher()
     small = _unit("indeed", estimated_seconds=1, estimated_bytes=128 * 1024)
     large = _unit("ats", estimated_seconds=12, estimated_bytes=4 * 1024 * 1024)
@@ -874,8 +876,9 @@ def _recording_dispatcher(monkeypatch):
     dispatch = _dispatcher()
     started = []
 
-    def start(unit):
+    def start(unit):          # the real _start minus the executor
         dispatch._mark_started(unit)
+        dispatch._note_lane_started(unit)
         started.append(unit)
     monkeypatch.setattr(dispatch, "_start", start)
     monkeypatch.setattr("src.dispatch.continuous.health.claim_rate_bundle",
@@ -971,6 +974,7 @@ def test_every_route_envelope_holds_under_multi_start(monkeypatch):
 
     def start(unit):
         dispatch._mark_started(unit)
+        dispatch._note_lane_started(unit)
         starts.append((time.time(), unit.route, unit.route_key))
         live.append((time.time() + rng.uniform(0.05, 0.6), unit))
     monkeypatch.setattr(dispatch, "_start", start)
@@ -999,7 +1003,7 @@ def test_every_route_envelope_holds_under_multi_start(monkeypatch):
     ]
     for vendor in ("gh", "lv", "as", "wk"):
         lanes.append(Lane(f"ats-{vendor}", 6,
-                          lambda v=vendor: _unit("ats", route_key=f"ats:{v}",
+                          lambda v=vendor: _unit(f"ats-{v}", route_key=f"ats:{v}",
                                                  estimated_bytes=4 * 1024 * 1024), 10))
     dispatch._lanes = lanes
     peak = defaultdict(int)
@@ -1016,15 +1020,20 @@ def test_every_route_envelope_holds_under_multi_start(monkeypatch):
 
     def min_gap(values):
         return min((b - a for a, b in zip(values, values[1:])), default=float("inf"))
-    tolerance = 0.002
+    # Start gaps are token contracts: check them at grant time (what the real contract allowed).
+    # In-flight limits are broker state: check them on the recorded starts.
+
+    def grants_for(scope):
+        return sorted(at for at, scopes in grants if scope in scopes)
     assert len(times(lambda r, k: k == "listing:wellfound")) <= 1
+    assert len(grants_for("listing:wellfound")) <= 1
     assert peak["listing:wellfound"] <= 1
     for label in ("p1", "p2"):
-        assert min_gap(times(lambda r, k, l=label: k.startswith(f"phone:{l}:"))) >= 1.6 - tolerance
+        assert min_gap(grants_for(label)) >= Config.JOBSPY_PROXY_PACE_SECONDS - 1e-6
         assert peak[f"phone:{label}"] <= 1
     for vendor, limit in (("gh", 4), ("as", 4), ("wk", 4), ("lv", 2)):
         assert peak[f"ats:{vendor}"] <= limit
-        assert min_gap(times(lambda r, k, v=vendor: k == f"ats:{v}")) >= 0.25 - tolerance
+        assert min_gap(grants_for(f"ats:{vendor}")) >= Config.DISPATCH_HOST_START_GAP_S - 1e-6
     everything = times(lambda r, k: True)
     # Global smoothing and the direct rate are token contracts: check them at grant time.  The
     # recorded start time adds the admission bookkeeping, a few ms of noise per start.
@@ -1035,3 +1044,142 @@ def test_every_route_envelope_holds_under_multi_start(monkeypatch):
     direct = times(lambda r, k: r == "direct")
     assert len(direct) <= 3.0 * Config.DISPATCH_DIRECT_REQUESTS_PER_SECOND + 2
     assert len(everything) >= 20, "multi-start should keep the routes busy"
+
+
+# ------------------------------------------------------------------ WFQ selector
+def _always_ready(name, weight, *, deadline_in=0.0, expire_in=None, gap=10_000):
+    def claim():
+        now = time.time()
+        return Unit(name, name, object(), False, "direct", f"listing:{name}", lambda: None,
+                    deadline_at=now + deadline_in,
+                    expire_at=(now + expire_in) if expire_in is not None else None)
+    return Lane(name, weight, claim, gap)
+
+
+def _pick_counts(dispatch, picks):
+    from collections import Counter
+    counts = Counter()
+    for _ in range(picks):
+        unit = dispatch._next_unit()
+        dispatch._note_lane_started(unit)
+        counts[unit.lane] += 1
+    return counts
+
+
+def test_a_scan_lane_gets_its_share_while_boards_are_always_overdue(monkeypatch):
+    """The original bug: scan units carry a FUTURE expiry and boards a PAST due time, so the
+    deadline rule gave every pick to boards and scan lanes lived on their service-gap floor."""
+    monkeypatch.setattr(Config, "DISPATCH_SELECTOR", "wfq", raising=False)
+    dispatch = _dispatcher()
+    dispatch._lanes = [_always_ready("ats", 6, deadline_in=-3600),
+                       _always_ready("internshala", 2, deadline_in=+7200)]
+    counts = _pick_counts(dispatch, 800)
+    assert counts["internshala"] == pytest.approx(200, abs=5)          # 2 / (6 + 2)
+
+
+def test_deadline_kill_switch_restores_the_old_order(monkeypatch):
+    monkeypatch.setattr(Config, "DISPATCH_SELECTOR", "deadline", raising=False)
+    dispatch = _dispatcher()
+    dispatch._lanes = [_always_ready("ats", 6, deadline_in=-3600),
+                       _always_ready("internshala", 2, deadline_in=+7200)]
+    assert _pick_counts(dispatch, 100)["internshala"] == 0
+
+
+def test_shares_follow_weights_across_many_lanes(monkeypatch):
+    monkeypatch.setattr(Config, "DISPATCH_SELECTOR", "wfq", raising=False)
+    dispatch = _dispatcher()
+    weights = {"ats": 6, "linkedin-detail": 5, "linkedin": 4, "internshala": 2, "unstop": 1}
+    dispatch._lanes = [_always_ready(name, weight) for name, weight in weights.items()]
+    counts = _pick_counts(dispatch, 1800)
+    for name, weight in weights.items():
+        assert counts[name] == pytest.approx(1800 * weight / 18, abs=3), name
+
+
+def test_an_idle_lane_does_not_burst_when_it_returns(monkeypatch):
+    """Idle time is not saved up: a returning lane gets its share, not every pick."""
+    monkeypatch.setattr(Config, "DISPATCH_SELECTOR", "wfq", raising=False)
+    monkeypatch.setattr(Config, "DISPATCH_IDLE_LANE_BACKOFF_S", 0.0, raising=False)
+    dispatch = _dispatcher()
+    has_work = {"flag": False}
+    busy = _always_ready("ats", 1)
+    returning = _always_ready("unstop", 1)
+    real_claim = returning.claim
+    returning.claim = lambda: real_claim() if has_work["flag"] else None
+    dispatch._lanes = [busy, returning]
+    _pick_counts(dispatch, 1000)                      # unstop idle for 1,000 picks
+    has_work["flag"] = True
+    counts = _pick_counts(dispatch, 100)
+    assert counts["unstop"] == pytest.approx(50, abs=2)
+
+
+def test_floor_and_urgent_picks_do_not_move_system_virtual_time(monkeypatch):
+    monkeypatch.setattr(Config, "DISPATCH_SELECTOR", "wfq", raising=False)
+    dispatch = _dispatcher()
+    starved = _always_ready("wellfound-role", 5, gap=0.0)     # always past its floor
+    starved.virtual_finish = 1_000.0
+    starved.last_served_at = time.time() - 10
+    dispatch._lanes = [starved]
+    dispatch._vtime = 0.0
+    unit = dispatch._next_unit()
+    assert unit.lane == "wellfound-role"
+    assert dispatch._vtime == 0.0
+
+
+def test_urgent_override_is_off_by_default(monkeypatch):
+    monkeypatch.setattr(Config, "DISPATCH_SELECTOR", "wfq", raising=False)
+    assert Config.DISPATCH_URGENT_EXPIRY_S == 0
+    dispatch = _dispatcher()
+    dispatch._lanes = [_always_ready("ats", 6),
+                       _always_ready("internshala", 2, expire_in=60)]
+    counts = _pick_counts(dispatch, 80)
+    assert counts["internshala"] == pytest.approx(20, abs=2)
+
+
+def test_urgent_override_wins_at_most_every_other_pick(monkeypatch):
+    monkeypatch.setattr(Config, "DISPATCH_SELECTOR", "wfq", raising=False)
+    monkeypatch.setattr(Config, "DISPATCH_URGENT_EXPIRY_S", 600.0, raising=False)
+    dispatch = _dispatcher()
+    dispatch._lanes = [_always_ready("ats", 6),
+                       _always_ready("internshala", 2, expire_in=60)]
+    sequence, reasons = [], []
+    for _ in range(40):
+        before = _sample("feed_dispatch_picks_total", lane="internshala", reason="urgent")
+        unit = dispatch._next_unit()
+        dispatch._note_lane_started(unit)
+        sequence.append(unit.lane)
+        after = _sample("feed_dispatch_picks_total", lane="internshala", reason="urgent")
+        reasons.append("urgent" if after > before else "other")
+    assert reasons.count("urgent") == 20                      # exactly every other pick
+    assert all(not (a == b == "urgent") for a, b in zip(reasons, reasons[1:]))
+    assert sequence.count("ats") >= 15                        # boards are not starved
+
+
+def test_units_without_expiry_are_never_urgent(monkeypatch):
+    monkeypatch.setattr(Config, "DISPATCH_SELECTOR", "wfq", raising=False)
+    monkeypatch.setattr(Config, "DISPATCH_URGENT_EXPIRY_S", 600.0, raising=False)
+    dispatch = _dispatcher()
+    dispatch._lanes = [_always_ready("ats", 6), _always_ready("ats-detail", 3)]
+    before = _sample("feed_dispatch_picks_total", lane="ats", reason="urgent")
+    _pick_counts(dispatch, 30)
+    assert _sample("feed_dispatch_picks_total", lane="ats", reason="urgent") == before
+
+
+def test_expired_work_is_not_treated_as_urgent(monkeypatch):
+    monkeypatch.setattr(Config, "DISPATCH_SELECTOR", "wfq", raising=False)
+    monkeypatch.setattr(Config, "DISPATCH_URGENT_EXPIRY_S", 600.0, raising=False)
+    dispatch = _dispatcher()
+    dispatch._lanes = [_always_ready("ats", 6),
+                       _always_ready("internshala", 2, expire_in=-5)]
+    counts = _pick_counts(dispatch, 80)
+    assert counts["internshala"] == pytest.approx(20, abs=2)
+
+
+def test_wellfound_broad_and_role_split_their_route_evenly(monkeypatch):
+    """At the old 5:1 weights the role lane got ~20/h of the 120/h route while broad had work."""
+    from src.dispatch.continuous import ContinuousDispatcher
+    monkeypatch.setattr(Config, "DISPATCH_SELECTOR", "wfq", raising=False)
+    monkeypatch.setattr(Config, "WELLFOUND_ENABLED", True, raising=False)
+    for flag in ("ATS_INGESTER_ENABLED", "WORKDAY_ENABLED", "NICHE_ENABLED", "JOBSPY_ENABLED"):
+        monkeypatch.setattr(Config, flag, False, raising=False)
+    built = {lane.name: lane.weight for lane in ContinuousDispatcher._build_lanes(_dispatcher())}
+    assert built["wellfound-broad"] == built["wellfound-role"]
