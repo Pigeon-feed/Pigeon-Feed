@@ -1183,3 +1183,14 @@ def test_wellfound_broad_and_role_split_their_route_evenly(monkeypatch):
         monkeypatch.setattr(Config, flag, False, raising=False)
     built = {lane.name: lane.weight for lane in ContinuousDispatcher._build_lanes(_dispatcher())}
     assert built["wellfound-broad"] == built["wellfound-role"]
+
+
+def test_phone_starts_are_counted_per_phone():
+    """Per-phone Naukri volume decides whether a phone is throttled for the day."""
+    dispatch = _dispatcher()
+    dispatch._lanes = [Lane("naukri", 2, lambda: None, 30)]
+    unit = Unit("naukri", "jobspy", object(), False, "phone", "phone:p2:naukri",
+                lambda: None, provider="naukri")
+    before = _sample("feed_phone_starts_total", kind="naukri", phone="p2")
+    dispatch._note_lane_started(unit)
+    assert _sample("feed_phone_starts_total", kind="naukri", phone="p2") == before + 1

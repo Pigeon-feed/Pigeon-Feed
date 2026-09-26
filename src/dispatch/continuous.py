@@ -1035,7 +1035,8 @@ class ContinuousDispatcher:
         if unit.route == "phone":
             kind = ("linkedin_detail" if unit.lane == "linkedin-detail" else
                     "naukri" if unit.lane == "naukri" else "linkedin_query")
-            metrics.phone_starts.labels(kind).inc()
+            label = unit.route_key.split(":", 2)[1] if unit.route_key.count(":") >= 2 else ""
+            metrics.phone_starts.labels(kind, label).inc()
 
     def _collect_finished(self, force=False):
         progressed = False

@@ -164,7 +164,10 @@ detail_expired_without_evidence = Counter(
     "Jobs whose mandatory detail evidence expired before completion", ["provider"],
 )
 phone_starts = Counter(
-    "feed_phone_starts_total", "Admitted phone starts by protected work class", ["kind"],
+    "feed_phone_starts_total", "Admitted phone starts by protected work class and phone",
+    # `phone` is the proxy label (a handful of devices).  Without it, per-phone Naukri volume -
+    # the number that decides whether a phone gets throttled for the day - was not observable.
+    ["kind", "phone"],
 )
 work_unit_seconds = Histogram(
     "feed_work_unit_duration_seconds", "Fetch plus ingest duration for one durable work unit",

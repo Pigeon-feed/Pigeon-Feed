@@ -110,6 +110,7 @@ These tell whether the dispatcher, the writer or the box is the limit, without a
 | `feed_dispatch_writer_seconds_total{state}` | Writer thread time: `busy`, `duty_sleep`, `idle` | High `duty_sleep` with a backlog = the CPU duty is the limit; high `busy` = the writer is. |
 | `feed_dispatch_handoff_wait_seconds_total` | Broker time spent waiting to hand a result to the writer | Rising = the writer is behind and is blocking new starts. |
 | `feed_dispatch_fetch_exceptions_total{provider,lane,result}` | Fetches that raised in our code | `dead` needs a code fix; the alert fires too. |
+| `feed_phone_starts_total{kind,phone}` | Admitted phone starts per work class (`linkedin_query`, `linkedin_detail`, `naukri`) and phone label | Per-phone Naukri volume: keep each phone under ~100/h and ~1,000/day until production telemetry proves more (a throttled phone is lost for the day). |
 | `feed_host_cpu_ratio{mode}` | Host `busy` and `steal` share over the last ~15 s (`/proc/stat`) | Steal above ~0.1 means the burstable host, not the feed, is short of CPU. |
 
 ### The supply funnel
