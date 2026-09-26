@@ -32,9 +32,9 @@ services:
       OUTBOX_RECOVERY_ENABLED: "0"
       SOAK_SYNTHETIC_DELIVERY_ENABLED: "1"
       SOAK_SYNTHETIC_USER_COUNT: "48"
-      # The current local pool contains ten independently owned test accounts. Quota
+      # The current local pool contains thirteen independently owned test accounts. Quota
       # independence is stated explicitly; runtime never infers it from key count.
-      MATCHER_GROQ_QUOTA_GROUP_IDS: soak-account-01,soak-account-02,soak-account-03,soak-account-04,soak-account-05,soak-account-06,soak-account-07,soak-account-08,soak-account-09,soak-account-10
+      MATCHER_GROQ_QUOTA_GROUP_IDS: soak-account-01,soak-account-02,soak-account-03,soak-account-04,soak-account-05,soak-account-06,soak-account-07,soak-account-08,soak-account-09,soak-account-10,soak-account-11,soak-account-12,soak-account-13
     depends_on:
       mongo:
         condition: service_healthy
