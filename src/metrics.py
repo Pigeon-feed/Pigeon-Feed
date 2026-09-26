@@ -93,6 +93,11 @@ jobs_delivered = Counter("feed_jobs_delivered_total", "Delivery outcomes", ["sta
 errors_total = Counter("feed_errors_total", "Errors by component", ["service", "kind"])
 work_units = Counter("feed_work_units_total", "Dispatcher work-unit outcomes",
                      ["provider", "lane", "outcome"])
+fetch_exceptions = Counter(
+    "feed_dispatch_fetch_exceptions_total",
+    "Fetches that raised inside our code, by what happened to the unit",
+    ["provider", "lane", "result"],   # result: backoff | dead | released | backoff_off
+)
 detail_work_transitions = Counter(
     "feed_detail_work_transitions_total", "Durable detail-work outcomes",
     ["provider", "outcome"],

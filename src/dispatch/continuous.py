@@ -48,6 +48,11 @@ class Unit:
     blocked_on: str = ""
     byte_wait_since: float = 0.0
     retry_at: float = 0.0
+    # Backs off this unit alone after its fetch raised: ``retry(error) -> state``.  ``None``
+    # (or the kill switch) falls back to a plain release.  ``on_fetch_ok`` clears in-memory
+    # exception counts once a fetch returns normally.
+    retry: Optional[Callable[[str], Optional[str]]] = None
+    on_fetch_ok: Optional[Callable[[], None]] = None
 
 
 @dataclass
@@ -171,6 +176,10 @@ class ContinuousDispatcher:
         self._last_no_attempt = {}
         self._phone_allocation_cached_at = 0.0
         self._phone_allocation_cached = None
+        # Consecutive fetch exceptions per recurring board ((kind, id) -> count).  Boards have
+        # no durable attempt counter, and a process restart resetting it only means one more
+        # short backoff before the cap is reached again.
+        self._board_fetch_errors = {}
         self.bytes = ByteBudget(int(getattr(Config, "DISPATCH_DECODED_BYTES",
                                             32 * 1024 * 1024)))
         self._lanes = self._build_lanes()
@@ -265,6 +274,7 @@ class ContinuousDispatcher:
             estimated_seconds=2.0, estimated_bytes=2 * 1024 * 1024,
             ingest_enabled=not fetch_only,
             provider="wellfound",
+            retry=self._scan_retry(selected["work_id"]),
         )
 
     def _claim_board(self, kind):
@@ -296,7 +306,8 @@ class ContinuousDispatcher:
                 deadline_at=float(page.get("deadline_at") or time.time()),
                 estimated_seconds=2.0,
                 estimated_bytes=4 * 1024 * 1024,
-                provider=provider)
+                provider=provider,
+                retry=self._board_page_retry(page["work_id"]))
 
         rows = boards.claim_due_boards(kind, 1, owner=self.owner, lease_seconds=300)
         if not rows:
@@ -338,7 +349,8 @@ class ContinuousDispatcher:
                 deadline_at=float(page.get("deadline_at") or time.time()),
                 estimated_seconds=2.0,
                 estimated_bytes=4 * 1024 * 1024,
-                provider=provider)
+                provider=provider,
+                retry=self._board_page_retry(page["work_id"]))
 
         if kind == "ats":
             # Every tenant of one ATS vendor reaches the same public API host.  Company-slug
@@ -368,11 +380,14 @@ class ContinuousDispatcher:
                                           8 * 1024 * 1024))
         else:
             estimated_bytes = 4 * 1024 * 1024
+        board_key = (kind, row["id"])
         return Unit(kind, kind, adapter, deliver, "direct", route_key,
                     lambda: boards.release_board_claim(kind, row["id"], owner=self.owner),
                     deadline_at=float(row.get("next_poll_at") or time.time()),
                     estimated_seconds=4.0, estimated_bytes=estimated_bytes,
-                    provider=provider)
+                    provider=provider,
+                    retry=lambda error: self._retry_board(board_key),
+                    on_fetch_ok=lambda: self._board_fetch_errors.pop(board_key, None))
 
     def _claim_listing_provider(self, provider):
         scans.start_due_generations(provider, 4)
@@ -390,7 +405,7 @@ class ContinuousDispatcher:
                     lambda: scans.release(row["work_id"], owner=self.owner),
                     deadline_at=float(row.get("deadline_at") or time.time()),
                     estimated_seconds=2.0, estimated_bytes=1024 * 1024,
-                    provider=provider)
+                    provider=provider, retry=self._scan_retry(row["work_id"]))
 
     def _claim_jobspy(self, provider):
         route = "direct" if provider == "indeed" else "phone"
@@ -425,7 +440,8 @@ class ContinuousDispatcher:
                     lambda: scans.release(row["work_id"], owner=self.owner),
                     deadline_at=float(row.get("deadline_at") or time.time()),
                     estimated_seconds=5.0 if route == "phone" else 2.0,
-                    estimated_bytes=1024 * 1024, provider=provider)
+                    estimated_bytes=1024 * 1024, provider=provider,
+                    retry=self._scan_retry(row["work_id"]))
 
     def _claim_detail(self, provider):
         proxy_choice = None
@@ -483,7 +499,76 @@ class ContinuousDispatcher:
                     lambda: detail_work.release(row["work_key"]),
                     deadline_at=float(row.get("next_attempt_at") or time.time()),
                     estimated_seconds=4.0 if route == "phone" else 2.0,
-                    estimated_bytes=256 * 1024, provider=provider)
+                    estimated_bytes=256 * 1024, provider=provider,
+                    retry=lambda error: detail_work.retry(row["work_key"], error=error))
+
+    # --------------------------------------------------------------- fetch-exception backoff
+    def _scan_retry(self, work_id):
+        return lambda error: scans.retry(
+            work_id, owner=self.owner, outcome="failed", error=error,
+            failure_kind="fetch_exception", classify_provider=False)
+
+    def _board_page_retry(self, work_id):
+        return lambda error: board_scans.retry(
+            work_id, owner=self.owner, failure_kind="fetch_exception", error=error)
+
+    def _retry_board(self, board_key):
+        """Recurring boards are never dead; at the alert threshold they report "dead" once so
+        the operator hears about it, while the board keeps retrying at the maximum backoff."""
+        attempts = self._board_fetch_errors.get(board_key, 0) + 1
+        self._board_fetch_errors[board_key] = attempts
+        delay = boards.retry_board_claim(
+            board_key[0], board_key[1], owner=self.owner, attempts=attempts,
+            base_seconds=int(getattr(Config, "DISPATCH_FETCH_ERROR_BOARD_BASE_S", 60)),
+            max_seconds=int(getattr(Config, "DISPATCH_FETCH_ERROR_BOARD_MAX_S", 3600)))
+        if delay is None:
+            return None
+        threshold = int(getattr(Config, "DISPATCH_FETCH_ERROR_ALERT_ATTEMPTS", 8))
+        return "dead" if attempts == threshold else "retry_wait"
+
+    def _after_fetch_error(self, unit, error):
+        """Back the failed unit off (unit only), or release it when backoff does not apply."""
+        provider = unit.provider or unit.source_name
+        stopping = isinstance(error, RuntimeError) and str(error) == "dispatcher_stopping"
+        backoff_on = bool(getattr(Config, "DISPATCH_FETCH_ERROR_BACKOFF", True))
+        if (stopping or unit.retry is None or not isinstance(error, Exception)
+                or not backoff_on):
+            # A deploy stop is not a failure of the unit, and a non-Exception (KeyboardInterrupt,
+            # SystemExit) must not be turned into a backoff either.
+            unit.release()
+            result = ("backoff_off" if not backoff_on and not stopping
+                      and unit.retry is not None and isinstance(error, Exception)
+                      else "released")
+            metrics.fetch_exceptions.labels(provider=provider, lane=unit.lane,
+                                            result=result).inc()
+            return
+        try:
+            state = unit.retry(f"{type(error).__name__}: {error}"[:300])
+        except Exception:
+            logger.exception("Fetch-error backoff failed; releasing the unit", extra={
+                "event": "dispatcher_backoff_failed", "service": "Dispatcher",
+                "lane": unit.lane, "provider": provider})
+            unit.release()
+            return
+        dead = state in {"dead", "freshness_expired"}
+        metrics.fetch_exceptions.labels(provider=provider, lane=unit.lane,
+                                        result="dead" if dead else "backoff").inc()
+        if not dead:
+            return
+        now = time.time()
+        key = ("fetch_exception", provider, unit.lane)
+        if now - self._last_no_attempt.get(key, 0) < 300:
+            return
+        self._last_no_attempt[key] = now
+        target = self._unit_target(unit)
+        try_admin_alert(lambda client: client.send_admin_alert(
+            "<b>Fetch keeps failing inside the feed</b>\n\n"
+            f"Provider: <code>{provider}</code> - lane <code>{unit.lane}</code>\n"
+            f"Target: <code>{target}</code>\n"
+            f"Error: <code>{type(error).__name__}</code>\n"
+            "The unit reached its retry limit. This is a code or payload problem, "
+            "not a provider block."
+        ))
 
     def _phone_allocation(self, *, now=None):
         now = time.time() if now is None else float(now)
@@ -901,8 +986,13 @@ class ContinuousDispatcher:
                 })
                 self.bytes.release(unit.byte_reservation)
                 unit.byte_reservation = 0
-                unit.release()
+                self._after_fetch_error(unit, fetched.error)
                 return
+            if unit.on_fetch_ok is not None:
+                try:
+                    unit.on_fetch_ok()
+                except Exception:
+                    pass
             started = time.perf_counter()
             try:
                 if unit.ingest_enabled:

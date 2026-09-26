@@ -137,6 +137,19 @@ stays at the lane head as before. A clean stop releases every waiter's lease. Ne
 so startup traffic cannot starve a newly introduced low-weight lane. The single processor measures
 its CPU time and sleeps as required to stay within `DISPATCH_PROCESSOR_CPU_DUTY` (10% by default).
 
+### A fetch that raises
+
+A fetch exception is a problem in our own code or an unexpected payload, not a provider verdict.
+The unit backs off alone (`Unit.retry`): scan and board pages take their durable retry with an
+attempt count and a dead state, plain recurring boards move `next_poll_at` back (60 s doubling to
+1 h, never dead), and detail work uses its freshness-bounded retry. `scans.retry` is called with
+`classify_provider=False`, so the provider breaker does not open because of our bug. A deploy stop
+(`dispatcher_stopping`) and non-`Exception` errors are plain releases. Before this, the unit was
+released with no backoff and claimed again at once: the load lab saw one page fetched 336 times
+in 8.5 minutes. `feed_dispatch_fetch_exceptions_total{provider,lane,result}` counts every case
+(`backoff`, `dead`, `released`, `backoff_off`), and a `dead` unit sends one admin alert per
+provider and lane per 5 minutes. Kill switch: `DISPATCH_FETCH_ERROR_BACKOFF=0`.
+
 Indeed is claimed through its own direct registry predicate before `LIMIT`, so a LinkedIn/Naukri
 backlog cannot hide it. LinkedIn search pages and their required detail requests are separate phone
 lanes. A job that needs detail is withheld from ingestion until that durable detail request reaches

@@ -195,7 +195,9 @@ def release(work_id, *, owner, now=None):
 
 
 def retry(work_id, *, owner, outcome="failed", error=None, now=None, max_attempts=8,
-          failure_kind="transient", retry_after_at=None):
+          failure_kind="transient", retry_after_at=None, classify_provider=True):
+    """Back off one page.  ``classify_provider=False`` keeps the provider breaker out of it:
+    an exception inside our own fetch code is not evidence that the provider is unhealthy."""
     timestamp = _now(now)
     with rdb._lock:
         conn = rdb.connect()
@@ -229,6 +231,8 @@ def retry(work_id, *, owner, outcome="failed", error=None, now=None, max_attempt
                  else "retry_exhausted", timestamp, work_id),
             )
         conn.commit()
+    if not classify_provider:
+        return state
     from src.registry import health
     health.classify_provider_batch(str(row["provider"]), [{
         "target_id": str(row["root_target_id"]), "outcome": str(outcome),

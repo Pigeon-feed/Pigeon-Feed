@@ -137,6 +137,26 @@ def release_board_claim(kind, board_id, *, owner=None):
     return changed
 
 
+def retry_board_claim(kind, board_id, *, owner, attempts, now=None, base_seconds=60,
+                      max_seconds=3600):
+    """Back off one board after its fetch raised, without touching its health fields.
+
+    A recurring board is never "dead": after the cap it keeps being retried once per
+    ``max_seconds``.  ``attempts`` is the consecutive exception count kept by the caller.
+    """
+    now = now if now is not None else _now()
+    delay = min(int(max_seconds), int(base_seconds) * (2 ** min(max(int(attempts), 1) - 1, 10)))
+    with rdb._lock:
+        conn = rdb.connect()
+        changed = conn.execute(
+            f"UPDATE {_table(kind)} SET lease_owner=NULL, lease_until=NULL, "
+            "next_poll_at=MAX(next_poll_at, ?) WHERE id=? AND lease_owner=?",
+            (now + delay, board_id, str(owner)),
+        ).rowcount or 0
+        conn.commit()
+    return delay if changed else None
+
+
 def count_due_boards(kind, now=None):
     """How many boards are due IN TOTAL, ignoring the per-tick cap.
 

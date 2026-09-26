@@ -90,6 +90,15 @@ def _flag(name, default="0"):
     return os.getenv(name, default) == "1"
 
 
+def _float_env(name, default):
+    """Like _int_env: empty or unparseable means the default."""
+    raw = (os.getenv(name) or "").strip()
+    try:
+        return float(raw) if raw else float(default)
+    except (TypeError, ValueError):
+        return float(default)
+
+
 def _secret(prod_name, dev_name):
     """Pick the dev or prod variant of a credential."""
     return os.getenv(dev_name) if _DEV else os.getenv(prod_name)
@@ -288,6 +297,14 @@ class Config:
     # can never expire while it waits and cause a second, duplicate fetch of the same board.
     DISPATCH_BYTE_WAITER_MAX_S = 240.0
     DISPATCH_PROCESSOR_CPU_DUTY = 0.10
+    # A fetch that raises (a parser bug, an unexpected payload) used to release its unit with
+    # no backoff, so the same unit was claimed and failed again at the route limit (load lab:
+    # one page 336 times in 8.5 minutes).  With this ON the unit alone backs off and counts an
+    # attempt; the provider breaker is not charged for our own exception.  Kill switch: 0.
+    DISPATCH_FETCH_ERROR_BACKOFF = _flag("DISPATCH_FETCH_ERROR_BACKOFF", "1")
+    DISPATCH_FETCH_ERROR_BOARD_BASE_S = 60
+    DISPATCH_FETCH_ERROR_BOARD_MAX_S = 3600
+    DISPATCH_FETCH_ERROR_ALERT_ATTEMPTS = 8
     PROVIDER_BREAKER_EVIDENCE_WINDOW_S = 300
     JOBSPY_CATCHUP_MAX_HOURS = 14 * 24
 

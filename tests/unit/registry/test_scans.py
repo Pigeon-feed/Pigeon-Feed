@@ -127,3 +127,21 @@ def test_expired_scan_is_terminal_and_not_reclaimed():
     generation = rdb.connect().execute(
         "SELECT state,terminal_reason FROM scan_generations").fetchone()
     assert tuple(generation) == ("incomplete", "deadline_expired")
+
+
+def test_fetch_exception_backoff_does_not_charge_the_provider_breaker():
+    """A bug in our own fetch code backs off that page only; the provider stays usable."""
+    from src.registry import health, listings, scans
+    listings.seed_targets([
+        {"source": "internshala", "kind": "jobs", "slug": f"role-{i}", "page": 1,
+         "poll_tier": "fast", "floor_tier": "fast"}
+        for i in range(3)
+    ], now=NOW)
+    scans.start_due_generations("internshala", 3, now=NOW + 10_000)
+    for offset in range(3):
+        item = scans.claim("internshala", 1, owner="w", now=NOW + 10_000 + offset)[0]
+        state = scans.retry(item["work_id"], owner="w", error="ValueError: bad payload",
+                            failure_kind="fetch_exception", classify_provider=False,
+                            now=NOW + 10_000 + offset)
+        assert state == "retry_wait"
+    assert (health.get("provider", "internshala") or {}).get("state") in (None, "closed")

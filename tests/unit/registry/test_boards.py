@@ -343,3 +343,26 @@ def test_reconcile_guards_against_truncated_catalog(reg):
 def test_unknown_kind_raises(reg):
     with pytest.raises(ValueError):
         boards.count_boards("nonsense")
+
+
+def test_retry_board_claim_backs_off_one_board_and_releases_its_lease(reg):
+    """Fetch-exception backoff for recurring boards: exponential, capped, owner-checked,
+    and it never touches the board's health fields."""
+    from src.registry import boards
+    from src.registry import db as rdb
+    conn = rdb.connect()
+    conn.execute("INSERT INTO ats_boards(id,ats,slug,next_poll_at,source,lease_owner,lease_until,"
+                 "consecutive_failures) VALUES('gh:acme','gh','acme',100,'t','me',999999,0)")
+    conn.commit()
+    assert boards.retry_board_claim("ats", "gh:acme", owner="someone-else", attempts=1,
+                                    now=1000) is None
+    assert boards.retry_board_claim("ats", "gh:acme", owner="me", attempts=1, now=1000) == 60
+    row = conn.execute("SELECT next_poll_at,lease_owner,consecutive_failures FROM ats_boards "
+                       "WHERE id='gh:acme'").fetchone()
+    assert tuple(row) == (1060, None, 0)
+    conn.execute("UPDATE ats_boards SET lease_owner='me' WHERE id='gh:acme'")
+    conn.commit()
+    assert boards.retry_board_claim("ats", "gh:acme", owner="me", attempts=3, now=2000) == 240
+    conn.execute("UPDATE ats_boards SET lease_owner='me' WHERE id='gh:acme'")
+    conn.commit()
+    assert boards.retry_board_claim("ats", "gh:acme", owner="me", attempts=30, now=3000) == 3600

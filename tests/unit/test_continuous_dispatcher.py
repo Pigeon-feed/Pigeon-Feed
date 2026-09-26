@@ -462,3 +462,111 @@ def test_a_long_byte_waiter_returns_its_claim_before_the_lease_expires(monkeypat
     dispatch._admit_byte_waiters()
     assert lane.byte_waiters == [] and released == ["as"] and started == []
     assert Config.DISPATCH_BYTE_WAITER_MAX_S < 300
+
+
+# ------------------------------------------------------------------ fetch-exception backoff
+def _failing_unit(retry=None, release=None, lane="indeed"):
+    calls = {"retry": [], "release": 0}
+
+    def _release():
+        calls["release"] += 1
+
+    def _retry(error):
+        calls["retry"].append(error)
+        return retry(error) if callable(retry) else retry
+
+    unit = Unit(lane, lane, object(), False, "direct", f"listing:{lane}",
+                release or _release, retry=_retry if retry is not None else None,
+                provider=lane)
+    return unit, calls
+
+
+def _process_error(dispatch, unit, error):
+    from src.dispatch.continuous import Fetched
+    dispatch.db = None
+    dispatch._board_fetch_errors = {}
+    dispatch._process(Fetched(unit, [], 5, error))
+
+
+def test_fetch_exception_backs_off_the_unit_instead_of_releasing_it():
+    """Load lab: release-without-backoff re-ran one failing page 336 times in 8.5 minutes."""
+    unit, calls = _failing_unit(retry="retry_wait")
+    _process_error(_dispatcher(), unit, ValueError("bad payload"))
+    assert calls["release"] == 0
+    assert calls["retry"] and calls["retry"][0].startswith("ValueError: bad payload")
+
+
+def test_deploy_stop_releases_without_counting_an_attempt():
+    unit, calls = _failing_unit(retry="retry_wait")
+    _process_error(_dispatcher(), unit, RuntimeError("dispatcher_stopping"))
+    assert calls["retry"] == [] and calls["release"] == 1
+
+
+def test_non_exception_base_errors_are_released_not_backed_off():
+    unit, calls = _failing_unit(retry="retry_wait")
+    _process_error(_dispatcher(), unit, KeyboardInterrupt())
+    assert calls["retry"] == [] and calls["release"] == 1
+
+
+def test_kill_switch_restores_plain_release(monkeypatch):
+    monkeypatch.setattr(Config, "DISPATCH_FETCH_ERROR_BACKOFF", False, raising=False)
+    unit, calls = _failing_unit(retry="retry_wait")
+    _process_error(_dispatcher(), unit, ValueError("x"))
+    assert calls["retry"] == [] and calls["release"] == 1
+
+
+def test_backoff_failure_falls_back_to_release():
+    def broken(_error):
+        raise RuntimeError("registry busy")
+    unit, calls = _failing_unit(retry=broken)
+    _process_error(_dispatcher(), unit, ValueError("x"))
+    assert calls["release"] == 1
+
+
+def test_dead_unit_alerts_once_per_window(monkeypatch):
+    sent = []
+    monkeypatch.setattr("src.dispatch.continuous.try_admin_alert", sent.append)
+    dispatch = _dispatcher()
+    for _ in range(3):
+        unit, _calls = _failing_unit(retry="dead")
+        _process_error(dispatch, unit, ValueError("x"))
+    assert len(sent) == 1
+
+
+def test_failing_board_is_not_claimed_again_until_its_backoff_passes(monkeypatch):
+    """End to end on the real registry: claim, fail, and the board is no longer due."""
+    from src.registry import boards
+    from src.registry import db as rdb
+    conn = rdb.connect()
+    conn.execute("INSERT INTO ats_boards(id,ats,slug,next_poll_at,source) "
+                 "VALUES('gh:acme','gh','acme',0,'test')")
+    conn.commit()
+    dispatch = _dispatcher()
+    dispatch.owner = "worker"
+    dispatch._board_fetch_errors = {}
+    unit = dispatch._claim_board("ats")
+    assert unit is not None
+    _process_error_keep = dispatch._board_fetch_errors
+    from src.dispatch.continuous import Fetched
+    dispatch.db = None
+    dispatch._process(Fetched(unit, [], 5, ValueError("parser bug")))
+    assert dispatch._board_fetch_errors is _process_error_keep
+    assert dispatch._board_fetch_errors[("ats", "gh:acme")] == 1
+    assert boards.claim_due_boards("ats", 5, owner="worker") == []
+    due = conn.execute("SELECT next_poll_at FROM ats_boards WHERE id='gh:acme'").fetchone()[0]
+    assert due >= time.time() + 50
+
+
+def test_board_backoff_reports_dead_once_at_the_threshold_and_resets_on_success(monkeypatch):
+    monkeypatch.setattr("src.registry.boards.retry_board_claim",
+                        lambda *a, **k: 60)
+    dispatch = _dispatcher()
+    dispatch.owner = "w"
+    dispatch._board_fetch_errors = {}
+    key = ("ats", "gh:x")
+    states = [dispatch._retry_board(key)
+              for _ in range(Config.DISPATCH_FETCH_ERROR_ALERT_ATTEMPTS + 2)]
+    assert states.count("dead") == 1
+    assert states[Config.DISPATCH_FETCH_ERROR_ALERT_ATTEMPTS - 1] == "dead"
+    dispatch._board_fetch_errors.pop(key, None)      # what on_fetch_ok does
+    assert dispatch._retry_board(key) == "retry_wait"

@@ -53,6 +53,9 @@ OTHER_SWITCHES: Tuple[str, ...] = (
     # Test/measurement escape hatch for residential networks. Production leaves this OFF so
     # LinkedIn/Naukri never burn the OCI datacenter IP when the phone routes are unavailable.
     "JOBSPY_ALLOW_DIRECT",
+    # Dispatcher kill switches (2026-09-27 capacity work). Each defaults ON; turning one OFF in
+    # Vault + restart restores the previous behaviour without a redeploy.
+    "DISPATCH_FETCH_ERROR_BACKOFF",
     # NAUKRI_HEADLESS was removed 2026-08-08 with the headed-browser Naukri source. There is no
     # browser left to run headed or headless.
 )
