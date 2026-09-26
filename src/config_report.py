@@ -56,6 +56,7 @@ OTHER_SWITCHES: Tuple[str, ...] = (
     # Dispatcher kill switches (2026-09-27 capacity work). Each defaults ON; turning one OFF in
     # Vault + restart restores the previous behaviour without a redeploy.
     "DISPATCH_FETCH_ERROR_BACKOFF",
+    "DISPATCH_LEVER_PAGED",
     # NAUKRI_HEADLESS was removed 2026-08-08 with the headed-browser Naukri source. There is no
     # browser left to run headed or headless.
 )

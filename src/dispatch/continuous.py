@@ -336,7 +336,8 @@ class ContinuousDispatcher:
         row = rows[0]
         code = (str(row.get("ats") or row.get("id") or "ats").split(":", 1)[0]
                 if kind == "ats" else None)
-        if kind == "workday" or code.lower() in {"le", "sr"}:
+        if kind == "workday" or code.lower() == "sr" or (
+                code.lower() == "lv" and bool(getattr(Config, "DISPATCH_LEVER_PAGED", True))):
             if kind == "ats":
                 from src.sources.ats import ATS_NAME
                 provider = ATS_NAME.get(code, code)

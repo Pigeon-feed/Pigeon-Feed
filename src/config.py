@@ -292,6 +292,11 @@ class Config:
     # gap not due) end the pass while other lanes could start (load lab cold start: 10.4k ->
     # 16-17k units/h).  0 = automatic (2 x number of lanes); 1 = the old single start.
     DISPATCH_MULTI_START_ATTEMPTS = _int_env("DISPATCH_MULTI_START_ATTEMPTS", 0)
+    # Lever boards page through a durable board-scan generation (one page per unit, streamed
+    # India filter), like SmartRecruiters.  The code compared against "le" while Lever's code is
+    # "lv", so Lever always took the one-unit path that holds every page in memory.  Kill
+    # switch: 0 restores that path exactly.
+    DISPATCH_LEVER_PAGED = _flag("DISPATCH_LEVER_PAGED", "1")
     # Lane selection.  "wfq": weighted fair queueing on each lane's virtual finish (one unit =
     # cost 1, so shares follow lane weights).  "deadline": the old rule, earliest deadline first,
     # which let every overdue board/detail unit beat every scan unit (scan units carry a future

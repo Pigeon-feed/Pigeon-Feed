@@ -18,6 +18,16 @@ from src.adapters.base import RawJob, describe_failure, failure_context
 from src.registry.contracts import INDIA_CLASSIFICATION_VERSION
 
 
+def _lever_paged(code):
+    """Lever ("lv") pages one board-scan unit at a time, with the streamed India filter.
+
+    The checks below compared against "le", which is not Lever's code, so Lever never used
+    this path.  DISPATCH_LEVER_PAGED=0 keeps the old one-unit path exactly.
+    """
+    from src.config import Config
+    return code == "lv" and bool(getattr(Config, "DISPATCH_LEVER_PAGED", True))
+
+
 _BACKLOG_WARNING_INTERVAL_S = 60.0
 _backlog_last_warning = {}
 
@@ -183,7 +193,7 @@ class AtsAdapter:
                 return True
 
             try:
-                if self.claimed_scan_work is not None and code == "le":
+                if self.claimed_scan_work is not None and _lever_paged(code):
                     continuation = self.claimed_scan_work.get("continuation") or {}
                     res = fetcher(
                         b["slug"], etag=continuation.get("etag") or old_etag,
@@ -197,7 +207,7 @@ class AtsAdapter:
                         start_offset=int(continuation.get("offset") or 0),
                         max_pages_override=1,
                         known_total=continuation.get("reported_total"))
-                elif code in {"le", "as"}:
+                elif code == "as" or _lever_paged(code):
                     res = fetcher(b["slug"], etag=old_etag, retain=_retain_streamed)
                 else:
                     res = fetcher(b["slug"], etag=old_etag)
@@ -361,7 +371,7 @@ class AtsAdapter:
                         "etag": (source_metadata.get("etag") or new_etag or
                                  (self.claimed_scan_work.get("continuation") or {}).get("etag")),
                     }
-                    if code == "le":
+                    if _lever_paged(code):
                         result["next_continuation"]["page_size"] = int(
                             source_metadata.get("next_page_size") or 250)
                     if code == "sr":

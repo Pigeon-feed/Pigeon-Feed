@@ -333,3 +333,128 @@ class TestWorkdayAdapter:
 def test_adapters_satisfy_protocol(adapter):
     assert isinstance(adapter, SourceAdapter)
     assert isinstance(adapter.name, str)
+
+
+def _lever_registry(tmp_path, monkeypatch, name):
+    from src.config import Config
+    from src.registry import db as rdb
+    monkeypatch.setattr(Config, "REGISTRY_DB_PATH", str(tmp_path / name))
+    rdb.reset()
+    conn = rdb.connect()
+    conn.execute(
+        "INSERT INTO ats_boards(id,ats,slug,company_name,next_poll_at,source) "
+        "VALUES('lv:large','lv','large','Large',0,'test')")
+    conn.commit()
+    return conn
+
+
+def test_lever_pages_through_a_restart_safe_generation_with_streaming_filter(
+        tmp_path, monkeypatch):
+    """Lever's code is "lv"; the adapter compared against "le", so this path never ran."""
+    import time
+    from src.config import Config
+    from src.registry import board_scans, db as rdb
+    from src.sources.ats import AtsFetchResult, FETCHERS
+
+    monkeypatch.setattr(Config, "DISPATCH_LEVER_PAGED", True, raising=False)
+    conn = _lever_registry(tmp_path, monkeypatch, "lv-pages.db")
+    board = dict(conn.execute("SELECT * FROM ats_boards WHERE id='lv:large'").fetchone())
+    now = int(time.time())
+    board_scans.start("ats", board, provider="ats:lv", now=now)
+    calls = []
+    total = 612
+
+    def page(slug, etag=None, retain=None, *, start_offset=0, page_size=None,
+             max_pages=None):
+        calls.append({"offset": start_offset, "page_size": page_size,
+                      "max_pages": max_pages, "streamed": retain is not None})
+        size = int(page_size or 250)
+        count = max(0, min(size, total - start_offset))
+        jobs = []
+        for i in range(count):
+            n = start_offset + i
+            job = {"id": f"p{n}", "title": "Software Engineer",
+                   "location": "Bengaluru, India" if n % 2 == 0 else "Berlin, Germany",
+                   "url": f"https://jobs.lever.co/large/p{n}",
+                   "published": datetime.now(timezone.utc),
+                   "source_posted_value": datetime.now(timezone.utc).isoformat(),
+                   "publication_precision": "exact",
+                   "publication_provenance": "lever.createdAt"}
+            if retain is None or retain(job):
+                jobs.append(job)
+        next_offset = start_offset + count if start_offset + count < total else None
+        return AtsFetchResult(
+            "Large", jobs, "v2", "changed",
+            metadata={"visited_rows": count, "next_offset": next_offset,
+                      "next_page_size": size, "terminal": next_offset is None})
+
+    monkeypatch.setitem(FETCHERS, "lv", page)
+    monkeypatch.setattr(
+        "src.database.db.Database.filter_detail_candidates",
+        lambda self, rows: {row["source_listing_key"] for row in rows})
+    for index in range(3):
+        work = board_scans.claim("ats", 1, owner="worker", now=now + index)[0]
+        adapter = AtsAdapter(claimed_scan_work=work, claim_owner="worker",
+                             drain_details=False)
+        adapter.fetch()
+        adapter.commit({})
+
+    assert [call["offset"] for call in calls] == [0, 250, 500]
+    assert all(call["max_pages"] == 1 and call["streamed"] for call in calls)
+    assert [call["page_size"] for call in calls][1:] == [250, 250]
+    generation = conn.execute(
+        "SELECT state,pages_completed,rows_seen FROM board_scan_generations").fetchone()
+    assert tuple(generation) == ("complete", 3, total)
+    rdb.reset()
+
+
+def test_lever_kill_switch_keeps_the_one_unit_path(tmp_path, monkeypatch):
+    from src.config import Config
+    from src.registry import db as rdb
+    from src.sources.ats import AtsFetchResult, FETCHERS
+
+    monkeypatch.setattr(Config, "DISPATCH_LEVER_PAGED", False, raising=False)
+    _lever_registry(tmp_path, monkeypatch, "lv-off.db")
+    calls = []
+
+    def whole(slug, etag=None, retain=None, **kwargs):
+        calls.append({"kwargs": kwargs, "streamed": retain is not None})
+        return AtsFetchResult("Large", [], "v1", "changed", metadata={})
+    monkeypatch.setitem(FETCHERS, "lv", whole)
+    board = dict(rdb.connect().execute("SELECT * FROM ats_boards").fetchone())
+    AtsAdapter(claimed_boards=[board], claim_owner="w", drain_details=False).fetch()
+    assert calls == [{"kwargs": {}, "streamed": False}]
+    rdb.reset()
+
+
+def test_dispatcher_claims_lever_as_a_page_unit_only_when_enabled(tmp_path, monkeypatch):
+    from src.config import Config
+    from src.dispatch.continuous import ContinuousDispatcher, ByteBudget
+    from src.registry import db as rdb
+    from collections import defaultdict
+    import threading
+
+    def dispatcher():
+        dispatch = ContinuousDispatcher.__new__(ContinuousDispatcher)
+        dispatch.owner = "w"
+        dispatch._board_fetch_errors = {}
+        dispatch._futures, dispatch._inflight = {}, defaultdict(int)
+        dispatch.bytes, dispatch._lanes = ByteBudget(32 * 1024 * 1024), []
+        dispatch.stop_event, dispatch._last_no_attempt = threading.Event(), {}
+        return dispatch
+
+    monkeypatch.setattr(Config, "DISPATCH_LEVER_PAGED", True, raising=False)
+    _lever_registry(tmp_path, monkeypatch, "lv-dispatch.db")
+    unit = dispatcher()._claim_board("ats")
+    assert unit.route_key == "ats:lv" and unit.expire_at is not None      # a page unit
+    assert unit.adapter.claimed_scan_work is not None
+    unit.release()
+    rdb.reset()
+
+    monkeypatch.setattr(Config, "DISPATCH_LEVER_PAGED", False, raising=False)
+    _lever_registry(tmp_path, monkeypatch, "lv-dispatch-off.db")
+    unit = dispatcher()._claim_board("ats")
+    assert unit.route_key == "ats:lv" and unit.expire_at is None          # a whole-board unit
+    assert unit.adapter.claimed_scan_work is None
+    unit.release()
+    rdb.reset()
