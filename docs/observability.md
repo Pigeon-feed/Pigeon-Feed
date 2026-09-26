@@ -99,6 +99,19 @@ means the inline path is failing, not that a sweep is catching up),
 > of the batch about to be pushed, which is capped at `DELIVERY_MAX_PER_RUN` — so the one gauge
 > whose job was to reveal a backlog saturated at 200 and never could.
 
+### Dispatcher capacity metrics
+
+These tell whether the dispatcher, the writer or the box is the limit, without a load lab:
+
+| Metric | Meaning | Read it as |
+|---|---|---|
+| `feed_dispatch_claims_total{lane,result}` | Lane claim attempts (`hit`/`empty`); each is one registry transaction | `rate()` = claim transactions/s. Idle should stay near lanes/`DISPATCH_IDLE_LANE_BACKOFF_S`. |
+| `feed_dispatch_picks_total{lane,reason}` | Units chosen, by `floor` (service gap reached) or `order` | A lane picked mostly by `floor` is starved by the others. |
+| `feed_dispatch_writer_seconds_total{state}` | Writer thread time: `busy`, `duty_sleep`, `idle` | High `duty_sleep` with a backlog = the CPU duty is the limit; high `busy` = the writer is. |
+| `feed_dispatch_handoff_wait_seconds_total` | Broker time spent waiting to hand a result to the writer | Rising = the writer is behind and is blocking new starts. |
+| `feed_dispatch_fetch_exceptions_total{provider,lane,result}` | Fetches that raised in our code | `dead` needs a code fix; the alert fires too. |
+| `feed_host_cpu_ratio{mode}` | Host `busy` and `steal` share over the last ~15 s (`/proc/stat`) | Steal above ~0.1 means the burstable host, not the feed, is short of CPU. |
+
 ### The supply funnel
 
 The **India gate runs inside ATS and Workday**, before `pipeline.ingest()` sees a row. So

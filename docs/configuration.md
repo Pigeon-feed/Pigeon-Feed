@@ -231,6 +231,9 @@ and `DISPATCHER_ENABLED=0` rollback.
 | `WELLFOUND_START_GAP_S` | `30` | One browserless Wellfound page start per 30 seconds; one request in flight. |
 | `DISPATCH_PHONE_REQUESTS_PER_HOUR` | `475` | Persisted fixed allowance per healthy phone; one request in flight per phone. |
 | `DISPATCH_PROCESSOR_CPU_DUTY` | `0.10` | Maximum measured CPU duty of the single parse/write lane. |
+| `DISPATCH_IDLE_LANE_BACKOFF_S` | `1.0` (env/Vault) | Kill switch at `0`. A lane whose claim was empty is not claimed again for this long (was every pass: ~233 registry transactions/s while idle). New work on an idle lane starts at most this much later. |
+| `DISPATCH_IDLE_SLEEP_S` | `0.05` | Broker sleep when no timer is pending (was `0.01`, but code clamped it to 0.05). |
+| `DISPATCH_HOST_CPU_SAMPLE_S` | `15` | How often host busy/steal is sampled into `feed_host_cpu_ratio`. |
 | `DISPATCH_FETCH_ERROR_BACKOFF` | `1` (env/Vault) | Kill switch. ON: a fetch that raises backs off that unit alone (scan pages and board pages use their durable retry with attempts and a dead state; plain boards push `next_poll_at` back 60 s doubling to 1 h; detail uses its freshness-bounded retry). The provider breaker is not charged. OFF: plain release, as before. A deploy stop (`dispatcher_stopping`) is always a plain release. |
 | `DISPATCH_FETCH_ERROR_BOARD_BASE_S` / `_MAX_S` | `60` / `3600` | First and maximum backoff for a recurring board whose fetch raised. |
 | `DISPATCH_FETCH_ERROR_ALERT_ATTEMPTS` | `8` | Consecutive exceptions on one board before it reports `dead` once (admin alert, rate-limited to one per provider+lane per 5 min). The board keeps retrying at the maximum backoff. |

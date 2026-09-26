@@ -570,3 +570,127 @@ def test_board_backoff_reports_dead_once_at_the_threshold_and_resets_on_success(
     assert states[Config.DISPATCH_FETCH_ERROR_ALERT_ATTEMPTS - 1] == "dead"
     dispatch._board_fetch_errors.pop(key, None)      # what on_fetch_ok does
     assert dispatch._retry_board(key) == "retry_wait"
+
+
+# ------------------------------------------------------------------ idle-lane backoff
+def _counting_lane(name, result=None):
+    calls = []
+
+    def claim():
+        calls.append(time.time())
+        return result() if callable(result) else result
+    return Lane(name, 1, claim, 30), calls
+
+
+def test_an_empty_lane_is_not_claimed_again_until_its_backoff_passes(monkeypatch):
+    """Load lab: ~233 SQLite claim transactions per second while idle."""
+    monkeypatch.setattr(Config, "DISPATCH_IDLE_LANE_BACKOFF_S", 1.0, raising=False)
+    dispatch = _dispatcher()
+    lanes = [_counting_lane(f"lane-{i}") for i in range(14)]
+    dispatch._lanes = [lane for lane, _calls in lanes]
+    for _ in range(200):                      # a tight broker loop, far below 1 s
+        dispatch._next_unit()
+    assert all(len(calls) == 1 for _lane, calls in lanes)
+    for lane, _calls in lanes:
+        lane.idle_until = time.time() - 0.001  # the backoff has passed
+    dispatch._next_unit()
+    assert all(len(calls) == 2 for _lane, calls in lanes)
+
+
+def test_a_lane_with_work_is_claimed_again_immediately(monkeypatch):
+    monkeypatch.setattr(Config, "DISPATCH_IDLE_LANE_BACKOFF_S", 1.0, raising=False)
+    dispatch = _dispatcher()
+    lane, calls = _counting_lane("busy", result=lambda: _unit("busy"))
+    dispatch._lanes = [lane]
+    assert dispatch._next_unit() is not None
+    assert dispatch._next_unit() is not None
+    assert len(calls) == 2 and lane.idle_until == 0.0
+
+
+def test_idle_backoff_kill_switch_claims_on_every_pass(monkeypatch):
+    monkeypatch.setattr(Config, "DISPATCH_IDLE_LANE_BACKOFF_S", 0.0, raising=False)
+    dispatch = _dispatcher()
+    lane, calls = _counting_lane("empty")
+    dispatch._lanes = [lane]
+    for _ in range(5):
+        dispatch._next_unit()
+    assert len(calls) == 5
+
+
+def test_broker_sleeps_until_the_first_idle_lane_may_be_claimed(monkeypatch):
+    monkeypatch.setattr(Config, "DISPATCH_IDLE_LANE_BACKOFF_S", 0.4, raising=False)
+    dispatch = _dispatcher()
+    lane, _calls = _counting_lane("empty")
+    dispatch._lanes = [lane]
+    dispatch._next_unit()
+    delay = dispatch._next_wake_delay()
+    assert 0.3 <= delay <= 0.41
+
+
+# ------------------------------------------------------------------ capacity metrics
+def _sample(name, **labels):
+    return REGISTRY.get_sample_value(name, labels) or 0.0
+
+
+def test_claims_and_picks_are_counted_by_lane_and_reason(monkeypatch):
+    monkeypatch.setattr(Config, "DISPATCH_IDLE_LANE_BACKOFF_S", 1.0, raising=False)
+    dispatch = _dispatcher()
+    empty, _ = _counting_lane("m-empty")
+    busy, _ = _counting_lane("m-busy", result=lambda: _unit("m-busy"))
+    dispatch._lanes = [empty, busy]
+    before = (_sample("feed_dispatch_claims_total", lane="m-empty", result="empty"),
+              _sample("feed_dispatch_claims_total", lane="m-busy", result="hit"),
+              _sample("feed_dispatch_picks_total", lane="m-busy", reason="order"))
+    dispatch._next_unit()
+    after = (_sample("feed_dispatch_claims_total", lane="m-empty", result="empty"),
+             _sample("feed_dispatch_claims_total", lane="m-busy", result="hit"),
+             _sample("feed_dispatch_picks_total", lane="m-busy", reason="order"))
+    assert [b - a for a, b in zip(before, after)] == [1, 1, 1]
+    busy.ready = _unit("m-busy")
+    busy.last_served_at = time.time() - busy.max_service_gap - 1
+    floor_before = _sample("feed_dispatch_picks_total", lane="m-busy", reason="floor")
+    dispatch._next_unit()
+    assert _sample("feed_dispatch_picks_total", lane="m-busy", reason="floor") == floor_before + 1
+
+
+def test_handoff_wait_is_counted_when_the_writer_is_behind():
+    import queue as queue_mod
+    from concurrent.futures import Future
+    dispatch = _dispatcher()
+    dispatch.handoff = queue_mod.Queue(maxsize=1)
+    dispatch.handoff.put("full")
+    future = Future()
+    future.set_result("fetched")
+    dispatch._futures = {future: _unit()}
+    before = _sample("feed_dispatch_handoff_wait_seconds_total")
+    assert dispatch._collect_finished() is False
+    assert _sample("feed_dispatch_handoff_wait_seconds_total") >= before + 0.09
+
+
+def test_host_cpu_sampler_reports_busy_and_steal(tmp_path):
+    from src import metrics
+    stat = tmp_path / "stat"
+    metrics._host_cpu_previous = None
+    stat.write_text("cpu  100 0 100 700 0 0 0 100 0 0\ncpu0 1 1 1 1\n")
+    assert metrics.sample_host_cpu(str(stat)) is False          # first call: baseline only
+    stat.write_text("cpu  200 0 200 1300 0 0 0 300 0 0\n")       # +1000 jiffies
+    assert metrics.sample_host_cpu(str(stat)) is True
+    assert _sample("feed_host_cpu_ratio", mode="busy") == pytest.approx(0.2)
+    assert _sample("feed_host_cpu_ratio", mode="steal") == pytest.approx(0.2)
+    assert metrics.sample_host_cpu(str(tmp_path / "missing")) is False
+
+
+def test_writer_time_is_split_into_busy_and_duty_sleep(monkeypatch):
+    import queue as queue_mod
+    dispatch = _dispatcher()
+    dispatch.handoff = queue_mod.Queue(maxsize=2)
+    dispatch.handoff.put("work")
+    monkeypatch.setattr(dispatch, "_process", lambda fetched: time.sleep(0.02), raising=False)
+    monkeypatch.setattr(dispatch, "_respect_processor_cpu_duty",
+                        lambda *args: time.sleep(0.03), raising=False)
+    dispatch.stop_event.set()          # drain what is queued, then leave the loop
+    busy = _sample("feed_dispatch_writer_seconds_total", state="busy")
+    sleep = _sample("feed_dispatch_writer_seconds_total", state="duty_sleep")
+    dispatch._process_loop()
+    assert _sample("feed_dispatch_writer_seconds_total", state="busy") >= busy + 0.015
+    assert _sample("feed_dispatch_writer_seconds_total", state="duty_sleep") >= sleep + 0.025

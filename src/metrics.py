@@ -93,6 +93,59 @@ jobs_delivered = Counter("feed_jobs_delivered_total", "Delivery outcomes", ["sta
 errors_total = Counter("feed_errors_total", "Errors by component", ["service", "kind"])
 work_units = Counter("feed_work_units_total", "Dispatcher work-unit outcomes",
                      ["provider", "lane", "outcome"])
+# Capacity observability (2026-09-27).  These answer "is the dispatcher, the writer or the box
+# the limit?" without a load lab.
+dispatch_claims = Counter(
+    "feed_dispatch_claims_total", "Lane claim attempts (each is a registry transaction)",
+    ["lane", "result"],               # result: hit | empty
+)
+dispatch_picks = Counter(
+    "feed_dispatch_picks_total", "Units chosen by the lane selector, by why",
+    ["lane", "reason"],               # reason: floor (service gap reached) | order
+)
+dispatch_writer_seconds = Counter(
+    "feed_dispatch_writer_seconds_total", "Writer thread time by state",
+    ["state"],                        # state: busy | duty_sleep | idle
+)
+dispatch_handoff_wait_seconds = Counter(
+    "feed_dispatch_handoff_wait_seconds_total",
+    "Time the broker spent waiting to hand a finished fetch to the writer",
+)
+host_cpu_ratio = Gauge(
+    "feed_host_cpu_ratio", "Host CPU share over the last sample interval (all cores)",
+    ["mode"],                         # mode: busy | steal
+)
+_host_cpu_previous = None
+
+
+def sample_host_cpu(path="/proc/stat") -> bool:
+    """Publish host busy and steal ratios since the previous call.  Linux only; fail-open.
+
+    Steal is CPU the hypervisor gave to another tenant.  On a burstable OCI shape it is the
+    first sign that the box, not our code, is the limit.
+    """
+    global _host_cpu_previous
+    try:
+        with open(path, "r", encoding="ascii") as handle:
+            fields = handle.readline().split()
+        if not fields or fields[0] != "cpu":
+            return False
+        values = [int(value) for value in fields[1:9]]
+        values += [0] * (8 - len(values))
+        user, nice, system, idle, iowait, irq, softirq, steal = values
+        total = sum(values)
+        busy = user + nice + system + irq + softirq
+        previous, _host_cpu_previous = _host_cpu_previous, (total, busy, steal)
+        if previous is None or total <= previous[0]:
+            return False
+        span = float(total - previous[0])
+        host_cpu_ratio.labels("busy").set((busy - previous[1]) / span)
+        host_cpu_ratio.labels("steal").set((steal - previous[2]) / span)
+        return True
+    except Exception:
+        return False
+
+
 fetch_exceptions = Counter(
     "feed_dispatch_fetch_exceptions_total",
     "Fetches that raised inside our code, by what happened to the unit",

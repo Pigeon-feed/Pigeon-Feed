@@ -281,7 +281,15 @@ class Config:
     DISPATCH_NAUKRI_PROTECTED_SHARE = 0.15
     DISPATCH_LINKEDIN_SEARCH_FLOOR_SHARE = 0.05
     DISPATCH_PHONE_ALLOCATION_REFRESH_S = 10.0
-    DISPATCH_IDLE_SLEEP_S = 0.01
+    # Loop sleep when nothing is waiting on a timer.  It used to be 0.01 but was clamped to
+    # 0.05 in code; the per-lane idle backoff below is what really stops idle polling.
+    DISPATCH_IDLE_SLEEP_S = 0.05
+    # A lane whose claim came back empty is not claimed again for this long.  Without it the
+    # broker ran ~233 SQLite claim transactions per second while idle (load lab).  New work on
+    # an idle lane starts at most this much later.  Kill switch: 0 = claim on every pass.
+    DISPATCH_IDLE_LANE_BACKOFF_S = _float_env("DISPATCH_IDLE_LANE_BACKOFF_S", 1.0)
+    # How often the dispatcher samples host CPU (busy, steal) from /proc/stat.
+    DISPATCH_HOST_CPU_SAMPLE_S = 15.0
     DISPATCH_DECODED_BYTES = 32 * 1024 * 1024
     # One streamed Ashby board visit.  It used to reserve all 32 MiB, so it could only start
     # when nothing else held bytes and one waiting Ashby board stalled every ATS vendor.  The

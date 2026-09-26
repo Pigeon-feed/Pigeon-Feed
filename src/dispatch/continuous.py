@@ -74,6 +74,8 @@ class Lane:
     ready: Optional[Unit] = None
     ready_since: float = 0.0
     blocked_until: float = 0.0
+    # An empty claim is not repeated before this time (DISPATCH_IDLE_LANE_BACKOFF_S).
+    idle_until: float = 0.0
     # Claimed units waiting only for decoded bytes.  They sit beside the lane, not in
     # ``ready``, so one large unit does not stop the lane from claiming other work.
     byte_waiters: list = field(default_factory=list)
@@ -180,6 +182,7 @@ class ContinuousDispatcher:
         # no durable attempt counter, and a process restart resetting it only means one more
         # short backoff before the cap is reached again.
         self._board_fetch_errors = {}
+        self._host_cpu_sampled_at = 0.0
         self.bytes = ByteBudget(int(getattr(Config, "DISPATCH_DECODED_BYTES",
                                             32 * 1024 * 1024)))
         self._lanes = self._build_lanes()
@@ -775,6 +778,7 @@ class ContinuousDispatcher:
 
     def _dispatch_once(self):
         """One broker pass: collect results, start byte waiters, then one lane head."""
+        self._maybe_sample_host_cpu()
         progressed = self._collect_finished()
         if self._admit_byte_waiters():
             progressed = True
@@ -787,6 +791,13 @@ class ContinuousDispatcher:
                 else:
                     self._park(unit)
         return progressed
+
+    def _maybe_sample_host_cpu(self):
+        now = time.monotonic()
+        interval = float(getattr(Config, "DISPATCH_HOST_CPU_SAMPLE_S", 15.0))
+        if now - getattr(self, "_host_cpu_sampled_at", 0.0) >= interval:
+            self._host_cpu_sampled_at = now
+            metrics.sample_host_cpu()
 
     def _start(self, unit):
         self._mark_started(unit)
@@ -877,11 +888,18 @@ class ContinuousDispatcher:
         if not self._lanes:
             return None
         now = time.time()
+        idle_backoff = max(0.0, float(getattr(Config, "DISPATCH_IDLE_LANE_BACKOFF_S", 1.0)))
         for lane in self._lanes:
-            if lane.ready is None and lane.blocked_until <= now:
+            if (lane.ready is None and lane.blocked_until <= now
+                    and lane.idle_until <= now):
                 lane.ready = lane.claim()
                 if lane.ready is not None:
                     lane.ready_since = now
+                    lane.idle_until = 0.0
+                    metrics.dispatch_claims.labels(lane=lane.name, result="hit").inc()
+                else:
+                    lane.idle_until = now + idle_backoff
+                    metrics.dispatch_claims.labels(lane=lane.name, result="empty").inc()
             if lane.ready is None:
                 lane.ready_since = 0.0
         ready = [lane for lane in self._lanes
@@ -893,9 +911,11 @@ class ContinuousDispatcher:
         if starved:
             lane = max(starved,
                        key=lambda item: now - (item.last_served_at or item.ready_since))
+            metrics.dispatch_picks.labels(lane=lane.name, reason="floor").inc()
         else:
             lane = min(ready, key=lambda item: (
                 float(item.ready.deadline_at or float("inf")), item.virtual_finish))
+            metrics.dispatch_picks.labels(lane=lane.name, reason="order").inc()
         unit = lane.ready
         lane.ready = None
         lane.ready_since = 0.0
@@ -909,9 +929,12 @@ class ContinuousDispatcher:
                  if lane.ready is not None and lane.blocked_until > now]
         waits.extend(unit.retry_at - now for lane in self._lanes
                      for unit in lane.byte_waiters)
+        # Wake when the first idle lane may be claimed again, not on a fixed poll.
+        waits.extend(lane.idle_until - now for lane in self._lanes
+                     if lane.ready is None and lane.idle_until > now)
         if waits:
             return max(0.01, min(min(waits), 1.0))
-        return max(0.05, float(getattr(Config, "DISPATCH_IDLE_SLEEP_S", 0.05)))
+        return max(0.01, float(getattr(Config, "DISPATCH_IDLE_SLEEP_S", 0.05)))
 
     def _note_lane_started(self, unit):
         lane = next((item for item in self._lanes if item.name == unit.lane), None)
@@ -931,11 +954,14 @@ class ContinuousDispatcher:
         for future, unit in list(self._futures.items()):
             if not future.done():
                 continue
+            waited = time.perf_counter()
             try:
                 fetched = future.result()
                 self.handoff.put(fetched, timeout=0.1 if not force else 2.0)
             except queue.Full:
+                metrics.dispatch_handoff_wait_seconds.inc(time.perf_counter() - waited)
                 continue
+            metrics.dispatch_handoff_wait_seconds.inc(time.perf_counter() - waited)
             self._futures.pop(future, None)
             self._mark_finished(unit)
             progressed = True
@@ -943,15 +969,23 @@ class ContinuousDispatcher:
 
     def _process_loop(self):
         while not self.stop_event.is_set() or self._futures or not self.handoff.empty():
+            idle_started = time.perf_counter()
             try:
                 fetched = self.handoff.get(timeout=0.2)
             except queue.Empty:
+                metrics.dispatch_writer_seconds.labels("idle").inc(
+                    time.perf_counter() - idle_started)
                 continue
             wall_started = time.perf_counter()
+            metrics.dispatch_writer_seconds.labels("idle").inc(wall_started - idle_started)
             cpu_started = time.process_time()
             self._process(fetched)
             self.handoff.task_done()
+            busy_done = time.perf_counter()
+            metrics.dispatch_writer_seconds.labels("busy").inc(busy_done - wall_started)
             self._respect_processor_cpu_duty(cpu_started, wall_started)
+            metrics.dispatch_writer_seconds.labels("duty_sleep").inc(
+                time.perf_counter() - busy_done)
 
     def _respect_processor_cpu_duty(self, cpu_started, wall_started):
         """Keep parsing/writes inside the accepted single-core CPU duty envelope."""
