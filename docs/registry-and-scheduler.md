@@ -203,6 +203,17 @@ refresh** (which updates Mongo from a laptop) reach the running server with **no
 > There is also an `upsert_seed` path for direct BigQuery seed rows that preserves polling state
 > and releases a configuration quarantine when a changed catalog reasserts the board.
 
+### Workday case duplicates
+
+The Workday catalog can hold one career site under several letter cases (release soak: 49 of 176
+rows, for example `amgen/Careers` and `amgen/careers`). Workday serves both paths, so every copy
+was polled and walked separately. `dedupe_workday_case_duplicates()` keeps one active board per
+(host, tenant, site) compared case-insensitively: an already-active board first, then the latest
+success, then the most India jobs. The others become `is_active=0, last_status='duplicate'`; they
+are never deleted. It runs after bootstrap and on every reconcile, including an unchanged catalog,
+and reconcile never re-activates a `duplicate` row. If the kept board is retired, a duplicate
+takes over with a recovery visit, so the career site is not lost.
+
 ### Code-defined provider manifests
 
 Niche, JobSpy, and Wellfound catalogs are adopted before their first target is claimed and then

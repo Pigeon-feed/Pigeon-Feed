@@ -366,3 +366,85 @@ def test_retry_board_claim_backs_off_one_board_and_releases_its_lease(reg):
     conn.execute("UPDATE ats_boards SET lease_owner='me' WHERE id='gh:acme'")
     conn.commit()
     assert boards.retry_board_claim("ats", "gh:acme", owner="me", attempts=30, now=3000) == 3600
+
+
+# ---------------------------------------------------------------- Workday case duplicates
+def _wd_doc(_id, host="amgen.wd1.myworkdayjobs.com", tenant="amgen", site=None,
+            is_active=True):
+    return {"_id": _id, "host": host, "tenant": tenant,
+            "site": site or _id.split("/", 1)[1], "company_name": "Amgen",
+            "total_count": 10, "india_count": 2, "has_india": True, "is_blocked": False,
+            "is_active": is_active,
+            "last_checked_at": datetime.now(timezone.utc) - timedelta(days=1)}
+
+
+def _wd_state():
+    return {row["id"]: (row["is_active"], row["last_status"]) for row in rdb.connect().execute(
+        "SELECT id,is_active,last_status FROM workday_boards").fetchall()}
+
+
+def test_workday_case_duplicates_keep_one_active_board(reg):
+    """Soak registry: 49 of 176 Workday rows were the same site in another letter case."""
+    col = _catalog([_wd_doc("amgen/Careers"), _wd_doc("amgen/careers"),
+                    _wd_doc("other/External", host="other.wd3.myworkdayjobs.com",
+                            tenant="other")])
+    boards.bootstrap_from_mongo("workday", col, allow_cold_recovery=True)
+    state = _wd_state()
+    active = [board for board, (on, _s) in state.items() if on and board.startswith("amgen/")]
+    assert len(active) == 1
+    loser = ({"amgen/Careers", "amgen/careers"} - set(active)).pop()
+    assert state[loser] == (0, "duplicate")
+    assert state["other/External"][0] == 1
+    assert boards.dedupe_workday_case_duplicates() == 0            # idempotent
+
+
+def test_the_board_with_the_latest_success_is_kept(reg):
+    col = _catalog([_wd_doc("amgen/Careers"), _wd_doc("amgen/careers")])
+    boards.bootstrap_from_mongo("workday", col, allow_cold_recovery=True)
+    conn = rdb.connect()
+    conn.execute("UPDATE workday_boards SET is_active=1, last_status=NULL")
+    conn.execute("UPDATE workday_boards SET last_success_at=500 WHERE id='amgen/careers'")
+    conn.execute("UPDATE workday_boards SET last_success_at=100 WHERE id='amgen/Careers'")
+    conn.commit()
+    assert boards.dedupe_workday_case_duplicates() == 1
+    assert _wd_state()["amgen/careers"] == (1, None)
+    assert _wd_state()["amgen/Careers"] == (0, "duplicate")
+
+
+def test_a_duplicate_takes_over_when_the_kept_board_is_retired(reg):
+    col = _catalog([_wd_doc("amgen/Careers"), _wd_doc("amgen/careers")])
+    boards.bootstrap_from_mongo("workday", col, allow_cold_recovery=True)
+    kept = [board for board, (on, _s) in _wd_state().items() if on][0]
+    conn = rdb.connect()
+    conn.execute("UPDATE workday_boards SET is_active=0, last_status='retired' WHERE id=?",
+                 (kept,))
+    conn.commit()
+    boards.dedupe_workday_case_duplicates()
+    survivor = ({"amgen/Careers", "amgen/careers"} - {kept}).pop()
+    assert _wd_state()[survivor][0] == 1
+    recovery = conn.execute("SELECT recovery_pending FROM workday_boards WHERE id=?",
+                            (survivor,)).fetchone()[0]
+    assert recovery == 1
+
+
+def test_different_sites_or_tenants_are_not_duplicates(reg):
+    col = _catalog([_wd_doc("amgen/Careers"), _wd_doc("amgen/External"),
+                    _wd_doc("amgenx/Careers", tenant="amgenx")])
+    boards.bootstrap_from_mongo("workday", col, allow_cold_recovery=True)
+    assert all(on for on, _status in _wd_state().values())
+
+
+def test_reconcile_never_reactivates_a_duplicate_and_runs_on_an_unchanged_catalog(reg):
+    col = _catalog([_wd_doc("amgen/Careers"), _wd_doc("amgen/careers")])
+    boards.bootstrap_from_mongo("workday", col, allow_cold_recovery=True)
+    # A warm registry from before this fix: both copies active again.
+    conn = rdb.connect()
+    conn.execute("UPDATE workday_boards SET is_active=1, last_status=NULL")
+    conn.commit()
+    unchanged = boards.reconcile_from_mongo("workday", col)
+    assert unchanged["changed"] is False and unchanged["duplicates"] == 1
+    col.insert_one(_wd_doc("new/External", host="new.wd1.myworkdayjobs.com", tenant="new"))
+    changed = boards.reconcile_from_mongo("workday", col)
+    assert changed["changed"] is True and changed["duplicates"] == 0
+    amgen = [on for board, (on, _s) in _wd_state().items() if board.startswith("amgen/")]
+    assert sorted(amgen) == [0, 1]

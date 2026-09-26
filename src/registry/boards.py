@@ -341,6 +341,53 @@ def _insert_rows(kind, rows, *, replace=True):
     return len(rows)
 
 
+def dedupe_workday_case_duplicates(now=None):
+    """Keep one active board per Workday (host, tenant, site) compared case-insensitively.
+
+    The catalog holds the same career site under different letter case (release soak: 49 of
+    176 rows, e.g. amgen/Careers and amgen/careers).  Workday serves both paths, so each copy
+    was polled and walked separately (43 pages each), doubling tenant load and detail work.
+    Losers are switched off with ``last_status='duplicate'``, never deleted.  Candidates are
+    the active rows plus earlier duplicates, so if the kept board is later retired by the
+    catalog, a duplicate takes over instead of the career site disappearing.
+    """
+    now = now if now is not None else _now()
+    with rdb._lock:
+        conn = rdb.connect()
+        rows = conn.execute(
+            "SELECT id,host,tenant,site,is_active,last_status,last_success_at,india_count "
+            "FROM workday_boards WHERE is_active=1 OR last_status='duplicate'").fetchall()
+        groups = {}
+        for row in rows:
+            key = tuple(str(row[field] or "").strip().lower()
+                        for field in ("host", "tenant", "site"))
+            groups.setdefault(key, []).append(row)
+        switched_off = 0
+        for members in groups.values():
+            if len(members) < 2 and not (members and members[0]["last_status"] == "duplicate"):
+                continue
+            winner = sorted(members, key=lambda r: (
+                0 if r["is_active"] and r["last_status"] != "duplicate" else 1,
+                -int(r["last_success_at"] or 0), -int(r["india_count"] or 0), str(r["id"]),
+            ))[0]
+            if winner["last_status"] == "duplicate":
+                conn.execute(
+                    "UPDATE workday_boards SET is_active=1, last_status=NULL, recovery_pending=1,"
+                    " next_poll_at=? WHERE id=?", (now, winner["id"]))
+            for row in members:
+                if row["id"] != winner["id"] and row["is_active"]:
+                    conn.execute(
+                        "UPDATE workday_boards SET is_active=0, last_status='duplicate' "
+                        "WHERE id=?", (row["id"],))
+                    switched_off += 1
+        conn.commit()
+    if switched_off:
+        logger.warning("Workday case-duplicate boards switched off", extra={
+            "service": "Registry", "event_category": "reconcile", "kind": "workday",
+            "switched_off": switched_off})
+    return switched_off
+
+
 def _recovery_group(kind, doc):
     """The shared upstream host a board is fetched from: ATS vendor, or Workday host."""
     if kind == "ats":
@@ -409,6 +456,8 @@ def bootstrap_from_mongo(kind, mongo_col, now=None, *, allow_cold_recovery=None)
     if batch:
         inserted += _insert_rows(kind, batch, replace=False)
     _meta_set(marker, "complete")
+    if kind == "workday":
+        dedupe_workday_case_duplicates(now)
     _meta_set(_fp_key(kind), _catalog_fingerprint(mongo_col) or "")   # baseline so reconcile no-ops next
     logger.info("Registry bootstrapped from Mongo catalog", extra={
         "service": "Registry", "event_category": "initialization", "kind": kind,
@@ -487,7 +536,10 @@ def reconcile_from_mongo(kind, mongo_col, now=None):
     table = _table(kind)
     fp = _catalog_fingerprint(mongo_col)
     if fp is not None and fp == _meta_get(_fp_key(kind)):
-        return {"changed": False, "added": 0, "retired": 0}
+        # An unchanged catalog still gets the (cheap) duplicate pass: a warm registry may
+        # already hold duplicates from before it existed.
+        duplicates = dedupe_workday_case_duplicates(now) if kind == "workday" else 0
+        return {"changed": False, "added": 0, "retired": 0, "duplicates": duplicates}
 
     # Diff on IDs ONLY -- never materialize the whole catalog. Measured at 4,848 boards:
     # full docs peak at 8.2 MB (1,697 B/board) vs 1.6 MB for ids (330 B/board), which
@@ -547,9 +599,12 @@ def reconcile_from_mongo(kind, mongo_col, now=None):
         for board_id in (mongo_ids & existing):
             doc = catalog_rows[board_id]
             current = conn.execute(
-                f"SELECT is_active FROM {table} WHERE id=?", (board_id,)
+                f"SELECT is_active,last_status FROM {table} WHERE id=?", (board_id,)
             ).fetchone()
             desired_active = 0 if doc.get("is_active") is False else 1
+            if current["last_status"] == "duplicate" and desired_active:
+                # The duplicate pass owns these rows; re-activating here would only undo it.
+                continue
             sets = {"is_active": desired_active}
             for field in _IDENTITY[kind]:
                 if doc.get(field) is not None:
@@ -581,6 +636,7 @@ def reconcile_from_mongo(kind, mongo_col, now=None):
             "service": "Registry", "kind": kind, "would_retire": len(removed),
             "mongo_count": len(mongo_ids), "sqlite_count": len(existing)})
 
+    duplicates = dedupe_workday_case_duplicates(now) if kind == "workday" else 0
     if fp is not None:
         _meta_set(_fp_key(kind), fp)
     logger.info("Registry reconciled from Mongo", extra={
@@ -589,7 +645,7 @@ def reconcile_from_mongo(kind, mongo_col, now=None):
         "deactivated": deactivated, "mongo_total": len(mongo_ids)})
     return {"changed": True, "added": added, "retired": retired,
             "reactivated": reactivated, "deactivated": deactivated,
-            "mongo_total": len(mongo_ids)}
+            "duplicates": duplicates, "mongo_total": len(mongo_ids)}
 
 
 def upsert_seed(kind, seed_rows, now=None):

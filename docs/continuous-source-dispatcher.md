@@ -149,6 +149,14 @@ a route gap does not keep bytes idle. When a lane's waiter list is full, the nex
 stays at the lane head as before. A clean stop releases every waiter's lease. Never-served lanes use their first-ready time for the service-gap guarantee,
 so startup traffic cannot starve a newly introduced low-weight lane.
 
+
+Manifest admission (`validate_manifest_capacity`) still checks route and phone budgets only. A
+per-lane check was considered and not built: under WFQ a lane's capacity is its weighted share of
+whatever the other lanes leave, not its service-gap floor, so a static check would compare against
+the wrong number (and its conservative page forecasts, for example 5 pages per Wellfound role root
+against ~1.7 measured, would raise false warnings). Runtime starvation is visible instead in
+`feed_dispatch_picks_total{reason="floor"}`: a lane picked mostly by its floor is starved.
+
 ### Several starts per broker pass
 
 A broker pass keeps selecting after a refusal, up to `DISPATCH_MULTI_START_ATTEMPTS` selections
