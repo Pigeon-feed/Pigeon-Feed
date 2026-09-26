@@ -11,7 +11,7 @@ import time
 import uuid
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from src import metrics
@@ -44,6 +44,10 @@ class Unit:
     ingest_enabled: bool = True
     provider: str = ""
     admission_wait: float = 0.0
+    # Which admission gate refused the last attempt: "capacity", "route", "bytes" or "tokens".
+    blocked_on: str = ""
+    byte_wait_since: float = 0.0
+    retry_at: float = 0.0
 
 
 @dataclass
@@ -65,6 +69,9 @@ class Lane:
     ready: Optional[Unit] = None
     ready_since: float = 0.0
     blocked_until: float = 0.0
+    # Claimed units waiting only for decoded bytes.  They sit beside the lane, not in
+    # ``ready``, so one large unit does not stop the lane from claiming other work.
+    byte_waiters: list = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -123,15 +130,23 @@ class ByteBudget:
     def __init__(self, total):
         self.total = int(total)
         self.used = 0
+        # Bytes kept free for the oldest unit that is waiting for bytes.  Without it, a stream
+        # of small units could keep the budget busy forever and a large unit would never fit.
+        self.held = 0
         self._lock = threading.Lock()
 
-    def try_acquire(self, amount):
+    def try_acquire(self, amount, *, priority=False):
         amount = min(self.total, max(1, int(amount)))
         with self._lock:
-            if self.used + amount > self.total:
+            held = 0 if priority else self.held
+            if self.used + amount + held > self.total:
                 return 0
             self.used += amount
             return amount
+
+    def hold(self, amount):
+        with self._lock:
+            self.held = min(self.total, max(0, int(amount or 0)))
 
     def release(self, amount):
         with self._lock:
@@ -195,6 +210,9 @@ class ContinuousDispatcher:
             if lane.ready is not None:
                 lane.ready.release()
                 lane.ready = None
+            for unit in lane.byte_waiters:
+                unit.release()
+            lane.byte_waiters = []
 
     # --------------------------------------------------------------- lanes
     def _build_lanes(self):
@@ -340,13 +358,21 @@ class ContinuousDispatcher:
         if kind == "ats":
             from src.sources.ats import ATS_NAME
             provider = ATS_NAME.get(provider, provider)
+        if kind != "ats":
+            estimated_bytes = 2 * 1024 * 1024
+        elif code.lower() == "as":
+            # Ashby is one unpageable stream.  Its reservation is also its hard decoded
+            # limit (request_scope), so a bounded share keeps memory safe without making
+            # the board wait for an empty budget.
+            estimated_bytes = int(getattr(Config, "DISPATCH_ASHBY_DECODED_BYTES",
+                                          8 * 1024 * 1024))
+        else:
+            estimated_bytes = 4 * 1024 * 1024
         return Unit(kind, kind, adapter, deliver, "direct", route_key,
                     lambda: boards.release_board_claim(kind, row["id"], owner=self.owner),
                     deadline_at=float(row.get("next_poll_at") or time.time()),
-                    estimated_seconds=4.0,
-                    estimated_bytes=((self.bytes.total if kind == "ats" and code.lower() == "as"
-                                      else 4 * 1024 * 1024) if kind == "ats"
-                                     else 2 * 1024 * 1024), provider=provider)
+                    estimated_seconds=4.0, estimated_bytes=estimated_bytes,
+                    provider=provider)
 
     def _claim_listing_provider(self, provider):
         scans.start_due_generations(provider, 4)
@@ -501,10 +527,16 @@ class ContinuousDispatcher:
         })
 
     # --------------------------------------------------------------- admission
-    def _admit(self, unit):
+    def _admit(self, unit, *, priority=False):
+        """Try every admission gate once; record which gate refused the unit.
+
+        ``priority`` lets the oldest byte waiter use bytes that are held free for it.
+        """
         unit.admission_wait = 0.0
+        unit.blocked_on = ""
         if len(self._futures) >= self.max_workers:
             unit.admission_wait = 0.05
+            unit.blocked_on = "capacity"
             return False
         now = time.time()
         if unit.route == "direct":
@@ -523,16 +555,19 @@ class ContinuousDispatcher:
                          int(getattr(Config, "DISPATCH_AGGREGATOR_HOST_INFLIGHT", 2)))
             if self._inflight[unit.route_key] >= limit:
                 unit.admission_wait = 0.05
+                unit.blocked_on = "route"
                 return False
         else:
             label = unit.route_key.split(":", 2)[1]
             if self._inflight[f"phone:{label}"] >= 1:
                 unit.admission_wait = 0.05
+                unit.blocked_on = "route"
                 return False
 
-        reservation = self.bytes.try_acquire(unit.estimated_bytes)
+        reservation = self.bytes.try_acquire(unit.estimated_bytes, priority=priority)
         if not reservation:
             unit.admission_wait = 0.05
+            unit.blocked_on = "bytes"
             return False
         unit.byte_reservation = reservation
         allowed, wait = self._claim_start_tokens(unit, now=now)
@@ -540,6 +575,7 @@ class ContinuousDispatcher:
             self.bytes.release(unit.byte_reservation)
             unit.byte_reservation = 0
             unit.admission_wait = max(0.01, float(wait or 0.01))
+            unit.blocked_on = "tokens"
             return False
         return True
 
@@ -644,39 +680,103 @@ class ContinuousDispatcher:
 
     def _dispatch_loop(self):
         while not self.stop_event.is_set():
-            progressed = self._collect_finished()
-            if len(self._futures) < self.max_workers:
-                unit = self._next_unit()
-                if unit is not None:
-                    if self._admit(unit):
-                        self._mark_started(unit)
-                        self._note_lane_started(unit)
-                        try:
-                            future = self.executor.submit(self._fetch, unit)
-                            self._futures[future] = unit
-                            progressed = True
-                        except Exception:
-                            self._mark_finished(unit)
-                            self.bytes.release(unit.byte_reservation)
-                            unit.byte_reservation = 0
-                            unit.release()
-                            raise
-                    else:
-                        lane = next((item for item in self._lanes
-                                     if item.name == unit.lane), None)
-                        if lane is None or lane.ready is not None:
-                            unit.release()
-                        else:
-                            lane.ready = unit
-                            lane.ready_since = lane.ready_since or time.time()
-                            lane.blocked_until = time.time() + unit.admission_wait
-            if not progressed:
+            if not self._dispatch_once():
                 self.stop_event.wait(self._next_wake_delay())
         # Requests already in flight are bounded by their source timeout. Keep collecting them
         # after shutdown is requested so the writer can release their leases and byte budget.
         while self._futures:
             if not self._collect_finished(force=True):
                 self.stop_event.wait(0.05)
+
+    def _dispatch_once(self):
+        """One broker pass: collect results, start byte waiters, then one lane head."""
+        progressed = self._collect_finished()
+        if self._admit_byte_waiters():
+            progressed = True
+        if len(self._futures) < self.max_workers:
+            unit = self._next_unit()
+            if unit is not None:
+                if self._admit(unit):
+                    self._start(unit)
+                    progressed = True
+                else:
+                    self._park(unit)
+        return progressed
+
+    def _start(self, unit):
+        self._mark_started(unit)
+        self._note_lane_started(unit)
+        try:
+            future = self.executor.submit(self._fetch, unit)
+            self._futures[future] = unit
+        except Exception:
+            self._mark_finished(unit)
+            self.bytes.release(unit.byte_reservation)
+            unit.byte_reservation = 0
+            unit.release()
+            raise
+
+    def _park(self, unit):
+        """Keep a refused unit without letting a byte shortage block its whole lane.
+
+        A unit that waits only for decoded bytes moves to the lane's bounded waiter list, and
+        the lane may claim other work at once.  Other refusals (route in-flight, start tokens)
+        clear within seconds, so those units stay at the lane head as before.
+        """
+        now = time.time()
+        lane = next((item for item in self._lanes if item.name == unit.lane), None)
+        waiters = max(0, int(getattr(Config, "DISPATCH_LANE_BYTE_WAITERS", 2)))
+        if lane is not None and unit.blocked_on == "bytes" and len(lane.byte_waiters) < waiters:
+            unit.byte_wait_since = unit.byte_wait_since or now
+            unit.retry_at = now + unit.admission_wait
+            lane.byte_waiters.append(unit)
+        elif lane is None or lane.ready is not None:
+            unit.release()
+        else:
+            lane.ready = unit
+            lane.ready_since = lane.ready_since or now
+            lane.blocked_until = now + unit.admission_wait
+
+    def _admit_byte_waiters(self):
+        """Start byte waiters oldest-first; keep bytes free for the oldest one.
+
+        The hold is what guarantees a large unit (an Ashby board) eventually runs: once it has
+        waited ``DISPATCH_BYTE_HOLD_AFTER_S``, smaller units may only take bytes that leave room
+        for it.  Before that, free bytes go to whatever fits, so no byte sits idle for a unit
+        that may get its turn a moment later anyway.
+        """
+        waiting = sorted(((lane, unit) for lane in self._lanes for unit in lane.byte_waiters),
+                         key=lambda item: item[1].byte_wait_since)
+        if not waiting:
+            self.bytes.hold(0)
+            return False
+        now = time.time()
+        progressed = False
+        grace = float(getattr(Config, "DISPATCH_BYTE_HOLD_AFTER_S", 2.0))
+
+        def holder_of(units):
+            # The hold always belongs to the oldest waiter that is still short of bytes after
+            # the grace period, and only that waiter may use the held bytes.
+            return next((unit for unit in units if unit.blocked_on == "bytes" and
+                         now - unit.byte_wait_since >= grace), None)
+
+        holder = holder_of(unit for _lane, unit in waiting)
+        for lane, unit in waiting:
+            if len(self._futures) >= self.max_workers:
+                break
+            if unit.retry_at > now:
+                continue
+            if self._admit(unit, priority=unit is holder):
+                lane.byte_waiters.remove(unit)
+                self._start(unit)
+                progressed = True
+            else:
+                unit.retry_at = now + unit.admission_wait
+        # Hold only for a waiter that is still short of bytes.  A waiter paused by a route
+        # gap would otherwise keep bytes idle that other lanes could use.
+        holder = holder_of(unit for lane, unit in waiting if unit in lane.byte_waiters)
+        self.bytes.hold(holder.estimated_bytes if holder is not None else 0)
+        return progressed
 
     def _next_unit(self):
         if not self._lanes:
@@ -712,6 +812,8 @@ class ContinuousDispatcher:
         now = time.time()
         waits = [lane.blocked_until - now for lane in self._lanes
                  if lane.ready is not None and lane.blocked_until > now]
+        waits.extend(unit.retry_at - now for lane in self._lanes
+                     for unit in lane.byte_waiters)
         if waits:
             return max(0.01, min(min(waits), 1.0))
         return max(0.05, float(getattr(Config, "DISPATCH_IDLE_SLEEP_S", 0.05)))
@@ -820,12 +922,17 @@ class ContinuousDispatcher:
                 self.db.record_source_health(unit.source_name, ok=healthy, outcome=outcome,
                                              counts=stats)
                 metrics.record_ingest(unit.source_name, stats)
+                # A partial unit is not an adapter failure (source health keeps its streak),
+                # so it is counted as "partial", not "error".
                 metrics.record_source_run(unit.source_name, ok=healthy,
                                           duration_seconds=(fetched.fetch_ms / 1000.0 +
-                                                            time.perf_counter() - started))
+                                                            time.perf_counter() - started),
+                                          status="partial" if typed == "partial" else None)
+                if not healthy:
+                    self._log_unit_cause(unit, typed)
                 logger.info("Dispatcher unit complete", extra={
                     "event": "dispatcher_unit_complete", "service": "Dispatcher",
-                    "lane": unit.lane, "source": unit.source_name,
+                    "lane": unit.lane, "source": unit.source_name, "outcome": typed,
                     "fetched": len(fetched.raws), "written": stats.get("written", 0),
                     "fetch_ms": fetched.fetch_ms,
                     "pipeline_ms": int((time.perf_counter() - started) * 1000),
@@ -852,6 +959,45 @@ class ContinuousDispatcher:
                 self.bytes.release(unit.byte_reservation)
                 unit.byte_reservation = 0
                 unit.release()
+
+    @staticmethod
+    def _unit_target(unit):
+        """Best-effort durable id of the work a unit carried (board, scan root, detail)."""
+        adapter = unit.adapter
+        scan = getattr(adapter, "claimed_scan_work", None)
+        if isinstance(scan, dict):
+            board = scan.get("board") or {}
+            return str(board.get("id") or scan.get("root_target_id") or
+                       scan.get("work_id") or "")[:120]
+        boards_claimed = getattr(adapter, "claimed_boards", None)
+        if boards_claimed:
+            return str(boards_claimed[0].get("id") or "")[:120]
+        work = getattr(adapter, "claimed_work", None)
+        if isinstance(work, dict):
+            return str(work.get("work_key") or "")[:16]
+        return ""
+
+    def _log_unit_cause(self, unit, typed):
+        """One WARNING per unhealthy unit, so every counted error has a logged cause.
+
+        The adapter's ``run_failure`` supplies the cause when it has one.  These fields are log
+        fields only; target ids never become metric labels.
+        """
+        try:
+            cause = dict(getattr(unit.adapter, "run_failure", None) or {})
+            logger.warning("Dispatcher unit not healthy", extra={
+                "event": "dispatcher_unit_degraded", "service": "Dispatcher",
+                "lane": unit.lane, "source": unit.source_name,
+                "provider": unit.provider or unit.source_name, "outcome": typed,
+                "target_id": cause.get("target_id") or self._unit_target(unit),
+                "failure_kind": cause.get("failure_kind") or "unknown",
+                "http_status": cause.get("http_status"),
+                "error_type": cause.get("error_type"),
+                "error": str(cause.get("error") or "")[:200] or None,
+                "failed_targets": cause.get("failed_targets"),
+            })
+        except Exception:
+            pass        # an observability line must never fail the writer
 
 
 _dispatcher = None

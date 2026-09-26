@@ -138,6 +138,32 @@ class TestStreamingJsonArray:
         assert [row["id"] for row in rows] == ["keep", "keep2"]
         assert (outcome, failure) == ("changed", None)
 
+    def test_discarded_rows_are_not_charged_to_the_unit_budget(self, monkeypatch):
+        """Ashby's reservation is bounded (8 MiB); a big global board must still fit because
+        foreign rows leave memory as soon as they are decoded."""
+        from src.dispatch.request_gate import request_scope
+        foreign = b",".join(b'{"id":"drop%d","pad":"%s"}' % (i, b"x" * 200) for i in range(50))
+        response = _ChunkedResponse(
+            b'{"jobs":[' + foreign + b',{"id":"keep"}]}', chunk_size=64)
+        monkeypatch.setattr(ats.urllib.request, "urlopen", lambda *_a, **_k: response)
+        with request_scope(lambda: None, decoded_limit=2048):
+            rows, _etag, outcome, failure, _retry = ats._stream_json_array_with_etag(
+                "https://example.invalid/jobs", "jobs",
+                item_handler=lambda row: row if row["id"] == "keep" else None)
+        assert [row["id"] for row in rows] == ["keep"]
+        assert (outcome, failure) == ("changed", None)
+
+    def test_retained_rows_past_the_limit_are_kept_as_a_visible_partial(self, monkeypatch):
+        from src.dispatch.request_gate import request_scope
+        kept = b",".join(b'{"id":"k%d","pad":"%s"}' % (i, b"x" * 200) for i in range(20))
+        response = _ChunkedResponse(b'{"jobs":[' + kept + b']}', chunk_size=64)
+        monkeypatch.setattr(ats.urllib.request, "urlopen", lambda *_a, **_k: response)
+        with request_scope(lambda: None, decoded_limit=1500):
+            rows, _etag, outcome, failure, _retry = ats._stream_json_array_with_etag(
+                "https://example.invalid/jobs", "jobs")
+        assert 0 < len(rows) < 20, "rows already accepted still flow onward"
+        assert (outcome, failure) == ("partial", "response_too_large")
+
 
 # --------------------------------------------------------------- helpers
 @pytest.fixture

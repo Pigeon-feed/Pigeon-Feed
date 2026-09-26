@@ -39,6 +39,9 @@ class WellfoundAdapter:
             scans.retry(item["work_id"], owner=self.claim_owner, outcome=exc.kind,
                         error=str(exc), failure_kind=exc.kind)
             self.run_outcome = "degraded"
+            self.run_failure = {"target_id": str(item.get("root_target_id") or "")[:120],
+                                "failure_kind": exc.kind, "error_type": type(exc).__name__,
+                                "error": str(exc)[:200]}
             return []
         finally:
             session.close()

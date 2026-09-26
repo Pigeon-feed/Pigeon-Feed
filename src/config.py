@@ -274,6 +274,15 @@ class Config:
     DISPATCH_PHONE_ALLOCATION_REFRESH_S = 10.0
     DISPATCH_IDLE_SLEEP_S = 0.01
     DISPATCH_DECODED_BYTES = 32 * 1024 * 1024
+    # One streamed Ashby board visit.  It used to reserve all 32 MiB, so it could only start
+    # when nothing else held bytes and one waiting Ashby board stalled every ATS vendor.  The
+    # stream charges its working buffer plus retained India rows against this cap.
+    DISPATCH_ASHBY_DECODED_BYTES = 8 * 1024 * 1024
+    # Units that could not get bytes wait here, outside their lane, so the lane keeps claiming
+    # other work.  After the hold delay the oldest waiter gets the next free bytes, so a large
+    # unit cannot starve behind a stream of small ones.
+    DISPATCH_LANE_BYTE_WAITERS = 2
+    DISPATCH_BYTE_HOLD_AFTER_S = 2.0
     DISPATCH_PROCESSOR_CPU_DUTY = 0.10
     PROVIDER_BREAKER_EVIDENCE_WINDOW_S = 300
     JOBSPY_CATCHUP_MAX_HOURS = 14 * 24

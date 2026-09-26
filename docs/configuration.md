@@ -221,6 +221,8 @@ and `DISPATCHER_ENABLED=0` rollback.
 | `DISPATCHER_ENABLED` | `True` | Use the continuous dispatcher; false is an explicit legacy/manual rollback. |
 | `DISPATCH_MAX_REQUESTS` / `DISPATCH_RESULT_HANDOFF` | `32` / `2` | Global request ceiling and fetched-result handoff size. |
 | `DISPATCH_DECODED_BYTES` | `32 MiB` | Shared decoded-result reservation until the single writer finishes. |
+| `DISPATCH_ASHBY_DECODED_BYTES` | `8 MiB` | Reservation and hard decoded limit of one streamed Ashby board visit (was the whole 32 MiB, which starved the ATS lane). |
+| `DISPATCH_LANE_BYTE_WAITERS` / `DISPATCH_BYTE_HOLD_AFTER_S` | `2` / `2.0` | Units short of bytes wait beside their lane so it keeps claiming work; after the delay the oldest waiter gets bytes held free for it. |
 | Per buffered HTTP response | `8 MiB` | Fixed A24 ceiling in code. Page-cap hits retry a smaller cursor page; unpageable Ashby streams with a 2 MiB per-posting ceiling. |
 | `DISPATCH_DIRECT_REQUESTS_PER_SECOND` | `5.95` | Direct-route planning envelope with reserve. |
 | `DISPATCH_GLOBAL_START_GAP_S` / `DISPATCH_HOST_START_GAP_S` | `0.05` / `0.25` | Minimum global and direct-host request-start gaps. |

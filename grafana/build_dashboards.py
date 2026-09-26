@@ -614,8 +614,11 @@ def build_engine():
     A(timeseries(12, "Source runs per hour", [q(
         'sum by (source, status) (rate(feed_source_runs_total[30m])) * 3600',
         "{{source}} {{status}}")],
-        desc="One TICK of one adapter: ats/workday/niche/jobspy/naukri/wellfound, success or "
-             "error, nothing else. The queue-backed sources used to write their per-TARGET "
+        desc="One TICK of one adapter: ats/workday/niche/jobspy/naukri/wellfound, success, "
+             "partial or error, nothing else. partial = a dispatcher unit that finished but "
+             "lost part of its work (source health does not count it as a failure; the cause "
+             "is in the dispatcher_unit_degraded log line). The queue-backed sources used to "
+             "write their per-TARGET "
              "outcomes into this same counter under invented source names, so a sum here "
              "double-counted one parent tick plus N target polls. Per-target outcomes now have "
              "their own panel. Per HOUR: the old panel plotted runs per SECOND, which for a "

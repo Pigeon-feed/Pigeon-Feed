@@ -144,12 +144,16 @@ def count_due_boards(kind, now=None):
     from "far more work than we can do". That difference was invisible for a long time and it
     mattered: the ATS queue was running about 8x oversubscribed, which is why every tick took a
     full batch and produced a spike. Log this against the batch size and a backlog is obvious.
+
+    Leased rows are excluded: a board already claimed by a worker is in progress, not waiting.
+    Counting it made the backlog look larger than the work that can still be claimed.
     """
     now = now if now is not None else _now()
     with rdb._lock:
         return rdb.connect().execute(
-            f"SELECT COUNT(*) FROM {_table(kind)} WHERE is_active=1 AND next_poll_at<=?",
-            (now,)).fetchone()[0]
+            f"SELECT COUNT(*) FROM {_table(kind)} WHERE is_active=1 AND next_poll_at<=? "
+            "AND COALESCE(lease_until,0)<=?",
+            (now, now)).fetchone()[0]
 
 
 def count_boards(kind):
@@ -317,6 +321,13 @@ def _insert_rows(kind, rows, *, replace=True):
     return len(rows)
 
 
+def _recovery_group(kind, doc):
+    """The shared upstream host a board is fetched from: ATS vendor, or Workday host."""
+    if kind == "ats":
+        return str(doc.get("ats") or str(doc.get("_id") or "").split(":", 1)[0]).lower()
+    return str(doc.get("host") or "").lower()
+
+
 def bootstrap_from_mongo(kind, mongo_col, now=None, *, allow_cold_recovery=None):
     """Deliberately recover an empty registry from the durable catalog in bounded chunks."""
     marker = f"{kind}_bootstrap_state"
@@ -346,7 +357,17 @@ def bootstrap_from_mongo(kind, mongo_col, now=None, *, allow_cold_recovery=None)
     })
     _meta_set(marker, "in_progress")
     inserted = 0
-    recovery_index = 0
+    # Interleave vendors across the recovery window.  `_id` order put every `as:*` board
+    # first, so the first ~3,900 due boards were all Ashby and the other vendors waited hours
+    # behind one host's in-flight limit.  A vendor's k-th of n boards (k from 0) is due at
+    # k / n of the window, so every vendor starts at once and drains evenly, while the total
+    # release rate stays RECOVERY_VISITS_PER_HOUR.
+    group_sizes = {}
+    for doc in mongo_col.find({"is_active": {"$ne": False}}, {"_id": 1, "ats": 1, "host": 1}):
+        key = _recovery_group(kind, doc)
+        group_sizes[key] = group_sizes.get(key, 0) + 1
+    window = active * 3600 / RECOVERY_VISITS_PER_HOUR
+    group_seen = {}
     batch = []
     cursor = mongo_col.find({}).sort("_id", 1)
     for doc in cursor:
@@ -356,10 +377,11 @@ def bootstrap_from_mongo(kind, mongo_col, now=None, *, allow_cold_recovery=None)
             row["recovery_pending"] = 1
             row["classification_version"] = None
             row["etag"] = None
-            row["next_poll_at"] = now + int(
-                recovery_index * 3600 / RECOVERY_VISITS_PER_HOUR
-            )
-            recovery_index += 1
+            key = _recovery_group(kind, doc)
+            ordinal = group_seen.get(key, 0)
+            group_seen[key] = ordinal + 1
+            size = max(group_sizes.get(key, 0), ordinal + 1)
+            row["next_poll_at"] = now + int(window * ordinal / size)
         batch.append(row)
         if len(batch) >= 500:
             inserted += _insert_rows(kind, batch, replace=False)

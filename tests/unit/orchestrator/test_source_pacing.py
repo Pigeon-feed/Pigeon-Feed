@@ -125,6 +125,11 @@ class TestBacklogIsVisible:
         from src.registry import boards as registry
         assert hasattr(registry, "count_due_boards")
 
+    @pytest.fixture(autouse=True)
+    def _fresh_rate_limit(self, monkeypatch):
+        from src.adapters import ats
+        monkeypatch.setattr(ats, "_backlog_last_warning", {})
+
     def test_backlog_logs_a_warning_when_behind(self):
         from unittest.mock import MagicMock
         from src.adapters.ats import _log_backlog
@@ -143,6 +148,32 @@ class TestBacklogIsVisible:
         _log_backlog("ats", reg, batch=80, taken=12, logger=log)
         assert log.log.call_args[0][0] == 20
         assert log.log.call_args[1]["extra"]["status"] == "keeping_up"
+
+    def test_backlog_warning_is_rate_limited_per_kind(self):
+        """Release soak: with one board per dispatcher unit, every unit logged a WARNING."""
+        from unittest.mock import MagicMock
+        from src.adapters.ats import _log_backlog
+        reg, log = MagicMock(), MagicMock()
+        reg.count_due_boards.return_value = 500
+        for offset in (0, 1, 2):
+            _log_backlog("ats", reg, batch=1, taken=1, logger=log, now=1000 + offset)
+        assert [c[0][0] for c in log.log.call_args_list] == [30, 10, 10]
+        _log_backlog("ats", reg, batch=1, taken=1, logger=log, now=1061)
+        last = log.log.call_args
+        assert last[0][0] == 30 and last[1]["extra"]["suppressed_since_last_warning"] == 2
+        _log_backlog("workday", reg, batch=1, taken=1, logger=log, now=1062)
+        assert log.log.call_args[0][0] == 30, "each kind has its own interval"
+
+    def test_dispatcher_unit_reports_the_boards_it_claimed_not_the_tick_cap(self, monkeypatch):
+        from unittest.mock import MagicMock
+        from src.adapters import ats
+        from src.adapters.ats import AtsAdapter
+        seen = []
+        monkeypatch.setattr(ats, "_log_backlog",
+                            lambda kind, registry, batch, taken, logger: seen.append(batch))
+        board = {"id": "zz:unknown", "slug": "unknown"}
+        AtsAdapter(claimed_boards=[board], claim_owner="worker").fetch()
+        assert seen == [1]
 
     def test_a_broken_counter_never_fails_the_run(self):
         from unittest.mock import MagicMock

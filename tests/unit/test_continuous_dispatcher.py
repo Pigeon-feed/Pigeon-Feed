@@ -278,3 +278,169 @@ def test_phone_allocation_tracks_phone_health_and_protects_naukri():
     assert two.linkedin_detail > one.linkedin_detail
     assert one.naukri > 0 and two.naukri > one.naukri
     assert none == type(none)(0, 0, 0, 0, 0, 0.0)
+
+
+# ------------------------------------------------------------------ release soak: ATS lane
+def test_ashby_board_reserves_a_bounded_share_not_the_whole_budget():
+    """Soak: every Ashby unit reserved all 32 MiB, so it could start only when no other unit
+    held a byte, and ATS ran in bursts minutes apart."""
+    from src.registry import db as rdb
+    conn = rdb.connect()
+    conn.execute("INSERT INTO ats_boards(id,ats,slug,next_poll_at,source) "
+                 "VALUES('as:acme','as','acme',0,'test')")
+    conn.commit()
+    dispatch = _dispatcher()
+    dispatch.owner = "ashby-worker"
+    unit = dispatch._claim_board("ats")
+    assert unit is not None and unit.route_key == "ats:as"
+    assert unit.estimated_bytes == Config.DISPATCH_ASHBY_DECODED_BYTES
+    assert unit.estimated_bytes < dispatch.bytes.total
+    unit.release()
+
+
+def _byte_lane_dispatcher(monkeypatch, byte_total, units):
+    dispatch = _dispatcher(byte_total=byte_total)
+    monkeypatch.setattr("src.dispatch.continuous.health.claim_rate_bundle",
+                        lambda *args, **kwargs: (True, 0.0))
+    started = []
+    monkeypatch.setattr(dispatch, "_start", started.append)
+    pending = list(units)
+    dispatch._lanes = [Lane("ats", 6, lambda: pending.pop(0) if pending else None, 10)]
+    return dispatch, started
+
+
+def test_a_unit_short_of_bytes_does_not_hold_its_lane(monkeypatch):
+    """Soak: the waiting Ashby unit sat in lane.ready, so no other ATS vendor was claimed."""
+    ashby = _unit("ats", route_key="ats:as", estimated_bytes=8)
+    greenhouse = _unit("ats", route_key="ats:gh", estimated_bytes=2)
+    dispatch, started = _byte_lane_dispatcher(monkeypatch, 10, [ashby, greenhouse])
+    assert dispatch.bytes.try_acquire(6)          # other in-flight work holds 6 of 10 bytes
+    lane = dispatch._lanes[0]
+
+    dispatch._dispatch_once()
+    assert lane.byte_waiters == [ashby] and lane.ready is None
+
+    dispatch._dispatch_once()
+    assert started == [greenhouse], "the lane claimed and started the next vendor at once"
+
+
+def test_oldest_byte_waiter_gets_held_bytes_and_cannot_starve(monkeypatch):
+    ashby = _unit("ats", route_key="ats:as", estimated_bytes=8)
+    dispatch, started = _byte_lane_dispatcher(monkeypatch, 10, [ashby])
+    assert dispatch.bytes.try_acquire(6)
+    dispatch._dispatch_once()
+    lane = dispatch._lanes[0]
+    assert lane.byte_waiters == [ashby]
+
+    ashby.byte_wait_since -= Config.DISPATCH_BYTE_HOLD_AFTER_S + 1
+    ashby.retry_at = 0
+    dispatch._admit_byte_waiters()
+    assert dispatch.bytes.held == 8
+    small = _unit("unstop", route_key="listing:unstop", estimated_bytes=2)
+    assert dispatch._admit(small) is False and small.blocked_on == "bytes", \
+        "2 bytes are free, but taking them would push the waiting Ashby unit back again"
+
+    dispatch.bytes.release(6)                     # the writer finishes the other work
+    ashby.retry_at = 0
+    dispatch._admit_byte_waiters()
+    assert started == [ashby] and lane.byte_waiters == []
+    assert dispatch.bytes.held == 0
+
+
+def test_before_the_hold_delay_free_bytes_go_to_whatever_fits(monkeypatch):
+    ashby = _unit("ats", route_key="ats:as", estimated_bytes=8)
+    dispatch, _started = _byte_lane_dispatcher(monkeypatch, 10, [ashby])
+    assert dispatch.bytes.try_acquire(6)
+    dispatch._dispatch_once()
+    ashby.retry_at = 0
+    dispatch._admit_byte_waiters()
+    assert dispatch.bytes.held == 0
+    assert dispatch._admit(_unit("unstop", route_key="listing:unstop", estimated_bytes=2))
+
+
+def test_full_waiter_list_falls_back_to_the_lane_head(monkeypatch):
+    monkeypatch.setattr(Config, "DISPATCH_LANE_BYTE_WAITERS", 1, raising=False)
+    first = _unit("ats", route_key="ats:as", estimated_bytes=8)
+    second = _unit("ats", route_key="ats:as", estimated_bytes=8)
+    dispatch, started = _byte_lane_dispatcher(monkeypatch, 10, [first, second])
+    assert dispatch.bytes.try_acquire(6)
+    dispatch._dispatch_once()
+    dispatch._dispatch_once()
+    lane = dispatch._lanes[0]
+    assert lane.byte_waiters == [first] and lane.ready is second and started == []
+
+
+def test_stop_releases_byte_waiters(monkeypatch):
+    released = []
+    unit = Unit("ats", "ats", object(), False, "direct", "ats:as",
+                lambda: released.append("ashby"), estimated_bytes=8)
+    dispatch = _dispatcher()
+    dispatch.thread = dispatch.processor = None
+    dispatch.executor = __import__("concurrent.futures").futures.ThreadPoolExecutor(1)
+    dispatch._lanes = [Lane("ats", 6, lambda: None, 10, byte_waiters=[unit])]
+    dispatch.stop(timeout=0)
+    assert released == ["ashby"] and dispatch._lanes[0].byte_waiters == []
+
+
+# ------------------------------------------------------------------ release soak: causes
+class _Health:
+    def __init__(self):
+        self.calls = []
+
+    def record_source_health(self, source, **kwargs):
+        self.calls.append((source, kwargs))
+
+
+def _degraded_unit(run_failure=None):
+    class Degraded:
+        needs_enrichment = False
+        run_outcome = "degraded"
+
+        def __init__(self):
+            self.run_failure = run_failure or {}
+            self.claimed_scan_work = {"board": {"id": "acme/external"}, "work_id": "w1"}
+
+        def commit(self, stats):
+            pass
+
+    return Unit("workday", "workday", Degraded(), False, "direct",
+                "workday:acme.wd1:acme", lambda: None, provider="workday")
+
+
+def test_degraded_unit_logs_its_cause_and_counts_as_partial(monkeypatch, caplog):
+    import logging
+    from src.dispatch.continuous import Fetched
+    dispatch = _dispatcher()
+    dispatch.db = _Health()
+    monkeypatch.setattr("src.dispatch.continuous.pipeline.ingest",
+                        lambda raws, **kwargs: {"fetched": 0, "written": 0})
+    unit = _degraded_unit({"target_id": "acme/external", "failure_kind": "rate_limited",
+                           "http_status": 429, "error_type": None, "error": None})
+    labels = {"source": "workday", "status": "partial"}
+    error_labels = {"source": "workday", "status": "error"}
+    before = REGISTRY.get_sample_value("feed_source_runs_total", labels) or 0
+    errors_before = REGISTRY.get_sample_value("feed_source_runs_total", error_labels) or 0
+    with caplog.at_level(logging.WARNING):
+        dispatch._process(Fetched(unit, [], 10))
+    assert REGISTRY.get_sample_value("feed_source_runs_total", labels) == before + 1
+    assert (REGISTRY.get_sample_value("feed_source_runs_total", error_labels) or 0) == \
+        errors_before, "source health does not call a partial unit a failure; neither may this"
+    warnings = [r for r in caplog.records if getattr(r, "event", "") == "dispatcher_unit_degraded"]
+    assert len(warnings) == 1
+    record = warnings[0]
+    assert (record.lane, record.provider, record.target_id, record.failure_kind,
+            record.http_status) == ("workday", "workday", "acme/external", "rate_limited", 429)
+
+
+def test_degraded_unit_without_adapter_cause_still_names_its_target(monkeypatch, caplog):
+    import logging
+    from src.dispatch.continuous import Fetched
+    dispatch = _dispatcher()
+    dispatch.db = _Health()
+    monkeypatch.setattr("src.dispatch.continuous.pipeline.ingest",
+                        lambda raws, **kwargs: {"fetched": 0, "written": 0})
+    with caplog.at_level(logging.WARNING):
+        dispatch._process(Fetched(_degraded_unit(), [], 10))
+    record = next(r for r in caplog.records
+                  if getattr(r, "event", "") == "dispatcher_unit_degraded")
+    assert record.target_id == "acme/external" and record.failure_kind == "unknown"

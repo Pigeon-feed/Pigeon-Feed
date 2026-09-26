@@ -28,7 +28,18 @@ class BoardUnreachable(RuntimeError):
     consecutive_failures at 0, and ticked probation_checks until the board was demoted to the
     7-day dormant cadence. An unreachable board must back off and be retried, never be parked.
     The adapter's per-board guard turns this into the correct `ok: False` verdict.
+
+    It carries the first page's failure (kind, HTTP status, exception class) so the adapter can
+    log and persist the real cause instead of a bare "transient".
     """
+
+    def __init__(self, message, *, failure_kind="transient", http_status=None,
+                 error_type=None, error=None):
+        super().__init__(message)
+        self.failure_kind = failure_kind
+        self.http_status = http_status
+        self.error_type = error_type
+        self.error = error
 
 
 @dataclass(frozen=True)
@@ -40,6 +51,10 @@ class WorkdayFetchResult:
     next_offset: int | None = None
     terminal: bool = True
     page_rows: int = 0
+    # The cause of a failed page.  Kept for logs and the retry row, never for metric labels.
+    http_status: int | None = None
+    error_type: str | None = None
+    error: str | None = None
 
     def __iter__(self):
         yield self.jobs
@@ -89,12 +104,14 @@ def fetch_workday_page(session, host, tenant, site, *, offset=0, search="India")
             session, "post", f"https://{host}/wday/cxs/{tenant}/{site}/jobs",
             json={"appliedFacets": {}, "limit": 20, "offset": int(offset),
                   "searchText": search}, timeout=25)
-    except Exception:
-        return WorkdayFetchResult([], 0, "failed", "transient", int(offset), False, 0)
+    except Exception as exc:
+        return WorkdayFetchResult([], 0, "failed", "transient", int(offset), False, 0,
+                                  error_type=type(exc).__name__, error=str(exc)[:200])
     if status != 200:
         failure = ("rate_limited" if status == 429 else
                    "policy" if status in {401, 403, 407} else "transient")
-        return WorkdayFetchResult([], 0, "failed", failure, int(offset), False, 0)
+        return WorkdayFetchResult([], 0, "failed", failure, int(offset), False, 0,
+                                  http_status=status)
     if not isinstance(data, dict) or "jobPostings" not in data:
         return WorkdayFetchResult([], 0, "failed", "schema", int(offset), False, 0)
     postings = data.get("jobPostings") or []
@@ -130,10 +147,12 @@ def _fetch(session, host, tenant, site, pages=None, search="India"):
     pages_read = 0
     partial = False
     failure_kind = None
+    failed_page = None
     for _ in range(max_pages):
         page = fetch_workday_page(
             session, host, tenant, site, offset=offset, search=search)
         if page.outcome == "failed":
+            failed_page = page
             if reached:
                 partial, failure_kind = True, page.failure_kind
             break
@@ -160,7 +179,11 @@ def _fetch(session, host, tenant, site, pages=None, search="India"):
         if total and offset >= total:   # `total` falsy = unknown, NOT "zero results left"
             break
     if not reached:
-        raise BoardUnreachable(f"{host}/{tenant}/{site}: no page could be fetched")
+        cause = failed_page or WorkdayFetchResult([], 0, "failed", "transient")
+        raise BoardUnreachable(
+            f"{host}/{tenant}/{site}: no page could be fetched",
+            failure_kind=cause.failure_kind or "transient", http_status=cause.http_status,
+            error_type=cause.error_type, error=cause.error)
     if total and offset < total and pages_read >= max_pages:
         partial, failure_kind = True, "capacity"
         logger.warning("Workday pagination safety rail reached before reported total", extra={
@@ -168,8 +191,12 @@ def _fetch(session, host, tenant, site, pages=None, search="India"):
             "host": host, "tenant": tenant, "site": site, "pages": pages_read,
             "rows": len(out), "reported_total": total,
             "jobs_not_fetched": max(0, int(total) - len(out))})
+    cause = failed_page if partial and failed_page is not None else None
     return WorkdayFetchResult(out, total or 0,
-                              "partial" if partial else "changed", failure_kind)
+                              "partial" if partial else "changed", failure_kind,
+                              http_status=getattr(cause, "http_status", None),
+                              error_type=getattr(cause, "error_type", None),
+                              error=getattr(cause, "error", None))
 
 
 def fetch_workday_jd_detail(session, host, tenant, site, external_path, timeout=12):

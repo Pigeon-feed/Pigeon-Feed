@@ -44,9 +44,18 @@ The queue between them holds at most two fetched results. A shared 32 MiB decode
 also covers admitted work until its result has been parsed and committed. Individual buffered HTTP
 bodies use the stricter 8 MiB response limit in
 [`sources/http_limits.py`](../src/sources/http_limits.py); bytes are charged as they are read and
-the counter spans every subrequest in a work unit. Ashby's streaming board visit reserves the
-whole shared byte budget and cannot overlap another decoded response. Lever's adaptive pages and
-Ashby streaming remain the source-specific protection for unusually large boards.
+the counter spans every subrequest in a work unit. An Ashby board visit reserves
+`DISPATCH_ASHBY_DECODED_BYTES` (8 MiB), and that reservation is also its hard decoded limit. The
+stream charges only what it keeps in memory: its peak working buffer (at most 2 MiB) plus the raw
+size of each retained India-eligible row. Discarded foreign rows cost nothing. If retained rows
+reach the limit, the rows already kept flow onward and the board records a visible
+`partial` / `response_too_large` outcome. Lever's adaptive pages and Ashby streaming remain the
+source-specific protection for unusually large boards.
+
+Until 2026-09-26 an Ashby unit reserved the whole 32 MiB budget. It could start only when no other
+unit in the process held a single byte. The release soak showed the cost: ATS ran in bursts 5-12
+minutes apart, 7 ATS units ran in 34 minutes against 2,577 other units, and the lane managed about
+35-40 boards/hour against more than 1,000/hour of demand.
 
 ## Fixed admission contracts
 
@@ -60,6 +69,25 @@ The values live in [`src/config.py`](../src/config.py):
 | Workday tenant | 1 in flight; starts at least 250 ms apart |
 | Indeed/Internshala/Unstop/Cutshort | 2 per provider; starts at least 250 ms apart |
 | Wellfound | 1 in flight; one start per 30 seconds; broad/residual weights 5:1 |
+
+### Wellfound role-lane capacity (open founder decision)
+
+The 30-second Wellfound start gap is a fixed safety envelope (DataDome-protected site; no
+production transport soak has been run yet), so it was not changed. Its capacity numbers:
+
+- 120 Wellfound page starts per hour in total, shared by the broad and role lanes;
+- the 5:1 weights give the role lane about 1/6 of the starts (about 20/hour), and its 150-second
+  service gap guarantees at most about 24/hour when broad work is always ready;
+- 515 official role roots on the 24-hour cadence need about 21.5 page-one starts per hour, before
+  any continuation pages;
+- after the release-soak cold start, 508 role pages were pending. With about 0-2.5 spare starts
+  per hour, that queue cannot drain while the broad lane is busy.
+
+The role lane uses all 120 starts per hour whenever the broad lane has nothing due (lanes without
+ready work do not block others), so the shortfall shows mainly after cold starts and broad
+generation boundaries. Options for the founder: raise the role weight (moves starts from broad to
+role; total site traffic unchanged), shorten the role service gap, or accept a longer role cadence.
+Shortening the 30-second gap itself needs production evidence that Wellfound tolerates it.
 | each healthy phone | 1 in flight; 475 requests/hour plus the configured pace gap |
 | phone work classes | dynamic LinkedIn-query/detail reservations plus a protected Naukri share |
 | Naukri on each phone | its separate persisted per-route hourly safety cap |
@@ -91,9 +119,21 @@ The selector combines:
 2. a maximum service gap per lane, so a large queue cannot starve a smaller provider;
 3. weighted virtual finish cost, including expected request time and decoded bytes.
 
-A unit refused by a rate or resource gate remains attached to its lane until the exact next-ready
+A unit refused by a rate or route gate remains attached to its lane until the exact next-ready
 time; it is not released and reclaimed in a polling loop. Other runnable lanes are inspected in the
-same dispatcher cycle. Never-served lanes use their first-ready time for the service-gap guarantee,
+same dispatcher cycle.
+
+A unit refused only for decoded bytes is different, because bytes free up only when the writer
+finishes other work. Such a unit moves to its lane's small waiter list
+(`DISPATCH_LANE_BYTE_WAITERS`, 2 per lane) and the lane claims its next unit at once. One waiting
+Ashby board therefore no longer stops Greenhouse, Lever and the other vendors behind it. Waiters are
+retried oldest-first on every dispatcher pass. Once the oldest waiter has waited
+`DISPATCH_BYTE_HOLD_AFTER_S` (2 s), the byte budget holds its amount free: other units may take
+bytes only if enough remain for it, and only that waiter may use the held bytes. A large unit
+therefore always runs within a bounded time, while for the first two seconds free bytes still go to
+whatever fits. The hold follows the oldest waiter that is still short of bytes; a waiter paused by
+a route gap does not keep bytes idle. When a lane's waiter list is full, the next byte-blocked unit
+stays at the lane head as before. A clean stop releases every waiter's lease. Never-served lanes use their first-ready time for the service-gap guarantee,
 so startup traffic cannot starve a newly introduced low-weight lane. The single processor measures
 its CPU time and sleeps as required to stay within `DISPATCH_PROCESSOR_CPU_DUTY` (10% by default).
 

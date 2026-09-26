@@ -21,6 +21,8 @@ class DetailAdapter:
         self.work = None
         self._terminal_state = None
         self.run_outcome = "success"
+        self.run_failure = {}
+        self._target_id = ""
 
     def fetch(self):
         claimed = ([self.claimed_work] if self.claimed_work is not None
@@ -28,6 +30,7 @@ class DetailAdapter:
         if not claimed:
             return []
         self.work = claimed[0]
+        self._target_id = str(self.work.get("work_key") or "")[:16]
         try:
             if self.provider == "ats":
                 return self._fetch_ats()
@@ -39,7 +42,7 @@ class DetailAdapter:
             if self.provider == "linkedin" and state == "freshness_expired":
                 self._settle_linkedin_seen(self.work.get("payload") or {})
             self.work = None
-            self.run_outcome = "degraded"
+            self._degrade("exception", exc)
             return []
 
     def _fetch_ats(self):
@@ -55,7 +58,7 @@ class DetailAdapter:
         if status == "retry":
             detail_work.retry(self.work["work_key"], error="detail_fetch_failed")
             self.work = None
-            self.run_outcome = "degraded"
+            self._degrade("detail_fetch_failed")
             return []
         if status == "permanent":
             detail_work.settle(self.work["work_key"], "permanent_failure")
@@ -121,7 +124,7 @@ class DetailAdapter:
         if not detail:
             detail_work.retry(self.work["work_key"], error="detail_fetch_failed")
             self.work = None
-            self.run_outcome = "degraded"
+            self._degrade("detail_fetch_failed")
             return []
         published = _epoch_or_iso(detail.get("published"))
         if published is None:
@@ -189,7 +192,7 @@ class DetailAdapter:
             if state == "freshness_expired":
                 self._settle_linkedin_seen(payload)
             self.work = None
-            self.run_outcome = "degraded"
+            self._degrade(status)
             return []
         if status == "schema_failure":
             from src import metrics
@@ -198,7 +201,7 @@ class DetailAdapter:
             if state == "freshness_expired":
                 self._settle_linkedin_seen(payload)
             self.work = None
-            self.run_outcome = "degraded"
+            self._degrade(status)
             return []
         if status == "gone":
             detail_work.settle(self.work["work_key"], "posting_gone")
@@ -210,7 +213,7 @@ class DetailAdapter:
             if state == "freshness_expired":
                 self._settle_linkedin_seen(payload)
             self.work = None
-            self.run_outcome = "degraded"
+            self._degrade("empty_detail_result")
             return []
         target = payload.get("target") or {}
         raw = JobSpyAdapter()._to_raw(row, target)
@@ -221,7 +224,7 @@ class DetailAdapter:
             if state == "freshness_expired":
                 self._settle_linkedin_seen(payload)
             self.work = None
-            self.run_outcome = "degraded"
+            self._degrade("raw_schema_invalid")
             return []
         raw.experience_checked = True
         self._terminal_state = ("complete_with_experience"
@@ -229,6 +232,16 @@ class DetailAdapter:
                                 else "complete_checked_unstated")
         self._linkedin_seen = (row.get("url_hash"), row.get("url"))
         return [raw]
+
+    def _degrade(self, failure_kind, exc=None):
+        """Mark the unit degraded and keep its cause for the dispatcher's WARNING line."""
+        self.run_outcome = "degraded"
+        self.run_failure = {
+            "target_id": getattr(self, "_target_id", ""),
+            "failure_kind": str(failure_kind)[:80],
+            "error_type": type(exc).__name__ if exc is not None else None,
+            "error": str(exc)[:200] if exc is not None else None,
+        }
 
     @staticmethod
     def _settle_linkedin_seen(payload):
@@ -260,5 +273,5 @@ class DetailAdapter:
         detail_work.retry(
             self.work["work_key"], error=f"ingestion:{type(error).__name__}")
         self.work = None
-        self.run_outcome = "degraded"
+        self._degrade(f"ingestion:{type(error).__name__}")
         return True

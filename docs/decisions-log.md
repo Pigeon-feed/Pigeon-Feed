@@ -575,3 +575,41 @@ restarts, while adapter-level success hides a failed sibling provider and increm
 vanished labels. Empty success, blocked/no-attempt, partial work, and typed failures must remain
 distinct. **Status:** Implemented and tested; not deployed. See
 [`durable-maintenance-and-provider-observability.md`](durable-maintenance-and-provider-observability.md).
+
+## 2026-09-26 — Release-soak fixes: unblock the ATS lane, correct age metrics, log every error cause
+
+**Decision:** Fix three problems the release soak found, all judged by one rule: a job must reach
+users as soon as possible after it is posted, and no stage may hold work back without a strong
+reason.
+
+1. **ATS lane starved.** An Ashby board reserved the whole 32 MiB decoded budget, so it could start
+   only when no other unit held any bytes. While it waited it sat at the head of the ATS lane, so
+   every other ATS vendor waited too, and cold recovery released boards in `_id` order, so the first
+   ~3,900 due boards were all Ashby. The soak measured 7 ATS units in 34 minutes (about 35-40
+   boards/hour against more than 1,000/hour of demand). Now an Ashby visit reserves 8 MiB
+   (`DISPATCH_ASHBY_DECODED_BYTES`), which is also its hard decoded limit, and the stream charges
+   only what it keeps in memory (peak buffer plus retained India rows), so the memory-safety intent
+   is kept. A unit short of bytes waits beside its lane and the lane keeps claiming work; after 2 s
+   the oldest waiter gets bytes held free for it, so a large unit cannot starve. Cold recovery
+   interleaves vendors. The backlog log reports the boards a unit actually claimed, counts only
+   unleased due boards, and warns at most once a minute per kind.
+2. **Oldest-age metrics wrong.** The snapshot used a hand-copied list of four terminal detail states
+   and missed the three real completion states, so finished rows looked runnable and drove "oldest
+   due age". It now uses `detail_work.TERMINAL`. The soak monitor summed per-lane age gauges (16,120
+   s was 14 lanes added together); it now takes the worst lane.
+3. **Errors without a cause.** A degraded dispatcher unit counted as `status="error"` in
+   `feed_source_runs_total` while source health did not call it a failure, and nothing logged why.
+   Now it counts as `status="partial"`, and every unit that is not a success logs one
+   `dispatcher_unit_degraded` WARNING with lane, provider, target id, failure kind, HTTP status or
+   exception class, and a short message. Workday keeps the HTTP status and exception class in its
+   fetch result, board-page retry rows and logs; detail items keep `last_retry_error` after success.
+
+**Not decided here:** the Wellfound role lane has almost no spare capacity (about 20-24 role pages
+per hour against about 21.5 needed; 508 pending after a cold start). The 30-second start gap is a
+fixed safety envelope for a DataDome-protected site with no production transport soak yet, so it
+was not changed. The numbers and options are in
+[`continuous-source-dispatcher.md`](continuous-source-dispatcher.md); this is a founder decision.
+
+**Why:** the byte budget, lane order and recovery order together turned one vendor's memory estimate
+into hours of delay for every ATS vendor; the metrics and logs made the soak harder to read than the
+system really was. **Status:** Implemented and tested (feed suite 2,513 passed); not deployed.

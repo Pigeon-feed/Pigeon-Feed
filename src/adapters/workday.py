@@ -14,7 +14,7 @@ import threading
 from typing import List, Optional
 
 from src import metrics
-from src.adapters.base import RawJob
+from src.adapters.base import RawJob, describe_failure, failure_context
 from src.registry.contracts import INDIA_CLASSIFICATION_VERSION
 
 _local = threading.local()
@@ -45,6 +45,7 @@ class WorkdayAdapter:
         self.drain_details = bool(drain_details)
         self.claimed_scan_work = claimed_scan_work
         self._pending_results = []
+        self.run_failure = {}
 
     def fetch(self) -> List[RawJob]:
         from src.config import Config, in_current_context, logger
@@ -61,7 +62,8 @@ class WorkdayAdapter:
                registry.claim_due_boards("workday", limit=limit, owner=self.claim_owner)
                if self.claim_owner else registry.get_due_boards("workday", limit=limit))
         from src.adapters.ats import _log_backlog
-        _log_backlog("workday", registry, limit, len(due), logger)
+        dispatched = self.claimed_scan_work is not None or self.claimed_boards is not None
+        _log_backlog("workday", registry, len(due) if dispatched else limit, len(due), logger)
         if not due:
             return []
 
@@ -117,10 +119,25 @@ class WorkdayAdapter:
                     return {"board": b, "raws": [], "india_count": 0, "total": 0,
                             "outcome": "failed",
                             "failure_kind": getattr(fetched, "failure_kind", None) or "transient",
+                            "http_status": getattr(fetched, "http_status", None),
+                            "error_type": getattr(fetched, "error_type", None),
+                            "error": getattr(fetched, "error", None),
                             "ok": False}
-            except Exception:
+            except Exception as exc:
+                # BoardUnreachable carries the first page's real cause; anything else is an
+                # unexpected exception.  Either way the cause is logged, not swallowed.
+                failure = {"failure_kind": getattr(exc, "failure_kind", None) or "transient",
+                           "http_status": getattr(exc, "http_status", None),
+                           "error_type": getattr(exc, "error_type", None) or type(exc).__name__,
+                           "error": str(getattr(exc, "error", None) or exc)[:200]}
+                logger.warning("workday board fetch failed", extra={
+                    "service": "WorkdayAdapter", "operation": "fetch_board",
+                    "event_category": "source", "status": "error",
+                    "board_id": str(b.get("id", ""))[:120],
+                    "board_host": b.get("host", ""), "board_tenant": b.get("tenant", ""),
+                    **failure})
                 return {"board": b, "raws": [], "india_count": 0, "total": 0,
-                        "outcome": "failed", "failure_kind": "transient", "ok": False}
+                        "outcome": "failed", "ok": False, **failure}
             raws, seen, tech_count = [], set(), 0
             newest_pub = None
             # Collect jobs that pass India+tech filter, with their external paths.
@@ -209,6 +226,12 @@ class WorkdayAdapter:
                     "partial": final_outcome == "partial",
                     "failure_kind": (getattr(fetched, "failure_kind", None)
                                      if final_outcome == "partial" else None),
+                    "http_status": (getattr(fetched, "http_status", None)
+                                    if final_outcome == "partial" else None),
+                    "error_type": (getattr(fetched, "error_type", None)
+                                   if final_outcome == "partial" else None),
+                    "error": (getattr(fetched, "error", None)
+                              if final_outcome == "partial" else None),
                     "last_india_seen": newest_pub,
                     "tech_heavy": tech_heavy, "etag_changed": True, "etag": None,
                     "validator_scope": "workday:india-listing:v1",
@@ -229,6 +252,7 @@ class WorkdayAdapter:
         self.run_outcome = ("degraded" if any(
             result.get("outcome") in {"failed", "partial"} for result in rep_results)
             else "success")
+        self.run_failure = failure_context(rep_results)
 
         # Every row still needs its polling state recorded, or the ones we skipped would stay
         # permanently due. Share the representative's outcome (counts/tier signals) but hand
@@ -351,7 +375,8 @@ class WorkdayAdapter:
                 if result.get("outcome") in {"failed", "partial"}:
                     board_scans.retry(
                         self.claimed_scan_work["work_id"], owner=self.claim_owner,
-                        failure_kind=result.get("failure_kind") or "transient")
+                        failure_kind=result.get("failure_kind") or "transient",
+                        error=describe_failure(failure_context([result])))
                 else:
                     board_scans.complete(
                         self.claimed_scan_work["work_id"], owner=self.claim_owner,

@@ -101,3 +101,40 @@ class SourceAdapter(Protocol):
 
     def fetch(self) -> List[RawJob]:
         ...
+
+
+def failure_context(results) -> Dict[str, Any]:
+    """Bounded log fields for the first failed or partial board result of one unit.
+
+    A degraded unit used to be counted as an error with no cause anywhere in the logs.  These
+    fields go to log lines and durable retry rows only -- never to metric labels, because a
+    target id is unbounded (guardrail #5).
+    """
+    failed = [r for r in results or () if r.get("outcome") in {"failed", "partial"}]
+    if not failed:
+        return {}
+    first = failed[0]
+    board = first.get("board") or {}
+    return {
+        "target_id": str(board.get("id") or "")[:120],
+        "failure_kind": first.get("failure_kind") or "transient",
+        "http_status": first.get("http_status"),
+        "error_type": first.get("error_type"),
+        "error": str(first.get("error") or "")[:200] or None,
+        "failed_targets": len(failed),
+    }
+
+
+def describe_failure(context: Dict[str, Any]) -> str:
+    """One short line such as ``rate_limited http=429`` or ``transient ReadTimeout: ...``."""
+    parts = [str(context.get("failure_kind") or "transient")]
+    if context.get("http_status") is not None:
+        parts.append(f"http={context['http_status']}")
+    if context.get("error_type"):
+        detail = str(context["error_type"])
+        if context.get("error"):
+            detail += f": {context['error']}"
+        parts.append(detail)
+    elif context.get("error"):
+        parts.append(str(context["error"]))
+    return " ".join(parts)[:300]

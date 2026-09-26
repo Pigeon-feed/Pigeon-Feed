@@ -128,3 +128,63 @@ class TestTotalSurvivesPagination:
         result = _fetch(Flaky(total=80), pages=3)
         assert len(result.jobs) == 20 and result.total == 80
         assert result.outcome == "partial" and result.failure_kind == "transient"
+
+
+class TestFailureCauseIsKept:
+    """Release soak: Workday errors were counted, but the HTTP status and exception were
+    thrown away, so no log line or retry row said why."""
+
+    def test_non_200_page_keeps_its_http_status(self):
+        page = workday.fetch_workday_page(
+            FakeSession(total=5, status=429), "h.myworkdayjobs.com", "t", "s")
+        assert (page.outcome, page.failure_kind, page.http_status) == (
+            "failed", "rate_limited", 429)
+
+    def test_exception_keeps_its_class_and_message(self):
+        class Broken:
+            def post(self, *args, **kwargs):
+                raise ConnectionError("tls handshake reset")
+
+        page = workday.fetch_workday_page(Broken(), "h.myworkdayjobs.com", "t", "s")
+        assert page.failure_kind == "transient"
+        assert (page.error_type, page.error) == ("ConnectionError", "tls handshake reset")
+
+    def test_unreachable_board_carries_the_first_page_cause(self):
+        with pytest.raises(workday.BoardUnreachable) as caught:
+            _fetch(FakeSession(total=5, status=503))
+        assert (caught.value.failure_kind, caught.value.http_status) == ("transient", 503)
+
+    def test_adapter_logs_and_keeps_the_cause_of_an_unreachable_board(self, monkeypatch, caplog):
+        import logging
+        from src.adapters import workday as adapter_module
+        from src.adapters.workday import WorkdayAdapter
+
+        def unreachable(*args, **kwargs):
+            raise workday.BoardUnreachable("h/t/s: no page", failure_kind="policy",
+                                           http_status=403)
+
+        monkeypatch.setattr(workday, "_fetch", unreachable)
+        monkeypatch.setattr(adapter_module, "_thread_session", lambda: object())
+        board = {"id": "t/s", "host": "h.myworkdayjobs.com", "tenant": "t", "site": "s"}
+        adapter = WorkdayAdapter(claimed_boards=[board], claim_owner="worker")
+        with caplog.at_level(logging.WARNING):
+            assert adapter.fetch() == []
+        assert adapter.run_outcome == "degraded"
+        assert (adapter.run_failure["failure_kind"], adapter.run_failure["http_status"],
+                adapter.run_failure["target_id"]) == ("policy", 403, "t/s")
+        logged = [r for r in caplog.records if r.getMessage() == "workday board fetch failed"]
+        assert logged and logged[0].http_status == 403
+
+    def test_page_retry_row_records_the_http_status(self, monkeypatch):
+        from src.adapters.workday import WorkdayAdapter
+        from src.registry import board_scans
+        calls = []
+        monkeypatch.setattr(board_scans, "retry",
+                            lambda work_id, **kwargs: calls.append(kwargs))
+        adapter = WorkdayAdapter(claimed_scan_work={"work_id": "w1", "board": {}},
+                                 claim_owner="worker")
+        adapter._pending_results = [{"board": {"id": "t/s"}, "outcome": "failed",
+                                     "failure_kind": "rate_limited", "http_status": 429}]
+        adapter.commit()
+        assert calls[0]["failure_kind"] == "rate_limited"
+        assert calls[0]["error"] == "rate_limited http=429"

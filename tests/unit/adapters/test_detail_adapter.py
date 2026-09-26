@@ -135,3 +135,28 @@ def test_retry_that_reaches_freshness_boundary_is_closed_in_seen_ledger(mocker):
                          proxy_choice=("proxy_1", "http://proxy")).fetch() == []
     mark_seen.assert_called_once_with(
         "jobspy", [("h", "https://linkedin.com/jobs/view/1")])
+
+
+def test_degraded_detail_unit_keeps_its_cause_for_the_dispatcher(mocker):
+    """Release soak: a degraded detail unit was counted as an error with no logged cause."""
+    work = {"work_key": "ats-retry-key-0123456789", "payload": {
+        "deliverable_until": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        "detail_spec": {"id": 1}}}
+    mocker.patch("src.sources.ats.fetch_ats_detail", return_value=(None, "retry"))
+    retry = mocker.patch("src.registry.detail_work.retry")
+    adapter = DetailAdapter("ats", claimed_work=work)
+    assert adapter.fetch() == []
+    retry.assert_called_once_with("ats-retry-key-0123456789", error="detail_fetch_failed")
+    assert adapter.run_outcome == "degraded"
+    assert adapter.run_failure["failure_kind"] == "detail_fetch_failed"
+    assert adapter.run_failure["target_id"] == "ats-retry-key-01"
+
+
+def test_detail_exception_keeps_its_class_and_message(mocker):
+    work = {"work_key": "ats-boom", "payload": {"detail_spec": {"id": 1}}}
+    mocker.patch("src.sources.ats.fetch_ats_detail", side_effect=TimeoutError("read timed out"))
+    mocker.patch("src.registry.detail_work.retry", return_value="retry_wait")
+    adapter = DetailAdapter("ats", claimed_work=work)
+    assert adapter.fetch() == []
+    assert (adapter.run_failure["error_type"], adapter.run_failure["error"]) == (
+        "TimeoutError", "read timed out")

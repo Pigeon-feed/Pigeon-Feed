@@ -91,6 +91,34 @@ def test_cold_recovery_release_rate_is_bounded_to_1800_per_hour(reg):
     assert rows[1800][0] == 1_800_003_600
 
 
+def test_cold_recovery_interleaves_vendors_instead_of_id_order(reg):
+    """Release soak: `_id` order made the first ~3,900 due boards all Ashby (`as:*`), so every
+    other ATS vendor waited behind one host."""
+    docs = ([_ats_doc(f"as:{i:03d}") for i in range(30)] +
+            [_ats_doc(f"gh:{i:03d}") for i in range(10)] +
+            [_ats_doc(f"lv:{i:03d}") for i in range(5)])
+    boards.bootstrap_from_mongo("ats", _catalog(docs), now=1_800_000_000,
+                                allow_cold_recovery=True)
+    rows = rdb.connect().execute(
+        "SELECT id FROM ats_boards WHERE is_active=1 ORDER BY next_poll_at, id").fetchall()
+    first = [row[0].split(":")[0] for row in rows[:9]]
+    assert {"as", "gh", "lv"} <= set(first), first
+    last = rdb.connect().execute(
+        "SELECT MAX(next_poll_at) FROM ats_boards").fetchone()[0]
+    assert last < 1_800_000_000 + 45 * 2, "total release rate is unchanged"
+
+
+def test_count_due_boards_excludes_boards_already_leased(reg):
+    boards.bootstrap_from_mongo("ats", _catalog([_ats_doc("gh:a"), _ats_doc("gh:b")]),
+                                now=100, allow_cold_recovery=True)
+    conn = rdb.connect()
+    conn.execute("UPDATE ats_boards SET next_poll_at=0")
+    conn.execute("UPDATE ats_boards SET lease_owner='w', lease_until=5000 WHERE id='gh:a'")
+    conn.commit()
+    assert boards.count_due_boards("ats", now=1000) == 1
+    assert boards.count_due_boards("ats", now=6000) == 2
+
+
 def test_cold_recovery_rejects_more_than_supported_active_boards(reg):
     class OversizedCatalog:
         def count_documents(self, query):

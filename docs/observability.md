@@ -62,6 +62,11 @@ Two consequences worth knowing:
   status words (`ok`/`empty`/`blocked`/`broken` against the orchestrator's `success`/`error`).
   `sum()` over it double-counted one parent tick plus N target polls, and the dashboard's
   `$source` picker filled up with things that are not sources.
+- **`status` is `success`, `partial` or `error`.** A dispatcher unit whose adapter reports
+  `degraded` (it finished but lost part of its work) counts as `partial`, matching source health,
+  which does not count a degraded run as a failure. Every unit that is not `success` also logs one
+  WARNING `dispatcher_unit_degraded` with lane, provider, target id, failure kind, HTTP status or
+  exception class, and a short message. The target id is a log field only, never a label.
 - **Per-target outcomes live in `feed_target_polls_total`.** That is also where jobspy's real
   failure surface finally becomes a metric: `blocked` (the IP or query pattern was refused),
   `broken` (config or library-shape problem) and `empty` (a healthy "nothing new") used to be

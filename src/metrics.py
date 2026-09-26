@@ -12,6 +12,7 @@ the app still runs.
 """
 import threading
 import time
+from typing import Optional
 
 try:
     from prometheus_client import Counter, Gauge, Histogram, start_http_server
@@ -581,8 +582,11 @@ def record_gate(source: str, platform: str, seen: int, not_india: int) -> None:
         pass
 
 
-def record_source_run(source: str, ok: bool, duration_seconds: float) -> None:
-    source_runs.labels(source, "success" if ok else "error").inc()
+def record_source_run(source: str, ok: bool, duration_seconds: float,
+                      status: Optional[str] = None) -> None:
+    """Count one run.  ``status`` overrides the ok/error word; the dispatcher passes
+    ``partial`` for a degraded unit, which source health also does not treat as a failure."""
+    source_runs.labels(source, status or ("success" if ok else "error")).inc()
     source_run_seconds.labels(source).observe(duration_seconds)
     if ok:
         source_last_success.labels(source).set(time.time())

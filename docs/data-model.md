@@ -148,7 +148,9 @@ must tolerate a missing field.
 With the continuous dispatcher enabled, mandatory detail normally stays in SQLite and the job is
 not inserted into Mongo yet. `detail_work` records `pending`, `leased`, `retry_wait`,
 `complete_with_experience`, `complete_checked_unstated`, `posting_gone`, or
-`freshness_expired`, plus attempt/readiness/lease/late/completion timestamps. Route failures retry
+`freshness_expired`, plus attempt/readiness/lease/late/completion timestamps. `last_error`
+describes the current state; `last_retry_error` keeps the cause of the most recent retry, so a
+later success does not erase why the item had to retry. Route failures retry
 until the stored freshness boundary rather than becoming permanent after a fixed attempt count.
 `detail_flow_samples` keeps only one rolling hour of bounded LinkedIn page/debt counts for dynamic
 phone allocation.

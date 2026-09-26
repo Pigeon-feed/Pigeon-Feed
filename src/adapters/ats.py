@@ -10,14 +10,19 @@ ATS boards are GLOBAL, so the adapter applies the India filter itself (India-nat
 sources like niche/naukri/wellfound must NOT be filtered — their "Remote" is India-remote).
 """
 import hashlib
+import time
 from typing import List, Optional
 
 from src import metrics
-from src.adapters.base import RawJob
+from src.adapters.base import RawJob, describe_failure, failure_context
 from src.registry.contracts import INDIA_CLASSIFICATION_VERSION
 
 
-def _log_backlog(kind, registry, batch, taken, logger):
+_BACKLOG_WARNING_INTERVAL_S = 60.0
+_backlog_last_warning = {}
+
+
+def _log_backlog(kind, registry, batch, taken, logger, *, now=None):
     """Report how much work was due against how much this tick could take.
 
     Without this line a saturated queue is invisible. `get_due_boards` caps its result at the
@@ -26,6 +31,11 @@ def _log_backlog(kind, registry, batch, taken, logger):
     seeded on the 3h `new` tier against a tick that could do 1,600/hour -- which is why every
     tick took a full batch and produced a CPU spike, and nothing in the logs said so.
 
+    Under the continuous dispatcher every unit is one claimed board, so the caller passes
+    ``batch=len(claimed)`` and a backlog is normal whenever more than one board is due.  The
+    WARNING is therefore rate-limited per kind; repeats inside the interval log at DEBUG and
+    the next WARNING reports how many were suppressed.
+
     Best-effort: an observability line must never be able to fail a run.
     """
     try:
@@ -33,12 +43,24 @@ def _log_backlog(kind, registry, batch, taken, logger):
     except Exception:
         return
     behind = total_due > batch
+    level = 30 if behind else 20                    # WARNING when behind, else INFO
+    suppressed = 0
+    if behind:
+        now = time.time() if now is None else float(now)
+        last, count = _backlog_last_warning.get(kind, (None, 0))
+        if last is not None and now - last < _BACKLOG_WARNING_INTERVAL_S:
+            _backlog_last_warning[kind] = (last, count + 1)
+            level = 10
+        else:
+            _backlog_last_warning[kind] = (now, 0)
+            suppressed = count
     logger.log(
-        30 if behind else 20,                       # WARNING when behind, else INFO
+        level,
         "Board tick backlog" if behind else "Board tick",
         extra={"event": "board_tick_backlog", "service": "Registry", "kind": kind,
                "due_total": total_due, "batch": batch, "taken": taken,
                "backlog": max(0, total_due - batch),
+               "suppressed_since_last_warning": suppressed,
                "status": "behind" if behind else "keeping_up"})
 
 
@@ -59,6 +81,7 @@ class AtsAdapter:
         self.drain_details = bool(drain_details)
         self.claimed_scan_work = claimed_scan_work
         self._pending_results = []
+        self.run_failure = {}
 
     def fetch(self) -> List[RawJob]:
         from src.config import Config, in_current_context, logger
@@ -112,7 +135,9 @@ class AtsAdapter:
                self.claimed_boards if self.claimed_boards is not None else
                registry.claim_due_boards("ats", limit=limit, owner=self.claim_owner)
                if self.claim_owner else registry.get_due_boards("ats", limit=limit))
-        _log_backlog("ats", registry, limit, len(due), logger)
+        # A dispatcher unit carries the boards it claimed; the per-run cap does not apply.
+        dispatched = self.claimed_scan_work is not None or self.claimed_boards is not None
+        _log_backlog("ats", registry, len(due) if dispatched else limit, len(due), logger)
         if not due:
             return []
 
@@ -125,13 +150,14 @@ class AtsAdapter:
             # must cost one board, never the run.
             try:
                 return _fetch_board_inner(b)
-            except Exception:
+            except Exception as exc:
                 logger.warning("ats board fetch failed", extra={
                     "service": "AtsAdapter", "operation": "fetch_board",
                     "event_category": "source", "status": "error",
                     "board_id": str(b.get("id", ""))[:120]}, exc_info=True)
                 return {"board": b, "raws": [], "india_count": 0, "total": 0,
-                        "outcome": "failed", "failure_kind": "schema", "ok": False}
+                        "outcome": "failed", "failure_kind": "schema", "ok": False,
+                        "error_type": type(exc).__name__, "error": str(exc)[:200]}
 
         def _fetch_board_inner(b):
             # id is canonical "{code}:{slug}" (e.g. "gh:stripe") -> code selects the fetcher
@@ -175,9 +201,15 @@ class AtsAdapter:
                     res = fetcher(b["slug"], etag=old_etag, retain=_retain_streamed)
                 else:
                     res = fetcher(b["slug"], etag=old_etag)
-            except Exception:
+            except Exception as exc:
+                logger.warning("ats board fetcher raised", extra={
+                    "service": "AtsAdapter", "operation": "fetch_board",
+                    "event_category": "source", "status": "error",
+                    "board_id": str(b.get("id", ""))[:120],
+                    "error_type": type(exc).__name__, "error": str(exc)[:200]})
                 return {"board": b, "raws": [], "india_count": 0, "total": 0,
-                        "outcome": "failed", "failure_kind": "transient", "ok": False}
+                        "outcome": "failed", "failure_kind": "transient", "ok": False,
+                        "error_type": type(exc).__name__, "error": str(exc)[:200]}
             if not res:   # fetcher returns None when the board is gone / API shape is wrong
                 return {"board": b, "raws": [], "india_count": 0, "total": 0,
                         "outcome": "failed", "failure_kind": "transient", "ok": False}
@@ -351,6 +383,7 @@ class AtsAdapter:
         self.run_outcome = ("degraded" if any(
             result.get("outcome") in {"failed", "partial"} for result in results)
             else "success")
+        self.run_failure = failure_context(results)
 
         from src.registry import detail_work
         from src.database.db import Database
@@ -439,7 +472,8 @@ class AtsAdapter:
                 if result.get("outcome") in {"failed", "partial"}:
                     board_scans.retry(
                         self.claimed_scan_work["work_id"], owner=self.claim_owner,
-                        failure_kind=result.get("failure_kind") or "transient")
+                        failure_kind=result.get("failure_kind") or "transient",
+                        error=describe_failure(failure_context([result])))
                 else:
                     board_scans.complete(
                         self.claimed_scan_work["work_id"], owner=self.claim_owner,

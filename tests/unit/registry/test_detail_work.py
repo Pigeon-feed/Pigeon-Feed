@@ -116,3 +116,36 @@ def test_twenty_minute_late_alert_is_durable_and_one_shot(tmp_path, monkeypatch)
     detail_work.release(key, now=1_302)
     second = detail_work.claim("linkedin", 1, now=1_303)[0]
     assert second["late_alert_due"] is False
+
+
+def test_success_keeps_the_last_retry_cause(tmp_path, monkeypatch):
+    """Release soak: settle() wrote last_error=None on completion, wiping why it retried."""
+    _db(tmp_path, monkeypatch)
+    key = detail_work.enqueue("linkedin", "li:1", "fp", {"n": 1}, now=100)
+    detail_work.claim("linkedin", 1, now=101)
+    detail_work.retry(key, error="blocked_429", now=102)
+    detail_work.claim("linkedin", 1, now=10_000)
+    detail_work.settle(key, "complete_with_experience", now=10_001)
+    row = rdb.connect().execute(
+        "SELECT state,last_error,last_retry_error FROM detail_work WHERE work_key=?",
+        (key,)).fetchone()
+    assert tuple(row) == ("complete_with_experience", None, "blocked_429")
+
+
+def test_legacy_ledger_gains_the_retry_cause_column(tmp_path, monkeypatch):
+    _db(tmp_path, monkeypatch)
+    conn = rdb.connect()
+    conn.execute("DROP TABLE detail_work")
+    conn.execute(
+        "CREATE TABLE detail_work (work_key TEXT PRIMARY KEY, provider TEXT NOT NULL, "
+        "source_listing_key TEXT NOT NULL, content_fingerprint TEXT NOT NULL, "
+        "payload TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', "
+        "attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL DEFAULT 0, "
+        "lease_until INTEGER, last_error TEXT, created_at INTEGER NOT NULL, "
+        "updated_at INTEGER NOT NULL)")
+    conn.commit()
+    monkeypatch.setattr(detail_work, "_schema_connection", None)
+    key = detail_work.enqueue("ats", "gh:1", "fp", {"n": 1}, now=100)
+    detail_work.retry(key, error="timeout", now=101)
+    columns = {row[1] for row in rdb.connect().execute("PRAGMA table_info(detail_work)")}
+    assert "last_retry_error" in columns

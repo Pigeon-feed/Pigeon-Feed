@@ -157,7 +157,15 @@ def _stream_json_array_with_etag(url, array_key, *, timeout=20, etag=None,
     Ashby's public endpoint is not pageable.  The decoder retains only the current object plus
     a small prefix; normalized output objects are compact and the multi-megabyte raw response is
     released chunk by chunk.
+
+    Decoded-byte accounting follows what stays in memory, not what passes through: the peak
+    working buffer (at most ``max_object_bytes``) plus the raw size of every retained row.
+    Discarded foreign rows cost nothing, so a large global board fits a bounded reservation.
+    If the retained rows reach the unit's limit, the rows kept so far are returned as a
+    visible ``partial`` / ``response_too_large`` outcome instead of being thrown away.
     """
+    from src.dispatch.request_gate import DecodedBudgetExceeded, note_decoded_bytes
+    items, new_etag = [], etag
     try:
         from src.dispatch.request_gate import before_request
         before_request()
@@ -173,7 +181,8 @@ def _stream_json_array_with_etag(url, array_key, *, timeout=20, etag=None,
                 return [], etag, "failed", "transient", None
             decoder = codecs.getincrementaldecoder("utf-8")("replace")
             json_decoder = json.JSONDecoder()
-            buffer, started, done, items = "", False, False, []
+            buffer, started, done = "", False, False
+            buffer_charged = 0
             needle = f'"{array_key}"'
             while not done:
                 chunk = response.read(64 * 1024)
@@ -181,11 +190,13 @@ def _stream_json_array_with_etag(url, array_key, *, timeout=20, etag=None,
                     buffer += decoder.decode(b"", final=True)
                     done = True
                 else:
-                    from src.dispatch.request_gate import note_decoded_bytes
-                    note_decoded_bytes(len(chunk))
                     buffer += decoder.decode(chunk)
-                if len(buffer.encode("utf-8", "replace")) > max_object_bytes:
+                buffer_bytes = len(buffer.encode("utf-8", "replace"))
+                if buffer_bytes > max_object_bytes:
                     return items, new_etag, "partial", "posting_too_large", None
+                if buffer_bytes > buffer_charged:
+                    note_decoded_bytes(buffer_bytes - buffer_charged)
+                    buffer_charged = buffer_bytes
                 if not started:
                     pos = buffer.find(needle)
                     if pos < 0:
@@ -211,9 +222,12 @@ def _stream_json_array_with_etag(url, array_key, *, timeout=20, etag=None,
                     if isinstance(item, dict):
                         selected = item_handler(item) if item_handler is not None else item
                         if selected is not None:
+                            note_decoded_bytes(len(buffer[:end].encode("utf-8", "replace")))
                             items.append(selected)
                     buffer = buffer[end:]
             return items, new_etag, "partial" if items else "failed", "schema", None
+    except DecodedBudgetExceeded:
+        return items, new_etag, "partial", "response_too_large", None
     except urllib.error.HTTPError as error:
         if error.code == 304:
             return [], etag, "not_modified", None, None

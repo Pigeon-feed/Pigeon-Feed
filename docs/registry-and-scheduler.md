@@ -164,7 +164,10 @@ non-empty catalog raises `cold_registry_detected` unless the one-shot
 `REGISTRY_ALLOW_COLD_RECOVERY=1` authorization is present. Authorized recovery streams catalog
 rows into SQLite in batches of 500, treats legacy negative `has_india` as unknown, preserves
 catalog-inactive rows, clears old validators, and releases active first visits deterministically
-at 1,800/hour. Each bounded ATS board claim reserves at least 25% of its slots for ordinary
+at 1,800/hour. First visits are interleaved by upstream host (ATS vendor, or Workday host): a
+vendor's k-th of n boards is due at k/n of the recovery window. Before 2026-09-26 they were released
+in `_id` order, so the first ~3,900 due boards were all Ashby (`as:*`) and every other vendor waited
+behind one host's in-flight limit. Each bounded ATS board claim reserves at least 25% of its slots for ordinary
 productive/retry work rather than allowing recovery to monopolize the lane. At 43,201 active ATS
 boards the projected first sweep exceeds 24 hours and
 recovery fails visibly instead of stretching the freshness promise. An `in_progress` marker makes

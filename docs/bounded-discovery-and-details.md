@@ -135,7 +135,10 @@ that body reaches the ceiling.
 Ashby's unpageable top-level `jobs` array is decoded incrementally by
 `_stream_json_array_with_etag()` in [`sources/ats.py`](../src/sources/ats.py); foreign rows are
 discarded while their current object is in memory. One posting may occupy at most 2 MiB and becomes
-a visible `posting_too_large` partial outcome beyond that boundary. A partial chain preserves its
+a visible `posting_too_large` partial outcome beyond that boundary. The stream charges its unit only
+for what stays in memory: the peak working buffer plus each retained row's raw size. The unit's
+limit is `DISPATCH_ASHBY_DECODED_BYTES` (8 MiB). Retained rows beyond it end the read as a visible
+`response_too_large` partial that keeps the rows already accepted. A partial chain preserves its
 accepted rows but cannot advance the board ETag or complete-snapshot fingerprint.
 
 Descriptions that necessarily arrive with a list row are retained as bounded raw evidence, but

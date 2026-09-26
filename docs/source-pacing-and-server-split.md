@@ -116,6 +116,13 @@ Every board tick now logs `board_tick_backlog`:
 
 `status: behind` logs at WARNING. If it stays behind, raise `ATS_MAX_BOARDS_PER_RUN`.
 
+Under the continuous dispatcher each unit is one claimed board, so `batch` is the number of boards
+the unit claimed (normally 1), not `ATS_MAX_BOARDS_PER_RUN`. `due_total` counts only due boards
+that are not leased, because a leased board is already being worked. With one board per unit the
+queue is `behind` whenever more than one board is due, so the WARNING is rate-limited to one per
+minute per kind; repeats inside that minute log at DEBUG and the next WARNING carries
+`suppressed_since_last_warning`.
+
 A backlog is not always wrong. While the registry warms up, every board sits on the 3-hour
 `new` tier and the queue is *meant* to be behind — boards drain oldest-first and settle into
 `dormant` (7 days) after `POLL_PROBATION_CHECKS` empty India checks. Expect `behind` for the

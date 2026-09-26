@@ -39,6 +39,8 @@ def _connection():
             conn.execute("ALTER TABLE detail_work ADD COLUMN late_alerted_at INTEGER")
         if "completed_at" not in columns:
             conn.execute("ALTER TABLE detail_work ADD COLUMN completed_at INTEGER")
+        if "last_retry_error" not in columns:
+            conn.execute("ALTER TABLE detail_work ADD COLUMN last_retry_error TEXT")
         conn.commit()
         _schema_connection = conn
     return conn
@@ -140,6 +142,8 @@ def claim(provider, limit, *, now=None, lease_seconds=120):
 
 
 def settle(work_key, state, *, error=None, now=None):
+    """Close one item.  ``last_error`` describes this terminal state only; the cause of the
+    most recent retry stays in ``last_retry_error`` so a success does not erase it."""
     if state not in TERMINAL:
         raise ValueError(f"invalid terminal detail state: {state}")
     timestamp = _now(now)
@@ -208,9 +212,10 @@ def retry(work_key, *, error=None, now=None, base_seconds=60, max_attempts=None)
         completed_at = timestamp if state == "freshness_expired" else None
         conn.execute(
             "UPDATE detail_work SET state=?,attempts=?,next_attempt_at=?,lease_until=NULL,"
-            "last_error=?,completed_at=?,updated_at=? WHERE work_key=?",
-            (state, attempts, due, str(error or "")[:300] or None, completed_at,
-             timestamp, work_key),
+            "last_error=?,last_retry_error=COALESCE(?,last_retry_error),completed_at=?,"
+            "updated_at=? WHERE work_key=?",
+            (state, attempts, due, str(error or "")[:300] or None,
+             str(error or "")[:300] or None, completed_at, timestamp, work_key),
         )
         conn.commit()
     from src import metrics
