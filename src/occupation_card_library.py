@@ -360,4 +360,10 @@ def verify_and_backup() -> bool:
         finally:
             raise RuntimeError("occupation_card_library_free_space_low")
     library.backup(Config.OCCUPATION_CARD_LIBRARY_BACKUP_PATH)
+    try:
+        from src import metrics
+        metrics.occupation_library_bytes.set(library.path.stat().st_size)
+        metrics.occupation_library_last_backup.set(time.time())
+    except Exception:
+        pass            # telemetry must never fail the maintenance job
     return True

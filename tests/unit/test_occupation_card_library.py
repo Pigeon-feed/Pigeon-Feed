@@ -97,3 +97,21 @@ def test_mongo_bridge_replays_after_sqlite_commit_before_ack(
     monkeypatch.setattr(collection, "update_many", real_update_many)
     assert module.sync_pending_from_mongo() is True
     assert collection.find_one({"_id": "mongo-bridge"})["library_sync"]["status"] == "acknowledged"
+
+
+def test_backup_publishes_library_size_and_backup_time(tmp_path, monkeypatch):
+    """Section F: library size and last backup must be visible (backup age = time() - ts)."""
+    import time
+    from prometheus_client import REGISTRY
+    from src import occupation_card_library as module
+    Config = module.Config        # the object the module reads (another test may reload config)
+    monkeypatch.setattr(Config, "OCCUPATION_CARD_LIBRARY_BACKUP_PATH",
+                        str(tmp_path / "backup.db"), raising=False)
+    monkeypatch.setattr(Config, "OCCUPATION_CARD_LIBRARY_MIN_FREE_MB", 1, raising=False)
+    monkeypatch.setattr(module, "_LIBRARY", OccupationCardLibrary(tmp_path / "cards.db"))
+    started = time.time()
+    assert module.verify_and_backup() is True
+    assert (tmp_path / "backup.db").is_file()
+    assert REGISTRY.get_sample_value("feed_occupation_library_bytes") > 0
+    assert REGISTRY.get_sample_value(
+        "feed_occupation_library_last_backup_timestamp_seconds") >= started

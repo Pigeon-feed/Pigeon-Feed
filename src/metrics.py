@@ -150,6 +150,16 @@ def sample_host_cpu(path="/proc/stat") -> bool:
         return False
 
 
+# Permanent occupation-card library (Section F): size and the last verified backup.  Backup age in
+# Grafana is time() - feed_occupation_library_last_backup_timestamp_seconds.  The backup lives on
+# the same volume (founder decision 2026-09-27): it protects against corruption, not volume loss.
+occupation_library_bytes = Gauge(
+    "feed_occupation_library_bytes", "Size of the permanent occupation-card library database",
+)
+occupation_library_last_backup = Gauge(
+    "feed_occupation_library_last_backup_timestamp_seconds",
+    "When the last integrity-checked library backup completed",
+)
 fetch_exceptions = Counter(
     "feed_dispatch_fetch_exceptions_total",
     "Fetches that raised inside our code, by what happened to the unit",
