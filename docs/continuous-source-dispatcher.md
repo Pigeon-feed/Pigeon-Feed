@@ -68,7 +68,7 @@ The values live in [`src/config.py`](../src/config.py):
 | ATS vendor | 4 in flight; Lever 2; starts at least 250 ms apart |
 | Workday tenant | 1 in flight; starts at least 250 ms apart |
 | Indeed/Internshala/Unstop/Cutshort | 2 per provider; starts at least 250 ms apart |
-| Wellfound | 1 in flight; one start per 30 seconds; broad/role weights 5:5 |
+| Wellfound | 1 in flight; one start per 30 seconds; broad/role weights 5:5 (server IP; with `WELLFOUND_ROUTE=phone` the same pace per phone, see below) |
 
 ### Wellfound role-lane capacity (resolved 2026-09-27)
 
@@ -88,9 +88,10 @@ Resolution: the WFQ selector makes weights real, and broad and role now have equ
 When both have work each gets about 60 of the 120 starts per hour, above either lane's ~36/hour
 demand; when one is empty the other takes the whole route. Total Wellfound traffic is unchanged.
 Shortening the 30-second gap itself still needs production evidence that Wellfound tolerates it.
-| each healthy phone | 1 in flight; 475 requests/hour plus the configured pace gap |
+| each healthy phone | 1 in flight; the configured pace gap (1.6 s), stretched to the phone's latency average |
+| each (phone, board) | its own hourly budget: LinkedIn 403.75, Naukri 71.25, Wellfound 120 (see below) |
 | phone work classes | dynamic LinkedIn-query/detail reservations plus a protected Naukri share |
-| Naukri on each phone | its separate persisted per-route hourly safety cap |
+| Naukri on each phone | its separate persisted per-route hourly safety cap (300/h) |
 
 Tokens and last-start times are claimed atomically through
 [`health.claim_rate_bundle`](../src/registry/health.py). A global denial therefore cannot consume a
@@ -105,6 +106,64 @@ rolling detail-debts/page ratio. Together with open debt, recent completions, an
 that ratio splits the LinkedIn share close to `1:k` search-to-detail starts. The controller never
 removes the configured LinkedIn discovery floor or Naukri reservation. These are acquisition
 capacity allocations, not limits on how many relevant jobs a user may receive.
+
+### Per-board phone budgets (2026-09-28)
+
+Each site blocks on its own rule. Naukri refuses on cumulative volume per IP (trouble above about
+1,200/h on one IP). LinkedIn refuses bursts, which the start gap handles. Wellfound is behind
+DataDome. Until 2026-09-28 every phone had one 475/h bucket for all boards, so extra traffic to one
+site silently took capacity from another. Now (`DISPATCH_PHONE_BUDGET_MODE=per_board`, the
+default) the start claim for a phone unit is:
+
+- the **device** (shared by all boards, because it is one physical phone): one request in
+  flight, and a start gap of `max(JOBSPY_PROXY_PACE_SECONDS, latency average)`, capped at 30 s;
+- the **(phone, board) budget** from `PHONE_BOARD_HOURLY_BUDGET`, at the adaptive rate below. The
+  bucket holds at most 5 minutes of the rate, and a rolling-hour ledger makes the rate a hard
+  hourly ceiling. Scope `contract` / `phone-budget:{label}:{board}`;
+- for LinkedIn and Naukri, the same class contract as before. Its inputs are the LinkedIn and
+  Naukri budgets. The defaults (403.75 + 71.25 = 475; 71.25 / 475 = 0.15) give exactly the old
+  numbers: 1 phone = 71 Naukri + 404 LinkedIn, 2 phones = 142 + 808, and the same search/detail
+  split and 5% search floor;
+- for Naukri, the 300/h `PROXY_SITE_HOURLY_CAP` rolling cap, unchanged.
+
+Wellfound on a phone (`WELLFOUND_ROUTE=phone`) takes only the device gap and its own
+`phone-budget:{label}:wellfound` (120/h, and at least `WELLFOUND_START_GAP_S` = 30 s between
+starts on one phone). It is not part of the LinkedIn/Naukri class split, so it cannot take their
+capacity. If no phone is healthy for Wellfound, the claimed page is released and a `no_attempt`
+is recorded (60 s throttle), exactly like LinkedIn search; it never falls back to the server IP.
+The Wellfound adapter reports each result to the proxy pool with `site="wellfound"`: 403/429 =
+`blocked` (cools only Wellfound on that phone), transport failure = `error`, anything else = `ok`.
+
+**Adaptive rate (AIMD).** Inside each budget, [`phone_rates.py`](../src/sources/phone_rates.py)
+keeps an in-memory rate per (phone, board), fed by every `ProxyPool.report`:
+
+| Event | Effect on that (phone, board) rate |
+|---|---|
+| block (429, captcha, 403, Naukri 406) | x 0.5 (`PHONE_RATE_BLOCK_FACTOR`) |
+| transport error / timeout | x 0.7 (`PHONE_RATE_ERROR_FACTOR`); every board on the phone if no board was named |
+| 10 minutes with no cut, then a success with latency average <= 5 s | + 10% of the budget |
+| any | never below 10% of the budget, never above the budget |
+
+The budget is the ceiling measured from each site's limits; the controller only backs off below
+it. A Naukri block therefore halves only Naukri on that phone; LinkedIn on the same phone and
+Naukri on other phones keep their rates. The latency average (EWMA, alpha 0.3, successful
+requests only) is also what stretches the device start gap. Because a phone already runs one
+request at a time, the stretched gap matters mainly right after a slow period: the next start
+waits for the average instead of following a fast reply at once. State is in memory, like the
+pool's health: a restart starts every rate at its budget (the pool's per-board cooldown and the
+persisted circuits still hold across a restart).
+
+Kill switches: `DISPATCH_PHONE_BUDGET_MODE=shared` restores the old claims exactly (one 475/h
+device bucket, class split, Naukri cap; in that mode a Wellfound phone unit also spends the
+shared device total but keeps its own 120/h cap). `PHONE_RATE_ADAPTIVE=0` keeps per-board budgets
+but runs every pair at its full budget with the configured gap.
+
+Metrics: `feed_phone_capacity_allocation_per_hour{kind}` adds `linkedin_budget`,
+`naukri_budget`, `wellfound_budget` (per-phone budget x healthy phones) next to the dynamic
+`linkedin_query` / `linkedin_detail` / `naukri` split; `feed_phone_board_budget_per_hour{board}`,
+`feed_phone_board_rate_per_hour{phone,board}` (current adaptive rate) and
+`feed_phone_latency_ewma_seconds{phone}`. `feed_phone_starts_total{kind="wellfound"}` counts
+Wellfound phone starts.
 
 ## Fairness and schedule truth
 
@@ -129,7 +188,7 @@ every scan lane at its floor (soak: Naukri exactly 120/h, Wellfound role 24/h). 
 when every lane has work and its route allows a start (weights): ATS 6, LinkedIn detail 5,
 Wellfound broad 5, Wellfound role 5, LinkedIn search 4, ATS detail 3, Workday 2, Workday detail 2,
 Internshala 2, Indeed 2, Naukri 2, Unstop 1, Cutshort 1. Route envelopes still cap each lane
-(Wellfound 120/h, phones 475/h each, Naukri's protected share), so a weight never raises traffic
+(Wellfound 120/h, each phone's per-board budgets, Naukri's protected share), so a weight never raises traffic
 to a site. `DISPATCH_SELECTOR=deadline` restores the old rule and cost exactly.
 
 A unit refused by a rate or route gate remains attached to its lane until the exact next-ready
