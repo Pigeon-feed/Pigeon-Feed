@@ -226,6 +226,10 @@ class Config:
 
     # Global kill switch for the delivery worker, the single component that pushes to the bot.
     DELIVERY_ENABLED = _flag("DELIVERY_ENABLED")
+    # Jobs per POST to the bot. The bot accepts a batch job by job; a 900-job POST took 85 s at
+    # 30 ms Mongo latency (Section F replay, 2026-09-28), past post_job_alerts' 60 s timeout, so
+    # the feed marked an accepted batch as failed and re-sent it. 100 jobs is ~10 s.
+    DELIVERY_POST_BATCH_SIZE = max(1, _int_env("DELIVERY_POST_BATCH_SIZE", 100))
 
     # When a job's TITLE says nothing technical, require its job-description PROSE to NAME a
     # technology before the job is kept. OFF by default and shadow-counted first: `extra` is

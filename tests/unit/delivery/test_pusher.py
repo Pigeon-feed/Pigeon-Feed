@@ -258,3 +258,49 @@ class TestThePayloadCarriesWhatTheBotNeeded:
         out = job_payload({**_doc(), "embedding": object()})
         assert out["id"] == "j1"
         assert "embedding_b64" not in out
+
+
+class TestLargeBatchesAreSplit:
+    """Section F replay 2026-09-28: a 900-job POST took 85 s, past the 60 s client timeout, so an
+    accepted batch was counted as failed and re-sent. Each POST now carries at most
+    DELIVERY_POST_BATCH_SIZE jobs."""
+
+    def test_a_large_batch_is_posted_in_chunks_of_the_configured_size(self, monkeypatch):
+        from src.config import Config
+        assert Config.DELIVERY_POST_BATCH_SIZE == 100
+        monkeypatch.setattr(Config, "DELIVERY_POST_BATCH_SIZE", 40, raising=False)
+        ids = [f"j{i}" for i in range(95)]
+        client = _FakeClient(ok=True, body={"intake_protocol": 2, "accepted_ids": ids})
+        db = _FakeDB()
+        p = DeliveryPusher(client=client, db=db)
+        p.start()
+        try:
+            assert p.submit([_doc(i) for i in ids])
+            assert _drain(p)
+        finally:
+            p.stop()
+        assert [len(batch) for batch in client.batches] == [40, 40, 15]
+        assert [payload["id"] for batch in client.batches for payload in batch] == ids
+        assert p.stats()["accepted"] == 95 and p.stats()["batches"] == 3
+
+    def test_one_failed_chunk_does_not_stop_the_others(self, monkeypatch):
+        from src.config import Config
+        monkeypatch.setattr(Config, "DELIVERY_POST_BATCH_SIZE", 2, raising=False)
+
+        class _FlakyClient(_FakeClient):
+            def post_job_alerts(self, payloads, timeout=60):
+                self.batches.append(list(payloads))
+                if len(self.batches) == 1:
+                    raise RuntimeError("connection reset")
+                return True, {"intake_protocol": 2,
+                              "accepted_ids": [payload["id"] for payload in payloads]}
+        client = _FlakyClient()
+        p = DeliveryPusher(client=client, db=_FakeDB())
+        p.start()
+        try:
+            assert p.submit([_doc(f"j{i}") for i in range(5)])
+            assert _drain(p)
+        finally:
+            p.stop()
+        assert len(client.batches) == 3
+        assert p.stats()["accepted"] == 3 and p.stats()["not_accepted"] == 2

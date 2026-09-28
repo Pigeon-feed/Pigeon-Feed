@@ -106,18 +106,26 @@ class DeliveryPusher:
         db = self._db
         while not self._stop.is_set():
             try:
-                payloads = self._q.get(timeout=0.5)
+                batch = self._q.get(timeout=0.5)
             except queue.Empty:
                 continue
             try:
-                self._deliver(client, db, payloads)
-            except Exception:
-                with self._stats_lock:
-                    self._stats["batches"] += 1
-                    self._stats["posted"] += len(payloads)
-                    self._stats["not_accepted"] += len(payloads)
-                logger.exception("Delivery push failed", extra={
-                    "event": "push_failed", "service": "Delivery"})
+                # One POST per chunk: a large ingest batch in one request outlived the 60 s
+                # client timeout while the bot was still accepting it (see
+                # DELIVERY_POST_BATCH_SIZE). A failed chunk leaves only its own rows for the
+                # retry sweep.
+                size = max(1, int(getattr(Config, "DELIVERY_POST_BATCH_SIZE", 100)))
+                for start in range(0, len(batch), size):
+                    payloads = batch[start:start + size]
+                    try:
+                        self._deliver(client, db, payloads)
+                    except Exception:
+                        with self._stats_lock:
+                            self._stats["batches"] += 1
+                            self._stats["posted"] += len(payloads)
+                            self._stats["not_accepted"] += len(payloads)
+                        logger.exception("Delivery push failed", extra={
+                            "event": "push_failed", "service": "Delivery"})
             finally:
                 self._q.task_done()
 
