@@ -111,8 +111,15 @@ def _no_outbound_alerts(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _reset_db_singleton():
-    """Database is a process-wide singleton; reset it around every test for isolation."""
+def _reset_db_singleton(monkeypatch):
+    """Database is a process-wide singleton; reset it around every test for isolation.
+
+    Every test also gets the in-memory client by default. Code under test that constructs
+    `Database()` itself (for example the ATS adapter's detail-novelty lookup) otherwise dialled
+    the placeholder URI above and hung until the CI timeout (PR #38, 2026-09-28). A test that
+    installs its own client still overrides this.
+    """
+    monkeypatch.setattr("src.database.db.MongoClient", mongomock.MongoClient)
     Database._instance = None
     yield
     Database._instance = None
