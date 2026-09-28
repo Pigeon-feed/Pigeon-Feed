@@ -294,6 +294,9 @@ def claim_rate_bundle(claims, *, now=None) -> tuple[bool, float]:
             raise
 
 
+TARGET_SPECIFIC_FAILURES = frozenset({"absent", "response_too_large"})
+
+
 def classify_provider_batch(provider: str, observations, *, now=None) -> dict:
     """Persist one bounded provider verdict from distinct target observations.
 
@@ -335,7 +338,12 @@ def classify_provider_batch(provider: str, observations, *, now=None) -> dict:
         ).fetchall()
         conn.commit()
     distinct = {row["target_id"]: dict(row) for row in rows}
-    attempted = list(distinct.values())
+    # A board that no longer exists (``absent``) or is too large to read describes that one
+    # target, not the provider.  Counting them let a burst of stale catalog boards open the
+    # breaker for every board of a vendor (feed soak 2026-09-27: Greenhouse open after 19
+    # failures, ATS nearly stopped after 85 minutes).  They are neither failures nor attempts.
+    attempted = [item for item in distinct.values()
+                 if str(item.get("failure_kind") or "") not in TARGET_SPECIFIC_FAILURES]
     failures = [i for i in attempted if i.get("outcome") in {"failed", "partial"}]
     successes = [i for i in attempted if i.get("outcome") in
                  {"changed", "empty", "not_modified"}]

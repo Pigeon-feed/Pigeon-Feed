@@ -117,3 +117,29 @@ def test_rate_bundle_enforces_strict_rolling_window():
     allowed, wait = health.claim_rate_bundle([claim], now=102)
     assert not allowed and wait == pytest.approx(58)
     assert health.claim_rate_bundle([claim], now=160.01)[0]
+
+
+def test_dead_boards_do_not_open_the_vendor_breaker():
+    """Feed soak 2026-09-27: a burst of removed (404) catalog boards opened the Greenhouse
+    breaker for every Greenhouse board, and ATS nearly stopped after 85 minutes."""
+    state = None
+    for index in range(20):
+        state = health.classify_provider_batch(
+            "ats:gh", [_obs(f"gh:dead-{index}", kind="absent")], now=100 + index)
+    assert state["state"] == "closed"
+
+
+def test_too_large_boards_do_not_open_the_vendor_breaker():
+    state = health.classify_provider_batch(
+        "ats:as", [_obs(f"as:big-{i}", outcome="partial", kind="response_too_large")
+                   for i in range(5)], now=100)
+    assert state["state"] == "closed"
+
+
+def test_real_transient_failures_still_open_the_breaker_among_dead_boards():
+    """Dead boards are ignored, not counted as healthy: real failures still trip it."""
+    observations = [_obs(f"gh:dead-{i}", kind="absent") for i in range(10)]
+    observations += [_obs(f"gh:live-{i}", kind="transient") for i in range(3)]
+    observations += [_obs("gh:ok", outcome="changed", kind="")]
+    state = health.classify_provider_batch("ats:gh", observations, now=100)
+    assert state["state"] == "open" and state["reason_code"] == "transient"
