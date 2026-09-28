@@ -45,6 +45,15 @@ _STATE_NAMES = {
     "west bengal": ("IN-WB", "WB"), "gujarat": ("IN-GJ", "GJ"),
     "rajasthan": ("IN-RJ", "RJ"), "madhya pradesh": ("IN-MP", "MP"),
     "punjab": ("IN-PB", "PB"), "odisha": ("IN-OD", "OD"),
+    # Added 2026-09-28. Codes follow the vehicle-registration style already used above
+    # (TS, OD). A place that names only one of these stays a state place, never a city.
+    "bihar": ("IN-BR", "BR"), "jharkhand": ("IN-JH", "JH"), "assam": ("IN-AS", "AS"),
+    "goa": ("IN-GA", "GA"), "chhattisgarh": ("IN-CG", "CG"),
+    "uttarakhand": ("IN-UK", "UK"), "himachal pradesh": ("IN-HP", "HP"),
+    "jammu and kashmir": ("IN-JK", "JK"), "jammu & kashmir": ("IN-JK", "JK"),
+    "sikkim": ("IN-SK", "SK"), "tripura": ("IN-TR", "TR"), "manipur": ("IN-MN", "MN"),
+    "meghalaya": ("IN-ML", "ML"), "mizoram": ("IN-MZ", "MZ"), "nagaland": ("IN-NL", "NL"),
+    "arunachal pradesh": ("IN-AR", "AR"),
 }
 _CITY_NAMES = {
     "bengaluru": ("IN-KA-BENGALURU", "Bengaluru", "bengaluru", "KA"),
@@ -64,6 +73,145 @@ _CITY_NAMES = {
     "kolkata": ("IN-WB-KOLKATA", "Kolkata", "kolkata", "WB"),
     "kochi": ("IN-KL-KOCHI", "Kochi", "kochi", "KL"),
 }
+
+
+def _city(label: str, state_code: str) -> tuple[str, str, str, str]:
+    city_id = label.lower()
+    return (f"IN-{state_code}-{city_id.upper().replace(' ', '-')}", label, city_id, state_code)
+
+
+# ---- Added 2026-09-28: the extended gazetteer ------------------------------------------------
+# Measured on dev, last 24 h: 970 of 5,750 processed jobs had `places: []` and
+# `location_resolution: "unresolved"`. The raw text was almost always a real Indian place --
+# "Nanakramguda" 78, "Ahmedabad" 62, "Jaipur" 21, "Indore" 20 ... -- that the 16-name table above
+# did not know. The feed's legacy vocabularies (categorize._CITY_RE, normalize._CITY_CANON)
+# already accepted these names for eligibility and display; only this contract lacked them.
+#
+# Two kinds of entry, kept apart on purpose:
+#   (a) a LOCALITY inside a metro ("Nanakramguda", "Andheri", "Penamaluru") names the metro's
+#       own city place, as an alias. It is not a different city.
+#   (b) a separate CITY or TOWN keeps its own name and its own state, even when it sits in a
+#       metro area: Faridabad is Haryana, Mohali is Punjab, Thane is Thane. The contract has no
+#       "metro area" field. The bot folds these into its onboarding metros itself (its
+#       LOCATION_MAP turns city_id "faridabad" into delhi and "mohali" into chandigarh), so
+#       nothing is lost by stating the truth here. This is the same rule already used for Noida
+#       and Gurugram above.
+#
+# Left out deliberately, so they stay unresolved: names that are two different Indian places
+# (Bilaspur CG/HP, Aurangabad MH/BR, Dwarka Delhi/Gujarat, Kolar Karnataka / Kolar Road Bhopal),
+# short names that are ordinary words (Pali, Mau, Gaya, Tada), and names that are also well-known
+# foreign places (Financial District, Salt Lake, Lalitpur).
+#
+# These entries are weaker evidence than the table above, so they are only used when the text
+# names no foreign country (scalar) or the structured country is India or absent. Otherwise a
+# "Salem, Oregon, United States" row would gain an Indian place and become India-eligible.
+_METRO_LOCALITIES = {
+    "hyderabad": ("nanakramguda", "gachibowli", "madhapur", "kondapur", "kukatpally",
+                  "hitec city", "hitech city", "cyberabad", "kokapet", "manikonda",
+                  "begumpet", "banjara hills", "jubilee hills", "ameerpet", "secunderabad",
+                  "miyapur", "nallagandla", "shamshabad", "ramoji film city", "hyderbad"),
+    "bengaluru": ("whitefield", "electronic city", "marathahalli", "bellandur", "koramangala",
+                  "hsr layout", "sarjapur", "hebbal", "indiranagar", "jp nagar", "jayanagar",
+                  "yelahanka", "devanahalli", "bommasandra", "manyata", "hennur"),
+    "pune": ("hinjewadi", "hinjawadi", "kharadi", "magarpatta", "hadapsar", "wakad", "baner",
+             "viman nagar", "kalyani nagar", "aundh", "balewadi"),
+    "mumbai": ("andheri", "goregaon", "powai", "bandra kurla", "lower parel", "malad",
+               "vikhroli", "airoli", "vashi", "belapur", "mahape", "turbhe", "bombay"),
+    "gurugram": ("udyog vihar", "cyber hub", "dlf cyber city", "golf course road",
+                 "sohna road"),
+    "delhi": ("saket", "okhla", "nehru place", "connaught place", "jasola"),
+    "chennai": ("ambattur", "sriperumbudur", "oragadam", "sholinganallur", "perungudi",
+                "thoraipakkam", "siruseri", "taramani", "porur", "guindy", "velachery",
+                "tidel park", "madras"),
+    "kolkata": ("rajarhat", "calcutta"),
+    "kochi": ("ernakulam", "kakkanad", "infopark", "cochin"),
+}
+_REGIONAL_CITIES = {
+    "GJ": ("Ahmedabad", "Surat", "Vadodara", "Rajkot", "Gandhinagar", "Anand", "Bharuch",
+           "Ankleshwar", "Dahej", "Jhagadia", "Halol", "Sanand", "Jamnagar", "Bhavnagar",
+           "Bhuj", "Morbi", "Vapi", "Valsad", "Navsari", "Godhra", "Dabhoi", "Borsad",
+           "Surendranagar", "Botad", "Dahod", "Mehsana", "Junagadh", "Gandhidham", "Nadiad",
+           "Viramgam"),
+    "RJ": ("Jaipur", "Jodhpur", "Udaipur", "Ajmer", "Alwar", "Sikar", "Bikaner", "Neemrana",
+           "Bhilwara"),
+    "MP": ("Indore", "Bhopal", "Jabalpur", "Gwalior", "Ujjain", "Burhanpur", "Sagar", "Raisen",
+           "Vidisha", "Pithampur", "Dewas", "Ratlam", "Satna", "Rewa"),
+    "UP": ("Lucknow", "Kanpur", "Agra", "Varanasi", "Prayagraj", "Ghaziabad", "Aligarh",
+           "Bareilly", "Mathura", "Moradabad", "Gorakhpur", "Meerut", "Jhansi", "Azamgarh",
+           "Ghazipur", "Baraut"),
+    "HR": ("Faridabad", "Sonipat", "Manesar", "Bawal", "Rewari", "Panchkula", "Ambala",
+           "Karnal", "Hisar", "Rohtak", "Panipat", "Bhiwani", "Bahadurgarh"),
+    "PB": ("Mohali", "Ludhiana", "Amritsar", "Jalandhar", "Patiala", "Bathinda", "Zirakpur",
+           "Kharar", "Rajpura"),
+    "CH": ("Chandigarh",),
+    "MH": ("Nagpur", "Nashik", "Thane", "Solapur", "Kolhapur", "Sangli", "Miraj", "Amravati",
+           "Akola", "Wardha", "Bhandara", "Hingoli", "Nanded", "Parbhani", "Dhule", "Jalgaon",
+           "Kalyan", "Dombivli", "Bhiwandi", "Vasai", "Virar", "Panvel", "Ambernath",
+           "Badlapur", "Ulhasnagar", "Talegaon", "Chakan", "Kopargaon", "Ahmednagar", "Latur",
+           "Satara", "Ratnagiri"),
+    "KA": ("Mysuru", "Mangaluru", "Hubballi", "Belagavi", "Tumakuru", "Ballari", "Hosapete",
+           "Udupi", "Hassan", "Davanagere", "Shivamogga"),
+    "TN": ("Hosur", "Salem", "Madurai", "Tiruchirappalli", "Tirunelveli", "Tiruppur", "Erode",
+           "Vellore", "Thanjavur", "Kanchipuram", "Krishnagiri", "Namakkal", "Dharmapuri",
+           "Cuddalore", "Nagercoil", "Mayiladuthurai", "Karur"),
+    "KL": ("Thiruvananthapuram", "Kozhikode", "Thrissur", "Kollam", "Kannur"),
+    "TS": ("Warangal", "Khammam", "Karimnagar", "Nizamabad"),
+    "AP": ("Vijayawada", "Visakhapatnam", "Tirupati", "Guntur", "Nellore", "Eluru", "Ongole",
+           "Chittoor", "Kurnool", "Kakinada", "Rajahmundry", "Anantapur", "Pydibimavaram"),
+    "WB": ("Howrah", "Durgapur", "Asansol", "Siliguri", "Barasat", "Kharagpur"),
+    "OD": ("Bhubaneswar", "Cuttack", "Rourkela", "Jharsuguda"),
+    "JH": ("Ranchi", "Jamshedpur", "Dhanbad", "Bokaro"),
+    "BR": ("Patna", "Muzaffarpur", "Bhagalpur"),
+    "CG": ("Raipur", "Bhilai"),
+    "UK": ("Dehradun", "Haridwar", "Roorkee", "Mussoorie"),
+    "HP": ("Dharamshala", "Shimla", "Baddi"),
+    "AS": ("Guwahati", "Sibsagar"),
+    "MN": ("Imphal",), "SK": ("Gangtok",), "TR": ("Agartala",), "AR": ("Itanagar",),
+    "ML": ("Shillong",), "GA": ("Madgaon", "Panaji"), "PY": ("Puducherry",),
+}
+# Other spellings of an entry above -> that entry (lower case).
+_REGIONAL_SPELLINGS = {
+    "baroda": "vadodara", "anklesvar": "ankleshwar", "allahabad": "prayagraj",
+    "sonepat": "sonipat", "nasik": "nashik", "mysore": "mysuru", "mangalore": "mangaluru",
+    "hubli": "hubballi", "belgaum": "belagavi", "tumkur": "tumakuru", "bellary": "ballari",
+    "hospet": "hosapete", "davangere": "davanagere", "shimoga": "shivamogga",
+    "trichy": "tiruchirappalli", "tirupur": "tiruppur", "kancheepuram": "kanchipuram",
+    "trivandrum": "thiruvananthapuram", "technopark": "thiruvananthapuram",
+    "calicut": "kozhikode", "hanamkonda": "warangal", "vizag": "visakhapatnam",
+    "tirupathi": "tirupati", "penamaluru": "vijayawada", "kanuru": "vijayawada",
+    "talegaon-dabhade": "talegaon", "margao": "madgaon", "pondicherry": "puducherry",
+}
+_EXTENDED_CITY_NAMES = {}
+for _state_code, _labels in _REGIONAL_CITIES.items():
+    for _label in _labels:
+        _EXTENDED_CITY_NAMES[_label.lower()] = _city(_label, _state_code)
+for _alias, _canonical in _REGIONAL_SPELLINGS.items():
+    _EXTENDED_CITY_NAMES[_alias] = (_EXTENDED_CITY_NAMES.get(_canonical)
+                                    or _CITY_NAMES[_canonical])
+for _metro, _localities in _METRO_LOCALITIES.items():
+    for _locality in _localities:
+        _EXTENDED_CITY_NAMES[_locality] = _CITY_NAMES[_metro]
+assert not set(_EXTENDED_CITY_NAMES) & set(_CITY_NAMES)
+
+
+def _city_hits(text: str, table: dict) -> list[tuple[int, tuple, str]]:
+    hits = []
+    for alias in sorted(table, key=len, reverse=True):
+        m = re.search(rf"\b{re.escape(alias)}\b", text)
+        if m:
+            hits.append((m.start(), table[alias], alias))
+    return hits
+
+
+# Text that names a work mode or a scope but no physical place: "Work from home", "Remote",
+# "Worldwide - Remote". Such a row has nothing left to resolve.
+_NO_PLACE_WORDS_RE = re.compile(
+    r"\b(remote(?:ly)?|work\s*from\s*home|wfh|fully|worldwide|global(?:ly)?|anywhere|"
+    r"in\s+the\s+world|india|only|based|first)\b", re.I)
+
+
+def _names_no_place(raw: str) -> bool:
+    return not re.sub(r"[^a-z]+", "", _NO_PLACE_WORDS_RE.sub(" ", raw.lower()))
 
 
 @dataclass(frozen=True)
@@ -121,11 +269,13 @@ def _structured_place(item: dict) -> Optional[Place]:
     name = str(item.get("name") or item.get("display_name") or "").strip()
     raw = str(item.get("raw_fragment") or name or ", ".join(x for x in (city, state, country_raw) if x)).strip()
     low = raw.lower()
-    for alias in sorted(_CITY_NAMES, key=len, reverse=True):
-        if re.search(rf"\b{re.escape(alias)}\b", low):
-            pid, label, city_id, state_code = _CITY_NAMES[alias]
-            return Place(pid, "city", label, city_id, state_code, country or "IN", raw,
-                         "alias" if alias != label.lower() else "exact")
+    tables = (_CITY_NAMES,) if country not in (None, "IN") else (_CITY_NAMES, _EXTENDED_CITY_NAMES)
+    for table in tables:
+        for alias in sorted(table, key=len, reverse=True):
+            if re.search(rf"\b{re.escape(alias)}\b", low):
+                pid, label, city_id, state_code = table[alias]
+                return Place(pid, "city", label, city_id, state_code, country or "IN", raw,
+                             "alias" if alias != label.lower() else "exact")
     for alias in sorted(_STATE_NAMES, key=len, reverse=True):
         if re.search(rf"\b{re.escape(alias)}\b", low):
             pid, state_code = _STATE_NAMES[alias]
@@ -146,17 +296,6 @@ def _scalar_places(raw: str) -> list[Place]:
     # For scalar text, known Indian places and explicit foreign countries are independent
     # evidence: ``Bangalore, Singapore`` must retain both and remain India-eligible.
     low = raw.lower()
-    hits = []
-    for alias in sorted(_CITY_NAMES, key=len, reverse=True):
-        m = re.search(rf"\b{re.escape(alias)}\b", low)
-        if m:
-            hits.append((m.start(), _CITY_NAMES[alias], alias))
-    places, seen = [], set()
-    for _, (pid, label, city_id, state_code), alias in sorted(hits):
-        if pid not in seen:
-            seen.add(pid)
-            places.append(Place(pid, "city", label, city_id, state_code, "IN", raw,
-                                "alias" if alias != label.lower() else "exact"))
     foreign_places = []
     seen_foreign = set()
     for name, code in _COUNTRY_CODES.items():
@@ -164,6 +303,23 @@ def _scalar_places(raw: str) -> list[Place]:
             seen_foreign.add(code)
             foreign_places.append(Place(f"COUNTRY-{code}", "country", name.title(),
                                         country_code=code, raw_fragment=name))
+    # Naukri writes "Surat(Surat Navsari Road )", "Rohtak(Rohtak Sonipat Main Rd)": the text in
+    # brackets is a locality or a road inside the city before it, not a second city. Read the
+    # text outside brackets first; read inside only when the outside names nothing.
+    outside = re.sub(r"\([^)]*\)", " ", low)
+    hits = []
+    for text in (outside, low):
+        hits = _city_hits(text, _CITY_NAMES)
+        if not foreign_places:
+            hits += _city_hits(text, _EXTENDED_CITY_NAMES)
+        if hits:
+            break
+    places, seen = [], set()
+    for _, (pid, label, city_id, state_code), alias in sorted(hits):
+        if pid not in seen:
+            seen.add(pid)
+            places.append(Place(pid, "city", label, city_id, state_code, "IN", raw,
+                                "alias" if alias != label.lower() else "exact"))
     if places:
         return places + foreign_places
     for alias in sorted(_STATE_NAMES, key=len, reverse=True):
@@ -273,6 +429,10 @@ def parse_location(raw_location=None, *, structured_places=None, work_mode=None,
     resolved_places = [p for p in places if p.resolution != "unresolved"]
     if unresolved and resolved_places:
         resolution = "partial"
+    elif not places and mode == "remote" and raw and _names_no_place(raw):
+        # "Work from home", "Remote", "Worldwide - Remote": the employer named a work mode and
+        # no place. The text is fully understood; work_mode and remote_scope carry the answer.
+        resolution = "resolved"
     elif unresolved or not resolved_places:
         resolution = "unresolved"
     else:
