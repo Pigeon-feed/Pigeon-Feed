@@ -1,9 +1,8 @@
 """Per-(phone, board) budgets, the adaptive rate inside them, and the Wellfound route switch.
 
 Background: every phone used to have ONE 475/h bucket shared by every board.  Each site blocks
-on its own rule (Naukri: cumulative volume per IP; LinkedIn: bursts), so the budget is now per
-(phone, board), with an AIMD rate below it.  ``DISPATCH_PHONE_BUDGET_MODE=shared`` restores the
-old rule exactly.
+on its own rule (Naukri: cumulative volume per IP; LinkedIn: bursts), so each (phone, board) now
+has its own independent budget, with an AIMD rate below it.
 """
 import os
 import tempfile
@@ -66,82 +65,46 @@ def _sample(name, **labels):
     return REGISTRY.get_sample_value(name, labels) or 0.0
 
 
-# ------------------------------------------------------------------ defaults = old numbers
-def test_default_budgets_are_the_old_shares():
-    assert Config.DISPATCH_PHONE_BUDGET_MODE == "per_board"
-    linkedin = phone_rates.board_budget("linkedin")
-    naukri = phone_rates.board_budget("naukri")
-    assert linkedin + naukri == Config.DISPATCH_PHONE_REQUESTS_PER_HOUR == 475
-    assert naukri / (linkedin + naukri) == pytest.approx(Config.DISPATCH_NAUKRI_PROTECTED_SHARE)
+# ------------------------------------------------------------------ independent budgets
+def test_each_board_has_its_own_budget():
+    assert phone_rates.board_budget("linkedin") == 404
+    assert phone_rates.board_budget("naukri") == 71
     assert phone_rates.board_budget("wellfound") == 3600.0 / Config.WELLFOUND_START_GAP_S
+    assert not hasattr(Config, "DISPATCH_PHONE_REQUESTS_PER_HOUR")      # no shared total
 
 
 @pytest.mark.parametrize("phones", range(0, 9))
 @pytest.mark.parametrize("debts,pending,age", [(0, 0, 0), (6, 50, 0), (15, 100, 400),
                                                (2, 10, 1500)])
-def test_default_budgets_reproduce_the_old_allocation(monkeypatch, phones, debts, pending, age):
-    """per_board defaults give the SAME LinkedIn query/detail and Naukri numbers as shared."""
-    old = calculate_phone_allocation(
-        phones, debts, pending=pending, oldest_age_seconds=age, per_phone=475,
-        naukri_share=0.15, search_floor_share=0.05)
-    monkeypatch.setattr(Config, "DISPATCH_PHONE_BUDGET_MODE", "per_board", raising=False)
-    per_phone, share = phone_rates.class_inputs()
-    new = calculate_phone_allocation(
-        phones, debts, pending=pending, oldest_age_seconds=age, per_phone=per_phone,
-        naukri_share=share, search_floor_share=0.05)
-    assert new == old
-    if phones:
-        assert new.naukri == int(phones * 71.25)          # e.g. 1 phone: 71, 2 phones: 142
+def test_the_split_uses_each_boards_own_budget(phones, debts, pending, age):
+    allocation = calculate_phone_allocation(phones, debts, pending=pending,
+                                            oldest_age_seconds=age)
+    assert allocation.naukri == phones * 71
+    assert allocation.linkedin_query + allocation.linkedin_detail == phones * 404
 
 
-def test_wellfound_budget_is_outside_the_linkedin_naukri_split(monkeypatch):
-    """Raising Wellfound's budget must not change LinkedIn's or Naukri's allocation."""
-    before = phone_rates.class_inputs()
+def test_raising_one_boards_budget_never_changes_another(monkeypatch):
+    base = dict(Config.PHONE_BOARD_HOURLY_BUDGET)
+    before = calculate_phone_allocation(2, 6, pending=50)
+    for board in ("naukri", "wellfound"):
+        monkeypatch.setattr(Config, "PHONE_BOARD_HOURLY_BUDGET", dict(base, **{board: 900.0}),
+                            raising=False)
+        after = calculate_phone_allocation(2, 6, pending=50)
+        assert (after.linkedin_query, after.linkedin_detail) == (
+            before.linkedin_query, before.linkedin_detail), board
+        if board == "wellfound":
+            assert after.naukri == before.naukri     # Wellfound never touches Naukri
+        else:
+            assert after.naukri == 2 * 900           # Naukri follows only its own budget
+
+
+def test_a_zero_budget_gives_that_board_no_phone_starts(monkeypatch):
     monkeypatch.setattr(Config, "PHONE_BOARD_HOURLY_BUDGET",
-                        dict(Config.PHONE_BOARD_HOURLY_BUDGET, wellfound=900.0), raising=False)
-    assert phone_rates.class_inputs() == before
-
-
-# ------------------------------------------------------------------ shared = exact old rule
-def test_shared_mode_claims_are_exactly_the_old_claims(monkeypatch):
-    monkeypatch.setattr(Config, "DISPATCH_PHONE_BUDGET_MODE", "shared", raising=False)
+                        dict(Config.PHONE_BOARD_HOURLY_BUDGET, naukri=0.0), raising=False)
+    assert calculate_phone_allocation(2, 6, pending=50).naukri == 0
     dispatch = _dispatcher()
-    allocation = PhoneAllocation(950, 300, 500, 142, 2, 1.0)
-    device = {"scope_type": "device", "scope_id": "p1", "capacity": 475.0,
-              "refill_per_second": 475.0 / 3600.0, "min_start_gap_seconds": 1.6,
-              "rolling_window_seconds": 3600, "rolling_max_starts": 475}
-    global_start = {"scope_type": "contract", "scope_id": "dispatcher:global-start",
-                    "capacity": 1, "refill_per_second": 1.0 / 0.05,
-                    "min_start_gap_seconds": 0.05}
-
-    def klass(name, hourly):
-        return {"scope_type": "contract", "scope_id": f"phone-class:{name}", "capacity": 1,
-                "refill_per_second": hourly / 3600.0, "min_start_gap_seconds": 3600.0 / hourly}
-
-    naukri_cap = {"scope_type": "phone_route", "scope_id": "p1:naukri", "capacity": 300.0,
-                  "refill_per_second": 300.0 / 3600.0, "rolling_window_seconds": 3600,
-                  "rolling_max_starts": 300}
-    cases = [
-        (_phone_unit("linkedin", "p1", "linkedin"),
-         [device, klass("linkedin_query", 300), global_start]),
-        (_phone_unit("linkedin-detail", "p1", "linkedin"),
-         [device, klass("linkedin_detail", 500), global_start]),
-        (_phone_unit("naukri", "p1", "naukri"),
-         [device, klass("naukri", 142), naukri_cap, global_start]),
-    ]
-    for unit, expected in cases:
-        assert _captured_claims(monkeypatch, dispatch, unit, allocation) == expected, unit.lane
-
-
-def test_shared_mode_ignores_the_adaptive_rate_and_latency(monkeypatch):
-    monkeypatch.setattr(Config, "DISPATCH_PHONE_BUDGET_MODE", "shared", raising=False)
-    controller = phone_rates.get_controller()
-    controller.note("p1", "blocked", site="linkedin", now=0)
-    controller.note("p1", "ok", site="linkedin", latency_ms=20_000, now=0)
-    claims = _captured_claims(monkeypatch, _dispatcher(), _phone_unit("linkedin", "p1", "linkedin"),
-                              PhoneAllocation(475, 100, 304, 71, 1, 1.0))
-    assert claims[0]["min_start_gap_seconds"] == 1.6
-    assert not any(c["scope_id"].startswith("phone-budget:") for c in claims)
+    assert dispatch._claim_start_tokens(_phone_unit("naukri", "p1", "naukri"),
+                                        now=1_000_000.0)[0] is False
 
 
 # ------------------------------------------------------------------ per_board claims
@@ -152,8 +115,8 @@ def test_per_board_linkedin_claims_its_own_budget_and_keeps_the_class_split(monk
     assert by_id["p1"]["min_start_gap_seconds"] == Config.JOBSPY_PROXY_PACE_SECONDS
     assert "rolling_max_starts" not in by_id["p1"], "no shared per-phone hourly total"
     budget = by_id["phone-budget:p1:linkedin"]
-    assert budget["refill_per_second"] == pytest.approx(403.75 / 3600.0)
-    assert budget["rolling_max_starts"] == 403
+    assert budget["refill_per_second"] == pytest.approx(404.0 / 3600.0)
+    assert budget["rolling_max_starts"] == 404
     assert "phone-class:linkedin_query" in by_id
     assert "phone-budget:p1:naukri" not in by_id
 
@@ -221,30 +184,30 @@ def test_a_naukri_block_halves_only_naukri_on_that_phone(monkeypatch):
     pool = ProxyPool(["http://a", "http://b"])
     pool.report("proxy_1", "blocked", site="naukri", now=100.0)
     controller = phone_rates.get_controller()
-    assert controller.rate("proxy_1", "naukri") == pytest.approx(71.25 * 0.5)
-    assert controller.rate("proxy_1", "linkedin") == pytest.approx(403.75)
-    assert controller.rate("proxy_2", "naukri") == pytest.approx(71.25)
+    assert controller.rate("proxy_1", "naukri") == pytest.approx(71.0 * 0.5)
+    assert controller.rate("proxy_1", "linkedin") == pytest.approx(404.0)
+    assert controller.rate("proxy_2", "naukri") == pytest.approx(71.0)
     # The claim the dispatcher builds follows the new rate; LinkedIn's does not change.
     dispatch = _dispatcher()
     allocation = PhoneAllocation(950, 300, 500, 142, 2, 1.0)
     naukri = {c["scope_id"]: c for c in _captured_claims(
         monkeypatch, dispatch, _phone_unit("naukri", "proxy_1", "naukri"), allocation)}
     assert naukri["phone-budget:proxy_1:naukri"]["refill_per_second"] == pytest.approx(
-        71.25 * 0.5 / 3600.0)
+        71.0 * 0.5 / 3600.0)
     assert naukri["phone-budget:proxy_1:naukri"]["rolling_max_starts"] == 35
     linkedin = {c["scope_id"]: c for c in _captured_claims(
         monkeypatch, dispatch, _phone_unit("linkedin", "proxy_1", "linkedin"), allocation)}
     assert linkedin["phone-budget:proxy_1:linkedin"]["refill_per_second"] == pytest.approx(
-        403.75 / 3600.0)
+        404.0 / 3600.0)
 
 
 def test_an_error_cuts_by_the_error_factor_and_never_below_the_floor():
     controller = PhoneRateController()
     controller.note("p1", "error", site="linkedin", now=0)
-    assert controller.rate("p1", "linkedin") == pytest.approx(403.75 * 0.7)
+    assert controller.rate("p1", "linkedin") == pytest.approx(404.0 * 0.7)
     for i in range(30):
         controller.note("p1", "blocked", site="linkedin", now=i)
-    assert controller.rate("p1", "linkedin") == pytest.approx(403.75 * 0.10)
+    assert controller.rate("p1", "linkedin") == pytest.approx(404.0 * 0.10)
 
 
 def test_an_error_with_no_board_cuts_every_board_on_that_phone_only():
@@ -257,36 +220,27 @@ def test_an_error_with_no_board_cuts_every_board_on_that_phone_only():
 
 def test_growth_is_slow_and_never_exceeds_the_budget():
     controller = PhoneRateController()
-    controller.note("p1", "blocked", site="naukri", now=0)            # 71.25 -> 35.625
+    controller.note("p1", "blocked", site="naukri", now=0)            # 71 -> 35.5
     controller.note("p1", "ok", site="naukri", latency_ms=1500, now=599)
-    assert controller.rate("p1", "naukri") == pytest.approx(35.625), "no growth inside 10 min"
+    assert controller.rate("p1", "naukri") == pytest.approx(35.5), "no growth inside 10 min"
     controller.note("p1", "ok", site="naukri", latency_ms=1500, now=600)
-    assert controller.rate("p1", "naukri") == pytest.approx(35.625 + 7.125)
+    assert controller.rate("p1", "naukri") == pytest.approx(35.5 + 7.1)
     controller.note("p1", "ok", site="naukri", latency_ms=1500, now=700)
-    assert controller.rate("p1", "naukri") == pytest.approx(35.625 + 7.125), "one step per 10 min"
+    assert controller.rate("p1", "naukri") == pytest.approx(35.5 + 7.1), "one step per 10 min"
     seen = []
     for step in range(2, 40):
         controller.note("p1", "ok", site="naukri", latency_ms=1500, now=600 * step)
         seen.append(controller.rate("p1", "naukri"))
-    assert max(seen) == pytest.approx(71.25)
-    assert all(rate <= 71.25 + 1e-9 for rate in seen)
-    assert controller.rate("p1", "naukri") == pytest.approx(71.25)
+    assert max(seen) == pytest.approx(71.0)
+    assert all(rate <= 71.0 + 1e-9 for rate in seen)
+    assert controller.rate("p1", "naukri") == pytest.approx(71.0)
 
 
 def test_no_growth_while_latency_is_unhealthy():
     controller = PhoneRateController()
     controller.note("p1", "blocked", site="linkedin", now=0)
     controller.note("p1", "ok", site="linkedin", latency_ms=9000, now=1200)
-    assert controller.rate("p1", "linkedin") == pytest.approx(403.75 * 0.5)
-
-
-def test_adaptive_kill_switch_runs_every_pair_at_its_budget(monkeypatch):
-    monkeypatch.setattr(Config, "PHONE_RATE_ADAPTIVE", False, raising=False)
-    controller = PhoneRateController()
-    controller.note("p1", "blocked", site="naukri", now=0)
-    controller.note("p1", "ok", site="naukri", latency_ms=20_000, now=0)
-    assert controller.rate("p1", "naukri") == pytest.approx(71.25)
-    assert controller.effective_gap("p1", 1.6) == 1.6
+    assert controller.rate("p1", "linkedin") == pytest.approx(404.0 * 0.5)
 
 
 def test_a_lowered_budget_caps_an_existing_rate(monkeypatch):

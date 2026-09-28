@@ -32,18 +32,8 @@ import time
 
 from src.config import Config
 
-MODE_PER_BOARD = "per_board"
-MODE_SHARED = "shared"
-
-
 def _cfg(name, default):
     return getattr(Config, name, default)
-
-
-def budget_mode():
-    """``shared`` only when explicitly asked for; anything else is ``per_board``."""
-    raw = str(_cfg("DISPATCH_PHONE_BUDGET_MODE", MODE_PER_BOARD) or "").strip().lower()
-    return MODE_SHARED if raw == MODE_SHARED else MODE_PER_BOARD
 
 
 def board_budget(board):
@@ -59,33 +49,6 @@ def wellfound_route():
     """``phone`` only when explicitly asked for; anything else keeps the server IP."""
     raw = str(_cfg("WELLFOUND_ROUTE", "direct") or "").strip().lower()
     return "phone" if raw == "phone" else "direct"
-
-
-def class_inputs():
-    """(per-phone total, Naukri share) for the dispatcher's LinkedIn/Naukri class split.
-
-    ``shared`` mode: the old DISPATCH_PHONE_REQUESTS_PER_HOUR total and protected share.
-    ``per_board`` mode: the LinkedIn and Naukri per-phone budgets.  With the default budgets
-    (403.75 + 71.25 = 475, Naukri 71.25 / 475 = 0.15) both give identical numbers, so the
-    LinkedIn search/detail split, the 5% search floor and the Naukri reservation are unchanged.
-    Wellfound is not part of this split: it has its own budget and never takes LinkedIn or
-    Naukri capacity.
-    """
-    if budget_mode() == MODE_SHARED:
-        return (int(_cfg("DISPATCH_PHONE_REQUESTS_PER_HOUR", 475)),
-                float(_cfg("DISPATCH_NAUKRI_PROTECTED_SHARE", 0.15)))
-    linkedin = board_budget("linkedin")
-    naukri = board_budget("naukri")
-    total = linkedin + naukri
-    if total <= 0:
-        return 0, 0.0
-    # round(): 403.75 + 71.25 is exactly 475, but other float budgets must not lose a start
-    # to truncation.
-    return int(round(total)), naukri / total
-
-
-def adaptive_enabled():
-    return bool(_cfg("PHONE_RATE_ADAPTIVE", True))
 
 
 class _Rate:
@@ -112,8 +75,6 @@ class PhoneRateController:
         budget = board_budget(board)
         if budget <= 0:
             return 0.0
-        if not adaptive_enabled():
-            return budget
         with self._lock:
             state = self._rates.get((label, board))
             if state is None:
@@ -132,8 +93,6 @@ class PhoneRateController:
         at the fast-link pace only queues more work on a struggling link.
         """
         gap = max(0.0, float(configured_gap))
-        if not adaptive_enabled():
-            return gap
         latency = self.latency_s(label)
         if latency is None:
             return gap

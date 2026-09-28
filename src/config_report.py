@@ -57,10 +57,6 @@ OTHER_SWITCHES: Tuple[str, ...] = (
     # Vault + restart restores the previous behaviour without a redeploy.
     "DISPATCH_FETCH_ERROR_BACKOFF",
     "DISPATCH_LEVER_PAGED",
-    # Adaptive (AIMD) rate inside each (phone, board) budget. OFF = every pair runs at its full
-    # budget. The two string modes DISPATCH_PHONE_BUDGET_MODE and WELLFOUND_ROUTE are not ON/OFF
-    # switches and are logged in the dispatcher_started event instead.
-    "PHONE_RATE_ADAPTIVE",
     # NAUKRI_HEADLESS was removed 2026-08-08 with the headed-browser Naukri source. There is no
     # browser left to run headed or headless.
 )

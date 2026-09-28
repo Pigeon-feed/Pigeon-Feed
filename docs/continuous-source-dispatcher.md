@@ -89,7 +89,7 @@ When both have work each gets about 60 of the 120 starts per hour, above either 
 demand; when one is empty the other takes the whole route. Total Wellfound traffic is unchanged.
 Shortening the 30-second gap itself still needs production evidence that Wellfound tolerates it.
 | each healthy phone | 1 in flight; the configured pace gap (1.6 s), stretched to the phone's latency average |
-| each (phone, board) | its own hourly budget: LinkedIn 403.75, Naukri 71.25, Wellfound 120 (see below) |
+| each (phone, board) | its own independent hourly budget: LinkedIn 404, Naukri 71, Wellfound 120 (see below) |
 | phone work classes | dynamic LinkedIn-query/detail reservations plus a protected Naukri share |
 | Naukri on each phone | its separate persisted per-route hourly safety cap (300/h) |
 
@@ -112,18 +112,19 @@ capacity allocations, not limits on how many relevant jobs a user may receive.
 Each site blocks on its own rule. Naukri refuses on cumulative volume per IP (trouble above about
 1,200/h on one IP). LinkedIn refuses bursts, which the start gap handles. Wellfound is behind
 DataDome. Until 2026-09-28 every phone had one 475/h bucket for all boards, so extra traffic to one
-site silently took capacity from another. Now (`DISPATCH_PHONE_BUDGET_MODE=per_board`, the
-default) the start claim for a phone unit is:
+site silently took capacity from another. Now each (phone, board) has its own independent budget,
+and the start claim for a phone unit is:
 
 - the **device** (shared by all boards, because it is one physical phone): one request in
   flight, and a start gap of `max(JOBSPY_PROXY_PACE_SECONDS, latency average)`, capped at 30 s;
 - the **(phone, board) budget** from `PHONE_BOARD_HOURLY_BUDGET`, at the adaptive rate below. The
   bucket holds at most 5 minutes of the rate, and a rolling-hour ledger makes the rate a hard
   hourly ceiling. Scope `contract` / `phone-budget:{label}:{board}`;
-- for LinkedIn and Naukri, the same class contract as before. Its inputs are the LinkedIn and
-  Naukri budgets. The defaults (403.75 + 71.25 = 475; 71.25 / 475 = 0.15) give exactly the old
-  numbers: 1 phone = 71 Naukri + 404 LinkedIn, 2 phones = 142 + 808, and the same search/detail
-  split and 5% search floor;
+- for LinkedIn and Naukri, a class contract over all healthy phones: Naukri = its budget x
+  phones; LinkedIn = its budget x phones, split between search and detail by observed detail
+  debt, with a search floor of 5% of LinkedIn's budget. Neither is a share of the other: raising
+  one board's budget never changes another's (1 phone = 71 Naukri + 404 LinkedIn, 2 phones =
+  142 + 808);
 - for Naukri, the 300/h `PROXY_SITE_HOURLY_CAP` rolling cap, unchanged.
 
 Wellfound on a phone (`WELLFOUND_ROUTE=phone`) takes only the device gap and its own
@@ -152,11 +153,6 @@ request at a time, the stretched gap matters mainly right after a slow period: t
 waits for the average instead of following a fast reply at once. State is in memory, like the
 pool's health: a restart starts every rate at its budget (the pool's per-board cooldown and the
 persisted circuits still hold across a restart).
-
-Kill switches: `DISPATCH_PHONE_BUDGET_MODE=shared` restores the old claims exactly (one 475/h
-device bucket, class split, Naukri cap; in that mode a Wellfound phone unit also spends the
-shared device total but keeps its own 120/h cap). `PHONE_RATE_ADAPTIVE=0` keeps per-board budgets
-but runs every pair at its full budget with the configured gap.
 
 Metrics: `feed_phone_capacity_allocation_per_hour{kind}` adds `linkedin_budget`,
 `naukri_budget`, `wellfound_budget` (per-phone budget x healthy phones) next to the dynamic

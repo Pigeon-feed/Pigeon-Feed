@@ -28,7 +28,7 @@ from src.notifier.admin_alerts import try_admin_alert
 from src.pipeline import pipeline
 from src.registry import board_scans, boards, detail_work, health, listings, scans
 from src.sources import phone_rates
-from src.sources.phone_rates import class_inputs as phone_class_inputs, wellfound_route
+from src.sources.phone_rates import board_budget, wellfound_route
 
 
 @dataclass
@@ -102,20 +102,26 @@ class PhoneAllocation:
 def calculate_phone_allocation(healthy_phones, debts_per_page, *, pending=0,
                                retry_wait=0, oldest_age_seconds=0,
                                completed_recent=0, pages_recent=0,
-                               per_phone=475, naukri_share=0.15,
+                               linkedin_per_phone=None, naukri_per_phone=None,
                                search_floor_share=0.05):
-    """Compute a stable, work-conserving C11 phone-capacity envelope.
+    """Hourly phone capacity for LinkedIn search, LinkedIn detail and Naukri.
 
-    Search produces detail debt, so LinkedIn's budget is split close to 1:k where ``k`` is
-    observed debts/page. Recent completion deficit and an aging queue increase ``k``; they can
-    never consume the protected Naukri share or the small LinkedIn discovery floor.
+    LinkedIn and Naukri each get their OWN per-phone budget (PHONE_BOARD_HOURLY_BUDGET) times
+    the healthy phones; neither is a share of the other. LinkedIn's budget is split between
+    search and detail close to 1:k, where ``k`` is observed detail debts per search page.
+    Recent completion deficit and an aging queue increase ``k``; they never go below the small
+    search floor (a share of LinkedIn's budget).
     """
     phones = max(0, int(healthy_phones))
-    total = max(0, int(phones * max(0, int(per_phone))))
+    if linkedin_per_phone is None:
+        linkedin_per_phone = board_budget("linkedin")
+    if naukri_per_phone is None:
+        naukri_per_phone = board_budget("naukri")
+    naukri = int(round(phones * max(0.0, float(naukri_per_phone))))
+    linkedin = int(round(phones * max(0.0, float(linkedin_per_phone))))
+    total = naukri + linkedin
     if total == 0:
         return PhoneAllocation(0, 0, 0, 0, phones, 0.0)
-    naukri = max(1, min(total, int(total * max(0.0, min(0.9, naukri_share)))))
-    linkedin = max(0, total - naukri)
     open_debt = max(0, int(pending)) + max(0, int(retry_wait))
     observed = max(0.0, float(debts_per_page or 0.0))
     pages = max(0, int(pages_recent))
@@ -130,7 +136,7 @@ def calculate_phone_allocation(healthy_phones, debts_per_page, *, pending=0,
     if not open_debt and observed <= 0:
         return PhoneAllocation(total, linkedin, 0, naukri, phones, 0.0)
     observed = max(1.0, observed)
-    search_floor = max(1, int(total * max(0.0, search_floor_share)))
+    search_floor = max(1, int(linkedin * max(0.0, search_floor_share))) if linkedin else 0
     query = max(search_floor, int(linkedin / (1.0 + observed)))
     query = min(linkedin, query)
     detail = max(0, linkedin - query)
@@ -221,8 +227,7 @@ class ContinuousDispatcher:
             "event": "dispatcher_started", "service": "Dispatcher",
             "request_ceiling": self.max_workers, "handoff": self.handoff.maxsize,
             "lanes": [lane.name for lane in self._lanes],
-            # String modes are not in the ON/OFF switch report, so log what was resolved.
-            "phone_budget_mode": phone_rates.budget_mode(),
+            # A string mode is not in the ON/OFF switch report, so log what was resolved.
             "wellfound_route": wellfound_route(),
         })
         return self
@@ -621,13 +626,13 @@ class ContinuousDispatcher:
         labels = list(get_pool().healthy_labels(now=now))
         phones = len(labels)
         snapshot = detail_work.flow_snapshot("linkedin", now=now)
-        per_phone, naukri_share = phone_class_inputs()
         allocation = calculate_phone_allocation(
             phones, snapshot["debts_per_page"], pending=snapshot["pending"],
             retry_wait=snapshot["retry_wait"],
             oldest_age_seconds=snapshot["oldest_age_seconds"],
             completed_recent=snapshot["completed_recent"], pages_recent=snapshot["pages"],
-            per_phone=per_phone, naukri_share=naukri_share,
+            linkedin_per_phone=board_budget("linkedin"),
+            naukri_per_phone=board_budget("naukri"),
             search_floor_share=float(getattr(
                 Config, "DISPATCH_LINKEDIN_SEARCH_FLOOR_SHARE", 0.05)),
         )
@@ -647,16 +652,12 @@ class ContinuousDispatcher:
         try:
             controller = phone_rates.get_controller()
             budgets = dict(getattr(Config, "PHONE_BOARD_HOURLY_BUDGET", {}) or {})
-            per_board = phone_rates.budget_mode() == phone_rates.MODE_PER_BOARD
             for board in budgets:
                 budget = phone_rates.board_budget(board)
                 metrics.phone_board_budget.labels(board).set(budget)
-                # The whole-fleet budget next to the dynamic class split above.  In shared
-                # mode the boards still share one per-phone total, so no per-board total exists
-                # (except Wellfound, which keeps its own per-phone cap in both modes).
-                if per_board or board == "wellfound":
-                    metrics.phone_capacity_allocation.labels(f"{board}_budget").set(
-                        budget * len(labels))
+                # The whole-fleet budget next to the dynamic class split above.
+                metrics.phone_capacity_allocation.labels(f"{board}_budget").set(
+                    budget * len(labels))
                 for label in labels:
                     metrics.phone_board_rate.labels(label, board).set(
                         controller.rate(label, board, now=now))
@@ -768,33 +769,18 @@ class ContinuousDispatcher:
             pace = float(getattr(Config, "JOBSPY_PROXY_PACE_SECONDS", 1.6))
             refresh_wait = min(60.0, float(
                 getattr(Config, "DISPATCH_PHONE_ALLOCATION_REFRESH_S", 10.0)))
-            shared = phone_rates.budget_mode() == phone_rates.MODE_SHARED
-            if shared:
-                # Kill switch: the old rule, exactly.  One hourly total per phone that every
-                # board shares.
-                hourly = float(getattr(Config, "DISPATCH_PHONE_REQUESTS_PER_HOUR", 475))
-                claims.append({
-                    "scope_type": "device", "scope_id": label,
-                    "capacity": hourly, "refill_per_second": hourly / 3600.0,
-                    "min_start_gap_seconds": pace,
-                    "rolling_window_seconds": 3600, "rolling_max_starts": int(hourly),
-                })
-            else:
-                # The phone itself: only the physical start gap (stretched when the link is
-                # slow).  The hourly volume is budgeted per board below.
-                gap = phone_rates.get_controller().effective_gap(label, pace)
-                claims.append({
-                    "scope_type": "device", "scope_id": label,
-                    "capacity": 1, "refill_per_second": 1.0 / max(gap, 0.001),
-                    "min_start_gap_seconds": gap,
-                })
-            if not shared or provider == "wellfound":
-                # Wellfound keeps its own per-phone cap in shared mode too; there it also
-                # spends the shared device total.
-                budget_claim = self._phone_budget_claim(label, provider, now=now)
-                if budget_claim is None:
-                    return False, refresh_wait
-                claims.append(budget_claim)
+            # The phone itself: only the physical start gap (stretched when the link is slow).
+            # The hourly volume is budgeted per board.
+            gap = phone_rates.get_controller().effective_gap(label, pace)
+            claims.append({
+                "scope_type": "device", "scope_id": label,
+                "capacity": 1, "refill_per_second": 1.0 / max(gap, 0.001),
+                "min_start_gap_seconds": gap,
+            })
+            budget_claim = self._phone_budget_claim(label, provider, now=now)
+            if budget_claim is None:
+                return False, refresh_wait
+            claims.append(budget_claim)
             if provider in {"linkedin", "naukri"}:
                 allocation = self._phone_allocation(now=now)
                 work_class = ("linkedin_detail" if unit.lane == "linkedin-detail" else

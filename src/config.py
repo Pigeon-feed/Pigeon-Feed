@@ -286,43 +286,35 @@ class Config:
     WELLFOUND_START_GAP_S = 30.0
     DISPATCH_HOST_START_GAP_S = 0.25
     DISPATCH_WORKDAY_TENANT_INFLIGHT = 1
-    DISPATCH_PHONE_REQUESTS_PER_HOUR = 475
-    # C11: protected shares are recalculated from healthy phones and observed LinkedIn
-    # detail debt. They are capacity reservations, never notification-volume limits.
-    DISPATCH_NAUKRI_PROTECTED_SHARE = 0.15
+    # Share of LinkedIn's per-phone budget always kept for search pages, even when detail pages
+    # have a large backlog (search produces the detail work; without it LinkedIn stalls).
     DISPATCH_LINKEDIN_SEARCH_FLOOR_SHARE = 0.05
     DISPATCH_PHONE_ALLOCATION_REFRESH_S = 10.0
-    # How a phone's hourly starts are budgeted (2026-09-28).
-    #   "per_board" (default): each (phone, board) pair has its own hourly budget from
-    #       PHONE_BOARD_HOURLY_BUDGET.  Each site blocks on its own rule (Naukri: cumulative
-    #       volume per IP; LinkedIn: bursts; Wellfound: DataDome), so one site's traffic must not
-    #       take another site's share.  The physical rules stay shared per phone: one request in
-    #       flight and the JOBSPY_PROXY_PACE_SECONDS start gap.
-    #   "shared": the old rule, exactly: one DISPATCH_PHONE_REQUESTS_PER_HOUR bucket per phone
-    #       shared by every board, split by DISPATCH_NAUKRI_PROTECTED_SHARE.  Kill switch.
-    DISPATCH_PHONE_BUDGET_MODE = (
-        os.getenv("DISPATCH_PHONE_BUDGET_MODE") or "per_board").strip().lower()
-    # Hourly starts one phone may spend on one board (per_board mode).  These are safety
-    # ceilings, not targets.  The defaults reproduce the old shared allocation exactly:
-    #   linkedin  403.75 = 475 x (1 - 0.15)  (split into search/detail by observed detail debt,
-    #                                         with the 5% search floor, as before)
-    #   naukri     71.25 = 475 x 0.15        (the old protected Naukri share; the separate
-    #                                         PROXY_SITE_HOURLY_CAP 300/h rolling cap still holds)
-    #   wellfound 120    = one start per WELLFOUND_START_GAP_S (30 s), the same pace the server
-    #                      IP uses today.  Used only when WELLFOUND_ROUTE=phone.
-    # A board with no entry gets no phone starts.  A plain constant on purpose (like
-    # PROXY_SITE_HOURLY_CAP): a safety ceiling changes through review, and Vault cannot pin it.
-    PHONE_BOARD_HOURLY_BUDGET = {"linkedin": 403.75, "naukri": 71.25, "wellfound": 120.0}
+    # Hourly starts ONE phone may spend on ONE board (2026-09-28).  Each site blocks on its own
+    # rule, so each budget is independent; one board's traffic never takes another board's
+    # budget.  The only per-phone rules shared by all boards are physical: one request in
+    # flight and the JOBSPY_PROXY_PACE_SECONDS start gap.  These are safety ceilings; the
+    # adaptive rate below backs off under them.
+    #   linkedin  404: LinkedIn refuses BURSTS (the start gap handles that); no per-IP hourly
+    #                  wall has been measured.  404 is what LinkedIn got before (475 minus
+    #                  Naukri's share), kept until LinkedIn's own limit is measured.  Split into
+    #                  search and detail by observed detail debt, with the search floor above.
+    #   naukri     71: Naukri refuses CUMULATIVE volume per IP (trouble above ~1,200/h on one
+    #                  IP).  Production needs ~41/h per phone; 71 is that plus headroom.  The
+    #                  PROXY_SITE_HOURLY_CAP 300/h rolling cap still holds as a hard backstop.
+    #   wellfound 120: one start per WELLFOUND_START_GAP_S (30 s), the server IP's pace today.
+    #                  Used only when WELLFOUND_ROUTE=phone.
+    # A board with no entry (or 0) gets no phone starts.  A plain constant on purpose (like
+    # PROXY_SITE_HOURLY_CAP): a safety ceiling changes through review, not Vault.
+    PHONE_BOARD_HOURLY_BUDGET = {"linkedin": 404.0, "naukri": 71.0, "wellfound": 120.0}
     # A (phone, board) bucket holds at most this many seconds of its hourly rate, so a phone
     # that was idle cannot fire a whole hour of requests at once.  300 s = 5 minutes.
     PHONE_BUDGET_BURST_S = 300.0
-    # Adaptive rate inside each (phone, board) budget (per_board mode only).  AIMD: the rate
-    # starts at the budget; a block cuts it hard, a transport error cuts it a little, and a
-    # quiet healthy period grows it back slowly.  It NEVER goes above the budget: the budget is
-    # the ceiling measured from the site's limits; the controller only backs off below it.
-    # State is in memory (like the proxy pool's health); a restart starts every rate at budget.
-    # Kill switch: 0 = every (phone, board) runs at its full budget and the gap is not stretched.
-    PHONE_RATE_ADAPTIVE = _flag("PHONE_RATE_ADAPTIVE", "1")
+    # Adaptive rate inside each (phone, board) budget (AIMD): the rate starts at the budget; a
+    # block cuts it hard, a transport error cuts it a little, and a quiet healthy period grows
+    # it back slowly.  It NEVER goes above the budget: the budget is the ceiling from the site's
+    # limits; the controller only backs off below it.  State is in memory (like the proxy
+    # pool's health); a restart starts every rate at its budget.
     # A block / 429 / captcha multiplies the rate by this (halve).
     PHONE_RATE_BLOCK_FACTOR = 0.5
     # A transport error or timeout multiplies the rate by this.  Milder than a block: a dropped

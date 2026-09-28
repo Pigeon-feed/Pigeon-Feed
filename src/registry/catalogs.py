@@ -75,11 +75,10 @@ def validate_manifest_capacity(provider, specs):
     daily = {name: _provider_daily_requests(name, rows)
              for name, rows in combined.items()}
 
-    from src.sources.phone_rates import board_budget, class_inputs, wellfound_route
+    from src.sources.phone_rates import board_budget, wellfound_route
     phone = daily.get("linkedin", 0.0) + daily.get("naukri", 0.0)
-    # Two phones, as before.  per_board mode: the LinkedIn + Naukri budgets (475/h by
-    # default, the same as the old shared total); shared mode: DISPATCH_PHONE_REQUESTS_PER_HOUR.
-    phone_cap = 2.0 * float(class_inputs()[0]) * 24.0
+    # Two phones, as before: each phone's LinkedIn budget plus its Naukri budget.
+    phone_cap = 2.0 * (board_budget("linkedin") + board_budget("naukri")) * 24.0
     if phone > phone_cap:
         raise ValueError(
             f"{provider}: manifest phone forecast {phone:.0f}/day exceeds {phone_cap:.0f}/day")
