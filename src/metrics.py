@@ -293,7 +293,25 @@ phone_detail_debts_per_page = Gauge(
 )
 phone_capacity_allocation = Gauge(
     "feed_phone_capacity_allocation_per_hour", "Dynamic protected phone starts per hour",
+    # kind: linkedin_query | linkedin_detail | naukri (the dynamic class split), plus
+    # <board>_budget = that board's per-phone budget x healthy phones (per_board mode).
     ["kind"],
+)
+# Per-(phone, board) budgets and the adaptive rate inside them (src/sources/phone_rates.py).
+# `phone` is the proxy label (a handful of devices) and `board` one of the budgeted boards
+# (linkedin, naukri, wellfound), so both labels are bounded.
+phone_board_budget = Gauge(
+    "feed_phone_board_budget_per_hour", "Configured hourly starts one phone may spend on a board",
+    ["board"],
+)
+phone_board_rate = Gauge(
+    "feed_phone_board_rate_per_hour",
+    "Current adaptive hourly rate for one (phone, board); never above the board budget",
+    ["phone", "board"],
+)
+phone_latency_ewma = Gauge(
+    "feed_phone_latency_ewma_seconds", "Per-phone request latency average (EWMA) used for pacing",
+    ["phone"],
 )
 
 # --- Registry gauges --------------------------------------------------------

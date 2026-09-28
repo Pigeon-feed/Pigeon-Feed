@@ -27,6 +27,8 @@ from src.database.db import Database
 from src.notifier.admin_alerts import try_admin_alert
 from src.pipeline import pipeline
 from src.registry import board_scans, boards, detail_work, health, listings, scans
+from src.sources import phone_rates
+from src.sources.phone_rates import class_inputs as phone_class_inputs, wellfound_route
 
 
 @dataclass
@@ -219,6 +221,9 @@ class ContinuousDispatcher:
             "event": "dispatcher_started", "service": "Dispatcher",
             "request_ceiling": self.max_workers, "handoff": self.handoff.maxsize,
             "lanes": [lane.name for lane in self._lanes],
+            # String modes are not in the ON/OFF switch report, so log what was resolved.
+            "phone_budget_mode": phone_rates.budget_mode(),
+            "wellfound_route": wellfound_route(),
         })
         return self
 
@@ -280,17 +285,27 @@ class ContinuousDispatcher:
         if not rows:
             return None
         selected = rows[0]
+        route, route_key, proxy_choice = "direct", "listing:wellfound", None
+        if wellfound_route() == "phone":
+            from src.sources.proxy_pool import get_pool
+            proxy_choice = get_pool().choose(site="wellfound")
+            if not proxy_choice or not proxy_choice[1]:
+                # Never fall back to the server IP: the phone route was chosen on purpose.
+                scans.release(selected["work_id"], owner=self.owner)
+                self._record_no_attempt("wellfound", f"wellfound-{kind}", "no_healthy_phone")
+                return None
+            route, route_key = "phone", f"phone:{proxy_choice[0]}:wellfound"
         fetch_only = bool(Config.WELLFOUND_FETCH_ONLY and not Config.WELLFOUND_ENABLED)
         adapter = WellfoundAdapter(claimed_scan_work=selected, claim_owner=self.owner,
-                                   fetch_only=fetch_only)
+                                   fetch_only=fetch_only, proxy_choice=proxy_choice)
         deliver = bool(Config.WELLFOUND_ENABLED and Config.WELLFOUND_DELIVER and
                        int(selected.get("delivery_enabled", 1)))
         return Unit(
-            f"wellfound-{kind}", "wellfound", adapter, deliver, "direct",
-            "listing:wellfound",
+            f"wellfound-{kind}", "wellfound", adapter, deliver, route, route_key,
             lambda: scans.release(selected["work_id"], owner=self.owner),
             deadline_at=float(selected.get("deadline_at") or time.time()),
-            estimated_seconds=2.0, estimated_bytes=2 * 1024 * 1024,
+            estimated_seconds=5.0 if route == "phone" else 2.0,
+            estimated_bytes=2 * 1024 * 1024,
             ingest_enabled=not fetch_only,
             provider="wellfound",
             retry=self._scan_retry(selected["work_id"]),
@@ -603,15 +618,16 @@ class ContinuousDispatcher:
         if cached is not None and now - cached_at < refresh:
             return cached
         from src.sources.proxy_pool import get_pool
-        phones = len(get_pool().healthy_labels(now=now))
+        labels = list(get_pool().healthy_labels(now=now))
+        phones = len(labels)
         snapshot = detail_work.flow_snapshot("linkedin", now=now)
+        per_phone, naukri_share = phone_class_inputs()
         allocation = calculate_phone_allocation(
             phones, snapshot["debts_per_page"], pending=snapshot["pending"],
             retry_wait=snapshot["retry_wait"],
             oldest_age_seconds=snapshot["oldest_age_seconds"],
             completed_recent=snapshot["completed_recent"], pages_recent=snapshot["pages"],
-            per_phone=int(getattr(Config, "DISPATCH_PHONE_REQUESTS_PER_HOUR", 475)),
-            naukri_share=float(getattr(Config, "DISPATCH_NAUKRI_PROTECTED_SHARE", 0.15)),
+            per_phone=per_phone, naukri_share=naukri_share,
             search_floor_share=float(getattr(
                 Config, "DISPATCH_LINKEDIN_SEARCH_FLOOR_SHARE", 0.05)),
         )
@@ -622,7 +638,37 @@ class ContinuousDispatcher:
                             ("linkedin_detail", allocation.linkedin_detail),
                             ("naukri", allocation.naukri)):
             metrics.phone_capacity_allocation.labels(kind).set(value)
+        self._publish_phone_budgets(labels, now=now)
         return allocation
+
+    @staticmethod
+    def _publish_phone_budgets(labels, *, now=None):
+        """Per-board budgets (all healthy phones together), and each phone's live rate."""
+        try:
+            controller = phone_rates.get_controller()
+            budgets = dict(getattr(Config, "PHONE_BOARD_HOURLY_BUDGET", {}) or {})
+            per_board = phone_rates.budget_mode() == phone_rates.MODE_PER_BOARD
+            for board in budgets:
+                budget = phone_rates.board_budget(board)
+                metrics.phone_board_budget.labels(board).set(budget)
+                # The whole-fleet budget next to the dynamic class split above.  In shared
+                # mode the boards still share one per-phone total, so no per-board total exists
+                # (except Wellfound, which keeps its own per-phone cap in both modes).
+                if per_board or board == "wellfound":
+                    metrics.phone_capacity_allocation.labels(f"{board}_budget").set(
+                        budget * len(labels))
+                for label in labels:
+                    metrics.phone_board_rate.labels(label, board).set(
+                        controller.rate(label, board, now=now))
+            for label, board, rate, _budget in controller.snapshot():
+                metrics.phone_board_rate.labels(label, board).set(rate)
+            for label in labels:
+                latency = controller.latency_s(label)
+                if latency is not None:
+                    metrics.phone_latency_ewma.labels(label).set(latency)
+        except Exception:
+            # Observability is best-effort; it must never refuse a phone start.
+            logger.debug("phone budget metrics failed", exc_info=True)
 
     def _record_no_attempt(self, provider, lane, reason):
         now = time.time()
@@ -719,26 +765,48 @@ class ContinuousDispatcher:
         else:
             label = unit.route_key.split(":", 2)[1]
             provider = unit.route_key.rsplit(":", 1)[-1]
-            hourly = float(getattr(Config, "DISPATCH_PHONE_REQUESTS_PER_HOUR", 475))
-            claims.append({
-                "scope_type": "device", "scope_id": label,
-                "capacity": hourly, "refill_per_second": hourly / 3600.0,
-                "min_start_gap_seconds": float(
-                    getattr(Config, "JOBSPY_PROXY_PACE_SECONDS", 1.6)),
-                "rolling_window_seconds": 3600, "rolling_max_starts": int(hourly),
-            })
-            allocation = self._phone_allocation(now=now)
-            work_class = ("linkedin_detail" if unit.lane == "linkedin-detail" else
-                          "naukri" if unit.lane == "naukri" else "linkedin_query")
-            class_hourly = float(getattr(allocation, work_class))
-            if class_hourly <= 0:
-                return False, min(60.0, float(
-                    getattr(Config, "DISPATCH_PHONE_ALLOCATION_REFRESH_S", 10.0)))
-            claims.append({
-                "scope_type": "contract", "scope_id": f"phone-class:{work_class}",
-                "capacity": 1, "refill_per_second": class_hourly / 3600.0,
-                "min_start_gap_seconds": 3600.0 / class_hourly,
-            })
+            pace = float(getattr(Config, "JOBSPY_PROXY_PACE_SECONDS", 1.6))
+            refresh_wait = min(60.0, float(
+                getattr(Config, "DISPATCH_PHONE_ALLOCATION_REFRESH_S", 10.0)))
+            shared = phone_rates.budget_mode() == phone_rates.MODE_SHARED
+            if shared:
+                # Kill switch: the old rule, exactly.  One hourly total per phone that every
+                # board shares.
+                hourly = float(getattr(Config, "DISPATCH_PHONE_REQUESTS_PER_HOUR", 475))
+                claims.append({
+                    "scope_type": "device", "scope_id": label,
+                    "capacity": hourly, "refill_per_second": hourly / 3600.0,
+                    "min_start_gap_seconds": pace,
+                    "rolling_window_seconds": 3600, "rolling_max_starts": int(hourly),
+                })
+            else:
+                # The phone itself: only the physical start gap (stretched when the link is
+                # slow).  The hourly volume is budgeted per board below.
+                gap = phone_rates.get_controller().effective_gap(label, pace)
+                claims.append({
+                    "scope_type": "device", "scope_id": label,
+                    "capacity": 1, "refill_per_second": 1.0 / max(gap, 0.001),
+                    "min_start_gap_seconds": gap,
+                })
+            if not shared or provider == "wellfound":
+                # Wellfound keeps its own per-phone cap in shared mode too; there it also
+                # spends the shared device total.
+                budget_claim = self._phone_budget_claim(label, provider, now=now)
+                if budget_claim is None:
+                    return False, refresh_wait
+                claims.append(budget_claim)
+            if provider in {"linkedin", "naukri"}:
+                allocation = self._phone_allocation(now=now)
+                work_class = ("linkedin_detail" if unit.lane == "linkedin-detail" else
+                              "naukri" if unit.lane == "naukri" else "linkedin_query")
+                class_hourly = float(getattr(allocation, work_class))
+                if class_hourly <= 0:
+                    return False, refresh_wait
+                claims.append({
+                    "scope_type": "contract", "scope_id": f"phone-class:{work_class}",
+                    "capacity": 1, "refill_per_second": class_hourly / 3600.0,
+                    "min_start_gap_seconds": 3600.0 / class_hourly,
+                })
             if provider == "naukri":
                 cap = float((getattr(Config, "PROXY_SITE_HOURLY_CAP", {}) or {}).get(
                     "naukri", 300))
@@ -754,6 +822,31 @@ class ContinuousDispatcher:
             "min_start_gap_seconds": global_gap,
         })
         return health.claim_rate_bundle(claims, now=now)
+
+    @staticmethod
+    def _phone_budget_claim(label, board, *, now=None):
+        """The (phone, board) hourly budget claim, at the adaptive rate.  None = no budget.
+
+        The bucket holds at most PHONE_BUDGET_BURST_S of the rate, and a rolling-hour ledger
+        makes the rate a hard hourly ceiling even for a full bucket.  ``contract`` scope, not
+        ``phone_route``: the ``phone_route`` row for (phone, board) is the block circuit and
+        Naukri's PROXY_SITE_HOURLY_CAP ledger, and one bundle must not claim a row twice.
+        """
+        rate = phone_rates.get_controller().rate(label, board, now=now)
+        if rate <= 0:
+            return None
+        burst_s = max(0.0, float(getattr(Config, "PHONE_BUDGET_BURST_S", 300.0)))
+        claim = {
+            "scope_type": "contract", "scope_id": f"phone-budget:{label}:{board}",
+            "capacity": max(1.0, rate * burst_s / 3600.0),
+            "refill_per_second": rate / 3600.0,
+            "rolling_window_seconds": 3600, "rolling_max_starts": max(1, int(rate)),
+        }
+        if board == "wellfound":
+            # The same per-IP pace Wellfound gets from the server IP today.
+            claim["min_start_gap_seconds"] = float(
+                getattr(Config, "WELLFOUND_START_GAP_S", 30.0))
+        return claim
 
     def _wait_for_subrequest(self, unit):
         """A paginated board may start another request only after the broker admits it."""
@@ -1034,7 +1127,8 @@ class ContinuousDispatcher:
         lane.last_served_at = time.time()
         if unit.route == "phone":
             kind = ("linkedin_detail" if unit.lane == "linkedin-detail" else
-                    "naukri" if unit.lane == "naukri" else "linkedin_query")
+                    "naukri" if unit.lane == "naukri" else
+                    "wellfound" if unit.provider == "wellfound" else "linkedin_query")
             label = unit.route_key.split(":", 2)[1] if unit.route_key.count(":") >= 2 else ""
             metrics.phone_starts.labels(kind, label).inc()
 

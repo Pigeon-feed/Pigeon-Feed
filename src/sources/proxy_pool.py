@@ -28,7 +28,8 @@ starts everyone healthy, which is the right default (a restart is also the cheap
 a stuck state).
 
 Indeed never asks for a proxy -- it works from a plain IP -- so phone capacity is spent only on
-LinkedIn and Naukri, the boards that actually need it.
+LinkedIn and Naukri, the boards that actually need it (and Wellfound when WELLFOUND_ROUTE=phone).
+How many starts each board may take per phone is budgeted in phone_rates.py.
 """
 import threading
 import time
@@ -289,8 +290,15 @@ class ProxyPool:
         `requests` is how many HTTP calls this report covers -- the caller reports once per target
         but a target may page several times. It feeds the per-board hourly allowance, which only
         means anything if it counts requests rather than targets.
+
+        Every outcome also feeds the adaptive per-(phone, board) rate (phone_rates.py): a block
+        halves that board's rate on this phone, an error cuts it, and a healthy success lets it
+        grow back toward the board's budget.
         """
         now = now if now is not None else time.time()
+        if any(x.label == label for x in self._proxies):
+            from src.sources.phone_rates import get_controller
+            get_controller().note(label, outcome, site=site, latency_ms=latency_ms, now=now)
         with self._lock:
             p = next((x for x in self._proxies if x.label == label), None)
             if p is None:
@@ -389,3 +397,5 @@ def reset_pool():
     global _pool
     with _pool_lock:
         _pool = None
+    from src.sources.phone_rates import reset_controller
+    reset_controller()

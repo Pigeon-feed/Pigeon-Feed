@@ -109,7 +109,10 @@ def test_404_closes_detail_without_emitting_or_marking_it_as_a_route_failure(moc
                          proxy_choice=("proxy_1", "http://proxy")).fetch() == []
     settle.assert_called_once_with("li-1", "posting_gone")
     mark_seen.assert_called_once()
-    pool.report.assert_called_once_with("proxy_1", "ok", site="linkedin")
+    pool.report.assert_called_once_with("proxy_1", "ok", site="linkedin",
+                                        latency_ms=mocker.ANY)
+    # The latency feeds the per-phone average that paces the phone (phone_rates.py).
+    assert isinstance(pool.report.call_args.kwargs["latency_ms"], int)
 
 
 def test_downstream_ingestion_failure_reschedules_the_fetched_detail(mocker):

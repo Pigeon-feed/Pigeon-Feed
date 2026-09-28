@@ -1,4 +1,5 @@
 """One durable listing-detail debt as a dispatcher work unit."""
+import time
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -177,16 +178,20 @@ class DetailAdapter:
             self._settle_linkedin_seen(payload)
             self.work = None
             return []
+        started = time.perf_counter()
         row, status = fetch_detail(
             dict(payload.get("job") or {}),
             proxy_url=(self.proxy_choice or (None, None))[1],
         )
+        latency_ms = int((time.perf_counter() - started) * 1000)
         label = (self.proxy_choice or (None, None))[0]
         if label:
+            # latency feeds the per-phone average that paces the phone (phone_rates.py);
+            # the pool counts it only for an ok outcome.
             get_pool().report(label, "blocked" if status.startswith("blocked_") else
                               "ok" if status in {"complete", "schema_failure", "gone"}
                               else "error",
-                              site="linkedin")
+                              site="linkedin", latency_ms=latency_ms)
         if status.startswith("retry_") or status.startswith("blocked_"):
             state = detail_work.retry(self.work["work_key"], error=status)
             if state == "freshness_expired":

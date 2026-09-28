@@ -1,7 +1,11 @@
 """Durable, browserless Wellfound page adapter."""
+import time
 from typing import List, Optional
 
 from src.adapters.base import RawJob
+
+# WellfoundError kinds that mean the site refused this IP, not that the link failed.
+_BLOCK_KINDS = frozenset({"blocked", "rate_limited"})
 
 
 class WellfoundAdapter:
@@ -9,10 +13,12 @@ class WellfoundAdapter:
     needs_enrichment = False
 
     def __init__(self, *, claimed_scan_work=None, claim_owner: Optional[str] = None,
-                 fetch_only=False):
+                 fetch_only=False, proxy_choice=None):
         self.claimed_scan_work = claimed_scan_work
         self.claim_owner = claim_owner
         self.fetch_only = bool(fetch_only)
+        # (label, url) of the phone when WELLFOUND_ROUTE=phone; None = the server IP.
+        self.proxy_choice = proxy_choice
         self._pending_seen = []
         self._pending_scan = []
         self.run_outcome = "success"
@@ -31,11 +37,18 @@ class WellfoundAdapter:
                       _scan_work_id=item["work_id"])
         if target.get("kind") == "broad":
             target["_known_page_count"] = source_catalogs.wellfound_page_count()
-        session = wellfound._session()
+        label, proxy_url = self.proxy_choice or (None, None)
+        session = wellfound._session(proxy_url)
+        started = time.perf_counter()
         try:
             rows, meta = wellfound.fetch_target(
                 session, target, lambda values: listings.filter_new("wellfound", values))
         except wellfound.WellfoundError as exc:
+            # Same reporting rule as LinkedIn detail: a refusal is a block for this board
+            # only, a dead link is an error, and a page we could not parse still proves the
+            # phone works.
+            self._report(label, "blocked" if exc.kind in _BLOCK_KINDS else
+                         "error" if exc.kind == "transport_failed" else "ok", None)
             scans.retry(item["work_id"], owner=self.claim_owner, outcome=exc.kind,
                         error=str(exc), failure_kind=exc.kind)
             self.run_outcome = "degraded"
@@ -45,12 +58,21 @@ class WellfoundAdapter:
             return []
         finally:
             session.close()
+        self._report(label, "ok", int((time.perf_counter() - started) * 1000))
 
         if not self.fetch_only:
             self._pending_seen.extend((row["url_hash"], row["url"]) for row in rows
                                       if row.get("url_hash") and row.get("url"))
         self._pending_scan.append((item["work_id"], target.get("kind"), meta))
         return [job for job in (self._to_raw(row, target) for row in rows) if job is not None]
+
+    @staticmethod
+    def _report(label, outcome, latency_ms):
+        """Tell the proxy pool how the phone did (phone route only)."""
+        if not label:
+            return
+        from src.sources.proxy_pool import get_pool
+        get_pool().report(label, outcome, site="wellfound", latency_ms=latency_ms)
 
     @staticmethod
     def _to_raw(row, target):

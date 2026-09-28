@@ -220,6 +220,13 @@ class Config:
     # Independent shadow switch: fetch and validate the source contract without writing jobs.
     WELLFOUND_FETCH_ONLY = _flag("WELLFOUND_FETCH_ONLY")
     WELLFOUND_DELIVER = _flag("WELLFOUND_DELIVER")
+    # Where Wellfound requests leave from (2026-09-28).
+    #   "direct" (default): the server IP, one start per WELLFOUND_START_GAP_S, as before.
+    #   "phone": a healthy phone from the proxy pool, charged ONLY to that phone's "wellfound"
+    #       budget in PHONE_BOARD_HOURLY_BUDGET (never to LinkedIn or Naukri), and paced per
+    #       phone at WELLFOUND_START_GAP_S.  With no healthy phone the work waits and a
+    #       no_attempt is recorded; it never falls back to the server IP.
+    WELLFOUND_ROUTE = (os.getenv("WELLFOUND_ROUTE") or "direct").strip().lower()
 
     # RSS discovery (Google Alerts -> pending -> enrichment). The one source ON by default.
     RSS_ENABLED = _flag("RSS_ENABLED", "1")
@@ -285,6 +292,59 @@ class Config:
     DISPATCH_NAUKRI_PROTECTED_SHARE = 0.15
     DISPATCH_LINKEDIN_SEARCH_FLOOR_SHARE = 0.05
     DISPATCH_PHONE_ALLOCATION_REFRESH_S = 10.0
+    # How a phone's hourly starts are budgeted (2026-09-28).
+    #   "per_board" (default): each (phone, board) pair has its own hourly budget from
+    #       PHONE_BOARD_HOURLY_BUDGET.  Each site blocks on its own rule (Naukri: cumulative
+    #       volume per IP; LinkedIn: bursts; Wellfound: DataDome), so one site's traffic must not
+    #       take another site's share.  The physical rules stay shared per phone: one request in
+    #       flight and the JOBSPY_PROXY_PACE_SECONDS start gap.
+    #   "shared": the old rule, exactly: one DISPATCH_PHONE_REQUESTS_PER_HOUR bucket per phone
+    #       shared by every board, split by DISPATCH_NAUKRI_PROTECTED_SHARE.  Kill switch.
+    DISPATCH_PHONE_BUDGET_MODE = (
+        os.getenv("DISPATCH_PHONE_BUDGET_MODE") or "per_board").strip().lower()
+    # Hourly starts one phone may spend on one board (per_board mode).  These are safety
+    # ceilings, not targets.  The defaults reproduce the old shared allocation exactly:
+    #   linkedin  403.75 = 475 x (1 - 0.15)  (split into search/detail by observed detail debt,
+    #                                         with the 5% search floor, as before)
+    #   naukri     71.25 = 475 x 0.15        (the old protected Naukri share; the separate
+    #                                         PROXY_SITE_HOURLY_CAP 300/h rolling cap still holds)
+    #   wellfound 120    = one start per WELLFOUND_START_GAP_S (30 s), the same pace the server
+    #                      IP uses today.  Used only when WELLFOUND_ROUTE=phone.
+    # A board with no entry gets no phone starts.  A plain constant on purpose (like
+    # PROXY_SITE_HOURLY_CAP): a safety ceiling changes through review, and Vault cannot pin it.
+    PHONE_BOARD_HOURLY_BUDGET = {"linkedin": 403.75, "naukri": 71.25, "wellfound": 120.0}
+    # A (phone, board) bucket holds at most this many seconds of its hourly rate, so a phone
+    # that was idle cannot fire a whole hour of requests at once.  300 s = 5 minutes.
+    PHONE_BUDGET_BURST_S = 300.0
+    # Adaptive rate inside each (phone, board) budget (per_board mode only).  AIMD: the rate
+    # starts at the budget; a block cuts it hard, a transport error cuts it a little, and a
+    # quiet healthy period grows it back slowly.  It NEVER goes above the budget: the budget is
+    # the ceiling measured from the site's limits; the controller only backs off below it.
+    # State is in memory (like the proxy pool's health); a restart starts every rate at budget.
+    # Kill switch: 0 = every (phone, board) runs at its full budget and the gap is not stretched.
+    PHONE_RATE_ADAPTIVE = _flag("PHONE_RATE_ADAPTIVE", "1")
+    # A block / 429 / captcha multiplies the rate by this (halve).
+    PHONE_RATE_BLOCK_FACTOR = 0.5
+    # A transport error or timeout multiplies the rate by this.  Milder than a block: a dropped
+    # mobile link says little about the site's opinion of the IP.
+    PHONE_RATE_ERROR_FACTOR = 0.7
+    # The rate never falls below this share of the budget, so a phone keeps probing and can
+    # recover.  (Long rests after a block are the proxy pool's per-board cooldown, not this.)
+    PHONE_RATE_FLOOR_SHARE = 0.10
+    # Growth: after this many seconds with no cut, each successful request with a healthy
+    # latency adds PHONE_RATE_GROW_STEP_SHARE x budget, then waits the interval again.
+    # 10% per 10 minutes: from the floor back to the full budget takes about 90 minutes.
+    PHONE_RATE_GROW_INTERVAL_S = 600.0
+    PHONE_RATE_GROW_STEP_SHARE = 0.10
+    # "Healthy latency": the phone's latency average (EWMA) is at or below this.  Mobile links
+    # measured 1.2-4 s per request; above 5 s the link is struggling, so the rate does not grow.
+    PHONE_RATE_HEALTHY_LATENCY_S = 5.0
+    # Weight of the newest sample in the per-phone latency average.  0.3 = the same average the
+    # proxy pool uses for phone selection.
+    PHONE_LATENCY_EWMA_ALPHA = 0.3
+    # The phone start gap becomes max(JOBSPY_PROXY_PACE_SECONDS, latency average), capped here,
+    # so a slow link is not pushed at the fast-link pace.
+    PHONE_GAP_LATENCY_MAX_S = 30.0
     # Loop sleep when nothing is waiting on a timer.  It used to be 0.01 but was clamped to
     # 0.05 in code; the per-lane idle backoff below is what really stops idle polling.
     DISPATCH_IDLE_SLEEP_S = 0.05

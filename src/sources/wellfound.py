@@ -27,9 +27,13 @@ class WellfoundError(RuntimeError):
         self.diagnostics = dict(diagnostics or {})
 
 
-def _session():
+def _session(proxy_url=None):
+    """A TLS-impersonating session; through ``proxy_url`` (a phone) when WELLFOUND_ROUTE=phone."""
     from curl_cffi import requests as creq
-    return creq.Session(impersonate="chrome124")
+    session = creq.Session(impersonate="chrome124")
+    if proxy_url:
+        session.proxies = {"http": proxy_url, "https": proxy_url}
+    return session
 
 
 def _get(session, url, timeout=25, *, include_meta=False):

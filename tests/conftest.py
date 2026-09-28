@@ -118,6 +118,16 @@ def _reset_db_singleton():
     Database._instance = None
 
 
+@pytest.fixture(autouse=True)
+def _reset_phone_rates():
+    """The adaptive per-(phone, board) rates are process-wide memory, like the proxy pool.
+    Without a reset, a block reported in one test would slow the same phone label in the next."""
+    from src.sources.phone_rates import reset_controller
+    reset_controller()
+    yield
+    reset_controller()
+
+
 @pytest.fixture
 def mock_db(mocker):
     """In-memory Database backed by mongomock — real query behaviour, no external Mongo."""
