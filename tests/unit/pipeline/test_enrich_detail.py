@@ -10,6 +10,9 @@ Nothing revisited those rows before this module: the structured sources set
 same code on the same board minutes apart: **85.0% banded on a healthy proxy, 65.3% when it was
 benched.** The requests were simply never made.
 """
+import os
+import tempfile
+
 import pytest
 
 from src.config import Config
@@ -19,7 +22,13 @@ from src.config import Config
 def _no_sleep(monkeypatch):
     """Pacing is real in production and pure delay in a test."""
     import src.sources.linkedin as li
+    from src.registry import db as rdb
+    monkeypatch.setattr(Config, "REGISTRY_DB_PATH",
+                        os.path.join(tempfile.mkdtemp(), "registry.db"), raising=False)
+    rdb.reset()
     monkeypatch.setattr(li.time, "sleep", lambda *_: None)
+    yield
+    rdb.reset()
 
 
 @pytest.fixture

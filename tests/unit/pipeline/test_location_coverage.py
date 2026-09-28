@@ -129,7 +129,7 @@ class TestExistingBehaviourIsUnchanged:
         ("Bangalore (Hybrid)", "Bangalore (Hybrid)"),
         ("Bangalore, Mumbai", "Bangalore, Mumbai"),
         ("Pan-India", "India"),
-        ("", "India"),
+        ("", ""),  # missing evidence must remain missing; it is not India-wide
         ("TN, IN", "Tamil Nadu"),
     ])
     def test_unchanged(self, raw, expected):

@@ -274,13 +274,16 @@ def _card_row(card, location, now=None):
         "company": _text(card.find("h4", class_="base-search-card__subtitle")),
         # Measured 91.7% "City, State, India" over 60 fresh jobs -- LinkedIn states the city
         # itself, so none of Indeed's query-city reconstruction is needed here.
-        "location": _text(card.find("span", class_="job-search-card__location")) or "India",
+        "location": _text(card.find("span", class_="job-search-card__location")) or "",
         "published": published,
         "posted_text": posted_text,
         # LinkedIn has no second "refreshed" clock the way Indeed does, so there is nothing
         # honest to put here. Left None rather than copied from `published`, which would make
         # the freshness sample look like a measurement it is not.
         "source_refreshed_at": None,
+        # Every configured LinkedIn retrieval shard is inside India. This context admits a
+        # bare "Remote" card while explicit foreign-only place evidence still fails closed.
+        "india_context": True,
         "job_type": "Full-time",     # Internship is decided, word-bounded, by the pipeline
         "experience": None,
         "extra": "",
@@ -325,8 +328,11 @@ def _apply_detail(row, detail):
         # because the requirement lives in a Qualifications section far down the page.
         from_jd = extract_experience_from_jd(desc)
         if from_jd:
-            row["experience"], row["experience_source"] = from_jd, "jd"
+            row["experience"], row["experience_raw"] = from_jd, from_jd
+            row["experience_source"] = "jd_numeric"
         row["extra"] = desc[:400]
+        row["role_evidence_raw"] = desc[:8000]
+        row["role_evidence_source"] = "linkedin_description"
     sen = (detail.get("seniority") or "").strip()
     if not row.get("experience") and sen:
         # A weaker signal than the JD, so it is only consulted when the JD said nothing -- and
@@ -338,7 +344,8 @@ def _apply_detail(row, detail):
         from src.pipeline.experience import smartrecruiters_exp
         mapped = smartrecruiters_exp(sen)
         if mapped:
-            row["experience"], row["experience_source"] = mapped, "board_label"
+            row["experience"], row["experience_raw"] = mapped, mapped
+            row["experience_source"] = "board_label"
     emp = (detail.get("employment_type") or "").strip()
     if emp:
         row["job_type"] = emp
@@ -403,6 +410,8 @@ def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, h
 
     term, location = _split_slug(target.get("slug", ""))
     want = int(results if results is not None else results_for("linkedin"))
+    if not term or target.get("query_kind") in {"geography_backbone", "nationwide_control"}:
+        want = max(want, int(_cfg("LINKEDIN_BACKBONE_MAX_RESULTS", 200)))
     hours = int(hours if hours is not None else _cfg("JOBSPY_HOURS_OLD", 6))
     budget = int(detail_budget if detail_budget is not None
                  else _cfg("LINKEDIN_DETAIL_PER_TARGET", 5))
@@ -427,7 +436,9 @@ def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, h
     else:
         paced = http
     try:
-        return _fetch(filter_new, paced, want, hours, budget, term, location, now)
+        continuation = target.get("_scan_continuation")
+        return _fetch(filter_new, paced, want, hours, budget, term, location, now,
+                      continuation=continuation)
     finally:
         # AFTER enrichment, not after the page walk. An earlier version closed the session at
         # the end of the paging block, so every detail request then failed with SessionClosed
@@ -440,10 +451,12 @@ def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, h
                 pass
 
 
-def _fetch(filter_new, http, want, hours, budget, term, location, now):
+def _fetch(filter_new, http, want, hours, budget, term, location, now, continuation=None):
     meta = {"verdict": EMPTY, "rows_seen": 0, "new_rows": 0, "blocked_reason": "",
             "pages": 0, "detail_calls": 0}
-    cards, seen_ids, start = [], set(), 0
+    cards, seen_ids = [], set()
+    start = int((continuation or {}).get("offset") or 0)
+    one_page = continuation is not None
     try:
         while len(cards) < want:
             params = {"keywords": term, "location": location, "start": start,
@@ -452,8 +465,8 @@ def _fetch(filter_new, http, want, hours, budget, term, location, now):
                       "sortBy": "DD"}
             if hours > 0:
                 params["f_TPR"] = f"r{hours * 3600}"
-            status, body = http(SEARCH_URL, params)
             meta["pages"] += 1
+            status, body = http(SEARCH_URL, params)
             bad = _verdict_for_status(status)
             if bad:
                 meta.update(verdict=bad, blocked_reason=f"HTTP {status} on search")
@@ -480,6 +493,8 @@ def _fetch(filter_new, http, want, hours, budget, term, location, now):
             if fresh_on_page == 0:
                 break                 # the walk stopped producing anything new
             start += PAGE_SIZE
+            if one_page:
+                break
     except Exception as e:
         verdict = PROXY_ERROR if _is_transport(e) else BROKEN
         meta.update(verdict=verdict,
@@ -509,12 +524,64 @@ def _fetch(filter_new, http, want, hours, budget, term, location, now):
         r["url_hash"] = h
         rows.append(r)
     meta["new_rows"] = len(rows)
+    if one_page:
+        fetched_count = len(cards)
+        more_depth = fetched_count >= PAGE_SIZE and start < want
+        meta["next_continuation"] = ({"page": int((continuation or {}).get("page") or 1) + 1,
+                                      "offset": start, "cursor": None,
+                                      "old_page_streak": 0}
+                                     if more_depth else None)
+        meta["terminal_reason"] = (None if more_depth else
+                                   "empty_page" if not fetched_count else
+                                   "depth_limit")
+        # Detail calls are separate durable phone work in dispatcher mode.  Mark every row
+        # that actually needs that evidence; the adapter withholds it until detail completes.
+        for row in rows:
+            row["detail_pending"] = bool(needs_detail(row.get("title")))
+        return rows, meta
     if not rows:
         return [], meta
 
     if budget > 0:
         rows = _enrich(rows, budget, http, meta)
     return rows, meta
+
+
+def fetch_detail(row, proxy_url=None, http=None, pace_fn=None):
+    """Fetch exactly one LinkedIn detail fragment and fold it into a copied row."""
+    timeout = float(_cfg("LINKEDIN_TIMEOUT_SECONDS", 25))
+    session = None
+    if http is None:
+        session = _session(proxy_url)
+        http = _default_http(session, timeout)
+    if session is not None:
+        request = (_paced(http, float(_cfg("LINKEDIN_PACE_SECONDS", 1.5)))
+                   if pace_fn is None else _externally_paced(http, pace_fn))
+    else:
+        request = http
+    try:
+        status, body = request(DETAIL_URL.format(row.get("id")), None)
+        if status in {404, 410}:
+            return None, "gone"
+        if status in {403, 429}:
+            return None, f"blocked_{status}"
+        if status != 200:
+            return None, "retry_http"
+        parsed = _parse_detail(body)
+        if not parsed.get("description"):
+            return None, "schema_failure"
+        updated = dict(row)
+        _apply_detail(updated, parsed)
+        updated["detail_pending"] = False
+        return updated, "complete"
+    except Exception:
+        return None, "retry_transport"
+    finally:
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
 
 
 # Only an explicit YEARS figure in the title places the experience. A seniority WORD does not.

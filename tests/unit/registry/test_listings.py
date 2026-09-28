@@ -66,6 +66,53 @@ class TestSeeding:
         assert L.get_due_targets(100, now=NOW) == [], "and none of them is due instantly"
 
 
+class TestVocabularyReconciliation:
+    def test_warm_registry_adds_new_and_retires_removed_targets(self, L):
+        old = [_spec(slug="keep"), _spec(slug="remove")]
+        assert L.reconcile_targets("niche-test", old, "v1", now=NOW)["added"] == 2
+        new = [_spec(slug="keep"), _spec(slug="add")]
+        stats = L.reconcile_targets("niche-test", new, "v2", now=NOW + 1)
+        assert stats == {"added": 1, "retired": 1, "unchanged": 1, "total": 2}
+        due = L.get_due_targets(10, now=NOW + 10 ** 6)
+        assert {t["slug"] for t in due} == {"keep", "add"}
+
+    def test_same_version_cannot_silently_change_its_fingerprint(self, L):
+        L.reconcile_targets("jobspy-test", [_spec(slug="a")], "v1", now=NOW)
+        with pytest.raises(ValueError, match="version bump"):
+            L.reconcile_targets("jobspy-test", [_spec(slug="b")], "v1", now=NOW + 1)
+
+    def test_reconcile_persists_query_metadata(self, L):
+        spec = {**_spec(slug="sales|India"), "state": "probe",
+                "query_kind": "keyword", "canonical_role_id": "query.sales"}
+        L.reconcile_targets("meta-test", [spec], "queries/v3", now=NOW)
+        row = L.get_due_targets(1, now=NOW + 10 ** 6)[0]
+        assert row["target_state"] == "probe"
+        assert row["query_kind"] == "keyword"
+        assert row["canonical_role_id"] == "query.sales"
+        assert row["vocabulary_version"] == "queries/v3"
+
+    def test_truncated_snapshot_is_rejected_before_any_retirement(self, L):
+        with pytest.raises(ValueError, match="truncated"):
+            L.reconcile_targets("guard-test", [_spec()], "v1", min_expected=2)
+
+    def test_reintroduced_target_is_reactivated_by_new_generation(self, L):
+        L.reconcile_provider_manifest("internshala", [_spec(slug="returning")], "v1", now=NOW)
+        L.reconcile_provider_manifest("internshala", [_spec(slug="replacement")], "v2",
+                                      now=NOW + 1)
+        L.reconcile_provider_manifest("internshala", [_spec(slug="returning")], "v3",
+                                      now=NOW + 2)
+        active = L.get_due_targets(10, now=NOW + 10 ** 6)
+        assert [row["slug"] for row in active] == ["returning"]
+        assert active[0]["last_status"] is None
+
+    def test_required_provider_kind_is_validated_before_adoption(self, L):
+        with pytest.raises(ValueError, match="missing required kinds"):
+            L.reconcile_provider_manifest(
+                "internshala", [_spec(kind="jobs")], "v1", now=NOW,
+                required_kinds={"jobs", "internships"},
+            )
+
+
 class TestDueSelection:
     def test_only_due_targets_come_back(self, L):
         L.seed_targets([_spec(slug="a"), _spec(slug="b")], now=NOW)
@@ -76,10 +123,59 @@ class TestDueSelection:
         L.seed_targets([_spec(slug=f"s{i}") for i in range(20)], now=NOW)
         assert len(L.get_due_targets(3, now=NOW + 10 ** 6)) == 3
 
+    def test_open_provider_does_not_consume_healthy_provider_capacity(self, L):
+        from src.registry import health
+        L.seed_targets(
+            [_spec(source="internshala", slug=f"blocked-{i}") for i in range(4)] +
+            [_spec(source="cutshort", slug=f"healthy-{i}") for i in range(2)],
+            now=NOW,
+        )
+        health.record(
+            "provider", "internshala", state="open", now=NOW,
+            cooldown_until=NOW + 10 ** 7,
+        )
+        due = L.get_due_targets(2, now=NOW + 10 ** 6)
+        assert len(due) == 2
+        assert {row["source"] for row in due} == {"cutshort"}
+
+    def test_probe_reserve_samples_discovery_without_taking_over_tick(self, L):
+        established = [_spec(slug=f"normal-{i}") for i in range(8)]
+        probes = [{**_spec(slug=f"probe-{i}"), "state": "probe"} for i in range(8)]
+        L.seed_targets(established + probes, now=NOW)
+        due = L.get_due_targets(5, now=NOW + 10 ** 6, probe_reserve=2)
+        assert len(due) == 5
+        assert sum(t["target_state"] == "probe" for t in due) == 2
+
+    def test_unused_regular_capacity_can_be_filled_by_probes(self, L):
+        L.seed_targets([_spec(slug="normal")] + [
+            {**_spec(slug=f"probe-{i}"), "state": "probe"} for i in range(5)
+        ], now=NOW)
+        due = L.get_due_targets(4, now=NOW + 10 ** 6, probe_reserve=1)
+        assert len(due) == 4
+        assert sum(t["target_state"] == "probe" for t in due) == 3
+
     def test_soonest_due_first(self, L):
         L.seed_targets([_spec(slug=f"s{i}") for i in range(10)], now=NOW)
         due = L.get_due_targets(10, now=NOW + 10 ** 6)
         assert [t["next_poll_at"] for t in due] == sorted(t["next_poll_at"] for t in due)
+
+    def test_multi_vendor_fairness_prevents_one_backlog_taking_the_tick(self, L):
+        specs = [
+            _spec(source="cutshort", slug=f"cutshort-{index}") for index in range(8)
+        ] + [
+            _spec(source="internshala", slug="internshala"),
+            _spec(source="unstop", slug="unstop"),
+        ]
+        L.seed_targets(specs, now=NOW)
+
+        due = L.get_due_targets(
+            3, now=NOW + 10 ** 6,
+            source=["cutshort", "internshala", "unstop"], fair_by_source=True,
+        )
+
+        assert {target["source"] for target in due} == {
+            "cutshort", "internshala", "unstop",
+        }
 
     def test_inactive_targets_are_skipped(self, L):
         L.seed_targets([_spec()], now=NOW)
@@ -87,6 +183,36 @@ class TestDueSelection:
         L.record_target_results([{"target": t, "ok": True, "rows_seen": 0, "new_rows": 0,
                                   "exhausted": True}], now=NOW)
         assert L.get_due_targets(10, now=NOW + 10 ** 7) == []
+
+    def test_claim_is_exclusive_and_expired_lease_recovers(self, L):
+        L.seed_targets([_spec(source="jobspy", kind="indeed", slug="python|India")], now=NOW)
+        claim_now = NOW + 10 ** 6
+        first = L.claim_due_targets(1, owner="worker-a", now=claim_now,
+                                    source="jobspy", provider="indeed", lease_seconds=30)
+        assert len(first) == 1
+        assert L.claim_due_targets(1, owner="worker-b", now=claim_now,
+                                   source="jobspy", provider="indeed") == []
+        assert len(L.claim_due_targets(1, owner="worker-b", now=claim_now + 31,
+                                       source="jobspy", provider="indeed")) == 1
+
+    def test_direct_provider_claim_is_not_starved_by_phone_prefix(self, L):
+        specs = [
+            _spec(source="jobspy", kind="linkedin", slug=f"phone-{i}|India")
+            for i in range(30)
+        ] + [_spec(source="jobspy", kind="indeed", slug="direct|India")]
+        L.seed_targets(specs, now=NOW)
+        claimed = L.claim_due_targets(1, owner="direct", now=NOW + 10 ** 6,
+                                      source="jobspy", provider="indeed")
+        assert len(claimed) == 1 and claimed[0]["provider"] == "indeed"
+
+    def test_recording_result_clears_claim(self, L):
+        L.seed_targets([_spec(source="jobspy", kind="indeed")], now=NOW)
+        target = L.claim_due_targets(1, owner="worker", now=NOW + 10 ** 6,
+                                     provider="indeed")[0]
+        L.record_target_results([{"target": target, "ok": True, "rows_seen": 1,
+                                  "new_rows": 1}], now=NOW + 10 ** 6)
+        row = L.get_due_targets(1, now=NOW + 10 ** 7, provider="indeed")[0]
+        assert row["lease_owner"] is None and row["lease_until"] is None
 
 
 class TestTheQueueIsSharedSoFilteringIsMandatory:

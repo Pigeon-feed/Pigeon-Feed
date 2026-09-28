@@ -28,8 +28,6 @@ def _isolated(monkeypatch):
                         raising=False)
     monkeypatch.setattr(Config, "JOBSPY_PROXY_PACE_SECONDS", 0, raising=False)
     # Open the throttle so a budget of N means N. These tests exercise the budgeting and the
-    # fetch paths, not the ramp -- the ramp has its own tests in test_proxy_pool.py.
-    monkeypatch.setattr(Config, "PROXY_THROTTLE_START", 1.0, raising=False)
     rdb.reset()
     proxy_pool.reset_pool()
     reset_site_health()
@@ -62,7 +60,8 @@ def _run(targets, results, **kw):
     calls = []
 
     def fake_fetch(target, filter_new, proxy_url=None, **_):
-        calls.append({"site": target["kind"], "proxy": proxy_url})
+        calls.append({"site": target["kind"], "proxy": proxy_url,
+                      "hours": _.get("hours")})
         filter_new([r["url_hash"] for r in _row_list(results, len(calls) - 1)[0]])
         return _row_list(results, len(calls) - 1)
 
@@ -79,6 +78,14 @@ def _run(targets, results, **kw):
 
 
 class TestSeparateBudgets:
+    def test_incomplete_coverage_watermark_expands_the_next_fetch_window(self, monkeypatch):
+        now = 2_000_000_000
+        target = dict(_target("indeed"), coverage_watermark_at=now - 30 * 3600)
+        monkeypatch.setattr("src.adapters.jobspy.time.time", lambda: now)
+        _a, _j, calls = _run([target], [([], _meta(js.EMPTY, 0, 0))],
+                             max_targets=1, proxied_per_tick=0, hours_old=6)
+        assert calls[0]["hours"] == 31
+
     def test_proxied_and_free_targets_have_their_own_caps(self):
         """One shared cap would let a backlog of LinkedIn targets crowd Indeed out entirely."""
         targets = [_target("indeed", f"t{i}") for i in range(10)] + \
@@ -100,6 +107,12 @@ class TestSeparateBudgets:
                              max_targets=0, proxied_per_tick=1)
         assert calls[0]["proxy"] is not None
 
+    def test_successful_zero_debt_linkedin_page_is_in_the_ratio_denominator(self, mocker):
+        record = mocker.patch("src.registry.detail_work.record_page")
+        JobSpyAdapter(claimed_targets=[])._enqueue_linkedin_details(
+            [], successful_pages=1)
+        record.assert_called_once_with("linkedin", 0)
+
 
 class TestProxyPriorityAndFallback:
     def test_the_first_proxy_is_used_by_default(self):
@@ -107,17 +120,17 @@ class TestProxyPriorityAndFallback:
                              max_targets=0, proxied_per_tick=1)
         assert calls[0]["proxy"] == "http://u:p@phone1:1"
 
-    def test_a_block_retries_once_on_the_other_phone(self):
-        """An IP-level refusal is the one failure a different proxy can actually fix."""
+    def test_a_block_is_retried_later_as_a_new_work_attempt(self):
+        """A dispatcher work attempt owns one route; it never hides a second request."""
         seq = [([], _meta(js.BLOCKED, 0, 0, "429")), ([_row(1, "naukri")], _meta())]
         _a, jobs, calls = _run([_target("naukri")], seq, max_targets=0, proxied_per_tick=1)
-        assert [c["proxy"] for c in calls] == ["http://u:p@phone1:1", "http://u:p@phone2:2"]
-        assert len(jobs) == 1, "the retry succeeded, so the job still lands"
+        assert [c["proxy"] for c in calls] == ["http://u:p@phone1:1"]
+        assert jobs == []
 
     def test_it_does_not_retry_forever(self):
         _a, _j, calls = _run([_target("naukri")], [([], _meta(js.BLOCKED, 0, 0, "429"))],
                              max_targets=0, proxied_per_tick=1)
-        assert len(calls) == 2, "one retry on the other proxy, then stop"
+        assert len(calls) == 1, "one durable work attempt performs exactly one request"
 
     def test_a_normal_empty_is_not_retried(self):
         """Only failures an IP change could fix are worth a second phone."""
@@ -215,7 +228,9 @@ class TestADeadPhoneBenchesItself:
         targets = [_target("linkedin", f"t{i}") for i in range(Config.PROXY_MAX_FAILURES + 2)]
         _a, _j, _c = _run(targets, [([], _meta(js.PROXY_ERROR, 0, 0, "timed out"))],
                           max_targets=0, proxied_per_tick=10)
-        assert get_pool().all_benched() is True
+        stats = get_pool().stats()
+        assert sum(p["errors"] for p in stats) == len(targets)
+        assert any(not p["healthy"] for p in stats), "repeated failures must bench a bad phone"
 
     def test_a_dead_phone_does_not_raise_a_broken_scraper_alert(self):
         """Two problems with opposite fixes: one wants a phone rebooted, the other wants code
@@ -305,6 +320,7 @@ class TestAlerting:
         with patch.object(Config, "PROXY_BLOCK_ALERT_RUNS", threshold, create=True), \
              patch.object(Config, "PROXY_BLOCK_ALERT_RUNS_PER_SITE", {}, create=True), \
              patch.object(Config, "PROXY_BLOCKED_COOLDOWN_S", 0, create=True), \
+             patch("src.registry.health.is_open", return_value=False), \
              patch("src.adapters.jobspy.try_admin_alert", side_effect=lambda f: sent.append(f)):
             for run in range(1, threshold + 3):
                 _run([_target("linkedin")], blocked, max_targets=0, proxied_per_tick=1)
@@ -400,13 +416,12 @@ class TestRunFailure:
                             max_targets=0, proxied_per_tick=2)
         assert jobs == []          # no exception: expected weather
 
-    def test_a_tick_of_only_hard_failures_raises(self):
-        """Swallowing this would let run_source record ok=True, so the breaker never counts it
-        and the zero-fetch alert is the only, much later, signal."""
+    def test_a_tick_of_only_hard_failures_is_provider_degraded(self):
+        """A provider schema failure must not pause unrelated providers in the adapter."""
         broken = [([], _meta(js.BROKEN, 0, 0, "KeyError"))]
-        with pytest.raises(RuntimeError, match="jobspy targets failed"):
-            _run([_target("indeed"), _target("indeed", "t2")], broken,
-                 max_targets=2, proxied_per_tick=0)
+        adapter, jobs, _ = _run([_target("indeed"), _target("indeed", "t2")], broken,
+                                max_targets=2, proxied_per_tick=0)
+        assert jobs == [] and adapter.run_outcome == "degraded"
 
     def test_one_healthy_target_saves_the_run(self):
         seq = [([_row(1)], _meta()), ([], _meta(js.BROKEN, 0, 0, "KeyError"))]

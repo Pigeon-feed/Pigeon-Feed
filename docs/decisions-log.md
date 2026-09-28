@@ -6,7 +6,86 @@ marked **Active** describe how the code works today.
 
 ---
 
+## Accepted for the next implementation (not yet live)
+
+### Widen ATS, Workday, niche, and JobSpy before final bot calibration
+Final role thresholds must be measured on the heterogeneous supply the product will actually
+serve. Expansion runs first in development/shadow mode with personalized delivery disabled.
+Work includes Workday pagination, non-tech Cutshort/Internshala slugs, site-specific JobSpy/Naukri
+queries, and role-by-source coverage reports. **Status: Accepted 2026-09-05.**
+
+### Query-target reconciliation, not seed-if-empty
+Adding terms to code must add them to a warm JobSpy registry, preserve unchanged target state, and
+retire removed terms. Use a version/fingerprint and truncation guard analogous to board-catalog
+reconciliation. **Status: Accepted 2026-09-05.**
+
+### Capacity-aware role probes, not a Cartesian query explosion
+Start with country-level or platform-native taxonomy probes. Promote them from measured marginal
+unique yield, precision, unmet role supply, cost, and queue lag; add city variants only when they
+produce incremental coverage. Reserve a small probe allocation for roles without current demand.
+**Status: Accepted 2026-09-05.**
+
+### Query provenance is not role truth
+Store the retrieval target and vocabulary version, but never classify, embed, or gate the job from
+the query that found it. The calibrated bot matcher may assign multiple role affinities or abstain.
+**Status: Accepted 2026-09-05.**
+
+### Missing and unknown fields stay explicit
+Add embedding status/model version and field provenance to the shared job contract. Vectorless jobs
+are retried/quarantined from personalized delivery; unknown employment type is not defaulted to
+full-time. **Status: Accepted 2026-09-05.**
+
+Full sequence: [multi-domain-source-expansion-plan](multi-domain-source-expansion-plan.md).
+
+---
+
 ## Filtering & quality
+
+### The category classifier is deleted (2026-09-04)
+**Decision:** `classify_category` and its ~760 lines of rules are gone, along with the
+`category` field on `JobSchema` and in the delivery payload. All three call sites removed:
+`pipeline.ingest`, `adapters/ats.fetch`, `adapters/workday.fetch`. **`is_india`, `is_foreign`,
+`guess_experience` and `_is_blocked` survive untouched** — this removed the CATEGORY gate, not
+the quality gates.
+
+**Why:** it was rejecting **41% of everything that reached it** — measured 2026-09-03,
+~2,954 jobs/day, cumulative 10,458 dropped against 15,117 written. And they were real jobs:
+`NON_TECH_RE` dropped on `sales`, `human resource`, `finance`, `accountant`, `teacher`,
+`civil engineer`. Per source, non-tech as a share of what each saw:
+
+    ats        367,113 rejected   58% of the India roles on those boards
+    workday     12,067            47%
+    jobspy       9,281            42%
+    niche        1,346            50%
+
+ATS and Workday were the biggest and the least visible: they gate inside `fetch()`, so their
+rejections landed on `feed_gate_rejected_total{gate="not_tech"}` rather than
+`feed_jobs_dropped_total{reason="nontech"}`, and looked like zero on the obvious metric.
+
+Company boards post every role a company hires for. The bot now targets on the user's
+ideal-role vector, so an eight-bucket filter upstream of a 384-dimensional one was the blunt
+instrument overruling the sharp one. **Status: Active.**
+
+### The job vector embeds the TITLE and nothing else (2026-09-04)
+**Decision:** `job_embed_text` returns the bare title. It was
+`title · company · category · location · job_summary`.
+
+**Why:** measured over 500 real production jobs against realistic role queries —
+
+    text                                        mean     std    top10   lift
+    title·company·category·location·summary    0.544   0.045    0.683   3.06
+    title                                      0.536   0.060    0.733   3.29
+
++33% spread and +27% lift, for less text. `std` is the whole ranking signal: a vector that
+scores every job the same cannot rank. The boilerplate was not neutral filler either — a row
+titled "Inventory Manager" carried "software engineering and development" **twice** (the
+category field, and again inside the templated summary), so a misclassification was being
+written into the vector space. Every other field already has its own scorer on the bot side, so
+including them counted each twice while diluting the only thing the vector is for.
+
+The templated `job_summary` generator (`f"{category.title()} role at {company}."`, 98% of rows)
+went with it. **Status: Active.**
+
 
 ### Scam-only hard drop + source-trust label
 **Decision:** the pipeline's only hard drop is a scam (`ghost.hard_reject`). Quality is a
@@ -367,6 +446,13 @@ device. LinkedIn limits an IP, so the interval lives with the phone.
 property of how that board indexes titles, and the LinkedIn probes were never run against Indeed.
 Adding them everywhere is 324 more Indeed targets against a `hot` tier it must still serve.
 
+### Validation runs preserve seen caches
+**Status:** Active (2026-09-07). **Decision:** later-window calibration runs keep the durable
+JobSpy/niche seen caches intact and run with delivery disabled. **Why:** clearing caches replays old
+titles and can falsely inflate an allegedly unseen validation window. The 2026-09-07 run wrote 209
+new jobs while ATS correctly wrote zero already-known jobs; novelty is evidence, not a target that
+the harness manufactures.
+
 ## Observability & deploy
 
 ### Canonical wide events + `/metrics` pull server
@@ -393,3 +479,137 @@ truth for ownership. **Why:** avoid double-paging. **Status: Active.**
 `main`); the box pulls a prebuilt arm64 image from GHCR; secrets self-hydrate from OCI Vault via
 `OCI_SECRET_ID`. **Why:** explicit deployed-commit pointer; never build on the 1 GB box; no secrets
 on disk. **Status: Active.** See [ci-cd-and-deploy](./ci-cd-and-deploy.md).
+
+### Do not multiply queries to manufacture matcher validation rows
+**Status:** Active (2026-09-07). **Decision:** when frozen V9 produced only 29 backend admissions
+from the latest 1,236 unseen live-corpus jobs, use the existing offline external-title stress
+corpus for the statistically sized blind matcher window. Keep the production query schedule and
+seen caches unchanged. **Why:** query count controls supply discovery, not the number a quality
+test wants; increasing cadence to force 35 admissions would waste OCI/proxy capacity and bias the
+freshness boundary. External results cannot substitute for the later four-adapter live gate.
+
+### Keep occupational inference downstream of the role-evidence contract
+**Status:** Active research boundary (2026-09-08). **Decision:** the feed stores the bounded,
+role-neutral source evidence but does not classify jobs into the bot's current picker roles and
+does not call a user-conditioned verifier. The leading downstream experiment extracts one
+free-text primary occupation per job/version, then embeds that phrase with Voyage 4. **Why:** this
+reduced 640 pairwise cases to 95 target-free job extractions and 217 unique embedding inputs while
+remaining open to new roles. The diagnostic matcher is not yet approved (weakest job-disjoint fold
+precision 80.0%), so no query widening, delivery coupling, or production extraction worker is
+authorized by this result. See `open-vocabulary-role-matcher-runtime-2026-09-07.md`. No delivery
+cap or quota is introduced.
+
+### Bound release evidence by `added_at`, not the job's advertised age
+**Date:** 2026-09-08. **Decision:** The delivery-disabled four-adapter comparator now exports an
+exact UTC `added_at` window, recorded in its manifest. A production-path run fetched 3,074 raw rows
+and wrote 555 new jobs: ATS 142, Workday 13, JobSpy 317, and niche 83; a later bounded niche tick
+added 62. The combined export contains 617 jobs and pushed zero alerts. **Why:** advertised posting
+dates are inconsistently available and irrelevant to a matcher-only prospective test, while
+database insertion time gives a replayable boundary around the actual run. Existing seen caches
+remain intact. A forced 25-board Workday diagnostic was stopped after roughly nine minutes of
+source I/O and contributed no partial result; Workday evidence will accumulate through ordinary
+bounded ticks. **Status:** Active test/export contract; production delivery unchanged.
+
+Two later delivery-disabled five-board Workday ticks each completed in under five seconds and
+returned valid empty batches. They were recorded as zero evidence, and no further boards were
+forced. This preserves the decision that source cadence cannot be manipulated to satisfy a matcher
+sample-size target.
+
+### Use the production Workday catalog as a read-only validation snapshot
+**Date:** 2026-09-08. **Decision:** On explicit founder request, the manual harness may project the
+76 active production Workday catalog rows into a frozen test-only snapshot, seed them into the
+local registry, and drain their 49 normalized endpoints in production-sized batches with delivery
+disabled. Production Mongo remains read-only; job writes and embeddings remain in dev. Case-only
+endpoint variants are kept together, and `DEV_WORKDAY_START_BATCH` provides a one-based resume
+point. **Why:** this closes the previously under-sampled Workday matcher gate without widening
+queries or changing production cadence. The run also exposed serial per-host description
+enrichment as the dominant high-volume-board latency; it is not matcher request amplification.
+The snapshot SHA-256 is
+`49b8a8ba211b8fac9758c4ab76eade55f0ac97cb24b1fc172fe7ec461cb09eb4`.
+All 76 rows received a real check: 55 finished `ok`, 19 valid-empty, and the two `dell/External`
+case aliases failed as one unavailable endpoint. The resumed final seven batches fetched 1,053 raw
+rows, deduplicated 1,051, wrote/embedded two dev jobs, and pushed zero. **Status:** Active test-only
+contract; delivery and production data are unchanged.
+## 2026-09-09 — Keep hosted matching on the bot; freeze the feed's role-neutral evidence contract
+
+**Decision:** The feed provides title plus deterministic, bounded, target-free responsibility
+evidence. Groq occupation-card extraction, Voyage-4 embeddings and Voyage rerank-3 run in the bot's
+durable shadow queues. Discovery queries, slugs and legacy categories are never role labels. The
+feed's inline BGE vector is transitional compatibility for the unchanged live path and will be
+removed only in the coordinated approved cutover. **Why:** this keeps source ingestion bounded on
+the 1 GB OCI machine, shares hosted work by unique job/intent content, and prevents a partial deploy
+from muting delivery. The four-adapter dev smoke wrote 374 jobs and delivered 211 payloads to the
+bot without transport failure. **Status:** evidence/API contract implemented; hosted matcher
+delivery-disabled; see
+[`job-centric-matcher-feed-contract-2026-09-09.md`](job-centric-matcher-feed-contract-2026-09-09.md).
+
+## 2026-09-10 — Remove local semantic inference and cut over the feed contract
+
+**Decision:** Delete the feed's BGE/fastembed implementation, ONNX dependencies, model-cache
+volume, vector configuration/schema fields, startup preload, inline inference, and vector payload.
+Persist deterministic bounded role evidence and submit it through the existing batched pusher to
+the bot's durable enforced matcher. **Why:** the OCI server has 1 GB RAM / 1 OCPU / 2 GB swap and
+the selected hosted pipeline already owns the semantic space. A second local encoder consumed
+memory, duplicated responsibility, and could silently drift from the bot. The matcher remains
+source-agnostic, so future niche/JobSpy query widening or adapters need no category update.
+**Status:** Implemented and tested; not deployed. See
+[`job-centric-matcher-feed-contract-2026-09-09.md`](job-centric-matcher-feed-contract-2026-09-09.md).
+
+## 2026-09-10 — Accept the four-adapter development wiring proof
+
+**Decision:** Treat valid-empty ATS/Workday ticks, the productive JobSpy tick, the recovered Niche
+tick, 25 accepted real bot payloads, and one controlled positive delivered through development
+Telegram as an operational proof—not a coverage or accuracy estimate. **Why:** empty source ticks
+are valid observations, forcing cadence would bias the source system, and accuracy already belongs
+to frozen human review. The final feed and bot suites passed 2,252 and 1,247 tests. **Status:**
+Development accepted; not deployed.
+
+## 2026-09-21 — Persist maintenance cadence and publish provider-first queue truth
+
+**Decision:** Store every periodic maintenance boundary, retry, and fenced lease in the registry
+SQLite database. APScheduler owns only one 30-second pump and cannot reset six-hour/daily clocks
+on deployment. Build one exact bounded-label snapshot across board, listing, detail, scan, and
+maintenance queues; preserve the last complete metric set when a read fails and explicitly publish
+disabled providers. **Why:** process-relative interval jobs can be starved indefinitely by frequent
+restarts, while adapter-level success hides a failed sibling provider and incremental gauges retain
+vanished labels. Empty success, blocked/no-attempt, partial work, and typed failures must remain
+distinct. **Status:** Implemented and tested; not deployed. See
+[`durable-maintenance-and-provider-observability.md`](durable-maintenance-and-provider-observability.md).
+
+## 2026-09-26 — Release-soak fixes: unblock the ATS lane, correct age metrics, log every error cause
+
+**Decision:** Fix three problems the release soak found, all judged by one rule: a job must reach
+users as soon as possible after it is posted, and no stage may hold work back without a strong
+reason.
+
+1. **ATS lane starved.** An Ashby board reserved the whole 32 MiB decoded budget, so it could start
+   only when no other unit held any bytes. While it waited it sat at the head of the ATS lane, so
+   every other ATS vendor waited too, and cold recovery released boards in `_id` order, so the first
+   ~3,900 due boards were all Ashby. The soak measured 7 ATS units in 34 minutes (about 35-40
+   boards/hour against more than 1,000/hour of demand). Now an Ashby visit reserves 8 MiB
+   (`DISPATCH_ASHBY_DECODED_BYTES`), which is also its hard decoded limit, and the stream charges
+   only what it keeps in memory (peak buffer plus retained India rows), so the memory-safety intent
+   is kept. A unit short of bytes waits beside its lane and the lane keeps claiming work; after 2 s
+   the oldest waiter gets bytes held free for it, so a large unit cannot starve. Cold recovery
+   interleaves vendors. The backlog log reports the boards a unit actually claimed, counts only
+   unleased due boards, and warns at most once a minute per kind.
+2. **Oldest-age metrics wrong.** The snapshot used a hand-copied list of four terminal detail states
+   and missed the three real completion states, so finished rows looked runnable and drove "oldest
+   due age". It now uses `detail_work.TERMINAL`. The soak monitor summed per-lane age gauges (16,120
+   s was 14 lanes added together); it now takes the worst lane.
+3. **Errors without a cause.** A degraded dispatcher unit counted as `status="error"` in
+   `feed_source_runs_total` while source health did not call it a failure, and nothing logged why.
+   Now it counts as `status="partial"`, and every unit that is not a success logs one
+   `dispatcher_unit_degraded` WARNING with lane, provider, target id, failure kind, HTTP status or
+   exception class, and a short message. Workday keeps the HTTP status and exception class in its
+   fetch result, board-page retry rows and logs; detail items keep `last_retry_error` after success.
+
+**Not decided here:** the Wellfound role lane has almost no spare capacity (about 20-24 role pages
+per hour against about 21.5 needed; 508 pending after a cold start). The 30-second start gap is a
+fixed safety envelope for a DataDome-protected site with no production transport soak yet, so it
+was not changed. The numbers and options are in
+[`continuous-source-dispatcher.md`](continuous-source-dispatcher.md); this is a founder decision.
+
+**Why:** the byte budget, lane order and recovery order together turned one vendor's memory estimate
+into hours of delay for every ATS vendor; the metrics and logs made the soak harder to read than the
+system really was. **Status:** Implemented and tested (feed suite 2,513 passed); not deployed.

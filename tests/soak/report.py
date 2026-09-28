@@ -1,196 +1,255 @@
-"""Turn a soak into a verdict, against thresholds agreed BEFORE the run.
+"""Validate and report one immutable integrated-soak evidence bundle."""
+from __future__ import annotations
 
-Without this a soak is five hours of logs nobody reads. Every check below is either PASS or FAIL
-on a number, so the run cannot be talked into looking fine.
-
-    python tests/soak/report.py                 # reads soak_samples.csv + docker logs
-
-Deliberately NOT checked: absolute CPU timings. This runs native amd64 while the server is
-Ampere arm64, so those numbers are not comparable and pretending otherwise would be worse than
-not measuring them.
-"""
 import argparse
 import csv
 import json
 import statistics
-import subprocess
-from collections import Counter, defaultdict
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
 
-CONTAINER = "pigeon_feed_soak"
-
-
-def load_samples(path):
-    with open(path, encoding="utf-8") as f:
-        return [r for r in csv.DictReader(f)]
-
-
-def load_events(container, since):
-    raw = subprocess.run(["docker", "logs", "--since", since, container],
-                         capture_output=True, text=True, timeout=180)
-    out = []
-    for line in (raw.stdout + raw.stderr).splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            out.append(json.loads(line))
-        except Exception:
-            pass
-    return out
+SERVICES = ("feed", "bot")
+REQUIRED_RESOURCE_FIELDS = (
+    "mem_bytes", "mem_limit", "cpu_pct", "swap_bytes", "oom_kills",
+    "mem_pressure_total_us", "cpu_pressure_total_us",
+)
 
 
-def num(row, key, default=0.0):
+def number(row, key, default=0.0):
     try:
-        return float(row.get(key) or default)
+        value = row.get(key)
+        return float(value) if value not in (None, "") else default
     except (TypeError, ValueError):
         return default
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--samples", default="soak_samples.csv")
-    ap.add_argument("--since", default="6h")
-    ap.add_argument("--warmup-min", type=float, default=0.0,
-                    help="Ignore the first N minutes of SAMPLES. Use it when the run started "
-                         "from a known-dirty state, and say so in the write-up -- an exclusion "
-                         "that is printed is honest, one that is applied quietly is not.")
-    a = ap.parse_args()
+def events(path):
+    parsed = []
+    if not path.exists():
+        return parsed
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            parsed.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return parsed
 
-    S = load_samples(a.samples)
-    E = load_events(CONTAINER, a.since)
-    if a.warmup_min:
-        before = len(S)
-        S = [r for r in S if num(r, "elapsed_min") >= a.warmup_min]
-        print(f"  [warm-up] ignoring the first {a.warmup_min:.0f} min of samples "
-              f"({before - len(S)} of {before} dropped). Log-derived checks below still cover "
-              f"the WHOLE run -- read them with that start state in mind.")
-    if not S:
-        print("no samples")
-        return 1
 
+def delta(samples, service, metric):
+    key = f"{service}_{metric}"
+    values = [number(row, key) for row in samples]
+    return max(0.0, values[-1] - values[0]) if values else 0.0
+
+
+def validate_bundle(run_dir):
+    run_dir = Path(run_dir)
+    manifest_path = run_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise ValueError("missing manifest")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("schema") != "pigeon-release-soak/v2":
+        raise ValueError("unsupported manifest schema")
+    if manifest.get("state") != "complete" or manifest.get("monitor_exit_code") != 0:
+        raise ValueError("monitor did not complete successfully")
+    if manifest.get("artifact_errors"):
+        raise ValueError("monitor could not capture every required artifact")
+    if not manifest.get("single_writer"):
+        raise ValueError("single-writer evidence missing")
+    if (run_dir / "monitor.lock").exists():
+        raise ValueError("monitor ownership lock is still present")
+    samples_path = run_dir / str((manifest.get("artifacts") or {}).get("samples") or "")
+    if not samples_path.is_file():
+        raise ValueError("missing samples artifact")
+    with samples_path.open(encoding="utf-8", newline="") as handle:
+        samples = list(csv.DictReader(handle))
+    if not samples:
+        raise ValueError("no samples")
+    if int(manifest.get("sample_count") or -1) != len(samples):
+        raise ValueError("manifest sample count does not match CSV")
+    run_id = str(manifest.get("run_id") or "")
+    if not run_id or any(row.get("run_id") != run_id for row in samples):
+        raise ValueError("sample run IDs do not match manifest")
+    return manifest, samples
+
+
+def evaluate(run_dir):
+    run_dir = Path(run_dir)
+    manifest, samples = validate_bundle(run_dir)
+    artifacts = manifest.get("artifacts") or {}
+    logs = {service: events(run_dir / str(
+        artifacts.get(f"{service}_log") or f"{service}.log"
+    )) for service in SERVICES}
     checks = []
 
-    def check(name, ok, detail):
-        checks.append((name, bool(ok), detail))
+    def check(name, passed, detail):
+        checks.append((name, bool(passed), detail))
 
-    # ---------------------------------------------------------------- memory
-    mem = [num(r, "mem_bytes") for r in S if num(r, "mem_bytes")]
-    dur_min = num(S[-1], "elapsed_min")
-    if mem:
-        # Compare the LAST quarter against the second quarter, not against the very start --
-        # the first minutes are model load and cold caches, which are not a leak.
-        q = max(1, len(mem) // 4)
-        early, late = statistics.median(mem[q:2 * q]), statistics.median(mem[-q:])
-        growth = 100 * (late - early) / early if early else 0
-        check("memory flat (last quarter vs second quarter, <=10%)", growth <= 10,
-              f"{early/1e6:.0f}MB -> {late/1e6:.0f}MB  ({growth:+.1f}%)  peak "
-              f"{max(mem)/1e6:.0f}MB of {num(S[-1],'mem_limit')/1e6:.0f}MB")
+    interval = float(manifest["sample_interval_seconds"])
+    intended = float(manifest["intended_duration_seconds"])
+    expected = max(1, int(intended // interval))
+    coverage = len(samples) / expected
+    check("scheduled sample coverage", coverage >= .98,
+          f"actual={len(samples)} expected={expected} coverage={coverage:.2%}")
+    timestamps = [datetime.fromisoformat(row["ts"]) for row in samples]
+    unique_monotonic = len(set(timestamps)) == len(timestamps) and all(
+        right > left for left, right in zip(timestamps, timestamps[1:]))
+    check("sample timestamps are unique and monotonic", unique_monotonic,
+          f"unique={len(set(timestamps))}/{len(timestamps)}")
+    gaps = [(right - left).total_seconds() for left, right in zip(timestamps, timestamps[1:])]
+    check("no unexplained sample gap", not gaps or max(gaps) <= interval * 2.05,
+          f"max_gap={max(gaps) if gaps else 0:.1f}s limit={interval * 2.05:.1f}s")
+    duration = number(samples[-1], "elapsed_min")
+    minimum_minutes = max(0.0, (intended - interval * 1.05) / 60)
+    check("full intended soak window completed", duration >= minimum_minutes,
+          f"observed={duration:.1f}m required={minimum_minutes:.1f}m")
 
-    swap = [num(r, "swap_bytes") for r in S]
-    if any(swap):
-        check("swap stayed modest (<512MB)", max(swap) < 512e6,
-              f"peak {max(swap)/1e6:.0f}MB")
-    else:
-        check("swap unused", True, "0MB -- the box never needed it")
+    for service in SERVICES:
+        expected_id = str(manifest["containers"][service]["id"])
+        ids = {row.get(f"{service}_container_id") for row in samples}
+        check(f"{service}: stable expected container", ids == {expected_id}, str(ids))
+        healthy_states = {"healthy", "none"} if service == "feed" else {"healthy"}
+        unhealthy = [row for row in samples if row.get(f"{service}_container_health")
+                     not in healthy_states]
+        stopped = [row for row in samples if row.get(f"{service}_container_running") != "True"]
+        check(f"{service}: continuously running and healthy", not unhealthy and not stopped,
+              f"unhealthy={len(unhealthy)} stopped={len(stopped)}")
+        valid = [row for row in samples if row.get(f"{service}_sample_ok") == "True" and all(
+            row.get(f"{service}_{field}") not in (None, "")
+            for field in REQUIRED_RESOURCE_FIELDS)]
+        resource_coverage = len(valid) / len(samples)
+        check(f"{service}: required resource coverage", resource_coverage >= .98,
+              f"{len(valid)}/{len(samples)} ({resource_coverage:.2%})")
+        mem = [number(row, f"{service}_mem_bytes", float("nan")) for row in valid]
+        limits = [number(row, f"{service}_mem_limit", float("nan")) for row in valid]
+        if mem and limits:
+            quarter = max(1, len(mem) // 4)
+            early = statistics.median(mem[quarter:2 * quarter] or mem[:quarter])
+            late = statistics.median(mem[-quarter:])
+            growth = 100 * (late - early) / early if early else float("inf")
+            check(f"{service}: memory below limit", max(mem) < min(limits),
+                  f"peak={max(mem)/1e6:.0f}MB limit={min(limits)/1e6:.0f}MB")
+            check(f"{service}: memory stable", growth <= 10,
+                  f"second-quarter={early/1e6:.0f}MB last-quarter={late/1e6:.0f}MB "
+                  f"({growth:+.1f}%)")
+            oom = max(number(row, f"{service}_oom_kills") for row in valid)
+            check(f"{service}: no OOM kills", oom == 0, str(int(oom)))
+        else:
+            for label in ("memory below limit", "memory stable", "no OOM kills"):
+                check(f"{service}: {label}", False, "no valid resource samples")
 
-    oom = max((num(r, "oom_kills") for r in S), default=0)
-    check("no OOM kills", oom == 0, f"{int(oom)}")
+    bot_unhealthy = [row for row in samples if row.get("bot_health_http_status") != "200"
+                     or row.get("bot_health_status") != "healthy"]
+    bot_missing = [row for row in samples if row.get("bot_health_error")]
+    check("bot HTTP health stayed healthy", not bot_unhealthy and not bot_missing,
+          f"unhealthy={len(bot_unhealthy)} missing={len(bot_missing)}")
+    catalog_ages = [number(row, "feed_feed_wellfound_catalog_age_seconds", -1)
+                    for row in samples]
+    check("Wellfound catalog stayed inside the 14-day release bound",
+          bool(catalog_ages) and catalog_ages[-1] >= 0 and max(catalog_ages) <= 14 * 86400,
+          f"latest={catalog_ages[-1] if catalog_ages else -1:.0f}s "
+          f"peak={max(catalog_ages) if catalog_ages else -1:.0f}s")
 
-    # Stall time is the real memory-pressure signal on a swapping box.
-    pres = [num(r, "mem_pressure_total_us") for r in S if num(r, "mem_pressure_total_us")]
-    if pres:
-        stalled_s = (max(pres) - min(pres)) / 1e6
-        pct = 100 * stalled_s / (dur_min * 60) if dur_min else 0
-        check("memory stall under 1% of wall clock", pct < 1.0,
-              f"{stalled_s:.1f}s stalled over {dur_min:.0f}min ({pct:.2f}%)")
+    feed_counts = Counter(str(event.get("event") or "") for event in logs["feed"])
+    bot_counts = Counter(str(event.get("event") or "") for event in logs["bot"])
+    units = [event for event in logs["feed"] if event.get("event") == "dispatcher_unit_complete"]
+    providers = Counter(str(event.get("provider") or event.get("source") or "unknown")
+                        for event in units)
+    failures = [event for event in logs["feed"] if event.get("event") in {
+        "dispatcher_unit_failed", "dispatcher_pipeline_failed", "job_misfired"}]
+    check("dispatcher completed work", bool(units), f"{len(units)} units; {dict(providers)}")
+    check("dispatcher had no internal failures", not failures, f"{len(failures)}")
+    provider_text = " ".join(providers).casefold()
+    for family in ("ats", "workday", "jobspy", "niche", "wellfound"):
+        check(f"dispatcher exercised {family}", family in provider_text, str(dict(providers)))
 
-    # ---------------------------------------------------------------- scheduler
-    misfires = [e for e in E if "misfire" in str(e.get("message", "")).lower()
-                or e.get("event") == "job_misfired"]
-    check("no scheduler misfires", not misfires, f"{len(misfires)}")
+    received = delta(samples, "bot", "bot_job_alerts_jobs_total")
+    enqueued = delta(samples, "bot", "bot_alerts_enqueued_total")
+    sent = delta(samples, "bot", "bot_alerts_sent_total")
+    telegram_delivered = delta(samples, "bot", "bot_alerts_sent_total_telegram_delivered")
+    telegram_failed = delta(samples, "bot", "bot_alerts_sent_total_telegram_failed")
+    synthetic_delivered = delta(samples, "bot", "bot_alerts_sent_total_synthetic_delivered")
+    provider_requests = delta(samples, "bot", "bot_matcher_provider_requests_total")
+    provider_errors = delta(samples, "bot", "bot_matcher_provider_errors_total")
+    abandoned = delta(samples, "bot", "bot_send_abandoned_total")
+    outboxes = [number(row, "bot_bot_outbox_depth") for row in samples]
+    check("feed reached bot intake", received > 0, f"{int(received)} jobs")
+    check("hosted matcher executed", provider_requests > 0,
+          f"{int(provider_requests)} requests, {int(provider_errors)} errors")
+    check("matcher enqueued at least one alert", enqueued > 0, f"{int(enqueued)}")
+    check("dev Telegram send succeeded", telegram_delivered > 0,
+          f"delivered={int(telegram_delivered)} failed={int(telegram_failed)}")
+    check("synthetic delivery lifecycle executed", synthetic_delivered > 0,
+          f"{int(synthetic_delivered)} synthetic successes")
+    check("no messages abandoned", abandoned == 0, str(int(abandoned)))
+    check("outbox drained", outboxes[-1] <= max(1, outboxes[0]),
+          f"start={outboxes[0]:.0f} peak={max(outboxes):.0f} end={outboxes[-1]:.0f}")
 
-    # ---------------------------------------------------------------- sources
-    ticks = [e for e in E if e.get("event") == "jobspy_tick_complete"]
-    niche = [e for e in E if e.get("event") in ("niche_tick_complete", "source_run_complete")
-             and e.get("source") == "niche"]
-    runs = [e for e in E if e.get("event") == "source_run_complete"]
+    ready = [number(row, "bot_snapshot_users_ready") for row in samples]
+    real = [number(row, "bot_snapshot_users_real") for row in samples]
+    synthetic = [number(row, "bot_snapshot_users_synthetic") for row in samples]
+    pending = [number(row, "bot_snapshot_pending_total") for row in samples]
+    terminal = [number(row, "bot_snapshot_terminal_total") for row in samples]
+    oldest = [number(row, "bot_snapshot_oldest_ready_age_seconds") for row in samples]
+    check("soak population is matching-ready",
+          ready[-1] >= 3 and real[-1] >= 1 and synthetic[-1] >= 1,
+          f"ready={ready[-1]:.0f} real={real[-1]:.0f} synthetic={synthetic[-1]:.0f}")
+    check("matcher completed durable work", terminal[-1] > terminal[0],
+          f"start={terminal[0]:.0f} end={terminal[-1]:.0f}")
+    final_pending_limit = max(100.0, (terminal[-1] - terminal[0]) * .10)
+    check("matcher backlog converged", pending[-1] <= final_pending_limit,
+          f"start={pending[0]:.0f} peak={max(pending):.0f} end={pending[-1]:.0f} "
+          f"limit={final_pending_limit:.0f}")
+    check("matcher ready work stayed inside one hour", max(oldest) <= 3600,
+          f"peak_oldest={max(oldest):.0f}s")
+    dead = number(samples[-1], "bot_snapshot_shadow_dead") + number(
+        samples[-1], "bot_snapshot_delivery_dead")
+    check("no terminal matcher or delivery failures", dead == 0, str(int(dead)))
 
-    verdicts = Counter()
-    per_site_blocked = Counter()
-    naukri_rate, deferred, timeboxed = [], [], 0
-    for t in ticks:
-        for site, d in (t.get("per_site") or {}).items():
-            per_site_blocked[site] += int(d.get("blocked") or 0)
-        deferred.append(int(t.get("proxied_deferred") or 0))
-        for p in (t.get("proxies") or []):
-            r = (p.get("site_rate_1h") or {}).get("naukri")
-            if r:
-                naukri_rate.append(int(r))
-    for e in E:
-        if e.get("event") == "jobspy_target_verdict" and e.get("verdict"):
-            verdicts[e["verdict"]] += 1
-    timeboxed = sum(1 for e in E if e.get("event") == "jobspy_tick_timeboxed")
+    counters = {
+        "received": received, "enqueued": enqueued, "sent": sent,
+        "telegram_delivered": telegram_delivered, "synthetic_delivered": synthetic_delivered,
+        "provider_requests": provider_requests, "provider_errors": provider_errors,
+        "retries": delta(samples, "bot", "bot_send_retries_total"),
+        "rate_limited": delta(samples, "bot", "bot_rate_limited_total"),
+        "abandoned": abandoned,
+        "stale": feed_counts.get("delivery_stale_dropped", 0) + bot_counts.get(
+            "outbox_stale_dropped", 0),
+    }
+    return {"manifest": manifest, "samples": samples, "checks": checks,
+            "counters": counters, "events": {"feed": feed_counts, "bot": bot_counts}}
 
-    check("jobspy ticked", len(ticks) > 0, f"{len(ticks)} ticks")
-    check("niche ran", len(niche) > 0, f"{len(niche)} runs")
-    check("no BROKEN verdicts", verdicts.get("broken", 0) == 0,
-          f"{dict(verdicts) or 'no per-target verdict events in logs'}")
-    check("no naukri blocks", per_site_blocked.get("naukri", 0) == 0,
-          f"blocks per site: {dict(per_site_blocked) or 'none'}")
-    if naukri_rate:
-        check("naukri stayed well under the hourly cap (<=150)", max(naukri_rate) <= 150,
-              f"peak site_rate_1h {max(naukri_rate)}")
 
-    site_bench = [e for e in E if e.get("event") == "proxy_site_benched"]
-    dev_bench = [e for e in E if e.get("event") == "proxy_benched"]
-    # A phone that is switched off SHOULD be benched device-wide, repeatedly -- that is the
-    # error path working, not a defect. The question worth asking is whether a phone was taken
-    # off every board because of a BLOCK, which is the regression the per-board scoping fixed.
-    wrongly = [e for e in dev_bench if e.get("outcome") == "blocked"]
-    dead = sorted({e.get("proxy") for e in dev_bench if e.get("outcome") == "error"})
-    check("no phone benched device-wide by a BLOCK", not wrongly,
-          f"{len(wrongly)} block-benches; {len(dev_bench)} transport-benches on {dead or 'none'} "
-          f"(a dead phone benched repeatedly is correct); "
-          f"{len(site_bench)} per-board benches")
-
-    alerts = [e for e in E if e.get("event") in
-              ("admin_alert_failed", "jobspy_site_blocked", "scraper_broken")]
-    check("no admin alerts raised", not alerts, f"{len(alerts)}")
-
-    # ---------------------------------------------------------------- throughput
-    written = sum(int(e.get("written") or 0) for e in runs)
-    delivered = sum(int(e.get("delivered") or 0) for e in E
-                    if e.get("event") == "delivery_run_complete")
-    check("jobs were written", written > 0, f"{written} written")
-    conn_err = sum(1 for e in E if "Bot job-alert error" in str(e.get("message", "")))
-    check("jobs were delivered", delivered > 0,
-          f"{delivered} delivered"
-          + (f"  -- {conn_err} ConnectionErrors to the bot: check BOT_SERVICE_URL points at the "
-             f"HOST, not the container" if conn_err else ""))
-
-    if deferred:
-        # Rising deferral means the queue is losing ground -- the freshness promise erodes
-        # quietly long before anything errors.
-        h = len(deferred) // 2 or 1
-        first, second = statistics.mean(deferred[:h]), statistics.mean(deferred[h:])
-        check("backlog not growing", second <= first * 1.25 + 1,
-              f"proxied_deferred mean {first:.1f} -> {second:.1f}")
-    check("clock was not the limiter", timeboxed == 0, f"{timeboxed} timeboxed ticks")
-
-    # ---------------------------------------------------------------- output
-    width = max(len(n) for n, _, _ in checks) + 2
-    print(f"\n{'='*84}\n  SOAK REPORT  --  {dur_min:.0f} minutes, {len(S)} samples, "
-          f"{len(E)} log events\n{'='*84}")
-    failed = 0
-    for name, ok, detail in checks:
-        if not ok:
-            failed += 1
-        print(f"  {'PASS' if ok else 'FAIL'}  {name:<{width}} {detail}")
-    print(f"{'='*84}")
-    print(f"  {len(checks)-failed}/{len(checks)} passed"
-          + ("" if not failed else f"   -- {failed} FAILED, read those before drawing conclusions"))
-    print("\n  Not measured on purpose: absolute CPU timings. This ran native amd64 and the "
-          "server is\n  Ampere arm64, so those numbers would not transfer.")
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--run-dir", required=True)
+    args = parser.parse_args(argv)
+    try:
+        result = evaluate(Path(args.run_dir))
+    except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        print(f"INVALID SOAK EVIDENCE: {exc}")
+        return 2
+    checks = result["checks"]
+    failed = sum(not passed for _, passed, _ in checks)
+    duration = number(result["samples"][-1], "elapsed_min")
+    print(f"SOAK REPORT - {duration:.1f} minutes, {len(result['samples'])} samples")
+    for name, passed, detail in checks:
+        print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
+    counters = result["counters"]
+    print("\nObserved pipeline counters")
+    print("  intake={received:.0f} enqueued={enqueued:.0f} sends={sent:.0f} "
+          "telegram_delivered={telegram_delivered:.0f} "
+          "synthetic_delivered={synthetic_delivered:.0f} "
+          "provider_requests={provider_requests:.0f} provider_errors={provider_errors:.0f}"
+          .format(**counters))
+    print("  Telegram retries={retries:.0f} rate_limits={rate_limited:.0f} "
+          "abandoned={abandoned:.0f} stale_drops={stale}".format(**counters))
+    print(f"  feed events={dict(result['events']['feed'].most_common(15))}")
+    print(f"  bot events={dict(result['events']['bot'].most_common(15))}")
+    print(f"\n{len(checks) - failed}/{len(checks)} checks passed")
     return 1 if failed else 0
 
 

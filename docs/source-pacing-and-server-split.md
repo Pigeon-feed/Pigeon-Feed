@@ -1,7 +1,14 @@
 # Source pacing, and splitting the browser sources onto a second server
 
-Two related things. First, how every source is scheduled now and why it changed. Second, the
-plan for moving the headed-browser sources to a second OCI box when they are ready.
+> **Historical pacing record:** the tick/batch architecture in Part 1 was replaced on
+> 2026-09-20. The production-intended runtime is now the
+> [continuous source dispatcher](continuous-source-dispatcher.md): durable one-page/detail work,
+> one shared request pool, fixed persisted route contracts, and one writer. The measurements below
+> explain why bursts were removed, but its tick tables and adaptive-capacity language are no longer
+> operational configuration. The server-split discussion remains background only.
+
+Two related things. First, the historical pacing design and why it changed. Second, the plan for
+moving isolated sources to a second OCI box when they are ready.
 
 ---
 
@@ -108,6 +115,13 @@ Every board tick now logs `board_tick_backlog`:
 ```
 
 `status: behind` logs at WARNING. If it stays behind, raise `ATS_MAX_BOARDS_PER_RUN`.
+
+Under the continuous dispatcher each unit is one claimed board, so `batch` is the number of boards
+the unit claimed (normally 1), not `ATS_MAX_BOARDS_PER_RUN`. `due_total` counts only due boards
+that are not leased, because a leased board is already being worked. With one board per unit the
+queue is `behind` whenever more than one board is due, so the WARNING is rate-limited to one per
+minute per kind; repeats inside that minute log at DEBUG and the next WARNING carries
+`suppressed_since_last_warning`.
 
 A backlog is not always wrong. While the registry warms up, every board sits on the 3-hour
 `new` tier and the queue is *meant* to be behind — boards drain oldest-first and settle into

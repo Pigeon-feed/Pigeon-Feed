@@ -155,7 +155,7 @@ def dedup_key(title, company, location="", experience=None):
     of them differ in seniority. Every one is a city suffix or punctuation.
 
     THE TIME COMPONENT is in `db.dedup_and_ledger`, not here: a key seen again within
-    `LEDGER_GAP_DAYS` (21) is a repost and dropped; seen again after that it is a new hiring
+    `LEDGER_GAP_DAYS` (45) is a repost and dropped; seen again after that it is a new hiring
     cycle and delivered as fresh.
 
     `location` and `experience` are accepted and DELIBERATELY IGNORED. Keeping them in the

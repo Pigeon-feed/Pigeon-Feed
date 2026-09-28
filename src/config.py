@@ -90,6 +90,15 @@ def _flag(name, default="0"):
     return os.getenv(name, default) == "1"
 
 
+def _float_env(name, default):
+    """Like _int_env: empty or unparseable means the default."""
+    raw = (os.getenv(name) or "").strip()
+    try:
+        return float(raw) if raw else float(default)
+    except (TypeError, ValueError):
+        return float(default)
+
+
 def _secret(prod_name, dev_name):
     """Pick the dev or prod variant of a credential."""
     return os.getenv(dev_name) if _DEV else os.getenv(prod_name)
@@ -126,6 +135,10 @@ class Config:
     _current_api_key_index = 0
 
     MONGO_URI = _secret("MONGO_URI", "MONGO_URI_DEV")
+    # A connected socket that stops making progress must not hold the dispatcher's single
+    # ingest writer forever.  This is deliberately a code-owned runtime contract, not a
+    # production-only environment tuning knob.
+    MONGO_SOCKET_TIMEOUT_MS = 20_000
     TELEGRAM_BOT_TOKEN = _secret("TELEGRAM_BOT_TOKEN", "TELEGRAM_BOT_TOKEN_DEV")
     TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
@@ -162,6 +175,22 @@ class Config:
     # Local SQLite: the board catalog plus live polling state, and the listing queue.
     # MUST sit on a Docker volume in prod, or a redeploy wipes the schedule.
     REGISTRY_DB_PATH = os.getenv("REGISTRY_DB_PATH", "data/registry.db")
+    # Permanent occupation-card memory has a separate connection/lock and must live on the
+    # persistent OCI volume in production (set this to /app/data/occupation_cards.db there).
+    OCCUPATION_CARD_LIBRARY_PATH = os.getenv(
+        "OCCUPATION_CARD_LIBRARY_PATH", "data/occupation_cards.db"
+    )
+    OCCUPATION_CARD_LIBRARY_BACKUP_PATH = os.getenv(
+        "OCCUPATION_CARD_LIBRARY_BACKUP_PATH", "data/backups/occupation_cards.db"
+    )
+    OCCUPATION_CARD_LIBRARY_MIN_FREE_MB = _int_env(
+        "OCCUPATION_CARD_LIBRARY_MIN_FREE_MB", 2048
+    )
+    # A production-empty registry is exceptional and must be explicitly authorized once.
+    # Development/test databases are intentionally disposable, so they opt in by default.
+    REGISTRY_ALLOW_COLD_RECOVERY = _flag(
+        "REGISTRY_ALLOW_COLD_RECOVERY", "1" if _DEV else "0"
+    )
     METRICS_PORT = _int_env("METRICS_PORT", 9109)          # Prometheus port Alloy scrapes
     LOG_LEVEL = logging.DEBUG if os.getenv("LOG_LEVEL") == "DEBUG" else logging.INFO
 
@@ -188,23 +217,32 @@ class Config:
     # JOBSPY_ENABLED / JOBSPY_DELIVER with the other two boards. See src/sources/naukri.py.
 
     WELLFOUND_ENABLED = _flag("WELLFOUND_ENABLED")
+    # Independent shadow switch: fetch and validate the source contract without writing jobs.
+    WELLFOUND_FETCH_ONLY = _flag("WELLFOUND_FETCH_ONLY")
     WELLFOUND_DELIVER = _flag("WELLFOUND_DELIVER")
+    # Where Wellfound requests leave from (2026-09-28).
+    #   "direct" (default): the server IP, one start per WELLFOUND_START_GAP_S, as before.
+    #   "phone": a healthy phone from the proxy pool, charged ONLY to that phone's "wellfound"
+    #       budget in PHONE_BOARD_HOURLY_BUDGET (never to LinkedIn or Naukri), and paced per
+    #       phone at WELLFOUND_START_GAP_S.  With no healthy phone the work waits and a
+    #       no_attempt is recorded; it never falls back to the server IP.
+    WELLFOUND_ROUTE = (os.getenv("WELLFOUND_ROUTE") or "direct").strip().lower()
 
     # RSS discovery (Google Alerts -> pending -> enrichment). The one source ON by default.
     RSS_ENABLED = _flag("RSS_ENABLED", "1")
 
     # Global kill switch for the delivery worker, the single component that pushes to the bot.
     DELIVERY_ENABLED = _flag("DELIVERY_ENABLED")
-
-    # Groq fallback for titles the category rules cannot place. OFF to spare shared quota.
-    CATEGORY_LLM = _flag("CATEGORY_LLM")
+    # Jobs per POST to the bot. The bot accepts a batch job by job; a 900-job POST took 85 s at
+    # 30 ms Mongo latency (Section F replay, 2026-09-28), past post_job_alerts' 60 s timeout, so
+    # the feed marked an accepted batch as failed and re-sent it. 100 jobs is ~10 s.
+    DELIVERY_POST_BATCH_SIZE = max(1, _int_env("DELIVERY_POST_BATCH_SIZE", 100))
 
     # When a job's TITLE says nothing technical, require its job-description PROSE to NAME a
     # technology before the job is kept. OFF by default and shadow-counted first: `extra` is
     # only the first 400 chars of the description, so the honest drop rate has to be observed
     # in `pipeline_ingest_complete` (`prose_only_keeps` vs `prose_only_no_tech_name`) before
     # this is flipped. Applies to prose sources only (Indeed / LinkedIn / Naukri).
-    CATEGORY_PROSE_STRICT = _flag("CATEGORY_PROSE_STRICT")
 
     # Atlas storage projection alert (admin-only).
     CAPACITY_ALERT_ENABLED = _flag("CAPACITY_ALERT_ENABLED", "1")
@@ -231,31 +269,179 @@ class Config:
 
     # =========================================================================
     # 5. SOURCE PACING                                                (constants)
-    # Every source is a small tick draining a bounded batch; throughput is tick x batch.
-    # Raise the BATCH as a catalog grows, never the tick: a long tick collects a whole
-    # window of due work and fires it at once, which is what caused the CPU spikes.
+    # Structured sources normally run through one continuous dispatcher.  The old tick/batch
+    # constants below remain for the manual harness and the explicit DISPATCHER_ENABLED=0
+    # rollback path; they are not production throughput controls while the dispatcher is on.
     # =========================================================================
+    # One long-lived dispatcher owns every structured-source request.  These are hard safety
+    # envelopes from the A22 replay, not throughput targets and not delivery-volume limits.
+    DISPATCHER_ENABLED = True
+    DISPATCH_MAX_REQUESTS = 32
+    DISPATCH_GLOBAL_START_GAP_S = 0.05
+    DISPATCH_DIRECT_REQUESTS_PER_SECOND = 5.95
+    DISPATCH_RESULT_HANDOFF = 2
+    DISPATCH_ATS_HOST_INFLIGHT = 4
+    DISPATCH_LEVER_HOST_INFLIGHT = 2
+    DISPATCH_AGGREGATOR_HOST_INFLIGHT = 2
+    WELLFOUND_START_GAP_S = 30.0
+    DISPATCH_HOST_START_GAP_S = 0.25
+    DISPATCH_WORKDAY_TENANT_INFLIGHT = 1
+    # Share of LinkedIn's per-phone budget always kept for search pages, even when detail pages
+    # have a large backlog (search produces the detail work; without it LinkedIn stalls).
+    DISPATCH_LINKEDIN_SEARCH_FLOOR_SHARE = 0.05
+    DISPATCH_PHONE_ALLOCATION_REFRESH_S = 10.0
+    # Hourly starts ONE phone may spend on ONE board (2026-09-28).  Each site blocks on its own
+    # rule, so each budget is independent; one board's traffic never takes another board's
+    # budget.  The only per-phone rules shared by all boards are physical: one request in
+    # flight and the JOBSPY_PROXY_PACE_SECONDS start gap.  These are safety ceilings; the
+    # adaptive rate below backs off under them.
+    #   linkedin  404: LinkedIn refuses BURSTS (the start gap handles that); no per-IP hourly
+    #                  wall has been measured.  404 is what LinkedIn got before (475 minus
+    #                  Naukri's share), kept until LinkedIn's own limit is measured.  Split into
+    #                  search and detail by observed detail debt, with the search floor above.
+    #   naukri     71: Naukri refuses CUMULATIVE volume per IP (trouble above ~1,200/h on one
+    #                  IP).  Production needs ~41/h per phone; 71 is that plus headroom.  The
+    #                  PROXY_SITE_HOURLY_CAP 300/h rolling cap still holds as a hard backstop.
+    #   wellfound 120: one start per WELLFOUND_START_GAP_S (30 s), the server IP's pace today.
+    #                  Used only when WELLFOUND_ROUTE=phone.
+    # A board with no entry (or 0) gets no phone starts.  A plain constant on purpose (like
+    # PROXY_SITE_HOURLY_CAP): a safety ceiling changes through review, not Vault.
+    PHONE_BOARD_HOURLY_BUDGET = {"linkedin": 404.0, "naukri": 71.0, "wellfound": 120.0}
+    # A (phone, board) bucket holds at most this many seconds of its hourly rate, so a phone
+    # that was idle cannot fire a whole hour of requests at once.  300 s = 5 minutes.
+    PHONE_BUDGET_BURST_S = 300.0
+    # Adaptive rate inside each (phone, board) budget (AIMD): the rate starts at the budget; a
+    # block cuts it hard, a transport error cuts it a little, and a quiet healthy period grows
+    # it back slowly.  It NEVER goes above the budget: the budget is the ceiling from the site's
+    # limits; the controller only backs off below it.  State is in memory (like the proxy
+    # pool's health); a restart starts every rate at its budget.
+    # A block / 429 / captcha multiplies the rate by this (halve).
+    PHONE_RATE_BLOCK_FACTOR = 0.5
+    # A transport error or timeout multiplies the rate by this.  Milder than a block: a dropped
+    # mobile link says little about the site's opinion of the IP.
+    PHONE_RATE_ERROR_FACTOR = 0.7
+    # The rate never falls below this share of the budget, so a phone keeps probing and can
+    # recover.  (Long rests after a block are the proxy pool's per-board cooldown, not this.)
+    PHONE_RATE_FLOOR_SHARE = 0.10
+    # Growth: after this many seconds with no cut, each successful request with a healthy
+    # latency adds PHONE_RATE_GROW_STEP_SHARE x budget, then waits the interval again.
+    # 10% per 10 minutes: from the floor back to the full budget takes about 90 minutes.
+    PHONE_RATE_GROW_INTERVAL_S = 600.0
+    PHONE_RATE_GROW_STEP_SHARE = 0.10
+    # "Healthy latency": the phone's latency average (EWMA) is at or below this.  Mobile links
+    # measured 1.2-4 s per request; above 5 s the link is struggling, so the rate does not grow.
+    PHONE_RATE_HEALTHY_LATENCY_S = 5.0
+    # Weight of the newest sample in the per-phone latency average.  0.3 = the same average the
+    # proxy pool uses for phone selection.
+    PHONE_LATENCY_EWMA_ALPHA = 0.3
+    # The phone start gap becomes max(JOBSPY_PROXY_PACE_SECONDS, latency average), capped here,
+    # so a slow link is not pushed at the fast-link pace.
+    PHONE_GAP_LATENCY_MAX_S = 30.0
+    # Loop sleep when nothing is waiting on a timer.  It used to be 0.01 but was clamped to
+    # 0.05 in code; the per-lane idle backoff below is what really stops idle polling.
+    DISPATCH_IDLE_SLEEP_S = 0.05
+    # A lane whose claim came back empty is not claimed again for this long.  Without it the
+    # broker ran ~233 SQLite claim transactions per second while idle (load lab).  New work on
+    # an idle lane starts at most this much later.  Kill switch: 0 = claim on every pass.
+    DISPATCH_IDLE_LANE_BACKOFF_S = _float_env("DISPATCH_IDLE_LANE_BACKOFF_S", 1.0)
+    # Selections per broker pass.  One start per pass let a refused lane head (route full, start
+    # gap not due) end the pass while other lanes could start (load lab cold start: 10.4k ->
+    # 16-17k units/h).  0 = automatic (2 x number of lanes); 1 = the old single start.
+    DISPATCH_MULTI_START_ATTEMPTS = _int_env("DISPATCH_MULTI_START_ATTEMPTS", 0)
+    # Lever boards page through a durable board-scan generation (one page per unit, streamed
+    # India filter), like SmartRecruiters.  The code compared against "le" while Lever's code is
+    # "lv", so Lever always took the one-unit path that holds every page in memory.  Kill
+    # switch: 0 restores that path exactly.
+    DISPATCH_LEVER_PAGED = _flag("DISPATCH_LEVER_PAGED", "1")
+    # Lane selection.  "wfq": weighted fair queueing on each lane's virtual finish (one unit =
+    # cost 1, so shares follow lane weights).  "deadline": the old rule, earliest deadline first,
+    # which let every overdue board/detail unit beat every scan unit (scan units carry a future
+    # expiry) and pinned scan lanes at their service-gap floors.  Kill switch: "deadline".
+    DISPATCH_SELECTOR = (os.getenv("DISPATCH_SELECTOR") or "wfq").strip().lower()
+    # Scan/board-page work expiring within this many seconds may jump the WFQ order, at most on
+    # every other pick.  0 = off (default): never exercised by the load lab, and after a cold
+    # start many generations expire together.
+    DISPATCH_URGENT_EXPIRY_S = _float_env("DISPATCH_URGENT_EXPIRY_S", 0.0)
+    # How often the dispatcher samples host CPU (busy, steal) from /proc/stat.
+    DISPATCH_HOST_CPU_SAMPLE_S = 15.0
+    DISPATCH_DECODED_BYTES = 32 * 1024 * 1024
+    # One streamed Ashby board visit.  It used to reserve all 32 MiB, so it could only start
+    # when nothing else held bytes and one waiting Ashby board stalled every ATS vendor.  The
+    # stream charges its working buffer plus retained India rows against this cap.
+    DISPATCH_ASHBY_DECODED_BYTES = 8 * 1024 * 1024
+    # Units that could not get bytes wait here, outside their lane, so the lane keeps claiming
+    # other work.  After the hold delay the oldest waiter gets the next free bytes, so a large
+    # unit cannot starve behind a stream of small ones.
+    DISPATCH_LANE_BYTE_WAITERS = 2
+    DISPATCH_BYTE_HOLD_AFTER_S = 2.0
+    # Board claims hold a 300 s lease that nothing renews.  A unit still waiting for bytes after
+    # this long gives its claim back (the board stays due and is claimed again), so its lease
+    # can never expire while it waits and cause a second, duplicate fetch of the same board.
+    DISPATCH_BYTE_WAITER_MAX_S = 240.0
+    # Writer CPU duty (2026-09-27 load lab + review).  The duty used to be measured with
+    # time.process_time(), i.e. the whole process: fetch threads, broker and pusher CPU made the
+    # writer sleep too, capping the feed at ~4.5k units/h.  "thread" measures the writer's own
+    # CPU.  0.15 is deliberately below the lab's 0.25: most of the gain is the clock, and the OCI
+    # host is burstable (steal).  Kill switches: CLOCK=process and DUTY=0.10 restore the old rule.
+    DISPATCH_PROCESSOR_CPU_CLOCK = (os.getenv("DISPATCH_PROCESSOR_CPU_CLOCK") or "thread").strip()
+    DISPATCH_PROCESSOR_CPU_DUTY = _float_env("DISPATCH_PROCESSOR_CPU_DUTY", 0.15)
+    # Whole-process backstop: the writer slows down while the feed process as a whole used more
+    # than this many CPU-seconds per second over the last minute.  0 = off.
+    DISPATCH_PROCESS_CPU_CEILING = _float_env("DISPATCH_PROCESS_CPU_CEILING", 0.5)
+    DISPATCH_PROCESS_CPU_WINDOW_S = 60.0
+    # Source health (the Mongo `source_health` doc) is written at most this often per source
+    # while nothing changes.  A failure, or any change of (ok, outcome), is written at once, so the
+    # breaker streak is unchanged.  Saves one Mongo upsert per unit.  0 = write every unit.
+    DISPATCH_HEALTH_COALESCE_S = _float_env("DISPATCH_HEALTH_COALESCE_S", 30.0)
+    # How long the broker may block handing a finished fetch to a busy writer.  It blocked
+    # 0.1 s per finished unit, which stalled every start 13-50% of the time in the load lab.
+    # 0 = never block (retry on the next pass).  Kill switch: 0.1.
+    DISPATCH_HANDOFF_PUT_TIMEOUT_S = _float_env("DISPATCH_HANDOFF_PUT_TIMEOUT_S", 0.0)
+    # A fetch that raises (a parser bug, an unexpected payload) used to release its unit with
+    # no backoff, so the same unit was claimed and failed again at the route limit (load lab:
+    # one page 336 times in 8.5 minutes).  With this ON the unit alone backs off and counts an
+    # attempt; the provider breaker is not charged for our own exception.  Kill switch: 0.
+    DISPATCH_FETCH_ERROR_BACKOFF = _flag("DISPATCH_FETCH_ERROR_BACKOFF", "1")
+    DISPATCH_FETCH_ERROR_BOARD_BASE_S = 60
+    DISPATCH_FETCH_ERROR_BOARD_MAX_S = 3600
+    DISPATCH_FETCH_ERROR_ALERT_ATTEMPTS = 8
+    PROVIDER_BREAKER_EVIDENCE_WINDOW_S = 300
+    JOBSPY_CATCHUP_MAX_HOURS = 14 * 24
+
     # ats: 80 x 720 ticks = 57,600 board-fetches/day against ~37,900 boards, so the
     # 24h floor has ~1.5x headroom. The old 38,400/day left 1.4% and would have broken
     # silently as the catalog grew.
     ATS_TICK_MINUTES = 2.0
     ATS_MAX_BOARDS_PER_RUN = 80
     ATS_FETCH_WORKERS = 8
+    ATS_DETAIL_UNITS_PER_TICK = 80
 
     # workday is ~76 boards, not ~37,900. A longer tick is fine because the batch is small.
     WORKDAY_TICK_MINUTES = 10.0
     WORKDAY_MAX_BOARDS_PER_RUN = 8
     WORKDAY_FETCH_WORKERS = 4
+    WORKDAY_DETAIL_UNITS_PER_TICK = 80
+    # Completeness rail, not a target depth. Workday pagination stops at the reported total or
+    # an empty/short page; this only protects against a broken tenant that paginates forever.
+    WORKDAY_MAX_PAGES_PER_BOARD = 50
 
     # niche: ~370 listing pages tiered between 1h and 24h works out to ~4,000 requests/day.
     NICHE_TICK_MINUTES = 2.0
     NICHE_MAX_TARGETS_PER_TICK = 8
-    # Cutshort's date lives on each job's own page, so it costs one GET per job.
-    NICHE_CUTSHORT_DETAIL_PER_TICK = 3
+    # One request per tick is reserved for a candidate query so a mature queue cannot starve
+    # coverage discovery. This limits source requests only; it never caps matched jobs.
+    NICHE_PROBE_TARGETS_PER_TICK = 1
+    # Cutshort's official listing JSON carries native identity, clocks, and duties.  Routine
+    # detail calls are therefore zero; this legacy knob remains accepted but unused.
+    NICHE_CUTSHORT_DETAIL_PER_TICK = 0
+    NICHE_CUTSHORT_MAX_PAGES = 80
+    # Live 30-vs-100 comparisons on 2026-09-22 found identical-or-better fresh-ID
+    # recall at 100 with roughly two-thirds fewer requests.  This is code-owned so a
+    # deployment cannot silently override the measured contract.
+    NICHE_UNSTOP_PAGE_SIZE = 100
 
-    # jobspy: one target per (term x location x site), with SEPARATE budgets because the two
-    # halves consume different resources. Indeed costs only time; LinkedIn and Naukri share one
-    # phone, serially.
+    # Legacy/manual JobSpy batch settings. Production claims Indeed independently from the two
+    # phone providers and schedules each page/detail as one durable dispatcher work unit.
     #
     # The full matrix is 792 targets (264 indeed + 528 proxied) at a 2h floor. Coverage is set
     # by the product requirement, NOT by a guess about the phone -- an earlier version shrank
@@ -274,14 +460,11 @@ class Config:
     # Raised 18 -> 20 on 2026-08-07: the LinkedIn harvest added five terms to the shared matrix
     # (sap abap, servicenow developer, mainframe developer, technical writer, golang developer),
     # which is 60 more Indeed targets -- 588 in all, past what 18/tick could serve at 1h. The
-    # terms are shared by design and depth on Indeed is free, so the headroom is bought rather
-    # than the coverage cut: 20 calls is 32s of a 120s tick.
-    JOBSPY_MAX_TARGETS_PER_TICK = 20         # non-proxied (indeed)
-    # A CEILING for the throttle to discover, not a target. Measured capacity through one phone
-    # was ~2 calls/min serial, so this is well above what a single device sustains -- deliberately,
-    # because the ceiling has to be high enough to be worth discovering once the second phone is
-    # back and concurrency is in play. The throttle holds the real rate; `proxied_deferred` says
-    # whether this number is what is actually limiting us.
+    # terms are shared by design and depth on Indeed is free.
+    JOBSPY_MAX_TARGETS_PER_TICK = 21         # non-proxied (Indeed; 630 hot targets/hour)
+    JOBSPY_PROBE_TARGETS_PER_TICK = 2
+    # Manual-run ceiling only. The dispatcher uses the fixed persisted 475 requests/hour per
+    # healthy phone contract above; it has no adaptive restart ramp.
     #
     # NB since LinkedIn moved to its own client this number is usually NOT the binding
     # constraint -- the tick's wall-clock guard is. A LinkedIn target costs 2 search requests
@@ -291,7 +474,7 @@ class Config:
     # BUDGET refused, `jobspy_tick_timeboxed` counts work the CLOCK refused. If the logs show the
     # clock binding while the throttle sits at 1.0, the lever is proxy latency or concurrency --
     # raising this number would change nothing.
-    # A CEILING for the throttle to discover, not a rate. Sized so extra phones actually pay:
+    # Sized so the legacy/manual harness can use extra phones:
     # the pace is per phone, so N devices are N x 37.5 requests/minute, and at 5 requests per
     # target three phones can serve ~34 targets in the 90s wall-clock guard. A ceiling below
     # that would silently cap the benefit of adding a device.
@@ -301,7 +484,7 @@ class Config:
     #     2         75         20.0           1.52h              2.10h   ok
     #     3        112         33.6           0.90h              1.48h   ok
     #
-    # The guard, not this number, is what actually stops a tick overrunning.
+    # Production has no whole-source wall-clock guard; failed work returns to its durable queue.
     JOBSPY_PROXIED_PER_TICK = 34
 
     # How late a tick may start and still run, as a multiple of its own interval.
@@ -343,9 +526,9 @@ class Config:
     POLL_SLOW_H = 12.0         # HPS 2: stale but not dead
     POLL_FLOOR_H = 24.0        # HPS 1: floor cadence
     POLL_NEW_H = 3.0           # probation, before a board has been judged
-    POLL_DORMANT_H = 168.0     # 7d: alive but never yields India jobs
+    POLL_DORMANT_H = 20.0      # observation deadline: never leave a live board unseen >20h
     POLL_PROBATION_CHECKS = 3    # empty-India checks before a board goes dormant
-    POLL_MAX_BOARD_FAILURES = 8  # consecutive errors before a board is deactivated
+    POLL_MAX_BOARD_FAILURES = 8  # legacy compatibility; failures no longer own membership
 
     # Reconcile SQLite from the Mongo catalog, so a BigQuery refresh propagates with no manual
     # step. Fingerprint-gated, so the heavy diff runs only when the catalog actually changed.
@@ -364,9 +547,9 @@ class Config:
     # SmartRecruiters server-side India scope: "in" pages ~670 instead of ~5,700 on a big
     # board. "" fetches unscoped and lets is_india() filter it (complete, far more requests).
     ATS_SR_COUNTRY = "in"
-    # Caps the SmartRecruiters per-posting JD fetch (an N+1, each sleeping 0.2-0.6s).
-    # Postings past the budget keep their structured experienceLevel, just no JD fallback.
-    ATS_SR_MAX_DETAIL_FETCHES = 40
+    # Legacy compatibility only. SmartRecruiters details are now durable work units governed by
+    # ATS_DETAIL_UNITS_PER_TICK and no longer truncate after the first N postings on a board.
+    ATS_SR_MAX_DETAIL_FETCHES = 0
 
     # JobSpy's own recency filter, in hours. Sized to the pace tier with a safety factor: a small
     # window returns few rows, which means fewer pages, which is both faster to detect AND less
@@ -395,7 +578,7 @@ class Config:
     # the server IP is a fixed datacenter address, and getting it flagged costs us the source with
     # no way to rotate. Turned on only for measurement from a residential/mobile line, where the
     # IP is already dynamic -- which is how the dev harness tests these two boards.
-    JOBSPY_ALLOW_DIRECT = False
+    JOBSPY_ALLOW_DIRECT = _flag("JOBSPY_ALLOW_DIRECT", "0")
 
     # --- LinkedIn, our own client (src/sources/linkedin.py) ---
     # There is no "fall back to python-jobspy" switch, on purpose. jobspy reads the same guest
@@ -449,27 +632,6 @@ class Config:
     # carries the description, the experience range and an exact posting timestamp, so this
     # source has no second stage to budget.
 
-    # --- Embedding (src/pipeline/embed.py) ---
-    # THE SINGLE SOURCE OF TRUTH FOR THE MODEL, and it is deliberately here rather than in the
-    # module that uses it.
-    #
-    # Job vectors are written by the feed; the user's `interest_vector` is written by the BOT.
-    # They are compared by cosine similarity, so they must come from the SAME model -- two
-    # models means two different vector spaces and a similarity number that looks perfectly
-    # valid while meaning nothing. That is not hypothetical: the feed moved to bge-small on
-    # 2026-08-09 while the bot was still on MiniLM, and semantic matching (40% of the score)
-    # was silently comparing across spaces until it was caught.
-    #
-    # The bot mirrors these three values in its own config, and a re-embedding tool reads them
-    # from here rather than carrying its own copy. Change the model in ONE place, in BOTH repos,
-    # and re-run the tool -- never inline a model name at a call site.
-    EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
-    EMBEDDING_DIM = 384
-    # BGE is ASYMMETRIC. A job posting is a PASSAGE and is embedded bare. The thing doing the
-    # searching -- a user's profile, a typed query -- carries this prefix. Getting it wrong does
-    # not raise; it returns a valid-looking vector that simply matches worse.
-    EMBEDDING_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
-
     # --- Second-chance detail enrichment (src/pipeline/enrich_detail.py) ---
     # LinkedIn publishes the experience only in the job description, one extra request per job.
     # When a phone is slow or benched mid-tick those rows are written unplaced, and the scorer
@@ -481,7 +643,6 @@ class Config:
     DETAIL_ENRICH_MINUTES = 4          # how often the sweep runs
     # How long delivery waits for that sweep before sending a job unplaced. A GRACE PERIOD, not
     # a gate: past it the job goes anyway, because being early is this source's whole value.
-    DELIVER_DETAIL_GRACE_MINUTES = 20
 
     # --- Proxy health (src/sources/proxy_pool.py) ---
     # Consecutive failures before a proxy is benched, and how long it sits out. A block earns a
@@ -504,19 +665,8 @@ class Config:
     # Rotation is manual and disruptive during the day, so this must not fire lightly.
     PROXY_BLOCK_ALERT_RUNS = 5
 
-    # --- Adaptive throttle: finds what the phones actually tolerate ---
-    # Starts at half the configured proxied budget and ramps up while nothing blocks. Starting
-    # low is deliberate: overshooting flags a personal phone's IP for an hour, undershooting
-    # only means a slower sweep. `proxy_throttle_up/down` in the logs is the answer to "how much
-    # can the phones take?", which nothing measures today.
-    PROXY_THROTTLE_START = 0.5
-    PROXY_THROTTLE_FLOOR = 0.15      # never drop below ~1 proxied call per tick
-    PROXY_THROTTLE_RAMP_TICKS = 5    # clean ticks in a row before nudging the rate up
-    # Share of a tick's proxied calls that may fail before the throttle halves. Measured
-    # 2026-08-05: a healthy phone loses ~1 call in 20, a degraded one loses 5 in 12 and then 12
-    # in 12, so a third is comfortably above normal noise and well below a real outage.
-    PROXY_ERROR_BACKOFF_RATE = 0.34
-    # Proxied requests in flight at once, scaled down by the throttle. Measured on one phone:
+    # Proxied requests are fixed-rate and one-at-a-time per healthy phone. Provider/route/device
+    # failures cool only their proven scope in the durable registry; there is no shared ramp.
     # concurrency 2 roughly doubled throughput with no errors on a good link, and LinkedIn issued
     # no block at any level up to 6. The risk is the LINK, not the board, which is why the
     # throttle narrows this the moment the error rate climbs.
@@ -534,7 +684,7 @@ class Config:
     # =========================================================================
     # A key seen again within this gap is a continuous repost and is dropped. Seen again
     # after a longer gap, it is a new hiring cycle and is delivered as fresh.
-    LEDGER_GAP_DAYS = 21
+    LEDGER_GAP_DAYS = 45
     SEEN_TTL_DAYS = 60       # forget a key not seen for this long
 
     # =========================================================================

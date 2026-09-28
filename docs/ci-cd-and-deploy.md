@@ -46,8 +46,11 @@ missing. This guards against the class of bug where a dep (historically `fastemb
 2. **build-push** (`needs: test`) — QEMU + Buildx build a **`linux/arm64`** image (the OCI box is
    Ampere/ARM) and push `:latest` + `:<sha>` to **GHCR** (`ghcr.io/pigeon-feed/pigeon-feed`),
    with GitHub Actions layer cache.
-3. **deploy** (`needs: build-push`) — SSH to the OCI box (`appleboy/ssh-action`), `docker login`
-   GHCR, `docker compose pull`, `docker compose up -d --remove-orphans`, prune, then a
+3. **deploy** (`needs: build-push`) — SSH to the OCI box (`appleboy/ssh-action`), discover the
+   exact named volume mounted at `/app/data` on the live `pigeon_feed` container, run SQLite
+   `quick_check` plus required-table checks inside that container, export the resolved physical
+   volume name, then `docker compose pull` and `docker compose up -d --remove-orphans`. A missing,
+   anonymous, or corrupt registry blocks replacement. After recreation it runs the
    **health gate**: poll `http://127.0.0.1:9109/metrics` up to 30× / 10s (~5 min) — the same
    endpoint Alloy scrapes, because `docker inspect`'s `.State.Health.Status` reads empty on this
    host. Failure dumps the last 80 log lines and exits 1.
@@ -130,12 +133,15 @@ volumes:
   - registry_data:/app/data     # persist the SQLite board registry across redeploys
 volumes:
   registry_data:
+    external: true
+    name: ${REGISTRY_VOLUME_NAME:-pigeon_feed_registry_data}
 ```
 
-The named `registry_data` volume mounts at `/app/data`, where `registry.db` lives. **Without it a
-redeploy wipes the board polling state.** It's recoverable (the box re-bootstraps from the Mongo
-catalog when the registry is empty), but that re-warms the whole poll schedule — so the volume is
-required, not optional. See [registry-and-scheduler](./registry-and-scheduler.md).
+The external named volume mounts at `/app/data`, where `registry.db` lives. Routine deploys derive
+`REGISTRY_VOLUME_NAME` from the running container, so changing the compose project name cannot
+silently create an empty replacement. A true cold recovery is deliberately manual: create the
+volume, bootstrap from the durable catalogs, validate counts/integrity, then deploy. Local compose
+users must create the default once with `docker volume create pigeon_feed_registry_data`.
 
 ---
 

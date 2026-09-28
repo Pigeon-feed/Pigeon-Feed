@@ -3,8 +3,8 @@
 Polls {status: processed, delivered: false} that are still FRESH (posted within
 MAX_DELIVER_AGE_HOURS), posts each once via BotClient, marks delivered, paced.
 Stale/unknown-date jobs are never delivered (the freshness filter excludes them; they
-are cleaned by the TTL later). Per-user cap + fingerprint dedup live on the BOT side
-(Stage H). Gated by DELIVERY_ENABLED (default OFF).
+are cleaned by the TTL later). Role semantics run asynchronously on the bot through cached
+hosted providers. Gated by DELIVERY_ENABLED (default OFF).
 """
 import time
 from datetime import datetime, timezone, timedelta
@@ -62,21 +62,34 @@ def deliver_pending(db=None, client=None, max_deliver: Optional[int] = None,
     # the pipeline no longer PRODUCES low_signal/likely_ghost (ghost retired, framework §9.5) — so
     # this gate now only filters LEGACY docs; per-user quality is the bot's source_bar.
     t0 = time.perf_counter()
-    # A job still OWED its description is held back briefly. Its experience is unknown, and the
-    # bot's scorer reads unknown as MATCH-ALL -- so sending it now means a fresher and a
-    # ten-year engineer both receive it, and one of them opens something out of their league.
-    # The enrichment sweep runs every few minutes, so the wait is short.
-    #
-    # It is a GRACE PERIOD, not a gate: past it the job is delivered anyway, unplaced. Being
-    # slightly less well targeted beats never being sent, and this source's whole value is being
-    # early. `$or` keeps every doc that never owed anything (detail_status missing or null).
-    grace = now - timedelta(minutes=float(getattr(Config, "DELIVER_DETAIL_GRACE_MINUTES", 20)))
-    deliverable_q = {"status": "processed", "delivered": {"$ne": True},
-                     "published_time": {"$gte": cutoff},
-                     "quality_tier": {"$ne": "low_signal"},
-                     "$or": [{"detail_status": {"$ne": "pending"}},
-                             {"first_seen": {"$lte": grace}},
-                             {"first_seen": {"$exists": False}}]}
+    # C11: description-grounded experience is a hard precondition, not a 20-minute grace.
+    # The continuous dispatcher normally holds these rows before Mongo ingestion. This query is
+    # the rollback safety rail for dispatcher-off mode: a still-pending row can never reach the
+    # bot merely because its enrichment route stayed unavailable for twenty minutes.
+    deliverable_q = {
+        "status": "processed", "delivered": {"$ne": True},
+        "delivery_episode_state": {"$ne": "pending"},
+        "quality_tier": {"$ne": "low_signal"},
+        "$and": [
+            {"$or": [
+                {"freshness_policy_version": {"$exists": True},
+                 "deliverable_until": {"$gte": now},
+                 "published_time": {"$lte": now + timedelta(minutes=5)}},
+                {"freshness_policy_version": {"$exists": False},
+                 "published_time": {"$gte": cutoff}},
+            ]},
+            {"$or": [
+                {"location_contract_version": {"$exists": False}},
+                {"location_contract_version": "job-location/v1",
+                 "india_eligibility": "eligible"},
+            ]},
+            {"$or": [
+                {"identity_contract_version": {"$exists": False}},
+                {"identity_status": "resolved"},
+            ]},
+            {"detail_status": {"$ne": "pending"}},
+        ],
+    }
     # Oversample, then INTERLEAVE BY SOURCE.
     #
     # Oldest-first alone let a single source own every batch: one real run was 200/200 Naukri,

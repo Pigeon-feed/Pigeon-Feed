@@ -2,7 +2,7 @@ services:
   server:
     container_name: pigeon_feed
     restart: always
-    # CI/CD: the OCI server PULLS this pre-built arm64 image (built by GitHub Actions) so it
+    # CI/CD: the OCI server PULLS this pre-built amd64 image (built by GitHub Actions) so it
     # never builds on the 1GB box. `build:` stays for local dev (`docker compose build`).
     image: ghcr.io/pigeon-feed/pigeon-feed:${IMAGE_TAG:-latest}
     build:
@@ -22,14 +22,13 @@ services:
     volumes:
       - ./temp_files:/app/temp_files
       - registry_data:/app/data     # persist the SQLite board registry across redeploys
-      # Persist the 90 MB fastembed MiniLM ONNX model. Without this every container
-      # replacement re-downloads it on the 1 GB box before the first embed sweep can run.
-      - model_cache:/app/cache
     logging:
       driver: "json-file"
       options:
-        max-size: "10m"
-        max-file: "3"
+        # ~5 MB/h at INFO in the release soak: 50 MB x 5 keeps about two days on the box
+        # (10 MB x 3 kept only ~6 hours; older lines exist only in Loki).
+        max-size: "50m"
+        max-file: "5"
 
   # Phase 3c: promtail RETIRED. Log shipping (and metrics scraping) is now handled by the
   # host-native Grafana Alloy service (/etc/alloy/config.alloy) — see feed/config.alloy.
@@ -37,5 +36,9 @@ services:
   # so there is no log-shipper container here anymore.
 
 volumes:
-  registry_data:   # named volume for the SQLite board registry (survives redeploys)
-  model_cache:     # named volume for the fastembed ONNX model (survives redeploys)
+  # The physical name is explicit and deployment discovers it from the live container before
+  # replacement.  This prevents a compose-project rename from silently creating an empty
+  # registry and discarding the scheduler's durable clocks.
+  registry_data:
+    external: true
+    name: ${REGISTRY_VOLUME_NAME:-pigeon_feed_registry_data}

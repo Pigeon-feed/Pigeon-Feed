@@ -19,7 +19,11 @@ def _fake_db(docs):
 def test_job_payload_maps_fields():
     p = job_payload({"_id": "j1", "title": "SE", "job_url": "u", "company": "Acme",
                      "category": "software", "tech_stack_must_have": ["python"],
-                     "published_time": NOW, "staffing_shell": True})
+                     "published_time": NOW, "staffing_shell": True,
+                     "retrieval_target_id": "jobspy:indeed:backend|India:1",
+                     "retrieval_query": "backend|India", "retrieval_query_kind": "keyword",
+                     "retrieval_vocabulary_version": "queries/v1",
+                     "retrieval_role_id": "query.backend", "experience_checked": True})
     assert p["id"] == "j1"
     assert p["title"] == "SE"
     assert p["tech_stack_must_have"] == ["python"]
@@ -30,6 +34,12 @@ def test_job_payload_maps_fields():
     # the run was killed at about 4%. Fixed 2026-08-14, which is what surfaced this.
     assert p["published_time"] == NOW.isoformat()
     assert p["staffing_shell"] is True
+    assert p["retrieval_target_id"] == "jobspy:indeed:backend|India:1"
+    assert p["retrieval_query"] == "backend|India"
+    assert p["retrieval_query_kind"] == "keyword"
+    assert p["retrieval_vocabulary_version"] == "queries/v1"
+    assert p["retrieval_role_id"] == "query.backend"
+    assert p["experience_checked"] is True
 
 
 def test_a_naive_published_time_still_serialises():
@@ -112,7 +122,27 @@ def test_query_targets_fresh_processed_undelivered(mocker):
     filt = db.jobs.find.call_args.args[0]
     assert filt["status"] == "processed"
     assert filt["delivered"] == {"$ne": True}
-    assert "$gte" in filt["published_time"]
+    freshness = filt["$and"][0]["$or"]
+    assert any("deliverable_until" in branch for branch in freshness)
+    legacy = next(branch for branch in freshness
+                  if branch.get("freshness_policy_version") == {"$exists": False})
+    assert "$gte" in legacy["published_time"]
+    assert "embedding_status" not in filt
+    assert "embedding_model" not in filt
+
+
+def test_payload_carries_job_type_provenance_but_no_legacy_vector_contract():
+    doc = {"_id": "j1", "job_type_raw": "2", "job_type_source": None,
+           "job_type_confidence": "unknown", "embedding_status": "done",
+           "embedding_model": "retired-local-model",
+           "embedding_version": "retired-local-vector/v1",
+           "embedded_text_version": "retired-title/v1"}
+    payload = job_payload(doc)
+    for field in ("job_type_raw", "job_type_source", "job_type_confidence"):
+        assert payload[field] == doc[field]
+    for field in ("embedding_status", "embedding_model", "embedding_version",
+                  "embedded_text_version", "embedding_b64"):
+        assert field not in payload
 
 
 def test_run_delivery_gated_off(mocker):
@@ -134,14 +164,14 @@ def test_bot_client_no_url_returns_false(mocker):
     assert BotClient().post_job_alert({"id": "x"}) is False
 
 
-class TestAJobStillOwedItsDescriptionWaitsBriefly:
+class TestAJobStillOwedItsDescriptionNeverLeavesPending:
     """A LinkedIn row whose job description a fetch tick could not reach has an UNKNOWN
     experience, and the bot's scorer reads unknown as MATCH-ALL -- so sending it immediately
     means a fresher and a ten-year engineer both receive it, and one opens something out of
     their league.
 
-    The enrichment sweep runs every few minutes, so the wait is short. It is a GRACE PERIOD, not
-    a gate: past it the job goes anyway, because being early is this source's whole value.
+    C11 makes this a hard evidence gate. Route failure may delay or expire the job, but elapsed
+    time alone can never turn unknown experience into a deliverable row.
     """
 
     def _query(self, mocker, now=NOW):
@@ -151,36 +181,23 @@ class TestAJobStillOwedItsDescriptionWaitsBriefly:
         deliver_pending(db=db, client=MagicMock(), now=now, max_age_hours=24)
         return db.jobs.find.call_args[0][0]
 
-    def test_pending_rows_are_excluded_until_the_grace_expires(self, mocker):
-        from src.config import Config
+    def test_pending_rows_are_excluded_without_an_age_escape(self, mocker):
         q = self._query(mocker)
-        clauses = q["$or"]
-        assert {"detail_status": {"$ne": "pending"}} in clauses, \
-            "a row still owed its JD must not be delivered as match-all straight away"
-        cut = next(c["first_seen"]["$lte"] for c in clauses if "first_seen" in c
-                   and "$lte" in c["first_seen"])
-        assert (NOW - cut).total_seconds() == Config.DELIVER_DETAIL_GRACE_MINUTES * 60, \
-            "grace must be the configured window"
-
-    def test_the_grace_is_not_a_gate(self, mocker):
-        """Past the window the job is delivered anyway. Slightly worse targeting beats never
-        sending it at all."""
-        q = self._query(mocker)
-        assert any("first_seen" in c and "$lte" in c["first_seen"] for c in q["$or"]), \
-            "there must be an escape clause on age, or an unenriched job is stuck forever"
+        assert q["$and"][-1] == {"detail_status": {"$ne": "pending"}}
+        assert not any("first_seen" in str(clause) for clause in q["$and"][-1:])
 
     def test_a_job_that_never_owed_anything_is_unaffected(self, mocker):
-        """Every other source sets no detail_status at all. Those docs must still deliver, so
-        the clause has to tolerate a MISSING field, not just a non-pending one."""
+        """Mongo's `$ne` deliberately matches a missing field, preserving every other source."""
         q = self._query(mocker)
-        assert {"first_seen": {"$exists": False}} in q["$or"]
+        assert q["$and"][-1] == {"detail_status": {"$ne": "pending"}}
 
     def test_the_freshness_and_quality_gates_are_untouched(self, mocker):
         q = self._query(mocker)
         assert q["status"] == "processed"
         assert q["delivered"] == {"$ne": True}
         assert q["quality_tier"] == {"$ne": "low_signal"}
-        assert "published_time" in q
+        freshness = q["$and"][0]["$or"]
+        assert all("published_time" in branch for branch in freshness)
 
 
 # ---------------------------------------------------------------- round-robin across sources

@@ -360,7 +360,8 @@ class TestSearchMatrix:
         """
         assert js.locations_for("naukri") == ["India"]
         naukri = [s for s in js.seed_specs() if s["kind"] == "naukri"]
-        assert len(naukri) == len(js.terms_for("naukri")) + 1      # + the department sweep
+        from src.sources.naukri import ALL_DEPARTMENTS
+        assert len(naukri) == len(js.terms_for("naukri")) + len(ALL_DEPARTMENTS)
 
     @pytest.mark.parametrize("site", ["indeed", "linkedin", "naukri"])
     def test_every_site_holds_the_same_freshness_floor(self, site):

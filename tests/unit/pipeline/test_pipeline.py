@@ -51,45 +51,64 @@ class _FakeDB:
 
 def _raw(**kw):
     d = dict(title="Software Engineer", url="https://x/1", company="Acme",
-             location="Bengaluru, India", source="greenhouse.io", source_tag="board", extra="")
+             location="Bengaluru, India", source="greenhouse.io", source_tag="board", extra="",
+             published=NOW - timedelta(hours=1))
     d.update(kw)
     return RawJob(**d)
 
 
 def test_writes_processed_job_with_delivery_fields():
     db = _FakeDB()
-    stats = pipeline.ingest([_raw()], source_scoped=False, db=db, now=NOW)
+    stats = pipeline.ingest([_raw()], db=db, now=NOW)
 
     assert stats["written"] == 1
     j = db.added[0]
     assert j.status == "processed"
     assert j.delivered is False
     assert j.expireAt == NOW + timedelta(days=10)         # retention cut 14 -> 10
-    assert j.category == "software engineering and development"
     assert j.source == "greenhouse.io"
     assert j.quality_tier == "verified_ats"               # greenhouse.io = ATS origin
     assert j.first_seen == NOW
 
 
+def test_retrieval_query_is_preserved_only_as_auditable_provenance():
+    db = _FakeDB()
+    pipeline.ingest([_raw(
+        retrieval_target_id="jobspy:indeed:hr generalist|India:1",
+        retrieval_query="hr generalist|India", retrieval_query_kind="keyword",
+        retrieval_vocabulary_version="queries/v1", retrieval_role_id="query.hr_generalist",
+        raw_title="People Operations Partner", raw_location="Remote - India",
+        location_source="source")], db=db, now=NOW)
+    job = db.added[0]
+    assert job.retrieval_query == "hr generalist|India"
+    assert job.retrieval_role_id == "query.hr_generalist"
+    assert job.raw_title == "People Operations Partner"
+    assert job.raw_location == "Remote - India"
+    assert not hasattr(job, "canonical_role_id"), "query origin must never label the job"
+
+
 def test_aggregator_source_is_likely_real_not_verified():
     db = _FakeDB()
     pipeline.ingest([_raw(source="indeed.com", url="https://x/agg")],
-                    source_scoped=False, db=db, now=NOW)
+                    db=db, now=NOW)
     assert db.added[0].quality_tier == "likely_real"
 
 
-def test_drops_non_tech():
+def test_keeps_non_tech():
+    """REVERSED 2026-09-04. This used to assert the job was DROPPED. The category classifier
+    was rejecting 41% of everything reaching it -- ~2,954 real jobs a day -- and a sales role
+    is supply for a sales candidate, not noise. The bot targets on the ideal-role vector now."""
     db = _FakeDB()
-    stats = pipeline.ingest([_raw(title="Sales Executive")], source_scoped=False, db=db, now=NOW)
-    assert stats["written"] == 0
-    assert stats["dropped"]["nontech"] == 1
+    stats = pipeline.ingest([_raw(title="Sales Executive")], db=db, now=NOW)
+    assert stats["written"] == 1
+    assert "nontech" not in stats["dropped"]
 
 
 def test_drops_scam():
     db = _FakeDB()
     stats = pipeline.ingest(
         [_raw(title="Software Engineer", extra="pay registration fee of rs 500")],
-        source_scoped=False, db=db, now=NOW)
+        db=db, now=NOW)
     assert stats["dropped"]["scam"] == 1
     assert stats["written"] == 0
 
@@ -99,7 +118,7 @@ def test_old_evergreen_job_no_longer_ghost_dropped():
     db = _FakeDB()
     stats = pipeline.ingest(
         [_raw(title="Software Engineer Always Hiring", published=NOW - timedelta(days=100))],
-        source_scoped=False, db=db, now=NOW)
+        db=db, now=NOW)
     assert stats["written"] == 1
     assert "ghost" not in stats["dropped"]
 
@@ -111,7 +130,7 @@ def test_dedup_drops_key_already_in_ledger():
                     experience=normalize_experience(None, "Software Engineer"))
     db = _FakeDB(existing_keys=[key])
     stats = pipeline.ingest([_raw(title="Software Engineer", company="Acme")],
-                            source_scoped=False, db=db, now=NOW)
+                            db=db, now=NOW)
     assert stats["deduped"] == 1
     assert stats["written"] == 0
     assert stats["reposts"] == 1
@@ -119,27 +138,28 @@ def test_dedup_drops_key_already_in_ledger():
 
 def test_non_deliverable_source_marks_delivered_true():
     db = _FakeDB()
-    pipeline.ingest([_raw()], source_scoped=False, deliverable=False, db=db, now=NOW)
+    pipeline.ingest([_raw()], deliverable=False, db=db, now=NOW)
     assert db.added[0].delivered is True
 
 
 def test_pending_status_when_needs_enrichment():
     db = _FakeDB()
-    pipeline.ingest([_raw()], source_scoped=False, needs_enrichment=True, db=db, now=NOW)
+    pipeline.ingest([_raw()], needs_enrichment=True, db=db, now=NOW)
     assert db.added[0].status == "pending"
 
 
-def test_source_scoped_keeps_unknown_tech_role():
+def test_an_unrecognised_role_is_written_with_no_category_at_all():
+    """`source_scoped` and the eight buckets are both gone; a job is no longer filed anywhere."""
     db = _FakeDB()
-    stats = pipeline.ingest([_raw(title="Growth Hacker")], source_scoped=True, db=db, now=NOW)
+    stats = pipeline.ingest([_raw(title="Growth Hacker")], db=db, now=NOW)
     assert stats["written"] == 1
-    assert db.added[0].category == "software engineering and development"
+    assert not hasattr(db.added[0], "category")
 
 
 def test_within_batch_url_dedup():
     db = _FakeDB()
     stats = pipeline.ingest([_raw(url="https://x/dup"), _raw(url="https://x/dup")],
-                            source_scoped=False, db=db, now=NOW)
+                            db=db, now=NOW)
     assert stats["candidates"] == 1
 
 
@@ -147,9 +167,11 @@ def test_numeric_job_type_is_coerced_not_fatal():
     # A source (e.g. Keka's numeric jobType enum) that returns job_type as an int must be
     # coerced to a safe display string, NOT crash JobSchema's strict str validation.
     db = _FakeDB()
-    stats = pipeline.ingest([_raw(job_type=2)], source_scoped=False, db=db, now=NOW)
+    stats = pipeline.ingest([_raw(job_type=2)], db=db, now=NOW)
     assert stats["written"] == 1
-    assert db.added[0].job_type == "Full-time"        # numeric code -> safe default
+    assert db.added[0].job_type is None                # unmapped enum stays unknown
+    assert db.added[0].job_types == ["unknown"]
+    assert db.added[0].job_type_confidence == "unknown"
 
 
 def test_one_malformed_job_is_skipped_not_batch_fatal():
@@ -157,9 +179,9 @@ def test_one_malformed_job_is_skipped_not_batch_fatal():
     # rest of the batch must still be written (previously a single bad job aborted the whole
     # source run and eventually tripped its circuit breaker).
     db = _FakeDB()
-    bad = _raw(url="https://x/bad", published="not-a-real-date")   # unparseable -> JobSchema raises
+    bad = _raw(url="https://x/bad", title=object())  # non-string title fails the cheap row guard
     good = _raw(url="https://x/good")
-    stats = pipeline.ingest([bad, good], source_scoped=False, db=db, now=NOW)
+    stats = pipeline.ingest([bad, good], db=db, now=NOW)
     assert stats["dropped"]["malformed"] == 1
     assert stats["written"] == 1
     assert db.added[0].job_url == "https://x/good"

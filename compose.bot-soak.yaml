@@ -1,0 +1,77 @@
+# Bot-only soak: the real bot image with real Voyage (paid key) and real Groq (13 accounts),
+# dev Telegram, and a disposable local MongoDB. No feed container: bot/tests/soak/bot_only_soak.py
+# posts real job payloads exported read-only from the dev `jobs` collection.
+#
+# REONBOARD_REQUIRED=1 rehearses the release switch: the real dev recipients are seeded as
+# old-wizard profiles (no role), so they must be paused, prompted once, and receive alerts only
+# after /preferences + "Activate alerts". The synthetic recipients are counted as re-onboarded.
+services:
+  mongo:
+    image: mongo:7
+    container_name: pigeon_bot_only_soak_mongo
+    restart: "no"
+    command: ["mongod", "--quiet", "--bind_ip_all"]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    ports:
+      - "127.0.0.1:27018:27017"
+    volumes:
+      - bot_only_soak_mongo:/data/db
+
+  bot_seed:
+    build:
+      context: ../bot
+    restart: "no"
+    env_file:
+      - ./.env
+      - ../bot/.env
+    environment: &bot_environment
+      DEVELOPMENT_MODE: "1"
+      MONGO_URI_DEV: mongodb://mongo:27017/pigeon_soak
+      DB_NAME: pigeon_soak
+      PORT_DEV: "8000"
+      METRICS_TOKEN: ""
+      OPEN_ROLE_MATCHER_MODE: enforce
+      OUTBOX_RECOVERY_ENABLED: "0"
+      SOAK_SYNTHETIC_DELIVERY_ENABLED: "1"
+      SOAK_SYNTHETIC_USER_COUNT: "48"
+      REONBOARD_REQUIRED: "1"
+      MATCHER_GROQ_QUOTA_GROUP_IDS: soak-account-01,soak-account-02,soak-account-03,soak-account-04,soak-account-05,soak-account-06,soak-account-07,soak-account-08,soak-account-09,soak-account-10,soak-account-11,soak-account-12,soak-account-13
+    depends_on:
+      mongo:
+        condition: service_healthy
+    command: ["python", "-m", "tools.seed_soak_user", "--apply", "--legacy-admins"]
+
+  bot:
+    build:
+      context: ../bot
+    container_name: pigeon_bot_only_soak
+    restart: "no"
+    cpus: 1.0
+    mem_limit: 512m
+    env_file:
+      - ./.env
+      - ../bot/.env
+    environment: *bot_environment
+    depends_on:
+      bot_seed:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 12
+    logging:
+      driver: json-file
+      options:
+        max-size: 50m
+        max-file: "5"
+
+volumes:
+  bot_only_soak_mongo:
