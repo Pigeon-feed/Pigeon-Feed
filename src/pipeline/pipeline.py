@@ -72,6 +72,23 @@ def _prepare(raw, now):
     return cached
 
 
+def job_expiry(deliverable_until, *, now: datetime, ceiling: datetime) -> datetime:
+    """When Mongo may delete a job document.
+
+    A job can only be delivered until its ``deliverable_until`` (24-48 h after posting). It is
+    kept JOB_KEEP_AFTER_DELIVERABLE_HOURS longer (the delivery retry sweep, detail repair and a
+    late bot lookup still find it), never beyond ``ceiling`` (the old flat retention). A job
+    that can never be delivered (no real date) is kept 1 day. The flat 10 days held ~30,000
+    jobs/day x 10 on the 512 MB free Atlas tier; production writes were blocked (2026-09-29).
+    """
+    if deliverable_until is None:
+        return min(ceiling, now + timedelta(days=1))
+    if deliverable_until.tzinfo is None:
+        deliverable_until = deliverable_until.replace(tzinfo=timezone.utc)
+    keep = timedelta(hours=float(getattr(Config, "JOB_KEEP_AFTER_DELIVERABLE_HOURS", 24.0)))
+    return min(ceiling, max(now, deliverable_until) + keep)
+
+
 def to_schema(raw, *, status: str, expire_at: datetime,
               now: datetime, delivered: bool = False, quality: str = "likely_real") -> JobSchema:
     """Build a JobSchema from a RawJob + the pipeline's quality verdict."""
@@ -186,7 +203,7 @@ def to_schema(raw, *, status: str, expire_at: datetime,
         updated_at=now,
         delivered=(delivered or location_facts.india_eligibility != "eligible" or
                    freshness.decision != "fresh" or identity.identity_status != "resolved"),
-        expireAt=expire_at,
+        expireAt=job_expiry(freshness.deliverable_until, now=now, ceiling=expire_at),
         # Company + title only. `loc` and `exp_norm` are passed for readability and are
         # deliberately ignored by the key -- see the reasoning in ghost.dedup_key: a field one
         # board omits splits the same job into two keys, which is the failure dedup exists to

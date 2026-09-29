@@ -509,6 +509,9 @@ class Config:
     # Deliberately shorter than the 10-day job retention. Re-processing a still-listed job is
     # a no-op upsert, and it stops the cache drifting out of step with the collection.
     LISTING_SEEN_TTL_DAYS = 7
+    # A job document is deleted this long after its deliverable_until (see
+    # pipeline.job_expiry); schemas._RETENTION_DAYS (10) remains the upper limit.
+    JOB_KEEP_AFTER_DELIVERABLE_HOURS = 24.0
     # Failed second-step fetches before a row is retired. Without a cap, an unresolvable row
     # is retried forever and crowds every new job out of the per-tick detail budget.
     LISTING_MAX_RESOLVE_ATTEMPTS = 3
