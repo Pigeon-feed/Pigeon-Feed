@@ -123,7 +123,15 @@ def validate_card(value: Mapping) -> dict:
 
 
 def card_hash(card: Mapping) -> str:
-    return _digest(validate_card(card))
+    """The card fingerprint, byte-identical to the bot's ``common.job_occupation_card.card_hash``.
+
+    The bot writes this value into ``matcher_occupation_cards`` and checks it on every envelope,
+    so the JSON formatting must match the bot's (default separators), not ``_digest``'s compact
+    ones. The compact form made the library reject every bot card as "invalid" and the bot
+    would have rejected every feed envelope (production, 2026-09-29: 1,880 of 1,880 cards).
+    """
+    raw = json.dumps(validate_card(card), ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def build_envelope(row: Mapping, card: Mapping, *, card_id: str, library_id: str,
