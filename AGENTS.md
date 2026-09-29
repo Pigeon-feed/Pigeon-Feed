@@ -110,7 +110,8 @@ These are load-bearing invariants. Violating one is a real incident, not a style
 | [observability.md](./docs/observability.md) | Canonical wide events, metrics + the cardinality law, the `/metrics` pull server (Pushgateway rejected), host-native Grafana Alloy setup, split alerting. |
 | [ci-cd-and-deploy.md](./docs/ci-cd-and-deploy.md) | The production-branch model, the test→build(arm64→GHCR)→deploy(SSH, health-gated) chain, OCI Vault self-hydration + the secrets-injection fix, the requirements.txt drift-guard. |
 | [configuration.md](./docs/configuration.md) | Reference tables of every important env knob + default + meaning, grouped by area. |
-| [data-model.md](./docs/data-model.md) | Mongo collections (`jobs`/`seen_jobs`/`source_health`/catalog/`registry_meta`) + the SQLite registry tables; the M0-strain premise correction. |
+| [data-model.md](./docs/data-model.md) | Mongo collections (`jobs`/`source_health`/catalog/`registry_meta`) + the SQLite registry and listing-memory tables; the M0-strain premise correction. |
+| [listing-memory-and-archive.md](./docs/listing-memory-and-archive.md) | Why listing memory moved from Atlas to SQLite (M0 bills uncompressed data + index), the merged `seen_jobs` clock, the 849-listing detail-path bug fix, 2-day job expiry, and the Object Storage archive of every fetched listing (flow, IAM policy, operator steps, reading it with DuckDB). |
 | [dev-runbook.md](./docs/dev-runbook.md) | Running the pipeline locally end-to-end, env flags, registry bootstrap, dev (720h) vs prod (24h) freshness, watching fetch→process→push. |
 | [decisions-log.md](./docs/decisions-log.md) | Chronological decisions with Active/Superseded status — the superseded designs are marked so no one revives them. |
 

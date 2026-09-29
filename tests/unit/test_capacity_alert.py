@@ -16,15 +16,22 @@ from src.config import Config
 MB = 1024 * 1024
 
 
-def _fake_db(*, ingest_24h, n_jobs, jobs_storage_mb, jobs_index_mb, total_mb):
-    """A Database() stand-in exposing only what run_capacity_check touches."""
+def _fake_db(*, ingest_24h, n_jobs, jobs_storage_mb, jobs_index_mb, total_mb,
+             compressed_total_mb=None):
+    """A Database() stand-in exposing only what run_capacity_check touches.
+
+    Sizes are the UNCOMPRESSED numbers Atlas M0 bills (`dataSize`/`size`). `storageSize` is the
+    compressed disk size, which the check must ignore; it defaults to a third of the data.
+    """
     db = MagicMock()
+    compressed = compressed_total_mb if compressed_total_mb is not None else total_mb / 3
 
     def command(name, *a, **k):
         if name == "dbstats":
-            return {"storageSize": total_mb * MB, "indexSize": 0}
+            return {"dataSize": total_mb * MB, "indexSize": 0,
+                    "storageSize": compressed * MB}
         if name == "collstats":
-            return {"storageSize": jobs_storage_mb * MB,
+            return {"size": jobs_storage_mb * MB, "storageSize": jobs_storage_mb / 3 * MB,
                     "totalIndexSize": jobs_index_mb * MB}
         return {}
 
@@ -85,12 +92,12 @@ def test_fires_on_ingest_rate(capture):
 
 
 def test_fires_on_projection_before_disk_is_full(capture):
-    """The whole point: 45 MB used today, but 7 days of this rate blows the budget.
+    """The whole point: 45 MB used today, but the retention window at this rate blows the budget.
 
-    18k/day x 7d retention x ~3.7 KB/job ~= 455 MB -> 89% of 512 MB, while the CURRENT number
+    60k/day x 2d retention x ~3.7 KB/job ~= 444 MB -> 88% of 512 MB, while the CURRENT number
     is a comfortable 8.8%. A usage-based rule would stay silent right up to failure.
     """
-    db = _fake_db(ingest_24h=18_000, n_jobs=10_000, jobs_storage_mb=30,
+    db = _fake_db(ingest_24h=60_000, n_jobs=10_000, jobs_storage_mb=30,
                   jobs_index_mb=7, total_mb=45)
     out = _run(db, capture, CAPACITY_ALERT_ENABLED=True, CAPACITY_ALERT_JOBS_PER_DAY=999_999,
                CAPACITY_ALERT_PROJECTED_PCT=75, CAPACITY_LIMIT_MB=512)
@@ -126,3 +133,14 @@ def test_per_job_cost_is_measured_not_hardcoded(capture):
                CAPACITY_ALERT_JOBS_PER_DAY=999_999, CAPACITY_ALERT_PROJECTED_PCT=75,
                CAPACITY_LIMIT_MB=512)
     assert out, "fat documents should push the projection over budget"
+
+
+def test_measures_the_uncompressed_size_atlas_bills(capture):
+    """2026-09-29: Atlas blocked writes at dataSize 434 + index 90 = 524 MB while the compressed
+    storageSize + index read 348 MB. The check read the compressed number and never warned."""
+    db = _fake_db(ingest_24h=1_000, n_jobs=10_000, jobs_storage_mb=30,
+                  jobs_index_mb=7, total_mb=524, compressed_total_mb=348)
+    out = _run(db, capture, CAPACITY_ALERT_ENABLED=True, CAPACITY_ALERT_JOBS_PER_DAY=999_999,
+               CAPACITY_ALERT_PROJECTED_PCT=75, CAPACITY_LIMIT_MB=512)
+    assert out, "over-quota database did not alert"
+    assert out["used"] == pytest.approx(524, abs=1)

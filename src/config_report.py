@@ -50,6 +50,9 @@ OTHER_SWITCHES: Tuple[str, ...] = (
     "FRESH_MODE",
     "REGISTRY_ALLOW_COLD_RECOVERY",
     "WELLFOUND_FETCH_ONLY",
+    # Listing archive + listing-memory backup to OCI Object Storage (2026-09-30).
+    "ARCHIVE_ENABLED",
+    "LISTING_BACKUP_ENABLED",
     # Test/measurement escape hatch for residential networks. Production leaves this OFF so
     # LinkedIn/Naukri never burn the OCI datacenter IP when the phone routes are unavailable.
     "JOBSPY_ALLOW_DIRECT",

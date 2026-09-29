@@ -120,6 +120,8 @@ def _reset_db_singleton(monkeypatch):
     installs its own client still overrides this.
     """
     monkeypatch.setattr("src.database.db.MongoClient", mongomock.MongoClient)
+    # The SQLite listing memory is per Database instance; in memory, so every test starts empty.
+    monkeypatch.setattr("src.config.Config.LISTING_DB_PATH", ":memory:", raising=False)
     Database._instance = None
     yield
     Database._instance = None
@@ -140,6 +142,29 @@ def mock_db(mocker):
     """In-memory Database backed by mongomock — real query behaviour, no external Mongo."""
     mocker.patch("src.database.db.MongoClient", mongomock.MongoClient)
     return Database()
+
+
+def set_listing_rows(db, _key=None, **values):
+    """Test-only: set columns on listing-memory rows -- one (`_key`) or all -- e.g. to age a
+    listing or clear a clock. Datetimes are stored as epoch milliseconds, like the store does.
+    """
+    from src.database.listing_memory import _blob
+    params = [int(v.timestamp() * 1000) if isinstance(v, datetime) else v
+              for v in values.values()]
+    sets = ", ".join(f"{name} = ?" for name in values)
+    where = ""
+    if _key is not None:
+        where, params = " WHERE key = ?", params + [_blob(_key)]
+    with db.listings._lock:
+        db.listings._conn.execute(f"UPDATE listing_memory SET {sets}{where}", params)
+
+
+def only_listing(db):
+    """Test-only: the single listing-memory row, decoded."""
+    rows = db.listings._conn.execute("SELECT key FROM listing_memory").fetchall()
+    assert len(rows) == 1, f"expected one listing row, found {len(rows)}"
+    from src.database.listing_memory import _unblob
+    return db.listings.row(_unblob(rows[0]["key"]))
 
 
 def make_job(**overrides):

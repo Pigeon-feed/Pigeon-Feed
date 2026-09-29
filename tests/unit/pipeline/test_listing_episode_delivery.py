@@ -7,6 +7,7 @@ import pytest
 
 from src.adapters.base import RawJob
 from src.pipeline.pipeline import ingest
+from tests.conftest import only_listing, set_listing_rows
 
 
 NOW = datetime(2026, 9, 24, 6, 0, tzinfo=timezone.utc)
@@ -51,8 +52,9 @@ def test_material_edit_inside_episode_updates_storage_but_never_pushes(mock_db, 
     stored = mock_db.jobs.find_one({})
     mock_db.jobs.update_one({"_id": stored["_id"]}, {"$set": {"delivered": True}})
 
-    # Remove the best-effort ledger to exercise the database boundary, not its happy-path mask.
-    mock_db.seen_jobs.delete_many({})
+    # Clear the best-effort delivery clock to exercise the database boundary, not its
+    # happy-path mask.
+    set_listing_rows(mock_db, delivery_eligible_at=None)
     submitted.clear()
     edited = _ingest(mock_db, mocker, _job("Platform Backend Engineer"), submitted=submitted)
 
@@ -69,7 +71,7 @@ def test_undelivered_revision_remains_for_normal_delivery_worker(mock_db, mocker
     _ingest(mock_db, mocker, _job())
     stored = mock_db.jobs.find_one({})
     assert stored["delivered"] is False
-    mock_db.seen_jobs.delete_many({})
+    set_listing_rows(mock_db, delivery_eligible_at=None)
 
     stats = _ingest(mock_db, mocker, _job("Backend API Engineer"))
 
@@ -82,7 +84,7 @@ def test_undelivered_revision_remains_for_normal_delivery_worker(mock_db, mocker
 def test_missing_retained_job_is_not_accepted_as_a_revision(mock_db, mocker):
     _ingest(mock_db, mocker, _job())
     mock_db.jobs.delete_many({})
-    mock_db.seen_jobs.delete_many({})
+    set_listing_rows(mock_db, delivery_eligible_at=None)
     submitted = []
 
     stats = _ingest(mock_db, mocker, _job("Backend API Engineer"), submitted=submitted)
@@ -94,9 +96,8 @@ def test_missing_retained_job_is_not_accepted_as_a_revision(mock_db, mocker):
 
 
 def _age_listing_for_new_episode(db, *, days=46):
-    db.source_listings.update_many({}, {"$set": {"last_observed_at": NOW - timedelta(days=days)}})
-    db.seen_jobs.update_many({}, {
-        "$set": {"last_delivery_eligible_at": NOW - timedelta(days=days)}})
+    set_listing_rows(db, last_observed=NOW - timedelta(days=days),
+                     delivery_eligible_at=NOW - timedelta(days=days))
 
 
 def test_return_after_gap_creates_one_durable_episode_and_pushes_once(mock_db, mocker):
@@ -121,9 +122,9 @@ def test_return_after_gap_creates_one_durable_episode_and_pushes_once(mock_db, m
     assert stored["delivery_episode_id"].startswith("episode:")
     assert stored["delivery_episode_state"] == "ready"
     assert stored["delivered"] is False
-    listing = mock_db.source_listings.find_one({})
-    assert listing["active_episode_id"] == stored["delivery_episode_id"]
-    assert "pending_episode_id" not in listing
+    listing = only_listing(mock_db)
+    assert listing["active_episode"] == stored["delivery_episode_id"]
+    assert listing["pending_episode"] is None
 
 
 def test_failed_episode_write_stays_pending_and_retryable(mock_db, mocker):
@@ -143,8 +144,8 @@ def test_failed_episode_write_stays_pending_and_retryable(mock_db, mocker):
     with pytest.raises(RuntimeError, match="transient job write"):
         ingest([_job("Backend Engineer - Returned")], db=mock_db, now=NOW)
 
-    listing = mock_db.source_listings.find_one({})
-    assert listing.get("pending_episode_id", "").startswith("episode:")
+    listing = only_listing(mock_db)
+    assert (listing["pending_episode"] or "").startswith("episode:")
     assert mock_db.jobs.find_one({})["delivery_episode_id"] is None
 
     mock_db.jobs.update_one.side_effect = real_update
@@ -160,18 +161,13 @@ def test_concurrent_episode_observers_elect_one_immediate_delivery(mock_db):
             _job(published=NOW - timedelta(days=46)), now=NOW - timedelta(days=46))
     _age_listing_for_new_episode(mock_db)
     raw = _job("Backend Engineer - Returned")
-    prepared = ingest([raw], db=mock_db, now=NOW, deliverable=False)
+    prepared = ingest([raw], db=mock_db, now=NOW, deliverable=False, retention_days=100)
     assert prepared["written"] == 1
 
     # Recreate the transition boundary and call the durable database contract concurrently.
-    listing = mock_db.source_listings.find_one({})
-    episode_id = listing["active_episode_id"]
-    mock_db.source_listings.update_one(
-        {"_id": listing["_id"]},
-        {"$set": {"pending_episode_id": episode_id,
-                  "episode_transition_claim_id": None},
-         "$unset": {"active_episode_id": ""}},
-    )
+    episode_id = only_listing(mock_db)["active_episode"]
+    set_listing_rows(mock_db, pending_episode=episode_id, episode_claim=None,
+                     active_episode=None)
     doc = mock_db.jobs.find_one({})
     doc["listing_decision"] = "new_episode"
     doc["delivery_episode_id"] = None
@@ -180,7 +176,8 @@ def test_concurrent_episode_observers_elect_one_immediate_delivery(mock_db):
 
     def attempt(row):
         accepted, episodes = set(), set()
-        count = mock_db.add_jobs([row], accepted_ids=accepted, new_episode_ids=episodes)
+        count = mock_db.add_jobs([row], accepted_ids=accepted, new_episode_ids=episodes,
+                                 now=NOW)
         return count, accepted, episodes
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -193,7 +190,7 @@ def test_concurrent_episode_observers_elect_one_immediate_delivery(mock_db):
 
 def test_separate_native_ids_are_not_collapsed_by_episode_logic(mock_db):
     rows = [_job(listing_id="one"), _job(listing_id="two")]
-    stats = ingest(rows, db=mock_db, now=NOW, deliverable=False)
+    stats = ingest(rows, db=mock_db, now=NOW, deliverable=False, retention_days=100)
     assert stats["written"] == 2
     assert mock_db.jobs.count_documents({}) == 2
-    assert mock_db.source_listings.count_documents({}) == 2
+    assert mock_db.listings.count() == 2
