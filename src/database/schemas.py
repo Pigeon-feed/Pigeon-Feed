@@ -2,9 +2,10 @@ from pydantic import BaseModel, Field, ConfigDict
 from typing import Any, Dict, Optional, List
 from datetime import datetime, timezone, timedelta
 
-# Default retention: jobs expire 10 days after they're created (Mongo TTL index on expireAt).
-# Cut from 14 (framework §9.4); repost/age-laundering memory lives longer in the seen_jobs ledger.
-_RETENTION_DAYS = 10
+# Upper limit for keeping a job (Mongo TTL index on expireAt). A job normally expires a day after
+# it stops being deliverable (pipeline.job_expiry). Cut 14 -> 10 (framework §9.4) -> 7 (founder,
+# 2026-09-29, storage); repost/age-laundering memory lives longer in the seen_jobs ledger.
+_RETENTION_DAYS = 7
 
 
 # feed is jobs-only since the news split. The former news schemas (ChannelSchema,

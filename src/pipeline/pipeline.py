@@ -78,7 +78,7 @@ def job_expiry(deliverable_until, *, now: datetime, ceiling: datetime) -> dateti
     A job can only be delivered until its ``deliverable_until`` (24-48 h after posting). It is
     kept JOB_KEEP_AFTER_DELIVERABLE_HOURS longer (the delivery retry sweep, detail repair and a
     late bot lookup still find it), never beyond ``ceiling`` (the old flat retention). A job
-    that can never be delivered (no real date) is kept 1 day. The flat 10 days held ~30,000
+    that can never be delivered (no real date) is kept 1 day. A flat 10 days held ~30,000
     jobs/day x 10 on the 512 MB free Atlas tier; production writes were blocked (2026-09-29).
     """
     if deliverable_until is None:
