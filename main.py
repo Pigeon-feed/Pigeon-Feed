@@ -140,6 +140,15 @@ async def main():
     # registry, so deploys cannot reset a six-hour or daily clock. Catalog adoption is a boot
     # contract and the first exact metrics snapshot is built before source work becomes visible.
     # Remaining overdue tasks share one low-priority scheduler lane and execute one at a time.
+    # One-time copy of the old Atlas listing memory into SQLite (no-op once done). Background:
+    # it reads ~170k rows from M0 and must not delay the health gate.
+    try:
+        from src.database.db import Database
+        Database().start_listing_memory_import()
+    except Exception:
+        logger.exception("Listing memory import could not start", extra={
+            "event": "listing_memory_import_failed", "service": "ListingMemory"})
+
     configure_maintenance()
     run_named_maintenance("catalog_reconcile")
     if run_named_maintenance("registry_snapshot") is None:
@@ -293,6 +302,12 @@ def _shutdown(scheduler, source_dispatcher=None) -> None:
             "queued_at_shutdown": pending, "left": pusher.qsize()})
     except Exception:
         logger.exception("Delivery pusher shutdown failed", extra={"event_category": "shutdown"})
+    try:
+        # Write the archive's in-memory buffer to the spool; the next boot uploads it.
+        from src.archive import flush
+        flush()
+    except Exception:
+        logger.exception("Archive flush at shutdown failed", extra={"event_category": "shutdown"})
 
 
 if __name__ == "__main__":

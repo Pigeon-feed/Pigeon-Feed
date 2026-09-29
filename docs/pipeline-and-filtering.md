@@ -352,14 +352,17 @@ high-precision campaign contract in [`identity.py`](../src/pipeline/identity.py)
 `db.dedup_and_ledger(schemas)` ([`db.py`](../src/database/db.py)) then:
 
 1. **Within-batch collapse** by exact source listing (legacy documents may still use the fuzzy key).
-2. Look up each surviving key in the `seen_jobs` ledger.
+2. Look up each surviving key's delivery clock on its listing-memory row (the former `seen_jobs`
+   collection, merged into the SQLite listing memory on 2026-09-30).
 3. A delivery-eligible key **last seen within `LEDGER_GAP_DAYS`** (default 45) → suppress the
    same activity cycle;
    we already delivered. A key unseen, or last seen **after a longer gap** → **survivor**
    (new, or a new hiring cycle → treated as fresh, *not* demoted).
-4. Record `{last_seen, first_seen, repost_count}` for every key seen this run (best-effort).
+4. After the job write succeeds, advance the delivery clock for rows that were delivery-eligible
+   (best-effort).
 
-The ledger has its own TTL (`SEEN_TTL_DAYS`, default 60) so a key not seen for that long is
+The clock lives on the listing row, which a stored listing keeps for `SOURCE_LISTING_TTL_DAYS`
+(60) after it was last seen, so a key not seen for that long is
 forgotten and its next appearance counts as new. See [data-model](./data-model.md).
 
 ---

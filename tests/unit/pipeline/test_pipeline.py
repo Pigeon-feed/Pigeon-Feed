@@ -65,7 +65,7 @@ def test_writes_processed_job_with_delivery_fields():
     j = db.added[0]
     assert j.status == "processed"
     assert j.delivered is False
-    assert j.expireAt == NOW + timedelta(days=7)          # retention cut 14 -> 10 -> 7
+    assert j.expireAt == NOW + timedelta(days=2)          # retention cut 14 -> 10 -> 7 -> 2
     assert j.source == "greenhouse.io"
     assert j.quality_tier == "verified_ats"               # greenhouse.io = ATS origin
     assert j.first_seen == NOW

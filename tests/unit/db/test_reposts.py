@@ -1,21 +1,14 @@
-"""seen_jobs ledger — gap-aware repost dedup via db.dedup_and_ledger (mongomock).
+"""Repost clock -- gap-aware repost dedup via db.dedup_and_ledger.
 
 A key seen again WITHIN LEDGER_GAP_DAYS is a continuous repost -> dropped; seen again after a
 longer gap is a new hiring cycle -> re-delivered as fresh (framework §9.5).
 
-`NOW` MUST BE RELATIVE TO THE WALL CLOCK. It was `datetime(2026, 7, 1)` and that made this file
-a TIME BOMB: `seen_jobs` carries a TTL index on `last_seen` set to `SEEN_TTL_DAYS` (60), and
-mongomock applies TTL expiry on read. So every ledger row these tests wrote was born already
-expired once real time passed 2026-08-30 -- written, reported as upserted, and then invisible to
-the very next `find`. Three tests started failing on that date with nothing having changed in
-the code, and the symptom (`update_one` returning `upserted_id` while `count_documents` stayed
-0) points nowhere near the cause.
+The clock used to be the Atlas `seen_jobs` collection. Since 2026-09-30 it is one column on the
+SQLite listing-memory row (`delivery_eligible_at`), because `seen_jobs` had become keyed by the
+same source_listing_key and this was the only field anything read.
 
-Production was never affected: there `last_seen` is `datetime.now()`, so a row is never stale at
-the moment it is written. Verified 2026-09-04 against prod -- 113,868 ledger rows, 48,764 of
-them with `repost_count > 1`, i.e. the ledger has been dropping reposts exactly as designed.
-
-Anchor to `now()` and offset FORWARD only, so no row this file writes can be older than the TTL.
+`NOW` stays relative to the wall clock out of caution (a mongomock TTL once made this file a
+time bomb). The SQLite store compares against the `now` it is given, not the wall clock.
 """
 from datetime import datetime, timezone, timedelta
 from tests.conftest import make_job
@@ -74,20 +67,19 @@ def test_gap_boundary_at_45_days_is_recent(mock_db):
 
 def test_cleanup_ttl_has_headroom_beyond_delivery_gap():
     assert Config.LEDGER_GAP_DAYS == 45
-    assert Config.SEEN_TTL_DAYS > Config.LEDGER_GAP_DAYS
+    assert Config.SOURCE_LISTING_TTL_DAYS > Config.LEDGER_GAP_DAYS
 
 
-def test_ledger_records_appearances_and_advances_last_seen(mock_db):
+def _clock(db, key, now):
+    return db.listings.delivery_eligible_at([key], now=now).get(key)
+
+
+def test_ledger_advances_the_delivery_clock(mock_db):
     mock_db.dedup_and_ledger([_job("k1")], now=NOW)
-    mock_db.dedup_and_ledger([
-        _job("k1", published_time=NOW + timedelta(days=46))
-    ], now=NOW + timedelta(days=46))
-    entry = mock_db.seen_jobs.find_one({"_id": "k1"})
-    assert entry["repost_count"] == 2
-    ls = entry["last_seen"]
-    if ls.tzinfo is None:
-        ls = ls.replace(tzinfo=timezone.utc)
-    assert ls == NOW + timedelta(days=46)
+    assert _clock(mock_db, "k1", NOW) == NOW
+    later = NOW + timedelta(days=46)
+    mock_db.dedup_and_ledger([_job("k1", published_time=later)], now=later)
+    assert _clock(mock_db, "k1", later) == later
 
 
 def test_stale_ats_observation_does_not_suppress_later_fresh_aggregator(mock_db):
@@ -96,8 +88,7 @@ def test_stale_ats_observation_does_not_suppress_later_fresh_aggregator(mock_db)
     )
     survivors, reposts = mock_db.dedup_and_ledger([stale], now=NOW)
     assert len(survivors) == 1 and reposts == 0
-    ledger = mock_db.seen_jobs.find_one({"_id": "same-opening"})
-    assert ledger.get("last_delivery_eligible_at") is None
+    assert _clock(mock_db, "same-opening", NOW) is None
 
     later = NOW + timedelta(hours=2)
     fresh_aggregator = _job(
@@ -105,8 +96,7 @@ def test_stale_ats_observation_does_not_suppress_later_fresh_aggregator(mock_db)
     )
     survivors, reposts = mock_db.dedup_and_ledger([fresh_aggregator], now=later)
     assert len(survivors) == 1 and reposts == 0
-    ledger = mock_db.seen_jobs.find_one({"_id": "same-opening"})
-    assert ledger.get("last_delivery_eligible_at") is not None
+    assert _clock(mock_db, "same-opening", later) == later
 
 
 def test_stale_ats_cannot_beat_fresh_aggregator_within_same_batch(mock_db):
@@ -139,21 +129,25 @@ def test_empty_is_noop(mock_db):
 def test_ledger_can_be_deferred_until_job_write_commits(mock_db):
     survivors, reposts = mock_db.dedup_and_ledger([_job("k1")], now=NOW, record=False)
     assert len(survivors) == 1 and reposts == 0
-    assert mock_db.seen_jobs.find_one({"_id": "k1"}) is None
+    assert _clock(mock_db, "k1", NOW) is None
 
     mock_db.record_seen_jobs(survivors, now=NOW)
-    assert mock_db.seen_jobs.find_one({"_id": "k1"}) is not None
+    assert _clock(mock_db, "k1", NOW) == NOW
 
 
-def test_source_listing_memory_expires_after_the_repost_gap():
-    """source_listings had no expiry (2026-09-29: ~114 MB/day on a 512 MB tier). The rows are read
-    up to LEDGER_GAP_DAYS, so the expiry must stay above it."""
-    import mongomock
-    from unittest.mock import patch
-    from src.database.db import Database
-    Database._instance = None
-    with patch("src.database.db.MongoClient", mongomock.MongoClient):
-        db = Database()
-    ttl = db.db["source_listings"].index_information()["source_listings_ttl"]
-    assert ttl["expireAfterSeconds"] == Config.SOURCE_LISTING_TTL_DAYS * 86400 == 60 * 86400
+def test_delivery_clock_is_forgotten_after_the_listing_ttl(mock_db):
+    """The clock lives on the listing row, which a processed listing keeps for
+    SOURCE_LISTING_TTL_DAYS after it was last seen -- above the 45-day gap it is read up to."""
+    mock_db.record_seen_jobs([_job("k1")], now=NOW)
+    inside = NOW + timedelta(days=Config.SOURCE_LISTING_TTL_DAYS) - timedelta(seconds=1)
+    after = NOW + timedelta(days=Config.SOURCE_LISTING_TTL_DAYS)
+    assert _clock(mock_db, "k1", inside) == NOW
+    assert _clock(mock_db, "k1", after) is None
     assert Config.SOURCE_LISTING_TTL_DAYS > Config.LEDGER_GAP_DAYS
+
+
+def test_ledger_write_failure_is_best_effort(mock_db, mocker):
+    """A failed clock write must not fail the pipeline (it can cost one duplicate, not a job)."""
+    mocker.patch.object(mock_db.listings, "record_delivery_eligible",
+                        side_effect=RuntimeError("disk full"))
+    mock_db.record_seen_jobs([_job("k1")], now=NOW)

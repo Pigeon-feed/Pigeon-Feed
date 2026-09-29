@@ -337,6 +337,9 @@ def ingest(raws: List, *, needs_enrichment: bool = False,
         # supplies the bulk classifier.
         decisions = {s["observation_key"]: "new" for s in stubs}
 
+    # Every listing that reached this point goes to the archive with the decision made about it,
+    # kept or dropped (ARCHIVE_ENABLED; a no-op otherwise, and fail-open either way).
+    archive_entries = []
     for r, location_facts, freshness, identity, fingerprint, clusters, observation_key in prepared:
         decision = decisions.get(observation_key)
         if decision is None:
@@ -352,12 +355,14 @@ def ingest(raws: List, *, needs_enrichment: bool = False,
                 decision = "stale"
             else:
                 decision = "lookup_failed"
+        archive_entries.append((r, identity.source_listing_key, decision))
         if decision in dropped:
             dropped[decision] += 1
             continue
         try:
             if hard_reject(f"{r.title} {r.extra} {r.company}"):
                 dropped["scam"] += 1
+                archive_entries[-1] = (r, identity.source_listing_key, "scam")
                 continue
             q_tier = compute_quality_tier(getattr(r, "source", ""))
             schema = to_schema(r, status=status, expire_at=expire_at,
@@ -378,6 +383,8 @@ def ingest(raws: List, *, needs_enrichment: bool = False,
                 malformed_logged += 1
 
     metrics.pipeline_stage_seconds.labels("classify").observe(time.perf_counter() - _t_classify)
+    from src import archive
+    archive.record_raw_jobs(archive_entries, now=now)
 
     candidates = len(schemas)
     # gap-aware ledger dedup: collapse within-batch (prefer ATS), drop a key seen RECENTLY
@@ -406,7 +413,7 @@ def ingest(raws: List, *, needs_enrichment: bool = False,
             written = db.add_jobs(
                 survivors, per_platform=per_platform_written, inserted_ids=inserted_ids,
                 accepted_ids=accepted_ids, revised_ids=revised_ids,
-                new_episode_ids=new_episode_ids,
+                new_episode_ids=new_episode_ids, now=now,
             )
         except TypeError:
             try:

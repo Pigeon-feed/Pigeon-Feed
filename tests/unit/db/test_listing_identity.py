@@ -1,6 +1,8 @@
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+from tests.conftest import set_listing_rows
+
 
 NOW = datetime(2026, 9, 20, 12, 0, tzinfo=timezone.utc)
 
@@ -27,16 +29,15 @@ def _stub(key, fingerprint, *, delivery=None, campaign=None):
 
 def test_exact_listing_poll_and_material_revision_are_distinct(mock_db):
     assert mock_db.classify_listing_stubs([_stub("one", "a")], now=NOW)["one"] == "new"
-    mock_db.source_listings.update_one(
-        {"source_listing_key": "one"}, {"$set": {"last_processing_fingerprint": "a"}})
+    mock_db.mark_source_listings_processed([SimpleNamespace(
+        source_listing_key="one", summary_fingerprint="a", listing_decision="new")], now=NOW)
     assert mock_db.classify_listing_stubs([_stub("one", "a")], now=NOW)["one"] == "unchanged"
     assert mock_db.classify_listing_stubs([_stub("one", "b")], now=NOW)["one"] == "material_revision"
 
 
 def _processed(db, key, *, at):
     """What mark_source_listings_processed leaves behind for a stored listing."""
-    db.source_listings.update_one({"source_listing_key": key},
-                                  {"$set": {"last_processed_at": at}})
+    set_listing_rows(db, key, processed_at=at)
 
 
 def _opening(key, fingerprint, opening="opening:acme-req-17"):
@@ -53,7 +54,7 @@ def test_new_native_id_in_same_evidence_backed_campaign_is_suppressed_but_retain
     second = _stub("two", "b", delivery=campaign, campaign=campaign)
     decision = mock_db.classify_listing_stubs([second], now=NOW)["two"]
     assert decision == "confirmed_repost_campaign"
-    assert mock_db.source_listings.find_one({"source_listing_key": "two"}) is not None
+    assert mock_db.listings.row("two") is not None
 
 
 def test_same_opening_on_a_new_listing_inside_the_gap_is_not_sent_again(mock_db):
@@ -61,7 +62,7 @@ def test_same_opening_on_a_new_listing_inside_the_gap_is_not_sent_again(mock_db)
     _processed(mock_db, "one", at=NOW - timedelta(days=44))
     decision = mock_db.classify_listing_stubs([_opening("two", "b")], now=NOW)["two"]
     assert decision == "confirmed_same_opening"
-    assert mock_db.source_listings.find_one({"source_listing_key": "two"}) is not None
+    assert mock_db.listings.row("two") is not None
 
 
 def test_same_opening_after_the_gap_is_new_again(mock_db):
@@ -94,9 +95,10 @@ def test_the_processing_write_is_what_makes_the_opening_active(mock_db):
 
 
 def test_the_lookup_index_covers_only_processed_listings(mock_db):
-    index = mock_db.source_listings.index_information()["processed_delivery_identity"]
-    assert index["key"] == [("delivery_identity", 1), ("last_processed_at", 1)]
-    assert index["partialFilterExpression"] == {"last_processed_at": {"$exists": True}}
+    sql = mock_db.listings._conn.execute(
+        "SELECT sql FROM sqlite_master WHERE name = 'listing_memory_identity'").fetchone()[0]
+    assert "(delivery_identity, processed_at)" in sql
+    assert "processed_at IS NOT NULL" in sql
 
 
 def test_missing_required_identity_is_a_bounded_decision(mock_db):
