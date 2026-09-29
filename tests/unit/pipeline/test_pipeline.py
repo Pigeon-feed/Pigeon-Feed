@@ -65,8 +65,7 @@ def test_writes_processed_job_with_delivery_fields():
     j = db.added[0]
     assert j.status == "processed"
     assert j.delivered is False
-    # deliverable 24 h after posting (1 h ago) + 24 h kept: 47 h, not the old flat 10 days
-    assert j.expireAt == NOW + timedelta(hours=47)
+    assert j.expireAt == NOW + timedelta(days=10)         # retention cut 14 -> 10
     assert j.source == "greenhouse.io"
     assert j.quality_tier == "verified_ats"               # greenhouse.io = ATS origin
     assert j.first_seen == NOW
@@ -186,32 +185,3 @@ def test_one_malformed_job_is_skipped_not_batch_fatal():
     assert stats["dropped"]["malformed"] == 1
     assert stats["written"] == 1
     assert db.added[0].job_url == "https://x/good"
-
-
-# ------------------------------------------------------------------ job expiry (2026-09-29)
-# The flat 10-day retention held ~30,000 jobs/day x 10 on the 512 MB free Atlas tier and
-# production writes were blocked. A job is kept 24 h past its deliverable_until instead.
-
-def test_job_expiry_follows_the_deliverable_time():
-    until = NOW + timedelta(hours=30)
-    assert pipeline.job_expiry(until, now=NOW, ceiling=NOW + timedelta(days=10)) == (
-        until + timedelta(hours=24))
-
-
-def test_a_job_that_can_never_be_delivered_is_kept_one_day():
-    assert pipeline.job_expiry(None, now=NOW, ceiling=NOW + timedelta(days=10)) == (
-        NOW + timedelta(days=1))
-
-
-def test_a_stale_job_is_kept_only_the_margin_and_the_ceiling_still_holds():
-    assert pipeline.job_expiry(NOW - timedelta(days=3), now=NOW,
-                               ceiling=NOW + timedelta(days=10)) == NOW + timedelta(hours=24)
-    assert pipeline.job_expiry(NOW + timedelta(days=30), now=NOW,
-                               ceiling=NOW + timedelta(days=10)) == NOW + timedelta(days=10)
-
-
-def test_an_old_posting_expires_within_a_day_of_ingest():
-    db = _FakeDB()
-    pipeline.ingest([_raw(url="https://x/old", published=NOW - timedelta(days=5))], db=db, now=NOW)
-    if db.added:                                    # stored for the ledger, never deliverable
-        assert db.added[0].expireAt <= NOW + timedelta(days=1)

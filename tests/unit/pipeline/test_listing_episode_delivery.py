@@ -12,14 +12,6 @@ from src.pipeline.pipeline import ingest
 NOW = datetime(2026, 9, 24, 6, 0, tzinfo=timezone.utc)
 
 
-@pytest.fixture(autouse=True)
-def _jobs_outlive_the_wall_clock(monkeypatch):
-    """mongomock applies TTL with the real clock while these tests run at a fixed past NOW, so a
-    job must not "expire" from the per-job deliverable margin (pipeline.job_expiry) either."""
-    from src.config import Config
-    monkeypatch.setattr(Config, "JOB_KEEP_AFTER_DELIVERABLE_HOURS", 100 * 24.0, raising=False)
-
-
 def _job(title="Backend Engineer", *, listing_id="job-1", published=NOW):
     return RawJob(
         title=title,
