@@ -301,6 +301,8 @@ and `DISPATCHER_ENABLED=0` rollback.
 | Name | Value | Meaning |
 |---|---|---|
 | `LEDGER_GAP_DAYS` | `45` | A key seen again within this gap is a continuous repost and is dropped. Seen after a longer gap, it is a new hiring cycle and is delivered as fresh. |
+| `LISTING_LEDGER_TTL_DAYS` | `60` | `source_listings` rows expire this long after they were last seen, `delivery_identities` rows this long after they were last eligible. Must stay above `LEDGER_GAP_DAYS`: both are read only inside that gap. Rejected listings (stale, non-India, unknown location, no date) keep only a slim presence row and are not written to `identity_decisions` (now kept 7 days). |
+| `JOB_KEEP_AFTER_DELIVERABLE_HOURS` | `24` | A job document expires this long after its `deliverable_until` (a job with no real date: 1 day); the 10-day retention is only the upper limit. |
 | `SEEN_TTL_DAYS` | `60` | Forget a key not seen for this long. |
 
 ## 10. Reliability and capacity
