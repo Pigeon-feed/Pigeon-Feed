@@ -32,7 +32,7 @@ preload, inline embedding, and embedding backlog were removed. The pipeline writ
 job even when responsibility evidence is unavailable; the bot's card policy then explicitly sees
 title-only/weak evidence rather than a fabricated summary.
 
-The permanent library is [`src/occupation_card_library.py`](../src/occupation_card_library.py), a
+The permanent library is [`src/database/occupation_card_library.py`](../src/database/occupation_card_library.py), a
 separate WAL-mode SQLite file on the persistent volume. Only canonical exact and exact reordered
 evidence-unit multiset matches are authoritative. Lookup/corruption/lock failures send the ordinary
 payload and never block intake. Five-minute maintenance imports at most 64 pending Mongo cards,

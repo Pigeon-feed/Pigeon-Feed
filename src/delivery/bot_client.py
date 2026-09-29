@@ -109,7 +109,7 @@ def job_payload(doc: Dict) -> Dict:
     # This is a sub-millisecond local optimization. Missing/corrupt/locked SQLite must never
     # block intake, so lookup_envelope is deliberately fail-open.
     try:
-        from src.occupation_card_library import lookup_envelope
+        from src.database.occupation_card_library import lookup_envelope
         envelope = lookup_envelope(doc)
         if envelope is not None:
             payload["occupation_card_envelope"] = envelope
