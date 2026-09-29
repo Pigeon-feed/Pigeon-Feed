@@ -62,7 +62,7 @@ def test_job_schema_defaults_expireat_10d_and_undelivered():
     assert job.delivered is False
     assert job.expireAt is not None
     delta = job.expireAt - datetime.now(timezone.utc)
-    assert timedelta(days=9) < delta <= timedelta(days=10)
+    assert timedelta(days=6) < delta <= timedelta(days=7)       # retention cut 10 -> 7
 
 
 def test_job_schema_invalid_status_allowed_for_now():

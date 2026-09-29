@@ -680,7 +680,7 @@ def discard_unresolved_source(source):
 def prune_seen(ttl_days=None, now=None):
     """Drop cache entries not seen for `ttl_days`, so a URL is re-processed periodically.
 
-    The TTL is deliberately SHORTER than the Mongo job retention (10 days). Re-processing a
+    The TTL is not longer than the Mongo job retention (7 days). Re-processing a
     still-listed job while its document exists is a no-op — `add_jobs` uses `$setOnInsert` —
     so the only cost is one cheap re-parse, and in exchange edits to a live posting get
     picked up and the cache can never drift permanently out of step with the collection.
