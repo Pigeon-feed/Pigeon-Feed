@@ -175,6 +175,13 @@ class Config:
     # Local SQLite: the board catalog plus live polling state, and the listing queue.
     # MUST sit on a Docker volume in prod, or a redeploy wipes the schedule.
     REGISTRY_DB_PATH = os.getenv("REGISTRY_DB_PATH", "data/registry.db")
+    # Per-listing memory (novelty, revisions, episodes, repost clock), moved out of Atlas
+    # 2026-09-30. Same persistent volume as the registry: losing it re-fetches descriptions for
+    # every open listing. Backed up to Object Storage when LISTING_BACKUP_ENABLED.
+    LISTING_DB_PATH = os.getenv("LISTING_DB_PATH", "data/listings.db")
+    # Listing archive spool: hourly .jsonl.gz files wait here until they are uploaded. On the
+    # persistent volume so a restart does not lose an hour that was not uploaded yet.
+    ARCHIVE_DIR = os.getenv("ARCHIVE_DIR", "data/archive")
     # Permanent occupation-card memory has a separate connection/lock and must live on the
     # persistent OCI volume in production (set this to /app/data/occupation_cards.db there).
     OCCUPATION_CARD_LIBRARY_PATH = os.getenv(
@@ -249,6 +256,14 @@ class Config:
 
     # Scheduled runs fetch shallow. Set 0 for a one-off deep backfill.
     FRESH_MODE = _flag("FRESH_MODE", "1")
+
+    # Keep every fetched listing (India, foreign, stale, rejected) as hourly .jsonl.gz files in
+    # OCI Object Storage. Needs OCI_BUCKET_NAME and an instance-principal policy on the bucket.
+    ARCHIVE_ENABLED = _flag("ARCHIVE_ENABLED")
+    # Daily consistent copy of the listing-memory SQLite file to the same bucket. ON by default
+    # (founder, 2026-09-30): the file is the only copy of the feed's listing memory. Skipped in
+    # development mode, where Object Storage is never used.
+    LISTING_BACKUP_ENABLED = _flag("LISTING_BACKUP_ENABLED", "1")
 
     # =========================================================================
     # 4. DELIVERY AND FRESHNESS                                       (constants)
@@ -679,17 +694,42 @@ class Config:
     NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES = 20
 
     # =========================================================================
-    # 9. DEDUP LEDGER                                                 (constants)
-    # seen_jobs: repost memory that outlives the jobs TTL.
+    # 9. LISTING MEMORY                                               (constants)
+    # Per-listing history in SQLite (src/database/listing_memory.py). It replaced the Atlas
+    # `source_listings` and `seen_jobs` collections on 2026-09-30.
     # =========================================================================
-    # A key seen again within this gap is a continuous repost and is dropped. Seen again
-    # after a longer gap, it is a new hiring cycle and is delivered as fresh.
+    # A listing seen again within this gap is the same hiring cycle (a repost is dropped, a
+    # returning listing is not new). Seen again after a longer gap, it is a new cycle.
     LEDGER_GAP_DAYS = 45
-    SEEN_TTL_DAYS = 60       # forget a key not seen for this long
-    # source_listings rows expire this long after the listing was last seen (founder, 2026-09-29;
-    # they had no expiry). Must stay above LEDGER_GAP_DAYS (45): the repost and "new episode"
-    # rules read these rows up to that gap; the extra 15 days is headroom.
+    # A listing that was stored as a job is forgotten this long after it was last seen (founder,
+    # 2026-09-29). Must stay above LEDGER_GAP_DAYS (45): the repost and "new episode" rules read
+    # it up to that gap; the extra 15 days is headroom. It also carries the old `seen_jobs`
+    # delivery clock, which had its own 60-day expiry.
     SOURCE_LISTING_TTL_DAYS = 60
+    # A listing that was never stored (foreign, stale, no date, unknown location) is forgotten
+    # this long after it was last seen. It is only read to catch an old listing that comes back
+    # with a fresh date, and ~85% of all listings are in this group (~100,000 new a day).
+    LISTING_UNPROCESSED_TTL_DAYS = 7
+
+    # --- Listing archive (ARCHIVE_ENABLED) ---
+    # An archived listing is written again only when its content changes or this many days
+    # pass, so an open listing is re-snapshotted at most this often, not on every poll.
+    ARCHIVE_DEDUP_DAYS = 14
+    # Long free-text fields (descriptions) are cut to this many characters.
+    ARCHIVE_MAX_TEXT_CHARS = 20000
+    # In-memory buffer size that triggers a write to the local spool file.
+    ARCHIVE_FLUSH_BYTES = 1024 * 1024
+    # If uploads keep failing, the oldest finished local files are deleted above this size, so
+    # the archive can never fill the OCI disk.
+    ARCHIVE_MAX_LOCAL_MB = 512
+    # Object names: <prefix>/dt=YYYY-MM-DD/hour=HH/<source>.jsonl.gz (Hive-style partitions,
+    # readable directly by DuckDB/Spark).
+    ARCHIVE_PREFIX = "archive/v1"
+    LISTING_BACKUP_PREFIX = "backups/listing-memory"
+    # OCI Object Storage target for the archive and the backup. Not secrets: access is granted
+    # by the bucket policy on the box's instance principal, not by these names.
+    OCI_BUCKET_NAME = "pigeon-feed-bucket"
+    OCI_OBJECT_NAMESPACE = "axbixnx1thd9"
 
     # =========================================================================
     # 10. RELIABILITY AND CAPACITY                                    (constants)
@@ -697,10 +737,11 @@ class Config:
     CIRCUIT_FAIL_THRESHOLD = 3       # consecutive failing runs before a source is paused
     CIRCUIT_COOLDOWN_MINUTES = 60    # how long the breaker stays open
 
-    # Alerts on a PROJECTION, not today's disk: jobs carry a 7-day TTL, so steady state is
-    # retention x daily ingest. At ~2.6 KB/job that is ~19.7k/day; 15k leaves ~25% headroom.
+    # Alerts on a PROJECTION, not today's disk: jobs carry a 2-day TTL, so steady state is
+    # retention x daily ingest. At ~4.7 KB/job (data + index, what M0 bills) and ~130 MB of other
+    # collections, the limit is ~41k/day; 30k leaves ~25% headroom (2026-09-30: ~16-18k/day).
     CAPACITY_LIMIT_MB = 512.0
-    CAPACITY_ALERT_JOBS_PER_DAY = 15000
+    CAPACITY_ALERT_JOBS_PER_DAY = 30000
     CAPACITY_ALERT_PROJECTED_PCT = 75.0
     CAPACITY_CHECK_H = 24.0
 

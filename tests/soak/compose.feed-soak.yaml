@@ -1,11 +1,12 @@
 # Feed-only rehearsal: the same server settings as compose.soak.yaml (cold registry, every source
+# Lives in tests/soak/ (moved 2026-09-30); every path below is relative to this folder.
 # on, 1 CPU / 1 GiB, no production phones), but without the bot. DELIVERY_ENABLED=0, so jobs are
 # written to the dev database and not pushed. Used to compare dispatcher behaviour between feed
 # versions; it is not release evidence for the bot.
 services:
   server:
     build:
-      context: .
+      context: ../..
     container_name: pigeon_feed_soak2
     restart: "no"
     cpus: 1.0
@@ -43,8 +44,8 @@ services:
     ports:
       - "127.0.0.1:9110:9109"
     volumes:
-      - ./.env:/app/.env:ro
-      - ./temp_files:/app/temp_files
+      - ../../.env:/app/.env:ro
+      - ../../temp_files:/app/temp_files
       - feed_soak_registry:/app/data
     logging:
       driver: json-file

@@ -6,7 +6,7 @@
 same source mix the eventual product will serve
 
 This is the feed-side companion to
-[`bot/docs/personalization-implementation-plan.md`](../../bot/docs/personalization-implementation-plan.md).
+[`bot/docs/personalization-implementation-plan.md`](https://github.com/Pigeon-feed/pigeon-bot-service/blob/main/docs/personalization-implementation-plan.md).
 Query widening is Phase 2 of that plan and happens before final role calibration.
 
 Calibration confidence is counted by distinct normalized `(role, title)`, not raw job rows.

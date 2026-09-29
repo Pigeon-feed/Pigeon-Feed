@@ -496,7 +496,7 @@ free-text primary occupation per job/version, then embeds that phrase with Voyag
 reduced 640 pairwise cases to 95 target-free job extractions and 217 unique embedding inputs while
 remaining open to new roles. The diagnostic matcher is not yet approved (weakest job-disjoint fold
 precision 80.0%), so no query widening, delivery coupling, or production extraction worker is
-authorized by this result. See `open-vocabulary-role-matcher-runtime-2026-09-07.md`. No delivery
+authorized by this result. The feed-side runtime record (`open-vocabulary-role-matcher-runtime-2026-09-07.md`) was superseded by [the matcher feed contract](job-centric-matcher-feed-contract-2026-09-09.md) and removed on 2026-09-30 (it remains in git history); the model bake-off lives in the bot's `docs/open-vocabulary-role-matcher-research-2026-09-07.md`. No delivery
 cap or quota is introduced.
 
 ### Bound release evidence by `added_at`, not the job's advertised age
@@ -613,3 +613,33 @@ was not changed. The numbers and options are in
 **Why:** the byte budget, lane order and recovery order together turned one vendor's memory estimate
 into hours of delay for every ATS vendor; the metrics and logs made the soak harder to read than the
 system really was. **Status:** Implemented and tested (feed suite 2,513 passed); not deployed.
+
+## 2026-09-30 — Listing memory to SQLite, `seen_jobs` merged, 2-day jobs, archive to Object Storage
+
+**Measured.** Atlas M0 bills uncompressed data plus indexes. It blocked writes at 524 MB on
+2026-09-29, while the compressed size read 348 MB, so the capacity alert (which read the
+compressed size) never warned. On that day the feed stored ~16,000-18,000 jobs and saw ~100,000
+new listings. At that rate 7 days of jobs (~525 MB) or 60 days of `source_listings` (>1 GB) cannot
+fit.
+
+**Decided (founder):** stay on M0; jobs expire after 2 days (~150 MB); the listing memory moves to
+SQLite on the OCI volume; every fetched listing is archived to OCI Object Storage.
+
+**Done.**
+1. `source_listings` → SQLite `listing_memory` with slim rows (32-byte keys, hashed material
+   fields). Stored listings are kept 60 days after the last sighting; never-stored listings 7 days.
+2. `seen_jobs` merged into it. It had been keyed by `source_listing_key` since 2026-09-20 and only
+   `last_delivery_eligible_at` was read. The old explanation ("company + title, cross-site") was
+   the pre-2026-09-20 design and is superseded.
+3. **Bug fixed:** a listing written first by the detail path (or whose job write failed) became a
+   `material_revision` of a job that did not exist, so it was never stored. 849 listings on
+   2026-09-29. Such a row is now new; a row first REJECTED keeps the age-laundering rule.
+4. Archive: hourly gzip JSON Lines per source, uploaded after the hour closes, deduplicated by
+   content, fail-open, capped on disk (`ARCHIVE_ENABLED`, OFF by default). Daily SQLite backup
+   to the same bucket (`LISTING_BACKUP_ENABLED`, ON by default). Bucket name and namespace are
+   constants, not secrets.
+5. Capacity alert reads `dataSize`; rate threshold 15k → 30k/day for the 2-day window.
+6. Dropped two unused legacy `jobs` indexes (`status_1_processing_started_at_1`, `location_1`).
+
+**Why:** the only way to stay on the free tier without losing data. **Status:** implemented, tests
+written, not yet run or deployed. See [listing memory and archive](listing-memory-and-archive.md).

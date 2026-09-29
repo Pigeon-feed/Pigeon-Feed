@@ -153,6 +153,25 @@ def sample_host_cpu(path="/proc/stat") -> bool:
 # Permanent occupation-card library (Section F): size and the last verified backup.  Backup age in
 # Grafana is time() - feed_occupation_library_last_backup_timestamp_seconds.  The backup lives on
 # the same volume (founder decision 2026-09-27): it protects against corruption, not volume loss.
+# Listing memory (SQLite, 2026-09-30) and the listing archive. Labels are bounded enums only.
+listing_memory_rows = Gauge(
+    "feed_listing_memory_rows", "Rows in the SQLite listing memory, by table", ["table"])
+listing_memory_bytes = Gauge(
+    "feed_listing_memory_bytes", "Size of the SQLite listing-memory file")
+listing_memory_purged = Counter(
+    "feed_listing_memory_purged_total", "Expired listing-memory rows deleted")
+listing_memory_last_backup = Gauge(
+    "feed_listing_memory_last_backup_timestamp_seconds",
+    "When the listing memory was last copied to Object Storage")
+archive_rows = Counter(
+    "feed_archive_rows_total", "Listings offered to the archive, by outcome",
+    ["stage", "outcome"])               # outcome: written | unchanged | error
+archive_files = Counter(
+    "feed_archive_files_total", "Archive spool files, by outcome",
+    ["outcome"])                        # outcome: uploaded | failed | dropped
+archive_local_bytes = Gauge(
+    "feed_archive_local_bytes", "Archive bytes on the local disk waiting for upload")
+
 occupation_library_bytes = Gauge(
     "feed_occupation_library_bytes", "Size of the permanent occupation-card library database",
 )

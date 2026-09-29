@@ -94,6 +94,33 @@ def run_listing_prune():
     return True
 
 
+def run_listing_memory_purge():
+    """Delete expired listing-memory rows (reads already ignore them) and publish its size."""
+    from src import metrics
+    from src.database.db import Database
+    store = Database().listings
+    deleted = store.purge_expired()
+    try:
+        stats = store.stats()
+        metrics.listing_memory_purged.inc(deleted)
+        metrics.listing_memory_rows.labels("listing_memory").set(stats["rows"])
+        metrics.listing_memory_rows.labels("archive_seen").set(stats["archive_rows"])
+        metrics.listing_memory_bytes.set(stats["bytes"])
+    except Exception:
+        pass            # telemetry must never fail the maintenance job
+    return True
+
+
+def run_archive_upload():
+    from src.archive import upload_closed_files
+    return upload_closed_files()
+
+
+def run_listing_memory_backup():
+    from src.archive import backup_listing_memory
+    return backup_listing_memory()
+
+
 def run_registry_snapshot():
     from src.metrics import refresh_registry_gauges
     if refresh_registry_gauges() is False:
@@ -102,12 +129,12 @@ def run_registry_snapshot():
 
 
 def run_occupation_card_sync():
-    from src.occupation_card_library import sync_pending_from_mongo
+    from src.database.occupation_card_library import sync_pending_from_mongo
     return sync_pending_from_mongo(limit=64)
 
 
 def run_occupation_card_backup():
-    from src.occupation_card_library import verify_and_backup
+    from src.database.occupation_card_library import verify_and_backup
     return verify_and_backup()
 
 
@@ -120,7 +147,10 @@ def _run_capacity_check_once():
     db = Database()
     stats = db.db.command("dbstats")
     mb = 1024 * 1024
-    used_mb = (stats.get("storageSize", 0) + stats.get("indexSize", 0)) / mb
+    # Atlas M0 counts UNCOMPRESSED data plus indexes against its 512 MB, not the compressed
+    # `storageSize` on disk. Measured 2026-09-29: dataSize 434 + index 90 = 524 MB (writes
+    # blocked) while storageSize + index read 348 MB, so the old formula never warned.
+    used_mb = (stats.get("dataSize", 0) + stats.get("indexSize", 0)) / mb
     limit_mb = float(getattr(Config, "CAPACITY_LIMIT_MB", 512))
 
     since = datetime.now(timezone.utc) - timedelta(days=1)
@@ -129,7 +159,7 @@ def _run_capacity_check_once():
     jobs_mb = 0.0
     try:
         js = db.db.command("collstats", "jobs")
-        jobs_mb = (js.get("storageSize", 0) + js.get("totalIndexSize", 0)) / mb
+        jobs_mb = (js.get("size", 0) + js.get("totalIndexSize", 0)) / mb
     except Exception:
         pass
     kb_per_job = (jobs_mb * 1024 / n_jobs) if n_jobs else 1.12
@@ -205,6 +235,17 @@ def task_definitions():
         tasks.append({"task_name": "listing_seen_prune", "schedule_version": "v1",
                       "interval_seconds": 86400, "priority": 110,
                       "lease_seconds": 900, "handler": run_listing_prune})
+    tasks.append({"task_name": "listing_memory_purge", "schedule_version": "v1",
+                  "interval_seconds": 3600, "priority": 108, "lease_seconds": 900,
+                  "handler": run_listing_memory_purge})
+    if getattr(Config, "ARCHIVE_ENABLED", False):
+        tasks.append({"task_name": "archive_upload", "schedule_version": "v1",
+                      "interval_seconds": 300, "priority": 95, "lease_seconds": 900,
+                      "handler": run_archive_upload})
+    if getattr(Config, "LISTING_BACKUP_ENABLED", False):
+        tasks.append({"task_name": "listing_memory_backup", "schedule_version": "v1",
+                      "interval_seconds": 86400, "priority": 106, "lease_seconds": 1800,
+                      "handler": run_listing_memory_backup})
     if getattr(Config, "CAPACITY_ALERT_ENABLED", True):
         interval = max(60, int(float(getattr(Config, "CAPACITY_CHECK_H", 24)) * 3600))
         tasks.append({"task_name": "capacity_check", "schedule_version": "v1",

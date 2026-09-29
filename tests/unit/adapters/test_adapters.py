@@ -458,3 +458,42 @@ def test_dispatcher_claims_lever_as_a_page_unit_only_when_enabled(tmp_path, monk
     assert unit.adapter.claimed_scan_work is None
     unit.release()
     rdb.reset()
+
+
+def test_ats_archives_the_foreign_rows_it_drops(mocker, monkeypatch):
+    """ARCHIVE_ENABLED: rows the ATS India gate drops never reach the pipeline, so the adapter
+    hands them to the archive -- both the streamed (Ashby/Lever) and the plain path."""
+    from src.config import Config
+    from src.pipeline.identity import native_key
+    monkeypatch.setattr(Config, "ARCHIVE_ENABLED", True, raising=False)
+    archived = []
+    mocker.patch("src.archive.record_board_rows",
+                 side_effect=lambda rows, **kw: archived.extend(
+                     (key, row["title"], kw["stage"], kw["source"], kw["decision"])
+                     for key, row in rows))
+    due = [{"id": "gh:acme", "slug": "acme", "company_name": "Acme"},
+           {"id": "as:beta", "slug": "beta", "company_name": "Beta"}]
+    mocker.patch("src.registry.boards.get_due_boards", return_value=due)
+    mocker.patch("src.registry.boards.record_board_results")
+    india = {"id": "1", "title": "Backend Engineer", "location": "Bengaluru, India",
+             "url": "https://boards.greenhouse.io/acme/jobs/1"}
+    london = {"id": "2", "title": "Sales Lead", "location": "London, United Kingdom",
+              "url": "https://boards.greenhouse.io/acme/jobs/2"}
+    berlin = {"id": "3", "title": "Designer", "location": "Berlin, Germany",
+              "url": "https://jobs.ashbyhq.com/beta/3"}
+
+    def ashby(slug, etag=None, retain=None):
+        return ("Beta", [row for row in [berlin] if retain(row)], None)
+
+    mocker.patch.dict("src.sources.ats.FETCHERS", {
+        "gh": lambda slug, etag=None: ("Acme", [india, london], None), "as": ashby})
+
+    jobs = AtsAdapter().fetch()
+
+    assert [j.title for j in jobs] == ["Backend Engineer"]
+    assert sorted(archived) == sorted([
+        (native_key("greenhouse.io", "gh:acme", "2"), "Sales Lead", "ats_board",
+         "greenhouse.io", "non_india"),
+        (native_key("ashbyhq.com", "as:beta", "3"), "Designer", "ats_board",
+         "ashbyhq.com", "non_india"),
+    ])

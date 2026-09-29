@@ -52,11 +52,12 @@ The pipeline is the **single writer** of this collection. Key fields:
 | `status` | str | `pending` → `processing` → `processed` → (`failed`). Drives the pipeline handoff. |
 | `delivered` | bool | `True` once the delivery worker has pushed it (or `True` at write time if the source is ingest-only). |
 | `first_seen` | datetime | Earliest ingest of this role. |
-| `repost_count` | int | **Legacy** — repost memory now lives in `seen_jobs`. |
-| `expireAt` | datetime | TTL anchor: created + 10 days (`_RETENTION_DAYS`). |
+| `repost_count` | int | **Legacy** — repost memory now lives in the SQLite listing memory. |
+| `expireAt` | datetime | TTL anchor: created + 2 days (`_RETENTION_DAYS`, 2026-09-30, Atlas M0). |
 
 **Indexes** (`_create_indexes`): `(status, published_time)`, `(status, processing_started_at)`,
 `(status, location, job_type)` sparse, `(dedup_key)` sparse, `(source_listing_key)` unique sparse,
+`(detail_status)` partial, `(added_at)`,
 `(deliverable_until, delivered)`, `(status, delivered)` (delivery
 poll), and the **TTL index** `(expireAt)` with
 `expireAfterSeconds=0` — Mongo deletes each job when `now > expireAt`. This TTL replaced the
@@ -66,29 +67,22 @@ old `clear_expired_jobs` janitor cron (that method survives but is superseded).
 query, platform slug, and source metadata are retrieval provenance only; the bot independently
 decides role relevance from job evidence.
 
-### `source_listings`
+### Listing memory — SQLite, not Atlas (was `source_listings` + `seen_jobs`)
 
-`source_listings` is the durable exact-listing observation state used by the cheap novelty gate.
-It keeps the latest source facts, last successfully processed fingerprint, bounded revision history,
-last bounded decision, and the pending/active delivery-episode transition. A same-ID material edit
-updates storage but never grants immediate delivery. A return after the 45-day absence is first
-recreated as a blocked `pending` job, then atomically elected and made `ready`; failed transitions
-remain pending and retryable. It also answers "was this opening already stored in the last 45
-days?" across native listing IDs: a new listing whose `delivery_identity` matches a row processed
-inside the gap is stored but not sent (a partial index covers only processed rows). `source_listings` rows expire 60 days after the listing was
-last seen (`SOURCE_LISTING_TTL_DAYS`). See [job truth contracts](job-truth-contracts.md).
+Since 2026-09-30 the per-listing memory lives in SQLite on the OCI volume
+(`LISTING_DB_PATH`, `/app/data/listings.db`), not in Atlas. It is the durable exact-listing
+state used by the cheap novelty gate: the last processed fingerprint, six material-field hashes
+for the detail skip, the `rejected` flag for age laundering, the pending/active delivery-episode
+transition, the processed `delivery_identity` ("was this opening already stored in the last 45
+days?"), and the former `seen_jobs` delivery clock. A stored listing is kept 60 days after it was
+last seen (`SOURCE_LISTING_TTL_DAYS`); a never-stored listing keeps a slim row for 7 days
+(`LISTING_UNPROCESSED_TTL_DAYS`). The same file holds `archive_seen`, which stops the archive
+writing an unchanged listing again. Full description, migration and behaviour changes:
+[listing memory and archive](listing-memory-and-archive.md). Rules:
+[job truth contracts](job-truth-contracts.md).
 
-### `seen_jobs` — the compatibility gap ledger
-
-A small compatibility collection that **outlives the shorter `jobs` TTL**. New rows prefer the
-exact `source_listing_key`; legacy rows fall back to `dedup_key`. Written by `dedup_and_ledger`
-(best-effort) only after the corresponding durable insert/revision succeeds: it upserts
-`{last_seen: now}`,
-`$inc repost_count`, `$setOnInsert first_seen`. A separate **TTL index on `last_seen`**
-(`SEEN_TTL_DAYS`, default 60d) forgets a key not seen for that long, so its next appearance
-counts as new. The gap logic itself (drop within `LEDGER_GAP_DAYS`, keep after) lives in
-`dedup_and_ledger`. The approved activity-cycle gap is 45 days and the cleanup TTL remains 60 days.
-See [pipeline-and-filtering](./pipeline-and-filtering.md).
+The Atlas collections `source_listings` and `seen_jobs` are no longer written. A one-time import
+copies them on the first boot of this version; the operator then drops them.
 
 ### `source_health` — per-adapter health + circuit breaker
 
@@ -210,8 +204,9 @@ lease. Deploys therefore do not reset six-hour/daily work. See
   and such jobs are stored (corpus/dedup) but never delivered. This is a hard guardrail — see
   [sources-and-adapters](./sources-and-adapters.md).
 - **TTL on the doc, not a cron.** `expireAt` + a Mongo TTL index makes retention self-managing
-  and removes a moving part. Retention was cut 14 → 10 days because repost memory moved to the
-  longer-lived `seen_jobs` ledger, so the `jobs` docs don't need to live as long.
+  and removes a moving part. Retention was cut 14 → 10 → 7 → 2 days (2026-09-30, Atlas M0) because
+  repost memory lives in the longer-lived listing memory and every fetched listing is kept in the
+  Object Storage archive, so the `jobs` docs only need to cover the delivery window.
 - **No semantic model on the feed.** The local BGE/ONNX dependency and job-vector fields were
   removed in the hosted matcher cutover. The feed stores deterministic bounded role evidence and
   may reuse an already validated card from its permanent local SQLite library; it never creates or

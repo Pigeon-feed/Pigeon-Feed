@@ -48,6 +48,8 @@ Per-host paths and ports. These genuinely differ between machines.
 | Var | Default | Meaning |
 |---|---|---|
 | `REGISTRY_DB_PATH` | `data/registry.db` | Local SQLite: board catalog, live polling state, and the listing queue. **Must live on a Docker volume in prod** or a redeploy wipes it. |
+| `LISTING_DB_PATH` | `data/listings.db` | Local SQLite listing memory (was Atlas `source_listings` + `seen_jobs`). Same volume as the registry; losing it re-fetches descriptions for every open listing. |
+| `ARCHIVE_DIR` | `data/archive` | Spool for archive files waiting for upload, and the temporary backup copy. On the volume, so a restart loses no finished hour. |
 | `REGISTRY_ALLOW_COLD_RECOVERY` | `0` in prod, `1` in dev | One-shot authorization for rebuilding a truly empty production registry. Routine deploys must leave it off. |
 | `METRICS_PORT` | `9109` | Prometheus `/metrics` port that Alloy scrapes. |
 
@@ -74,6 +76,8 @@ Other switches:
 | `FRESH_MODE` | `1` | Scheduled runs fetch shallow. Set `0` for a one-off deep backfill. |
 | `CAPACITY_ALERT_ENABLED` | `1` | Atlas storage projection alert (admin-only). |
 | `WELLFOUND_FETCH_ONLY` | `0` | Fetch and complete durable Wellfound scans without pipeline/Mongo ingestion. Ignored for ingestion when `WELLFOUND_ENABLED=1`. |
+| `ARCHIVE_ENABLED` | `0` | Keep every fetched listing (India, foreign, stale, rejected) as hourly `.jsonl.gz` files in OCI Object Storage. Needs `OCI_BUCKET_NAME` and the bucket policy. See [listing memory and archive](listing-memory-and-archive.md). |
+| `LISTING_BACKUP_ENABLED` | `1` | Daily copy of the SQLite listing memory to the same bucket. ON by default (the file is the only copy of the listing memory); skipped in development mode. |
 
 `NAUKRI_ENABLED`, `NAUKRI_DELIVER` and `NAUKRI_HEADLESS` were **removed 2026-08-08**. Naukri is no
 longer a browser source of its own; it is gated by `JOBSPY_ENABLED` / `JOBSPY_DELIVER`. Two
@@ -296,13 +300,23 @@ and `DISPATCHER_ENABLED=0` rollback.
 | `NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES` | `20` | |
 | `NICHE_CUTSHORT_MAX_PAGES` | `80` | Safety rail for official Cutshort JSON pagination. |
 
-## 9. Dedup ledger
+## 9. Listing memory and archive
+
+See [listing memory and archive](listing-memory-and-archive.md).
 
 | Name | Value | Meaning |
 |---|---|---|
-| `LEDGER_GAP_DAYS` | `45` | A key seen again within this gap is a continuous repost and is dropped. Seen after a longer gap, it is a new hiring cycle and is delivered as fresh. |
-| `SEEN_TTL_DAYS` | `60` | Forget a key not seen for this long. |
-| `SOURCE_LISTING_TTL_DAYS` | `60` | A `source_listings` row expires this long after the listing was last seen (it had no expiry). Must stay above `LEDGER_GAP_DAYS` (45). Open listings are refreshed on every poll. |
+| `LEDGER_GAP_DAYS` | `45` | A listing seen again within this gap is the same hiring cycle (a repost is dropped, a return is not new). After a longer gap it is a new cycle and is delivered as fresh. |
+| `SOURCE_LISTING_TTL_DAYS` | `60` | A listing stored as a job is forgotten this long after it was last seen. Must stay above `LEDGER_GAP_DAYS` (45). Open listings are refreshed on every poll. Also carries the old `seen_jobs` clock. |
+| `LISTING_UNPROCESSED_TTL_DAYS` | `7` | A listing never stored (foreign, stale, undated, unknown location; ~85% of rows) keeps a slim row this long after it was last seen. |
+| `ARCHIVE_DEDUP_DAYS` | `14` | An archived listing is written again only when it changes or after this many days. |
+| `ARCHIVE_MAX_TEXT_CHARS` | `20000` | Long text fields in an archive record are cut to this length. |
+| `ARCHIVE_FLUSH_BYTES` | `1048576` | Memory buffer size that triggers a write to the local spool. |
+| `ARCHIVE_MAX_LOCAL_MB` | `512` | If uploads keep failing, the oldest finished spool files are deleted above this size. |
+| `ARCHIVE_PREFIX` | `archive/v1` | Object name prefix: `<prefix>/dt=<date>/hour=<hour>/<source>.jsonl.gz`. |
+| `LISTING_BACKUP_PREFIX` | `backups/listing-memory` | Object name prefix for the daily SQLite backup. |
+| `OCI_BUCKET_NAME` | `pigeon-feed-bucket` | Object Storage bucket for the archive and the backup. Not a secret: access comes from the bucket policy. |
+| `OCI_OBJECT_NAMESPACE` | `axbixnx1thd9` | Tenancy namespace (GetNamespace is used only if this is empty). |
 
 ## 10. Reliability and capacity
 
@@ -311,7 +325,7 @@ and `DISPATCHER_ENABLED=0` rollback.
 | `CIRCUIT_FAIL_THRESHOLD` | `3` | Consecutive failing runs before a source's breaker opens. |
 | `CIRCUIT_COOLDOWN_MINUTES` | `60` | How long the breaker stays open. |
 | `CAPACITY_LIMIT_MB` | `512` | Atlas M0 free tier. |
-| `CAPACITY_ALERT_JOBS_PER_DAY` | `15000` | Alert fires on a projection, not today's disk: every job has a 7-day TTL, so steady state is retention × daily ingest. ~2.6 KB/job on disk gives ~19.7k/day at the limit; 15k leaves ~25% headroom. |
+| `CAPACITY_ALERT_JOBS_PER_DAY` | `30000` | Alert fires on a projection, not today's disk: every job has a 2-day TTL, so steady state is retention × daily ingest. At ~4.7 KB/job (uncompressed data + index, which is what M0 bills) the limit is ~41k/day; 30k leaves ~25% headroom. The check reads `dataSize`, not the compressed `storageSize`. |
 | `CAPACITY_ALERT_PROJECTED_PCT` | `75` | Projected-usage threshold that triggers the alert. |
 | `CAPACITY_CHECK_H` | `24` | Once a day is plenty. |
 

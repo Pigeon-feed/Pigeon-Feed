@@ -2,10 +2,12 @@ from pydantic import BaseModel, Field, ConfigDict
 from typing import Any, Dict, Optional, List
 from datetime import datetime, timezone, timedelta
 
-# Default retention: jobs expire 7 days after they're created (Mongo TTL index on expireAt).
-# Cut from 14 (framework §9.4), then 10 -> 7 (founder, 2026-09-29, storage); repost/age-laundering
-# memory lives longer in the seen_jobs ledger.
-_RETENTION_DAYS = 7
+# Default retention: jobs expire 2 days after they're created (Mongo TTL index on expireAt).
+# Cut from 14 (framework §9.4), then 10 -> 7 -> 2 (founder, 2026-09-30, Atlas M0): ~16,000 jobs a
+# day at ~4.7 KB (data + index) is ~75 MB a day, so 7 days (~525 MB) could not fit in 512 MB.
+# Delivery only uses a 24-48 hour window, and every fetched listing is kept in the Object
+# Storage archive. Repost/age-laundering memory lives longer, in the SQLite listing memory.
+_RETENTION_DAYS = 2
 
 
 # feed is jobs-only since the news split. The former news schemas (ChannelSchema,
