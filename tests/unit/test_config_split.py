@@ -104,11 +104,12 @@ class TestSwitchesStayInTheEnvironment:
         a reload re-runs load_dotenv(), which repopulates the developer's own .env and would
         make this pass or fail depending on whose machine it ran on.
 
-        RSS_ENABLED, CAPACITY_ALERT_ENABLED and FRESH_MODE are the documented on-by-default
-        exceptions; every source switch must be off.
+        RSS_ENABLED, CAPACITY_ALERT_ENABLED, FRESH_MODE, ARCHIVE_ENABLED and
+        LISTING_BACKUP_ENABLED are the documented on-by-default exceptions; every other
+        source switch must be off.
         """
         on_by_default = {"RSS_ENABLED", "CAPACITY_ALERT_ENABLED", "FRESH_MODE",
-                         "LISTING_BACKUP_ENABLED"}
+                         "ARCHIVE_ENABLED", "LISTING_BACKUP_ENABLED"}
         m = re.search(rf'_flag\(\s*"{name}"\s*(?:,\s*"([01])")?\s*\)', _SRC)
         assert m, f"{name} is not declared with _flag()"
         declared_on = m.group(1) == "1"
