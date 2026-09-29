@@ -66,15 +66,16 @@ old `clear_expired_jobs` janitor cron (that method survives but is superseded).
 query, platform slug, and source metadata are retrieval provenance only; the bot independently
 decides role relevance from job evidence.
 
-### `source_listings` and `delivery_identities`
+### `source_listings`
 
 `source_listings` is the durable exact-listing observation state used by the cheap novelty gate.
 It keeps the latest source facts, last successfully processed fingerprint, bounded revision history,
 last bounded decision, and the pending/active delivery-episode transition. A same-ID material edit
 updates storage but never grants immediate delivery. A return after the 45-day absence is first
 recreated as a blocked `pending` job, then atomically elected and made `ready`; failed transitions
-remain pending and retryable. `delivery_identities` remembers evidence-backed opening/campaign
-occurrences across native listing IDs. `source_listings` rows expire 60 days after the listing was
+remain pending and retryable. It also answers "was this opening already stored in the last 45
+days?" across native listing IDs: a new listing whose `delivery_identity` matches a row processed
+inside the gap is stored but not sent (a partial index covers only processed rows). `source_listings` rows expire 60 days after the listing was
 last seen (`SOURCE_LISTING_TTL_DAYS`). See [job truth contracts](job-truth-contracts.md).
 
 ### `seen_jobs` — the compatibility gap ledger

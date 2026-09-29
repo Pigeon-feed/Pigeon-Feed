@@ -49,7 +49,6 @@ class Database:
             cls._instance.jobs = cls._instance.db["jobs"]
             cls._instance.seen_jobs = cls._instance.db["seen_jobs"]   # gap-aware repost ledger
             cls._instance.source_listings = cls._instance.db["source_listings"]
-            cls._instance.delivery_identities = cls._instance.db["delivery_identities"]
             cls._instance.source_health = cls._instance.db["source_health"]
             cls._instance._create_indexes()
             logger.info("Database initialized with indexes", extra={
@@ -170,8 +169,13 @@ class Database:
         # on the 512 MB free Atlas tier (2026-09-29).
         self._ensure_ttl(self.source_listings, "last_observed_at", "source_listings_ttl",
                          getattr(Config, "SOURCE_LISTING_TTL_DAYS", 60) * 86400)
-        self.delivery_identities.create_index([("delivery_identity", ASCENDING)], unique=True)
-        self.delivery_identities.create_index([("last_eligible_occurrence_at", ASCENDING)])
+        # "Was this opening already processed in the last LEDGER_GAP_DAYS?" is answered from
+        # source_listings; there is no separate collection for it.
+        # Partial: only processed listings (~14% of rows) can answer it, so only they are indexed.
+        self.source_listings.create_index(
+            [("delivery_identity", ASCENDING), ("last_processed_at", ASCENDING)],
+            name="processed_delivery_identity",
+            partialFilterExpression={"last_processed_at": {"$exists": True}})
         logger.debug("Database indexes created", extra={
             "service": "Database",
             "operation": "index_creation",
@@ -342,20 +346,17 @@ class Database:
 
         delivery_ids = list({s.get("delivery_identity") for s in stubs
                              if s.get("delivery_identity")})
-        existing_delivery = {}
-        for offset in range(0, len(delivery_ids), 500):
-            for row in self.delivery_identities.find(
-                    {"delivery_identity": {"$in": delivery_ids[offset:offset + 500]}},
-                    {"delivery_identity": 1, "last_eligible_occurrence_at": 1}):
-                existing_delivery[row["delivery_identity"]] = row
         gap = timedelta(days=int(getattr(Config, "LEDGER_GAP_DAYS", 45)))
-        active_delivery = {
-            key for key, row in existing_delivery.items()
-            if row.get("last_eligible_occurrence_at") is not None
-            and ((row["last_eligible_occurrence_at"].replace(tzinfo=timezone.utc)
-                  if row["last_eligible_occurrence_at"].tzinfo is None
-                  else row["last_eligible_occurrence_at"]) >= now - gap)
-        }
+        # An identity is active when any listing carrying it was processed (stored as a job)
+        # inside the gap. Stubs are built without the description, so their identity is an
+        # opening id or the listing's own key -- the same value this listing's row stores.
+        active_delivery = set()
+        for offset in range(0, len(delivery_ids), 500):
+            for row in self.source_listings.find(
+                    {"delivery_identity": {"$in": delivery_ids[offset:offset + 500]},
+                     "last_processed_at": {"$gte": now - gap}},
+                    {"delivery_identity": 1}):
+                active_delivery.add(row["delivery_identity"])
 
         decisions, operations = {}, []
         for stub in stubs:
@@ -457,7 +458,7 @@ class Database:
 
     def mark_source_listings_processed(self, schemas, *, now=None):
         now = now or datetime.now(timezone.utc)
-        ops, delivery_ops = [], []
+        ops = []
         for schema in schemas or ():
             key = getattr(schema, "source_listing_key", None)
             fingerprint = getattr(schema, "summary_fingerprint", None)
@@ -478,30 +479,12 @@ class Database:
                     }], "$slice": -20}}
                 if decision != "new_episode":
                     ops.append(UpdateOne({"source_listing_key": key}, update))
-            delivery_identity = getattr(schema, "delivery_identity", None)
-            if delivery_identity:
-                delivery_ops.append(UpdateOne(
-                    {"delivery_identity": delivery_identity},
-                    {"$set": {"last_eligible_occurrence_at": now,
-                              "opening_id": getattr(schema, "opening_id", None),
-                              "campaign_episode_id": getattr(schema, "campaign_episode_id", None)},
-                     "$setOnInsert": {"first_eligible_occurrence_at": now},
-                     "$addToSet": {"member_source_listing_keys": key},
-                     "$inc": {"occurrence_count": 1}},
-                    upsert=True,
-                ))
         if ops:
             try:
                 self.source_listings.bulk_write(ops, ordered=False)
             except TypeError:
                 for op in ops:
                     self.source_listings.update_one(op._filter, op._doc, upsert=op._upsert)
-        if delivery_ops:
-            try:
-                self.delivery_identities.bulk_write(delivery_ops, ordered=False)
-            except TypeError:
-                for op in delivery_ops:
-                    self.delivery_identities.update_one(op._filter, op._doc, upsert=op._upsert)
 
     def add_jobs(self, jobs: List[JobSchema], per_platform: Optional[dict] = None,
                  inserted_ids: Optional[set] = None,
