@@ -106,26 +106,28 @@ def _dt(ms):
     return None if ms is None else datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
 
 
-def _blob(value) -> bytes | None:
-    """64-hex digests become 32 raw bytes; anything else keeps its text behind a 0x00 marker."""
+_HEX = frozenset("0123456789abcdef")
+
+
+def _blob(value) -> bytes | str | None:
+    """Lower-case 64-hex digests become 32 raw bytes (a BLOB); anything else stays TEXT.
+
+    SQLite keeps the two storage classes apart -- a BLOB never equals a TEXT -- so the type
+    itself says how to read a value back. (A marker byte would not: 1 in 256 digests starts with
+    0x00, and the first version mistook those for text. Found replaying production rows.)
+    """
     if value is None:
         return None
     text = str(value)
-    if len(text) == 64:
-        try:
-            return bytes.fromhex(text)
-        except ValueError:
-            pass
-    return b"\x00" + text.encode("utf-8")
+    if len(text) == 64 and _HEX.issuperset(text):
+        return bytes.fromhex(text)
+    return text
 
 
 def _unblob(value) -> str | None:
-    if value is None:
-        return None
-    value = bytes(value)
-    if value[:1] == b"\x00":
-        return value[1:].decode("utf-8")
-    return value.hex()
+    if value is None or isinstance(value, str):
+        return value
+    return bytes(value).hex()
 
 
 def _normalized(value) -> str:
@@ -209,7 +211,7 @@ class ListingMemory:
             for row in self._conn.execute(
                     f"SELECT {columns} FROM listing_memory WHERE key IN ({marks}) AND expires > ?",
                     list(original) + [now_ms]):
-                found[original[bytes(row["key"])]] = row
+                found[original[row["key"]]] = row
         return found
 
     def _drop_expired(self, keys, now_ms):
@@ -510,7 +512,7 @@ class ListingMemory:
             for offset in range(0, len(items), _BATCH):
                 chunk = items[offset:offset + _BATCH]
                 marks = ",".join("?" * len(chunk))
-                known = {bytes(row["key"]): bytes(row["fp"]) for row in self._conn.execute(
+                known = {row["key"]: bytes(row["fp"]) for row in self._conn.execute(
                     f"SELECT key, fp FROM archive_seen WHERE key IN ({marks}) AND expires > ?",
                     [_blob(k) for k, _ in chunk] + [now_ms])}
                 changed.update(key for key, fp in chunk if known.get(_blob(key)) != fp)

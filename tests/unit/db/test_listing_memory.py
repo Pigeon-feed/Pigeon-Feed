@@ -54,9 +54,24 @@ def store():
 # ------------------------------------------------------------------ encoding
 def test_hex_keys_are_stored_as_32_bytes_and_round_trip():
     assert len(_blob(KEY)) == 32 and _unblob(_blob(KEY)) == KEY
-    for text in ("lever:acme:1", "k1", "g" * 64, ""):
+    for text in ("lever:acme:1", "k1", "g" * 64, "A" * 64, "", "\x00" + "a" * 31):
         assert _unblob(_blob(text)) == text
     assert _blob(None) is None
+
+
+def test_digests_starting_with_a_zero_byte_round_trip(store):
+    """1 in 256 sha256 digests start with 0x00. The first encoding mistook them for text and
+    crashed the whole classify batch (found replaying production rows, 2026-09-30)."""
+    zero_key = "00" + "ab" * 31
+    zero_fp = "00f7" + "cd" * 30
+    assert _unblob(_blob(zero_key)) == zero_key and _unblob(_blob(zero_fp)) == zero_fp
+    store.classify_listing_stubs([_stub(zero_key, zero_fp)], now=NOW)
+    _processed(store, zero_key, zero_fp)
+    assert store.classify_listing_stubs([_stub(zero_key, zero_fp)], now=NOW)[zero_key] == \
+        "unchanged"
+    assert store.row(zero_key)["processed_fp"] == zero_fp
+    store.archive_remember([(zero_key, b"f")], now=NOW)
+    assert store.archive_changed([(zero_key, b"f")], now=NOW) == set()
 
 
 # ------------------------------------------------------------------ slim rejected rows
