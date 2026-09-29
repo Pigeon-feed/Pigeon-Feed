@@ -67,7 +67,7 @@ For every adapter batch, [`pipeline.ingest()`](../src/pipeline/pipeline.py) now 
    new/material rows;
 6. exact listing/campaign ledger handling, bulk job write, and post-commit identity updates.
 
-Terminal observations and suppression decisions are retained in `source_listings` and
-`identity_decisions` with bounded reasons and protected raw evidence. Raw titles, URLs, companies,
+Terminal observations and suppression decisions are retained in `source_listings` with bounded
+reasons. Raw titles, URLs, companies,
 locations, or IDs are never metric labels.
 

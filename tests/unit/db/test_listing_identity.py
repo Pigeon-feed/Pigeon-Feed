@@ -45,10 +45,8 @@ def test_new_native_id_in_same_evidence_backed_campaign_is_suppressed_but_retain
     assert mock_db.source_listings.find_one({"source_listing_key": "two"}) is not None
 
 
-def test_missing_required_identity_is_a_durable_bounded_decision(mock_db):
+def test_missing_required_identity_is_a_bounded_decision(mock_db):
     stub = _stub("unresolved:abc", "x")
     stub.update({"source_listing_key": None, "source_listing_id": None,
                  "identity_status": "identity_unresolved", "delivery_identity": None})
     assert mock_db.classify_listing_stubs([stub], now=NOW)["unresolved:abc"] == "identity_unresolved"
-    row = mock_db.identity_decisions.find_one({"observation_key": "unresolved:abc"})
-    assert row["decision"] == "identity_unresolved"

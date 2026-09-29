@@ -50,7 +50,6 @@ class Database:
             cls._instance.seen_jobs = cls._instance.db["seen_jobs"]   # gap-aware repost ledger
             cls._instance.source_listings = cls._instance.db["source_listings"]
             cls._instance.delivery_identities = cls._instance.db["delivery_identities"]
-            cls._instance.identity_decisions = cls._instance.db["identity_decisions"]
             cls._instance.source_health = cls._instance.db["source_health"]
             cls._instance._create_indexes()
             logger.info("Database initialized with indexes", extra={
@@ -173,9 +172,6 @@ class Database:
                          getattr(Config, "SOURCE_LISTING_TTL_DAYS", 60) * 86400)
         self.delivery_identities.create_index([("delivery_identity", ASCENDING)], unique=True)
         self.delivery_identities.create_index([("last_eligible_occurrence_at", ASCENDING)])
-        self.identity_decisions.create_index([("decided_at", ASCENDING)],
-                                             expireAfterSeconds=90 * 86400,
-                                             name="identity_decisions_ttl")
         logger.debug("Database indexes created", extra={
             "service": "Database",
             "operation": "index_creation",
@@ -361,7 +357,7 @@ class Database:
                   else row["last_eligible_occurrence_at"]) >= now - gap)
         }
 
-        decisions, operations, decision_rows = {}, [], []
+        decisions, operations = {}, []
         for stub in stubs:
             key = stub.get("source_listing_key")
             observation_key = key or stub.get("observation_key")
@@ -449,23 +445,6 @@ class Database:
                                       "episode_number": 1}},
                     upsert=True,
                 ))
-            if decision not in {"new", "unchanged"}:
-                decision_rows.append({
-                    "observation_key": observation_key,
-                    "source_listing_key": key, "source": stub.get("source"),
-                    "source_account_id": stub.get("source_account_id"),
-                    "source_listing_id": stub.get("source_listing_id"),
-                    "identity_status": stub.get("identity_status"),
-                    "opening_id": stub.get("opening_id"),
-                    "campaign_episode_id": stub.get("campaign_episode_id"),
-                    "delivery_identity": stub.get("delivery_identity"),
-                    "raw_title": stub.get("raw_title"),
-                    "raw_location": stub.get("raw_location"),
-                    "raw_url": stub.get("raw_url"),
-                    "decision": decision, "decided_at": now,
-                    "identity_contract_version": stub.get("identity_contract_version"),
-                    "summary_fingerprint_version": stub.get("summary_fingerprint_version"),
-                })
         if operations:
             try:
                 self.source_listings.bulk_write(operations, ordered=False)
@@ -474,8 +453,6 @@ class Database:
                 # path while keeping contract tests representative.
                 for op in operations:
                     self.source_listings.update_one(op._filter, op._doc, upsert=op._upsert)
-        if decision_rows:
-            self.identity_decisions.insert_many(decision_rows, ordered=False)
         return decisions
 
     def mark_source_listings_processed(self, schemas, *, now=None):
