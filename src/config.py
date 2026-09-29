@@ -506,11 +506,11 @@ class Config:
 
     # Cold-start spread, so a freshly seeded queue does not all come due at once.
     LISTING_SEED_WINDOW_S = 1800
-    # Not longer than the 7-day job retention. Re-processing a still-listed job is
+    # Deliberately shorter than the 10-day job retention. Re-processing a still-listed job is
     # a no-op upsert, and it stops the cache drifting out of step with the collection.
     LISTING_SEEN_TTL_DAYS = 7
     # A job document is deleted this long after its deliverable_until (see
-    # pipeline.job_expiry); schemas._RETENTION_DAYS (7) remains the upper limit.
+    # pipeline.job_expiry); schemas._RETENTION_DAYS (10) remains the upper limit.
     JOB_KEEP_AFTER_DELIVERABLE_HOURS = 24.0
     # Failed second-step fetches before a row is retired. Without a cap, an unresolvable row
     # is retried forever and crowds every new job out of the per-tick detail budget.
@@ -699,7 +699,7 @@ class Config:
     CIRCUIT_FAIL_THRESHOLD = 3       # consecutive failing runs before a source is paused
     CIRCUIT_COOLDOWN_MINUTES = 60    # how long the breaker stays open
 
-    # Alerts on a PROJECTION, not today's disk: jobs carry at most a 7-day TTL, so steady state is
+    # Alerts on a PROJECTION, not today's disk: jobs carry a 10-day TTL, so steady state is
     # retention x daily ingest. At ~2.6 KB/job that is ~19.7k/day; 15k leaves ~25% headroom.
     CAPACITY_LIMIT_MB = 512.0
     CAPACITY_ALERT_JOBS_PER_DAY = 15000

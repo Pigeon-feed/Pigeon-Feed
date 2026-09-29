@@ -85,12 +85,12 @@ def test_fires_on_ingest_rate(capture):
 
 
 def test_fires_on_projection_before_disk_is_full(capture):
-    """The whole point: 45 MB used today, but 7 days of this rate blows the budget.
+    """The whole point: 45 MB used today, but 10 days of this rate blows the budget.
 
-    18k/day x 7d retention x ~3.7 KB/job ~= 455 MB -> 89% of 512 MB, while the CURRENT number
+    12k/day x 10d retention x ~3.7 KB/job ~= 444 MB -> 87% of 512 MB, while the CURRENT number
     is a comfortable 8.8%. A usage-based rule would stay silent right up to failure.
     """
-    db = _fake_db(ingest_24h=18_000, n_jobs=10_000, jobs_storage_mb=30,
+    db = _fake_db(ingest_24h=12_000, n_jobs=10_000, jobs_storage_mb=30,
                   jobs_index_mb=7, total_mb=45)
     out = _run(db, capture, CAPACITY_ALERT_ENABLED=True, CAPACITY_ALERT_JOBS_PER_DAY=999_999,
                CAPACITY_ALERT_PROJECTED_PCT=75, CAPACITY_LIMIT_MB=512)
