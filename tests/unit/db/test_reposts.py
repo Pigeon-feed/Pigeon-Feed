@@ -143,3 +143,17 @@ def test_ledger_can_be_deferred_until_job_write_commits(mock_db):
 
     mock_db.record_seen_jobs(survivors, now=NOW)
     assert mock_db.seen_jobs.find_one({"_id": "k1"}) is not None
+
+
+def test_source_listing_memory_expires_after_the_repost_gap():
+    """source_listings had no expiry (2026-09-29: ~114 MB/day on a 512 MB tier). The rows are read
+    up to LEDGER_GAP_DAYS, so the expiry must stay above it."""
+    import mongomock
+    from unittest.mock import patch
+    from src.database.db import Database
+    Database._instance = None
+    with patch("src.database.db.MongoClient", mongomock.MongoClient):
+        db = Database()
+    ttl = db.db["source_listings"].index_information()["source_listings_ttl"]
+    assert ttl["expireAfterSeconds"] == Config.SOURCE_LISTING_TTL_DAYS * 86400 == 60 * 86400
+    assert Config.SOURCE_LISTING_TTL_DAYS > Config.LEDGER_GAP_DAYS

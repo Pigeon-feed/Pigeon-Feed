@@ -506,7 +506,7 @@ class Config:
 
     # Cold-start spread, so a freshly seeded queue does not all come due at once.
     LISTING_SEED_WINDOW_S = 1800
-    # Deliberately shorter than the 10-day job retention. Re-processing a still-listed job is
+    # Not longer than the 7-day job retention. Re-processing a still-listed job is
     # a no-op upsert, and it stops the cache drifting out of step with the collection.
     LISTING_SEEN_TTL_DAYS = 7
     # Failed second-step fetches before a row is retired. Without a cap, an unresolvable row
@@ -686,6 +686,10 @@ class Config:
     # after a longer gap, it is a new hiring cycle and is delivered as fresh.
     LEDGER_GAP_DAYS = 45
     SEEN_TTL_DAYS = 60       # forget a key not seen for this long
+    # source_listings rows expire this long after the listing was last seen (founder, 2026-09-29;
+    # they had no expiry). Must stay above LEDGER_GAP_DAYS (45): the repost and "new episode"
+    # rules read these rows up to that gap; the extra 15 days is headroom.
+    SOURCE_LISTING_TTL_DAYS = 60
 
     # =========================================================================
     # 10. RELIABILITY AND CAPACITY                                    (constants)
@@ -693,7 +697,7 @@ class Config:
     CIRCUIT_FAIL_THRESHOLD = 3       # consecutive failing runs before a source is paused
     CIRCUIT_COOLDOWN_MINUTES = 60    # how long the breaker stays open
 
-    # Alerts on a PROJECTION, not today's disk: jobs carry a 10-day TTL, so steady state is
+    # Alerts on a PROJECTION, not today's disk: jobs carry a 7-day TTL, so steady state is
     # retention x daily ingest. At ~2.6 KB/job that is ~19.7k/day; 15k leaves ~25% headroom.
     CAPACITY_LIMIT_MB = 512.0
     CAPACITY_ALERT_JOBS_PER_DAY = 15000

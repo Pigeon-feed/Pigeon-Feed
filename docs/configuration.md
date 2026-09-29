@@ -263,7 +263,7 @@ and `DISPATCHER_ENABLED=0` rollback.
 |---|---|---|
 | `LISTING_TIER_{HOT,FAST,MEDIUM,SLOW,FLOOR}_H` | `1 / 2 / 4 / 8 / 24` | Pace queues in hours. A target's tier is earned from whether it produces new rows, clamped to its own floor. `FLOOR` is a hard rule: every page is fetched at least daily. |
 | `LISTING_SEED_WINDOW_S` | `1800` | Cold-start spread, so a freshly seeded queue does not all come due at once. |
-| `LISTING_SEEN_TTL_DAYS` | `7` | Deliberately shorter than the 10-day job retention, so a weekly re-parse picks up edits and the cache cannot drift out of step. |
+| `LISTING_SEEN_TTL_DAYS` | `7` | Not longer than the 7-day job retention, so a weekly re-parse picks up edits and the cache cannot drift out of step. |
 | `LISTING_MAX_RESOLVE_ATTEMPTS` | `3` | Failed second-step fetches before a row is retired. Without a cap, an unresolvable row crowds every new job out of the detail budget. |
 | `NICHE_ZERO_NEW_ALERT_TICKS` | `120` | Consecutive ticks reading listings but finding nothing new before warning (~4h). The seen-cache can only fail invisibly. |
 
@@ -302,6 +302,7 @@ and `DISPATCHER_ENABLED=0` rollback.
 |---|---|---|
 | `LEDGER_GAP_DAYS` | `45` | A key seen again within this gap is a continuous repost and is dropped. Seen after a longer gap, it is a new hiring cycle and is delivered as fresh. |
 | `SEEN_TTL_DAYS` | `60` | Forget a key not seen for this long. |
+| `SOURCE_LISTING_TTL_DAYS` | `60` | A `source_listings` row expires this long after the listing was last seen (it had no expiry). Must stay above `LEDGER_GAP_DAYS` (45). Open listings are refreshed on every poll. |
 
 ## 10. Reliability and capacity
 
@@ -310,7 +311,7 @@ and `DISPATCHER_ENABLED=0` rollback.
 | `CIRCUIT_FAIL_THRESHOLD` | `3` | Consecutive failing runs before a source's breaker opens. |
 | `CIRCUIT_COOLDOWN_MINUTES` | `60` | How long the breaker stays open. |
 | `CAPACITY_LIMIT_MB` | `512` | Atlas M0 free tier. |
-| `CAPACITY_ALERT_JOBS_PER_DAY` | `15000` | Alert fires on a projection, not today's disk: every job has a 10-day TTL, so steady state is retention × daily ingest. ~2.6 KB/job on disk gives ~19.7k/day at the limit; 15k leaves ~25% headroom. |
+| `CAPACITY_ALERT_JOBS_PER_DAY` | `15000` | Alert fires on a projection, not today's disk: every job has a 7-day TTL, so steady state is retention × daily ingest. ~2.6 KB/job on disk gives ~19.7k/day at the limit; 15k leaves ~25% headroom. |
 | `CAPACITY_ALERT_PROJECTED_PCT` | `75` | Projected-usage threshold that triggers the alert. |
 | `CAPACITY_CHECK_H` | `24` | Once a day is plenty. |
 

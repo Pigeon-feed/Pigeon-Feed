@@ -115,3 +115,29 @@ def test_backup_publishes_library_size_and_backup_time(tmp_path, monkeypatch):
     assert REGISTRY.get_sample_value("feed_occupation_library_bytes") > 0
     assert REGISTRY.get_sample_value(
         "feed_occupation_library_last_backup_timestamp_seconds") >= started
+
+
+# The bot computes card_hash in common.job_occupation_card; this value is that function's output
+# for the card below (computed 2026-09-29). Production rejected 1,880 of 1,880 bot cards because
+# the feed hashed a differently formatted JSON string.
+_BOT_CARD = {
+    "primary_occupation": "full-stack software engineer",
+    "substantial_components": ["frontend software engineer"],
+    "supporting_functions": ["unit testing"], "specializations": ["React", "Node.js"],
+    "evidence_quality": "sufficient", "title_specificity": "explicit",
+    "rationale": "The title and duties establish multi-tier product engineering.",
+}
+_BOT_CARD_HASH = "1019bb4788f074d2c6b693e186506a4b2adcd27a96a0fb66311738320c7dc35c"
+
+
+def test_card_hash_matches_the_bot_byte_for_byte():
+    assert card_hash(_BOT_CARD) == _BOT_CARD_HASH
+
+
+def test_a_card_written_by_the_bot_is_imported(tmp_path):
+    library = OccupationCardLibrary(tmp_path / "cards.db")
+    job = _job()
+    row = {"_id": "bot-card", **library_keys(job), "input_snapshot": job, "card": _BOT_CARD,
+           "card_hash": _BOT_CARD_HASH, "provider": "groq", "model": "gpt"}
+    assert library.import_rows([row])["inserted"] == ["bot-card"]
+    assert library.lookup(job)["card_hash"] == _BOT_CARD_HASH

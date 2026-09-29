@@ -195,7 +195,6 @@ The remaining **324 (274 delivered)** split two ways:
 | seen_jobs | 2.92 MB | 48K | **60d** (`SEEN_TTL_DAYS`, `feed/src/config.py:531`) |
 | delivery_events | 1.97 MB | 13K | 10d (`ts`, `bot/database/db.py:151`) |
 | job_stats | 1.02 MB | 8.3K | 10d (`last_event_ts`, `bot/database/db.py:164`) |
-| delivered_fingerprints | 315 KB / 942 KB index | 6.8K | **DELETED 2026-08-12 per `bot/database/db.py:141` but still present** — prune candidate |
 
 ### Why this is dangerous (the projection is optimistic)
 The projection at `feed/main.py:109` only models the `jobs` collection and freezes everything else:
@@ -212,14 +211,10 @@ projected_mb = other_mb + (ingest_24h * _RETENTION_DAYS * kb_per_job / 1024)
 ### Weekend effect (partial mitigation)
 The warning's 19,336/day is a single 24h sample assumed to repeat. Steady state follows the *average* day. Quiet weekends (few hundred/day) lower the average, so the real 10-day steady state may land near 90% rather than over. This is a coin-flip margin, not a guarantee — and `seen_jobs` keeps growing past day 10 regardless.
 
-### Dead weight to prune
-`delivered_fingerprints` still exists (942 KB index) although the bot code deleted it 2026-08-12 (`bot/database/db.py:141`). That is exactly the "prune untracked docs" the alert names.
-
 ### Recommended actions (not yet applied — awaiting monitor data)
 1. Lower `_RETENTION_DAYS` (10 → 5–7) in `feed/src/database/schemas.py:7` — biggest immediate win; halves `jobs` + `job_stats` footprint. (Note `feed/src/pipeline/pipeline.py:85` reads it too; keep in sync.)
 2. Narrow the broad match in onboarding (root cause of the 6,000+ volume) — fixes recall-vs-precision, not just storage.
-3. Prune the dead `delivered_fingerprints` collection.
-4. Plan to move off M0 — `seen_jobs` at 60-day TTL will outgrow any small tier regardless of jobs retention.
+3. Plan to move off M0 — `seen_jobs` at 60-day TTL will outgrow any small tier regardless of jobs retention.
 
 ### Decision
 Continue at current settings for 2 more days; observe actual growth (especially weekend dip) before editing code/TTL. Revisit 2026-08-17.
