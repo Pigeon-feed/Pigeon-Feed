@@ -686,6 +686,10 @@ class Config:
     # after a longer gap, it is a new hiring cycle and is delivered as fresh.
     LEDGER_GAP_DAYS = 45
     SEEN_TTL_DAYS = 60       # forget a key not seen for this long
+    # source_listings rows expire this long after the listing was last seen (founder, 2026-09-29;
+    # they had no expiry). Must stay above LEDGER_GAP_DAYS (45): the repost and "new episode"
+    # rules read these rows up to that gap; the extra 15 days is headroom.
+    SOURCE_LISTING_TTL_DAYS = 60
 
     # =========================================================================
     # 10. RELIABILITY AND CAPACITY                                    (constants)

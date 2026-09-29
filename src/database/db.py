@@ -166,6 +166,11 @@ class Database:
                          getattr(Config, "SEEN_TTL_DAYS", 60) * 86400)
         self.source_listings.create_index([("source_listing_key", ASCENDING)], unique=True)
         self.source_listings.create_index([("source", ASCENDING), ("last_observed_at", DESCENDING)])
+        # A listing not seen for SOURCE_LISTING_TTL_DAYS is forgotten; still-open listings are
+        # refreshed on every poll, so they stay. The collection had no expiry and grew ~114 MB/day
+        # on the 512 MB free Atlas tier (2026-09-29).
+        self._ensure_ttl(self.source_listings, "last_observed_at", "source_listings_ttl",
+                         getattr(Config, "SOURCE_LISTING_TTL_DAYS", 60) * 86400)
         self.delivery_identities.create_index([("delivery_identity", ASCENDING)], unique=True)
         self.delivery_identities.create_index([("last_eligible_occurrence_at", ASCENDING)])
         self.identity_decisions.create_index([("decided_at", ASCENDING)],

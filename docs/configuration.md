@@ -302,6 +302,7 @@ and `DISPATCHER_ENABLED=0` rollback.
 |---|---|---|
 | `LEDGER_GAP_DAYS` | `45` | A key seen again within this gap is a continuous repost and is dropped. Seen after a longer gap, it is a new hiring cycle and is delivered as fresh. |
 | `SEEN_TTL_DAYS` | `60` | Forget a key not seen for this long. |
+| `SOURCE_LISTING_TTL_DAYS` | `60` | A `source_listings` row expires this long after the listing was last seen (it had no expiry). Must stay above `LEDGER_GAP_DAYS` (45). Open listings are refreshed on every poll. |
 
 ## 10. Reliability and capacity
 
