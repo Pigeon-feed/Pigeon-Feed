@@ -496,7 +496,7 @@ free-text primary occupation per job/version, then embeds that phrase with Voyag
 reduced 640 pairwise cases to 95 target-free job extractions and 217 unique embedding inputs while
 remaining open to new roles. The diagnostic matcher is not yet approved (weakest job-disjoint fold
 precision 80.0%), so no query widening, delivery coupling, or production extraction worker is
-authorized by this result. See `open-vocabulary-role-matcher-runtime-2026-09-07.md`. No delivery
+authorized by this result. The feed-side runtime record (`open-vocabulary-role-matcher-runtime-2026-09-07.md`) was superseded by [the matcher feed contract](job-centric-matcher-feed-contract-2026-09-09.md) and removed on 2026-09-30 (it remains in git history); the model bake-off lives in the bot's `docs/open-vocabulary-role-matcher-research-2026-09-07.md`. No delivery
 cap or quota is introduced.
 
 ### Bound release evidence by `added_at`, not the job's advertised age

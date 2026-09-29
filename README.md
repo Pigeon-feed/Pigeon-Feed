@@ -18,7 +18,7 @@ topic page in [`docs/`](./docs). Read it first, whether you are a person or an a
 | see why a job was dropped | [docs/pipeline-and-filtering.md](./docs/pipeline-and-filtering.md) |
 | run it locally | [docs/dev-runbook.md](./docs/dev-runbook.md) |
 | change an env var | [docs/configuration.md](./docs/configuration.md) |
-| deploy | [DEPLOY.md](./DEPLOY.md), [docs/ci-cd-and-deploy.md](./docs/ci-cd-and-deploy.md) |
+| deploy | [docs/ci-cd-and-deploy.md](./docs/ci-cd-and-deploy.md) (pipeline + operator runbook) |
 | know what is currently broken | [docs/known-issues.md](./docs/known-issues.md) |
 
 ## Running it

@@ -1,5 +1,8 @@
 # Release soak and live-source validation plan
 
+> Moved from `docs/release-soak-plan-2026-09-22.md` on 2026-09-30, next to the soak compose files
+> and scripts it describes. Run compose commands from the feed repo root.
+
 **Decision locked:** 22 September 2026  
 **Scope:** local rehearsal, independent source gates, and the final two-service release soak
 
@@ -37,7 +40,7 @@ After the Compose services are healthy, force D04's named Wellfound catalog path
 normal persisted request gate and parse one representative India residual page:
 
 ```powershell
-docker compose -p pigeon_release_soak -f compose.soak.yaml exec -T server `
+docker compose -p pigeon_release_soak -f tests/soak/compose.soak.yaml exec -T server `
   python -m tools.release_soak_preflight
 ```
 

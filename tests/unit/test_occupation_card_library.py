@@ -1,6 +1,6 @@
 import pytest
 
-from src.occupation_card_library import OccupationCardLibrary
+from src.database.occupation_card_library import OccupationCardLibrary
 from src.pipeline.occupation_library_contract import card_hash, library_keys
 
 
@@ -70,7 +70,7 @@ def test_import_replay_key_validation_correction_and_backup_restore(tmp_path):
 
 def test_mongo_bridge_replays_after_sqlite_commit_before_ack(
         tmp_path, mock_db, monkeypatch):
-    from src import occupation_card_library as module
+    from src.database import occupation_card_library as module
     from src.database import db as database_module
 
     library = OccupationCardLibrary(tmp_path / "cards.db")
@@ -103,7 +103,7 @@ def test_backup_publishes_library_size_and_backup_time(tmp_path, monkeypatch):
     """Section F: library size and last backup must be visible (backup age = time() - ts)."""
     import time
     from prometheus_client import REGISTRY
-    from src import occupation_card_library as module
+    from src.database import occupation_card_library as module
     Config = module.Config        # the object the module reads (another test may reload config)
     monkeypatch.setattr(Config, "OCCUPATION_CARD_LIBRARY_BACKUP_PATH",
                         str(tmp_path / "backup.db"), raising=False)

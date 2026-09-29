@@ -76,7 +76,7 @@ It returns and logs a canonical `pipeline_ingest_complete` event including `fetc
 > and why it was removed. Do not use these category rules for ingestion, matching, query design,
 > or evaluation. The accepted replacement is described in
 > [multi-domain source expansion](multi-domain-source-expansion-plan.md) and the bot's
-> [personalization implementation plan](../../bot/docs/personalization-implementation-plan.md).
+> [personalization implementation plan](https://github.com/Pigeon-feed/pigeon-bot-service/blob/main/docs/personalization-implementation-plan.md).
 
 [`src/pipeline/categorize.py`](../src/pipeline/categorize.py). `classify_category(title, extra,
 source_scoped)` is **fail-safe toward keeping tech**, in strict order:

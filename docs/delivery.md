@@ -5,7 +5,7 @@
 > digest suppression. The feed must provide trustworthy semantic and field provenance; a missing
 > embedding must not silently become rules-only cross-domain delivery. See
 > [multi-domain-source-expansion-plan](multi-domain-source-expansion-plan.md) and the bot's
-> [personalization plan](../../bot/docs/personalization-implementation-plan.md).
+> [personalization plan](https://github.com/Pigeon-feed/pigeon-bot-service/blob/main/docs/personalization-implementation-plan.md).
 
 Delivery has two triggers behind one durable contract. The non-blocking immediate pusher
 ([`src/delivery/pusher.py`](../src/delivery/pusher.py)) is a latency optimization for rows whose

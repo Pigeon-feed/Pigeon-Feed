@@ -129,12 +129,12 @@ def run_registry_snapshot():
 
 
 def run_occupation_card_sync():
-    from src.occupation_card_library import sync_pending_from_mongo
+    from src.database.occupation_card_library import sync_pending_from_mongo
     return sync_pending_from_mongo(limit=64)
 
 
 def run_occupation_card_backup():
-    from src.occupation_card_library import verify_and_backup
+    from src.database.occupation_card_library import verify_and_backup
     return verify_and_backup()
 
 
