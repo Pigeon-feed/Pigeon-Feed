@@ -688,9 +688,6 @@ class Config:
     # A key seen again within this gap is a continuous repost and is dropped. Seen again
     # after a longer gap, it is a new hiring cycle and is delivered as fresh.
     LEDGER_GAP_DAYS = 45
-    # source_listings / delivery_identities rows expire this long after they were last seen /
-    # last eligible. Must stay above LEDGER_GAP_DAYS: those rows are read only inside that gap.
-    LISTING_LEDGER_TTL_DAYS = 60
     SEEN_TTL_DAYS = 60       # forget a key not seen for this long
 
     # =========================================================================

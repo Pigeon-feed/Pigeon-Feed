@@ -1,9 +1,7 @@
 from datetime import datetime, timezone
 
 
-# The real current time: mongomock applies the TTL indexes (identity_decisions: 7 days) on the
-# wall clock, so a fixed past date would expire the rows these tests read back.
-NOW = datetime.now(timezone.utc).replace(microsecond=0)
+NOW = datetime(2026, 9, 20, 12, 0, tzinfo=timezone.utc)
 
 
 def _stub(key, fingerprint, *, delivery=None, campaign=None):
@@ -54,53 +52,3 @@ def test_missing_required_identity_is_a_durable_bounded_decision(mock_db):
     assert mock_db.classify_listing_stubs([stub], now=NOW)["unresolved:abc"] == "identity_unresolved"
     row = mock_db.identity_decisions.find_one({"observation_key": "unresolved:abc"})
     assert row["decision"] == "identity_unresolved"
-
-
-# ------------------------------------------------------------------ storage (2026-09-29)
-# Rejected listings were stored with ~1 KB of raw text and logged to identity_decisions: 99% of
-# 150,181 audit rows and ~120,000 listing rows in the first production day, on a 512 MB tier.
-
-def test_a_rejected_listing_keeps_only_a_slim_row_and_no_audit_row(mock_db):
-    stub = _stub("abroad", "a")
-    stub.update({"india_eligibility": "unknown", "raw_title": "Optical Engineer",
-                 "raw_location": "Boston, MA", "raw_url": "https://jobs.example/1"})
-    assert mock_db.classify_listing_stubs([stub], now=NOW)["abroad"] == "location_unknown"
-    row = mock_db.source_listings.find_one({"source_listing_key": "abroad"})
-    assert row["last_decision"] == "location_unknown" and row["source"] == "linkedin.com"
-    assert "raw_title" not in row and "raw_url" not in row
-    assert mock_db.identity_decisions.count_documents({}) == 0
-
-
-def test_a_full_row_is_not_stripped_when_the_listing_turns_stale(mock_db):
-    stub = _stub("one", "a")
-    stub["raw_title"] = "Backend Engineer"
-    assert mock_db.classify_listing_stubs([stub], now=NOW)["one"] == "new"
-    stale = dict(stub, freshness_decision="stale")
-    assert mock_db.classify_listing_stubs([stale], now=NOW)["one"] == "stale"
-    row = mock_db.source_listings.find_one({"source_listing_key": "one"})
-    assert row["raw_title"] == "Backend Engineer" and row["last_decision"] == "stale"
-
-
-def test_a_slim_row_still_stops_a_re_dated_copy_from_counting_as_new(mock_db):
-    stale = _stub("laundered", "a")
-    stale["freshness_decision"] = "stale"
-    mock_db.classify_listing_stubs([stale], now=NOW)
-    redated = _stub("laundered", "b")                  # the same listing, now "fresh"
-    assert mock_db.classify_listing_stubs([redated], now=NOW)["laundered"] != "new"
-
-
-def test_listing_memory_and_audit_log_expire():
-    from src.config import Config
-    import mongomock
-    from src.database.db import Database
-    Database._instance = None
-    with __import__("unittest.mock").mock.patch("src.database.db.MongoClient", mongomock.MongoClient):
-        db = Database()
-    info = {name: db.db[name].index_information() for name in
-            ("source_listings", "delivery_identities", "identity_decisions")}
-    days = Config.LISTING_LEDGER_TTL_DAYS
-    assert days > Config.LEDGER_GAP_DAYS
-    assert info["source_listings"]["source_listings_ttl"]["expireAfterSeconds"] == days * 86400
-    assert info["delivery_identities"]["delivery_identities_ttl"]["expireAfterSeconds"] == (
-        days * 86400)
-    assert info["identity_decisions"]["identity_decisions_ttl"]["expireAfterSeconds"] == 7 * 86400

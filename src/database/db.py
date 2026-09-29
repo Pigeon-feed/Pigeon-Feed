@@ -9,12 +9,6 @@ from src.config import logger, Config
 from src.database.schemas import RssFeedSchema, JobSchema
 
 
-# Listing decisions that never reach delivery. They are decided from the listing alone (no stored
-# row is consulted), store only a slim presence row, and are not written to identity_decisions
-# (they were 99% of its rows: 150,181 in the first production day, 2026-09-28).
-_REJECTED_DECISIONS = frozenset({"non_india", "location_unknown", "no_date", "stale"})
-
-
 class Database:
     """
     Handles all interactions with MongoDB for the jobs pipeline.
@@ -173,21 +167,10 @@ class Database:
         self.source_listings.create_index([("source_listing_key", ASCENDING)], unique=True)
         self.source_listings.create_index([("source", ASCENDING), ("last_observed_at", DESCENDING)])
         self.delivery_identities.create_index([("delivery_identity", ASCENDING)], unique=True)
-        # Both are read only within LEDGER_GAP_DAYS (45): a listing or opening not seen for longer
-        # is a new episode anyway. They had no expiry and grew by ~130 MB/day on the 512 MB free
-        # Atlas tier (2026-09-29). The TTL indexes replace the plain last-eligible index.
-        retention = int(getattr(Config, "LISTING_LEDGER_TTL_DAYS", 60)) * 86400
-        self._ensure_ttl(self.source_listings, "last_observed_at",
-                         "source_listings_ttl", retention)
-        try:
-            self.delivery_identities.drop_index("last_eligible_occurrence_at_1")
-        except Exception:
-            pass          # absent already; the TTL index below serves the same queries
-        self._ensure_ttl(self.delivery_identities, "last_eligible_occurrence_at",
-                         "delivery_identities_ttl", retention)
-        # An audit log that nothing reads back: a week is enough to investigate a decision.
-        self._ensure_ttl(self.identity_decisions, "decided_at", "identity_decisions_ttl",
-                         7 * 86400)
+        self.delivery_identities.create_index([("last_eligible_occurrence_at", ASCENDING)])
+        self.identity_decisions.create_index([("decided_at", ASCENDING)],
+                                             expireAfterSeconds=90 * 86400,
+                                             name="identity_decisions_ttl")
         logger.debug("Database indexes created", extra={
             "service": "Database",
             "operation": "index_creation",
@@ -416,21 +399,6 @@ class Database:
                     else:
                         decision = "material_revision"
             decisions[observation_key] = decision
-            if key and decision in _REJECTED_DECISIONS:
-                # A listing we will not deliver keeps only a slim presence row: enough for
-                # age-laundering protection (a later re-dated copy of a listing we have been
-                # seeing is a revision, not a new job) and for the 60-day expiry. Its raw text
-                # was ~1 KB per row x ~100,000 new foreign/stale listings a day. A full row
-                # written while the listing was eligible keeps its fields; only these change.
-                operations.append(UpdateOne(
-                    {"source_listing_key": key},
-                    {"$set": {"source": stub.get("source"), "last_observed_at": now,
-                              "last_decision": decision},
-                     "$setOnInsert": {"first_observed_at": now, "current_state": "open",
-                                      "episode_number": 1}},
-                    upsert=True,
-                ))
-                continue
             if key:
                 set_fields = {
                     "source": stub.get("source"),
