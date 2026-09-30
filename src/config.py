@@ -259,7 +259,7 @@ class Config:
 
     # Keep every fetched listing (India, foreign, stale, rejected) as hourly .jsonl.gz files in
     # OCI Object Storage. Needs OCI_BUCKET_NAME and an instance-principal policy on the bucket.
-    ARCHIVE_ENABLED = _flag("ARCHIVE_ENABLED")
+    ARCHIVE_ENABLED = _flag("ARCHIVE_ENABLED", "1")
     # Daily consistent copy of the listing-memory SQLite file to the same bucket. ON by default
     # (founder, 2026-09-30): the file is the only copy of the feed's listing memory. Skipped in
     # development mode, where Object Storage is never used.
