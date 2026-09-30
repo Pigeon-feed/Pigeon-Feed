@@ -37,7 +37,8 @@ import hashlib
 import os
 import sqlite3
 import threading
-from contextlib import closing
+import time
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -178,8 +179,17 @@ class ListingMemory:
         self._conn.row_factory = sqlite3.Row
         if self.path != ":memory:":
             self._conn.execute("PRAGMA journal_mode=WAL")
+            # Cap the WAL file after checkpoints. Without it the WAL keeps its high-water size
+            # on disk, and constant writes can grow it far beyond the database itself.
+            self._conn.execute("PRAGMA journal_size_limit=67108864")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA busy_timeout=30000")
+        # 16 MiB page cache (default ~2 MiB). The box is short of RAM, so this is deliberately
+        # small; it keeps the hot index pages of a busy batch in process memory instead of
+        # re-reading them from the OS cache, which swap pressure keeps evicting.
+        self._conn.execute(
+            f"PRAGMA cache_size=-{int(getattr(Config, 'LISTING_DB_CACHE_KIB', 16384))}")
+        self._conn.execute("PRAGMA temp_store=MEMORY")
         self._conn.executescript(_DDL)
 
     # ------------------------------------------------------------------ config
@@ -196,9 +206,50 @@ class ListingMemory:
         return (f"(:now + CASE WHEN processed_at IS NULL THEN {self._unprocessed_ttl_ms()} "
                 f"ELSE {self._processed_ttl_ms()} END)")
 
+    @staticmethod
+    def _touch_ms():
+        return int(float(getattr(Config, "LISTING_TOUCH_MIN_HOURS", 6)) * 3600 * 1000)
+
+    def _unchanged_recent(self, row, now_ms, decision, **values):
+        """True when writing this observation would change nothing that matters.
+
+        Every poll used to rewrite every row it saw -- about 150,000 upserts a day, each a WAL
+        append -- although for most listings only `last_observed` moved. `last_observed` feeds
+        only day-scale rules (7/60-day expiry, the 45-day gap), so refreshing it at most every
+        LISTING_TOUCH_MIN_HOURS changes those rules by hours at most. Anything else that differs
+        (decision, material fields, identity, rejection) is always written at once.
+        """
+        if row is None or row["last_decision"] != decision:
+            return False
+        if now_ms - int(row["last_observed"] or 0) >= self._touch_ms():
+            return False
+        return all(row[name] == value for name, value in values.items())
+
+    @staticmethod
+    def _note_skipped(op, count):
+        if count:
+            try:
+                from src import metrics
+                metrics.listing_memory_writes_skipped.labels(op).inc(count)
+            except Exception:
+                pass
+
     # ------------------------------------------------------------------ plumbing
     def _txn(self):
         return _Transaction(self._conn)
+
+    @contextmanager
+    def _timed(self, op):
+        """Wall time of one store operation, by bounded op name (feed_sqlite_op_seconds)."""
+        started = time.perf_counter()
+        try:
+            yield
+        finally:
+            try:
+                from src import metrics
+                metrics.record_sqlite_op("listing_memory", op, time.perf_counter() - started)
+            except Exception:
+                pass
 
     def _rows(self, keys, now_ms, columns="*"):
         """Unexpired rows for `keys`, keyed by the original text key."""
@@ -230,9 +281,10 @@ class ListingMemory:
         now_ms = _ms(now)
         candidates = [c for c in (candidates or ()) if c.get("source_listing_key")]
         needed = set()
-        with self._lock, self._txn():
+        skipped = 0
+        with self._timed("detail_filter"), self._lock, self._txn():
             existing = self._rows([c["source_listing_key"] for c in candidates], now_ms,
-                                  "key, processed_at, material")
+                                  "key, processed_at, material, last_decision, last_observed")
             self._drop_expired([c["source_listing_key"] for c in candidates], now_ms)
             for item in candidates:
                 key = str(item["source_listing_key"])
@@ -246,6 +298,10 @@ class ListingMemory:
                 requires_detail = row is None or row["processed_at"] is None or changed
                 if requires_detail:
                     needed.add(key)
+                decision = "detail_required" if requires_detail else "unchanged"
+                if self._unchanged_recent(row, now_ms, decision, material=material):
+                    skipped += 1
+                    continue
                 self._conn.execute(
                     f"""INSERT INTO listing_memory
                           (key, source, first_observed, last_observed, expires, last_decision,
@@ -256,8 +312,8 @@ class ListingMemory:
                           source = :source, last_observed = :now, last_decision = :decision,
                           material = :material, expires = {self._expiry_sql()}""",
                     {"key": _blob(key), "source": item.get("source"), "now": now_ms,
-                     "decision": "detail_required" if requires_detail else "unchanged",
-                     "material": material})
+                     "decision": decision, "material": material})
+        self._note_skipped("detail_filter", skipped)
         return needed
 
     # ------------------------------------------------------------------ ingest novelty
@@ -270,10 +326,12 @@ class ListingMemory:
         keys = [s["source_listing_key"] for s in stubs if s.get("source_listing_key")]
         decisions = {}
         episode_retried = 0
-        with self._lock, self._txn():
+        skipped = 0
+        with self._timed("classify"), self._lock, self._txn():
             existing = self._rows(
                 keys, now_ms,
-                "key, processed_at, processed_fp, last_observed, rejected, pending_episode")
+                "key, processed_at, processed_fp, last_observed, rejected, pending_episode, "
+                "last_decision, material, delivery_identity")
             active_delivery = self._active_identities(
                 {s.get("delivery_identity") for s in stubs if s.get("delivery_identity")},
                 since_ms=now_ms - gap_ms, now_ms=now_ms)
@@ -332,6 +390,9 @@ class ListingMemory:
                 if decision in TERMINAL_DECISIONS and not processed:
                     # Slim row: the listing was never stored. Only its key, clocks and the
                     # rejection matter later (age-laundering and new-episode rules).
+                    if self._unchanged_recent(previous, now_ms, decision, rejected=1):
+                        skipped += 1
+                        continue
                     self._conn.execute(
                         f"""INSERT INTO listing_memory
                               (key, source, first_observed, last_observed, expires,
@@ -349,6 +410,11 @@ class ListingMemory:
                     "identity": _stored_identity(key, stub.get("delivery_identity")),
                     "pending": None,
                 })
+                if decision != "new_episode" and self._unchanged_recent(
+                        previous, now_ms, decision, material=params["material"],
+                        delivery_identity=params["identity"]):
+                    skipped += 1
+                    continue
                 if decision == "new_episode":
                     pending = previous["pending_episode"] if previous is not None else None
                     if pending:
@@ -379,6 +445,7 @@ class ListingMemory:
                     "episode_transition_retried").inc(episode_retried)
             except Exception:
                 pass
+        self._note_skipped("classify", skipped)
         return decisions
 
     def _active_identities(self, identities, *, since_ms, now_ms):
@@ -409,7 +476,7 @@ class ListingMemory:
 
     def mark_processed(self, schemas, *, now=None):
         now_ms = _ms(now or datetime.now(timezone.utc))
-        with self._lock, self._txn():
+        with self._timed("mark_processed"), self._lock, self._txn():
             for schema in schemas or ():
                 key = getattr(schema, "source_listing_key", None)
                 fingerprint = getattr(schema, "summary_fingerprint", None)
@@ -475,7 +542,7 @@ class ListingMemory:
     def delivery_eligible_at(self, keys, *, now=None):
         """{key: last delivery-eligible sighting} -- the former `seen_jobs` read."""
         now_ms = _ms(now or datetime.now(timezone.utc))
-        with self._lock:
+        with self._timed("delivery_clock_read"), self._lock:
             rows = self._rows(keys, now_ms, "key, delivery_eligible_at")
         return {key: _dt(row["delivery_eligible_at"]) for key, row in rows.items()}
 
@@ -485,7 +552,7 @@ class ListingMemory:
         keys = [str(k) for k in dict.fromkeys(keys or ()) if k]
         if not keys:
             return
-        with self._lock, self._txn():
+        with self._timed("delivery_clock_write"), self._lock, self._txn():
             self._drop_expired(keys, now_ms)
             for key in keys:
                 self._conn.execute(
@@ -508,7 +575,7 @@ class ListingMemory:
         now_ms = _ms(now or datetime.now(timezone.utc))
         items = list(dict((str(k), bytes(fp)) for k, fp in items if k).items())
         changed = set()
-        with self._lock:
+        with self._timed("archive_check"), self._lock:
             for offset in range(0, len(items), _BATCH):
                 chunk = items[offset:offset + _BATCH]
                 marks = ",".join("?" * len(chunk))
@@ -528,7 +595,7 @@ class ListingMemory:
             (str(k), fp) for k, fp in items if k).items()]
         if not rows:
             return
-        with self._lock, self._txn():
+        with self._timed("archive_remember"), self._lock, self._txn():
             self._conn.executemany(
                 """INSERT INTO archive_seen (key, fp, expires) VALUES (?, ?, ?)
                    ON CONFLICT(key) DO UPDATE SET fp = excluded.fp, expires = excluded.expires""",
@@ -539,6 +606,7 @@ class ListingMemory:
         """Delete expired rows in small batches, releasing the lock between batches."""
         now_ms = _ms(now or datetime.now(timezone.utc))
         deleted = 0
+        started = time.perf_counter()
         for table in ("listing_memory", "archive_seen"):
             for _ in range(max_batches):
                 with self._lock:
@@ -549,6 +617,19 @@ class ListingMemory:
                 deleted += cursor.rowcount
                 if cursor.rowcount < batch:
                     break
+        if self.path != ":memory:":
+            try:
+                with self._lock:
+                    # Fold the WAL back into the database and truncate it (journal_size_limit
+                    # caps what remains). Hourly, so the WAL cannot grow for days.
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+        try:
+            from src import metrics
+            metrics.record_sqlite_op("listing_memory", "purge", time.perf_counter() - started)
+        except Exception:
+            pass
         return deleted
 
     def row(self, key):
@@ -574,9 +655,10 @@ class ListingMemory:
         with self._lock:
             rows = self._conn.execute("SELECT COUNT(*) FROM listing_memory").fetchone()[0]
             archived = self._conn.execute("SELECT COUNT(*) FROM archive_seen").fetchone()[0]
-        size = os.path.getsize(self.path) if self.path != ":memory:" and os.path.exists(
-            self.path) else 0
-        return {"rows": rows, "archive_rows": archived, "bytes": size}
+        def size(path):
+            return os.path.getsize(path) if self.path != ":memory:" and os.path.exists(path) else 0
+        return {"rows": rows, "archive_rows": archived, "bytes": size(self.path),
+                "wal_bytes": size(self.path + "-wal")}
 
     def backup_to(self, target_path):
         """Consistent online copy (sqlite3 backup API) to `target_path`.

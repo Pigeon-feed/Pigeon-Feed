@@ -643,3 +643,18 @@ SQLite on the OCI volume; every fetched listing is archived to OCI Object Storag
 
 **Why:** the only way to stay on the free tier without losing data. **Status:** implemented, tests
 written, not yet run or deployed. See [listing memory and archive](listing-memory-and-archive.md).
+
+## 2026-10-01 — Cheaper archive and listing-memory writes; CPU attribution
+
+**Observed:** from ~08:00 UTC on 2026-09-30 the host showed constant disk reads (400-800 IO/s),
+iowait and higher CPU; steal stayed high since the 2026-09-28 release (7-day mean 12.2%, max 63%).
+Host graphs cannot say which work costs the CPU.
+
+**Done:** the archive skips unchanged rows before any JSON or SQLite work (bounded in-process map,
+cheap field fingerprint); unchanged listing observations rewrite their row at most every 6 hours;
+the WAL is capped and truncated hourly; SQLite cache 16 MiB. Added per-lane thread-CPU counters,
+archive CPU, SQLite operation timing, file sizes and a 5-minute `resource_snapshot` log.
+
+**Not decided here:** whether to lower the dispatcher's pace to reduce total CPU (and so steal).
+That trades board-recheck freshness for CPU and waits for the 24-hour attribution data.
+**Status:** implemented and tested (2,772 passed); not deployed.

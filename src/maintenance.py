@@ -106,9 +106,16 @@ def run_listing_memory_purge():
         metrics.listing_memory_rows.labels("listing_memory").set(stats["rows"])
         metrics.listing_memory_rows.labels("archive_seen").set(stats["archive_rows"])
         metrics.listing_memory_bytes.set(stats["bytes"])
+        metrics.listing_memory_file_bytes.labels("db").set(stats["bytes"])
+        metrics.listing_memory_file_bytes.labels("wal").set(stats.get("wal_bytes", 0))
     except Exception:
         pass            # telemetry must never fail the maintenance job
     return True
+
+
+def run_resource_snapshot():
+    from src.resource_snapshot import run_resource_snapshot as snapshot
+    return snapshot()
 
 
 def run_archive_upload():
@@ -235,6 +242,9 @@ def task_definitions():
         tasks.append({"task_name": "listing_seen_prune", "schedule_version": "v1",
                       "interval_seconds": 86400, "priority": 110,
                       "lease_seconds": 900, "handler": run_listing_prune})
+    tasks.append({"task_name": "resource_snapshot", "schedule_version": "v1",
+                  "interval_seconds": 300, "priority": 5, "lease_seconds": 120,
+                  "handler": run_resource_snapshot})
     tasks.append({"task_name": "listing_memory_purge", "schedule_version": "v1",
                   "interval_seconds": 3600, "priority": 108, "lease_seconds": 900,
                   "handler": run_listing_memory_purge})

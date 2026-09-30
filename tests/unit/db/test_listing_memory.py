@@ -287,3 +287,49 @@ def test_database_import_thread_is_fail_open(mock_db, mocker):
     assert not thread.is_alive()
     mock_db.listings.set_meta("mongo_import_done", "yes")
     assert mock_db.start_listing_memory_import() is None
+
+
+
+# ------------------------------------------------------------------ write throttling (2026-10-01)
+def test_an_unchanged_observation_is_not_rewritten_within_the_touch_window(store):
+    store.classify_listing_stubs([_stub(fresh=False)], now=NOW)
+    later = NOW + timedelta(hours=Config.LISTING_TOUCH_MIN_HOURS) - timedelta(minutes=1)
+    assert store.classify_listing_stubs([_stub(fresh=False)], now=later)[KEY] == "stale"
+    assert store.row(KEY)["last_observed"] == NOW                  # not rewritten
+    much_later = NOW + timedelta(hours=Config.LISTING_TOUCH_MIN_HOURS)
+    store.classify_listing_stubs([_stub(fresh=False)], now=much_later)
+    assert store.row(KEY)["last_observed"] == much_later           # refreshed
+
+
+def test_any_real_change_is_written_at_once(store):
+    store.classify_listing_stubs([_stub()], now=NOW)
+    _processed(store)
+    soon = NOW + timedelta(minutes=5)
+    store.classify_listing_stubs([_stub(raw_title="Senior Backend Engineer")], now=soon)
+    assert store.row(KEY)["last_observed"] == soon                 # material changed
+    store.classify_listing_stubs([_stub(fresh=False, raw_title="Senior Backend Engineer")],
+                                 now=soon + timedelta(minutes=5))
+    assert store.row(KEY)["last_decision"] == "stale"              # decision changed
+
+
+def test_throttling_never_changes_a_decision(store):
+    """Decisions are computed from the stored row before the write is skipped."""
+    store.classify_listing_stubs([_stub(fresh=False)], now=NOW)
+    soon = NOW + timedelta(minutes=10)
+    assert store.classify_listing_stubs([_stub()], now=soon)[KEY] == "material_revision"
+
+
+def test_detail_filter_skips_an_unchanged_repeat(store):
+    item = {"source_listing_key": KEY, "raw_title": "Backend Engineer"}
+    store.filter_detail_candidates([item], now=NOW)
+    store.filter_detail_candidates([item], now=NOW + timedelta(minutes=30))
+    assert store.row(KEY)["last_observed"] == NOW
+
+
+def test_store_operations_are_timed():
+    from src import metrics
+    store = ListingMemory(":memory:")
+    counter = metrics.sqlite_ops.labels(store="listing_memory", op="classify")
+    before = counter._value.get()
+    store.classify_listing_stubs([_stub()], now=NOW)
+    assert counter._value.get() == before + 1
