@@ -269,7 +269,7 @@ and `DISPATCHER_ENABLED=0` rollback.
 | `LISTING_SEED_WINDOW_S` | `1800` | Cold-start spread, so a freshly seeded queue does not all come due at once. |
 | `LISTING_SEEN_TTL_DAYS` | `7` | Not longer than the 7-day job retention, so a weekly re-parse picks up edits and the cache cannot drift out of step. |
 | `LISTING_MAX_RESOLVE_ATTEMPTS` | `3` | Failed second-step fetches before a row is retired. Without a cap, an unresolvable row crowds every new job out of the detail budget. |
-| `NICHE_ZERO_NEW_ALERT_TICKS` | `120` | Consecutive ticks reading listings but finding nothing new before warning (~4h). The seen-cache can only fail invisibly. |
+| `NICHE_ZERO_NEW_ALERT_HOURS` | `6` | Hours of reading listing pages with nothing new before warning, once per episode. Measured in time, not pages: one dispatcher unit is one page, and deep pages of a scan are normally all seen. The seen-cache can only fail invisibly. |
 
 ## 7. Board registry polling
 
