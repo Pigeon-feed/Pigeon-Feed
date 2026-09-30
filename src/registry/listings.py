@@ -725,6 +725,40 @@ def note_tick_yield(rows_seen, new_rows):
     return streak
 
 
+_LAST_NEW_KEY = "listing_last_new_at"
+_ALERTED_KEY = "listing_starvation_alerted"
+
+
+def hours_without_new(rows_seen, new_rows, now=None):
+    """Hours since the listing tier last found a new row, measured while it keeps reading.
+
+    Time, not tick count: since the continuous dispatcher (2026-09-20) one "tick" is ONE page of
+    ONE provider, and a scan reads many deep pages in a row whose rows were all seen before. On
+    2026-09-30 a streak of 120 such pages fired the starvation alert ("~4.0h") while the tier had
+    stored ~280 jobs in the previous three hours. The clock starts at the first page read with
+    no earlier record, so a fresh registry cannot alert on its first page.
+    """
+    now = now if now is not None else _now()
+    if int(new_rows or 0) > 0:
+        _meta_set(_LAST_NEW_KEY, now)
+        _meta_set(_ALERTED_KEY, 0)
+        return 0.0
+    last = _meta_get(_LAST_NEW_KEY)
+    if last is None:
+        if int(rows_seen or 0) > 0:
+            _meta_set(_LAST_NEW_KEY, now)
+        return 0.0
+    return max(0.0, (now - int(float(last))) / 3600.0)
+
+
+def claim_starvation_alert():
+    """True exactly once per starvation episode (cleared when a new row is found)."""
+    if int(float(_meta_get(_ALERTED_KEY) or 0)):
+        return False
+    _meta_set(_ALERTED_KEY, 1)
+    return True
+
+
 def _meta_get(key):
     with rdb._lock:
         row = rdb.connect().execute(

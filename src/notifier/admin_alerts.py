@@ -132,13 +132,14 @@ class BotApiClient:
         `source_zero_fetch` stays quiet because rows genuinely ARE being fetched. The only
         visible symptom is that the feed silently stops producing jobs.
 
-        Fired once, when the streak crosses the threshold — not on every subsequent tick.
+        Fired once per episode, when no new row has been found for NICHE_ZERO_NEW_ALERT_HOURS of
+        reading -- not on every page after.
         """
         message = (
             f"<b>🟠 LISTING TIER PRODUCING NOTHING 🟠</b>\n\n"
-            f"<b>{ticks}</b> consecutive ticks (~{hours:.1f}h) read listings but found "
-            f"<b>0</b> new jobs.\n"
-            f"Last tick still read <b>{rows_seen}</b> rows, so fetching is fine.\n\n"
+            f"No new listing for <b>{hours:.1f}h</b> while pages kept being read "
+            f"(<b>{ticks}</b> pages in a row with <b>0</b> new jobs).\n"
+            f"The last page still read <b>{rows_seen}</b> rows, so fetching is fine.\n\n"
             f"<b>Likely cause:</b> the seen-URL cache is wrongly reporting everything as "
             f"already processed.\n"
             f"<b>CHECK:</b> <code>seen_listings</code> in the registry DB, and the "

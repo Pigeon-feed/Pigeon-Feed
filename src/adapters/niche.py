@@ -224,10 +224,12 @@ class NicheAdapter:
         once it is long enough to be implausible rather than merely quiet.
         """
         streak = listings.note_tick_yield(rows_seen, new_rows)
-        threshold = int(_cfg("NICHE_ZERO_NEW_ALERT_TICKS", 120))
-        # `== threshold`, not `>=`: fire ONCE when the streak crosses, not on every tick after.
-        if streak and streak == threshold:
-            hours = streak * float(_cfg("NICHE_TICK_MINUTES", 2.0)) / 60.0
+        hours = listings.hours_without_new(rows_seen, new_rows)
+        threshold = float(_cfg("NICHE_ZERO_NEW_ALERT_HOURS", 6))
+        # Judged by elapsed time, not page count (one dispatcher unit is one page; deep pages of
+        # a scan are all already seen). Fires ONCE per episode, not on every page after.
+        if (streak and int(rows_seen or 0) > 0 and hours >= threshold
+                and listings.claim_starvation_alert()):
             logger.warning("Listing tier has produced nothing new for many ticks", extra={
                 "event": "listing_starvation_suspected", "service": "Niche",
                 "consecutive_zero_new_ticks": streak, "rows_seen_this_tick": rows_seen,

@@ -529,7 +529,7 @@ class Config:
     LISTING_MAX_RESOLVE_ATTEMPTS = 3
     # Consecutive ticks that read listings but find nothing new before warning. The seen-cache
     # can only fail invisibly, so it needs its own signal. ~4h at the 2-minute tick.
-    NICHE_ZERO_NEW_ALERT_TICKS = 120
+    NICHE_ZERO_NEW_ALERT_HOURS = 6   # hours of reading pages with nothing new before warning
 
     # =========================================================================
     # 7. BOARD REGISTRY POLLING                                       (constants)
