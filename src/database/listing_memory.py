@@ -57,6 +57,7 @@ TERMINAL_DECISIONS = frozenset({"identity_unresolved", "non_india", "location_un
                                 "no_date", "stale"})
 
 _BATCH = 500
+WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS listing_memory (
@@ -179,6 +180,9 @@ class ListingMemory:
         self._conn.row_factory = sqlite3.Row
         if self.path != ":memory:":
             self._conn.execute("PRAGMA journal_mode=WAL")
+            # Cap the WAL file after checkpoints. Without it the WAL keeps its high-water size
+            # on disk, and constant writes can grow it far beyond the database itself.
+            self._conn.execute(f"PRAGMA journal_size_limit={WAL_SIZE_LIMIT_BYTES}")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA busy_timeout=30000")
         self._conn.executescript(_DDL)
@@ -564,6 +568,14 @@ class ListingMemory:
                 deleted += cursor.rowcount
                 if cursor.rowcount < batch:
                     break
+        if self.path != ":memory:":
+            try:
+                with self._lock:
+                    # Fold the WAL back into the database and truncate it (journal_size_limit
+                    # caps what remains). Hourly, so the WAL cannot grow for days.
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
         try:
             from src import metrics
             metrics.record_sqlite_op("listing_memory", "purge", time.perf_counter() - started)

@@ -298,3 +298,18 @@ def test_store_operations_are_timed():
     before = counter._value.get()
     store.classify_listing_stubs([_stub()], now=NOW)
     assert counter._value.get() == before + 1
+
+
+# ------------------------------------------------------------------ WAL cap (2026-10-02)
+def test_the_wal_is_capped_and_truncated_by_the_hourly_purge(tmp_path):
+    from src.database.listing_memory import WAL_SIZE_LIMIT_BYTES
+    path = tmp_path / "listings.db"
+    store = ListingMemory(path)
+    assert store._conn.execute("PRAGMA journal_size_limit").fetchone()[0] == WAL_SIZE_LIMIT_BYTES
+    store.classify_listing_stubs([_stub(f"k{n}", fresh=False) for n in range(500)], now=NOW)
+    wal = tmp_path / "listings.db-wal"
+    assert wal.stat().st_size > 0                       # the writes are in the WAL
+    store.purge_expired(now=NOW)
+    assert wal.stat().st_size == 0                      # folded into the database and truncated
+    assert store.count() == 500                         # nothing lost
+    store._conn.close()
