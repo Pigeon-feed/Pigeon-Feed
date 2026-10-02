@@ -383,3 +383,32 @@ class TestTheRealBoilerplateSentencesFromLiveJDs:
             "We are looking for someone with 5+ years of Python.") == "5+ years"
         assert extract_experience_from_jd(
             "We require at least 3 years of Kubernetes experience.") == "3+ years"
+
+
+class TestYearsOfEducationAreNotExperience:
+    """Measured 2026-10-03 on 30 live postings of one Oracle board (EXL): 2 state the standard
+    "15 years of education" line (10+2+3), and both were stored as "15+ years"."""
+
+    def test_school_years_are_not_a_requirement(self):
+        assert extract_experience_from_jd(
+            "Graduation (in any stream) or diploma with a minimum of 15 years of education."
+        ) is None
+        assert extract_experience_from_jd(
+            "Must be a graduate with at least 15 years of formal education in any stream "
+            "with relevant experience") is None
+        assert extract_experience_from_jd(
+            "Minimum 16 years of full time education required") is None
+
+    def test_the_real_requirement_in_the_same_posting_wins(self):
+        """The live Assistant Manager posting: the school line comes first, the requirement
+        two sentences later."""
+        jd = ("Graduation (in any stream) or diploma with a minimum of 15 years of education. "
+              "Minimum 6 years of work experience in Business Process Off shoring. Candidates "
+              "should have at least 2 years of supervisory experience.")
+        assert extract_experience_from_jd(jd) == "6+ years"
+
+    def test_experience_in_the_education_field_is_still_a_requirement(self):
+        assert extract_experience_from_jd(
+            "5+ years of experience in education technology") == "5+ years"
+        assert extract_experience_from_jd(
+            "15 years of education (10+2+3) and 2+ years of experience in claims") == "2+ years"
