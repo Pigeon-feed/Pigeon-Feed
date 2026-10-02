@@ -32,6 +32,14 @@ class JobDiscovererService:
             
             try:
                 jobs = await parser.parse_feed(feed)
+                # RSS entries carry only a title and a link; they go to the listing archive
+                # like every other fetched row, keyed by the link (a title alone is not a job).
+                from src import archive
+                archive.record("rss", (
+                    ({"title": job.title, "url": job.job_url, "feed_link": job.source_url,
+                      "platform": job.source, "published": job.published_time},
+                     {"title": job.title, "fallback": job.job_url})
+                    for job in jobs), board=str(feed.id)[:200])
                 duration = (time.time() - start_time) * 1000
                 logger.info("Feed processed successfully", extra={
                     "service": "JobDiscoverer", "feed_id": feed.id,

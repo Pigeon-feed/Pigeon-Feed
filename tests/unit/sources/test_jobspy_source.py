@@ -508,3 +508,18 @@ class TestTheBudgetCanSustainTheTierItPromises:
         spent = Config.JOBSPY_MAX_TARGETS_PER_TICK * 1.6
         usable = Config.JOBSPY_TICK_MINUTES * 60 * 0.75
         assert spent <= usable * 0.6, "leave most of the tick for the proxied boards"
+
+
+# --------------------------------------------------------------- listing archive hook
+def test_library_rows_are_archived_even_when_the_feed_keeps_none(archive_spool):
+    """The generic python-jobspy path (a site without its own client) archives every row the
+    library returned, before the seen-cache, with NaN cells stored as null."""
+    vendor = [_row(1), _row(2, company=float("nan"), job_url="")]
+    rows, meta = js.fetch_target(_target(site="glassdoor"), NONE_NEW,
+                                 scrape=_scraper(rows=vendor))
+    assert rows == [] and meta["rows_seen"] == 2
+    stored = archive_spool.rows()
+    assert [row["item"]["title"] for row in stored] == ["Backend Engineer 1",
+                                                        "Backend Engineer 2"]
+    assert stored[0]["item"] == vendor[0] and stored[1]["item"]["company"] is None
+    assert stored[0]["board"] == "software engineer|India" and stored[0]["kind"] == "list"

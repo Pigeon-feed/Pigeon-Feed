@@ -76,8 +76,8 @@ for the detail skip, the `rejected` flag for age laundering, the pending/active 
 transition, the processed `delivery_identity` ("was this opening already stored in the last 45
 days?"), and the former `seen_jobs` delivery clock. A stored listing is kept 60 days after it was
 last seen (`SOURCE_LISTING_TTL_DAYS`); a never-stored listing keeps a slim row for 7 days
-(`LISTING_UNPROCESSED_TTL_DAYS`). The same file holds `archive_seen`, which stops the archive
-writing an unchanged listing again. Full description, migration and behaviour changes:
+(`LISTING_UNPROCESSED_TTL_DAYS`). The same file holds `archive_hashes` (16-byte content hash +
+expiry), which stops the archive storing the same content again within `ARCHIVE_DEDUP_DAYS`. Full description, migration and behaviour changes:
 [listing memory and archive](listing-memory-and-archive.md). Rules:
 [job truth contracts](job-truth-contracts.md).
 

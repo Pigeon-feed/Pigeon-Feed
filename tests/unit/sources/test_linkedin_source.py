@@ -761,3 +761,35 @@ def test_scan_mode_fetches_one_search_page_and_returns_a_continuation(li):
     assert meta["next_continuation"]["offset"] == li.PAGE_SIZE
     assert len(calls) == 1, "details are separate durable dispatcher units"
     assert any(row["detail_pending"] for row in rows)
+
+
+# --------------------------------------------------------------- listing archive hook
+class TestEveryCardIsArchived:
+    def test_cards_past_the_depth_budget_and_known_cards(self, li, archive_spool):
+        """`results=2` evaluates two cards and the seen-cache knows both. The archive still
+        gets every card LinkedIn sent on the page."""
+        cards = len(li._cards(SEARCH_HTML))
+        assert cards > 2
+        rows, meta = li.fetch_target(_target(), lambda hs: set(), results=2,
+                                     http=_http([(200, SEARCH_HTML)]))
+        assert rows == [] and meta["rows_seen"] == 2
+        stored = archive_spool.rows()
+        assert {row["kind"] for row in stored} == {"list"}
+        assert stored[0]["source"] == "linkedin.com"
+        assert stored[0]["board"] == "software engineer|Bengaluru, India"
+        assert all(row["item"]["title"] and row["item"]["url"] for row in stored)
+        # One record per distinct card content (company + title + location).
+        distinct = {(row["item"].get("company"), row["item"]["title"], row["item"].get("location"))
+                    for row in stored}
+        assert len(stored) == len(distinct) > 2
+
+    def test_a_detail_page_is_archived_with_its_description(self, li, archive_spool):
+        row, outcome = li.fetch_detail(
+            {"id": "123", "title": "Backend Engineer", "company": "Acme", "location": "Pune",
+             "url": "https://www.linkedin.com/jobs/view/123"},
+            http=lambda *_: (200, DETAIL_HTML))
+        assert row is not None
+        stored = archive_spool.rows()
+        assert len(stored) == 1 and stored[0]["kind"] == "detail"
+        item = stored[0]["item"]
+        assert item["id"] == "123" and item["company"] == "Acme" and item["description"]

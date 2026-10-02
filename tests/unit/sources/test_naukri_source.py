@@ -502,3 +502,20 @@ def test_scan_mode_fetches_exactly_one_naukri_page():
     assert meta["pages"] == 1 and len(http.calls) == 1
     assert meta["next_continuation"] is None
     assert meta["terminal_reason"] == "short_page"
+
+
+# ---------------------------------------------------------------- listing archive hook
+def test_every_row_is_archived_even_when_the_feed_keeps_none(archive_spool):
+    """The real fixture page, with a seen-cache that knows every row: the feed emits nothing,
+    the archive still gets each row exactly as Naukri sent it."""
+    rows, meta = nk.fetch_target({"slug": make_slug("x", "India")}, lambda hashes: set(),
+                                 http=http_returning((200, SEARCH_JSON)), now=FIXTURE_NOW)
+    assert rows == []
+    stored = archive_spool.rows()
+    assert {row["item"]["jobId"] for row in stored} == {row["jobId"] for row in ROWS}
+    by_id = {row["jobId"]: row for row in ROWS}
+    assert all(row["item"] == by_id[row["item"]["jobId"]] for row in stored)
+    assert stored[0]["source"] == "naukri.com" and stored[0]["board"] == "x|India"
+    nk.fetch_target({"slug": make_slug("x", "India")}, keep_all,
+                    http=http_returning((200, SEARCH_JSON)), now=FIXTURE_NOW)
+    assert len(archive_spool.rows()) == len(stored)                 # the same page: nothing new

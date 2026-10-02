@@ -164,8 +164,9 @@ listing_memory_last_backup = Gauge(
     "feed_listing_memory_last_backup_timestamp_seconds",
     "When the listing memory was last copied to Object Storage")
 archive_rows = Counter(
-    "feed_archive_rows_total", "Listings offered to the archive, by outcome",
-    ["stage", "outcome"])               # outcome: written | unchanged | error
+    "feed_archive_rows_total", "Fetched rows offered to the archive, by outcome",
+    ["stage", "outcome"])   # stage: list | detail | check | write | remember
+                            # outcome: written | duplicate | error | retry_kept | lost
 archive_files = Counter(
     "feed_archive_files_total", "Archive spool files, by outcome",
     ["outcome"])                        # outcome: uploaded | failed | dropped

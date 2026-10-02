@@ -158,7 +158,7 @@ def run_resource_snapshot():
             from src.database.db import Database
             stats = Database().listings.stats()
             fields["listing_rows"] = stats["rows"]
-            fields["archive_seen_rows"] = stats["archive_rows"]
+            fields["archive_hash_rows"] = stats["archive_rows"]
             fields["listing_db_mb"] = round(stats["bytes"] / 1048576, 1)
             fields["listing_wal_mb"] = round(stats.get("wal_bytes", 0) / 1048576, 1)
             metrics.listing_memory_file_bytes.labels("db").set(stats["bytes"])

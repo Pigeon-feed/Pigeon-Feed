@@ -290,6 +290,18 @@ def _uniq_url(primary, ident, build):
 # The rule every fetcher below follows: the HTTP layer (`_get_json`/`_get_text`/`_post_json_body`)
 # returns None only on transport/parse failure -- that is the ONLY thing that may become None
 # here. A response that arrived and parsed means the board is alive, however few jobs it holds.
+def _archive_rows(code, slug, company, rows, fields=None, *, kind="list"):
+    """Hand every row of one response to the listing archive, BEFORE any filter.
+
+    `rows` are the vendor's items and `fields(item)` returns the content the archive hashes
+    (title, location, experience, description). Without `fields`, `rows` are (item, fields)
+    pairs. Fail-open and a no-op when the archive is off.
+    """
+    from src import archive
+    archive.record(ATS_SOURCE.get(code, code), rows, fields=fields, board=f"{code}:{slug}",
+                   company=company, kind=kind)
+
+
 def fetch_greenhouse(slug, etag=None):
     d, new_etag, outcome, failure, retry_after_at = _get_text_with_etag(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs", etag=etag)
     if outcome != "changed":
@@ -299,6 +311,8 @@ def fetch_greenhouse(slug, etag=None):
         return AtsFetchResult(_slug_to_name(slug), [], new_etag, "failed", "schema")
     meta = _get_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}")
     name = (meta or {}).get("name") or _slug_to_name(slug)
+    _archive_rows("gh", slug, name, d["jobs"], lambda j: {
+        "title": j.get("title"), "location": (j.get("location") or {}).get("name")})
     jobs = []
     for j in d["jobs"]:
         jobs.append({"id": j.get("id"), "title": j.get("title", ""), "location": (j.get("location") or {}).get("name", "") or "",
@@ -355,6 +369,9 @@ def fetch_lever(slug, etag=None, retain=None, *, start_offset=0, page_size=None,
             break
         page_count += 1
         visited_rows += len(d)
+        _archive_rows("lv", slug, _slug_to_name(slug), d, lambda j: {
+            "title": j.get("text"), "location": (j.get("categories") or {}).get("location"),
+            "description": _lever_job(j)["role_evidence_raw"]})
         fresh = [j for j in d if not isinstance(j, dict) or not j.get("id")
                  or str(j.get("id")) not in seen_page_ids]
         if not fresh and d:
@@ -416,15 +433,24 @@ def fetch_ashby(slug, etag=None, retain=None):
     job published=None, which the delivery freshness gate ($gte skips nulls) then dropped,
     so the whole platform was ingested but never deliverable. `publishedDate` is kept as a
     fallback only in case the API ever adds it."""
+    from src import archive
+    archived = archive.batch(ATS_SOURCE["as"], board=f"as:{slug}", company=_slug_to_name(slug))
+
     def selected(item):
+        if isinstance(item, dict):
+            archived.add(item, title=item.get("title"), location=item.get("location"),
+                         description=item.get("descriptionPlain"))
         if retain is None:
             return item
         preview = _ashby_job(item)
         return item if retain(preview) else None
 
-    rows, new_etag, outcome, failure, retry_after_at = _stream_json_array_with_etag(
-        f"https://api.ashbyhq.com/posting-api/job-board/{slug}?includeCompensation=false",
-        "jobs", etag=etag, item_handler=selected)
+    try:
+        rows, new_etag, outcome, failure, retry_after_at = _stream_json_array_with_etag(
+            f"https://api.ashbyhq.com/posting-api/job-board/{slug}?includeCompensation=false",
+            "jobs", etag=etag, item_handler=selected)
+    finally:
+        archived.close()
     if outcome not in {"changed", "partial"}:
         return AtsFetchResult(_slug_to_name(slug), [], new_etag, outcome, failure,
                               retry_after_at)
@@ -528,13 +554,14 @@ def fetch_smartrecruiters(slug, etag=None, *, start_offset=0, max_pages_override
         if len(content) >= max_pages * page_size:
             partial, partial_failure = True, "capacity"
 
-    jobs = []
+    jobs, archived = [], []
     for j in content:
         loc = j.get("location") or {}
         loc_str = ", ".join(x for x in [loc.get("city"), loc.get("region"), loc.get("country")] if x)
         title = j.get("name", "")
         exp_level = (j.get("experienceLevel") or {}).get("label", "")
         post_id = j.get("id")
+        archived.append((j, {"title": title, "location": loc_str, "experience": exp_level}))
         jobs.append({"id": post_id, "title": title, "location": loc_str,
                      "structured_places": [loc] if loc else [],
                      "url": f"https://jobs.smartrecruiters.com/{slug}/{j.get('id')}" if j.get("id") else "",
@@ -546,6 +573,7 @@ def fetch_smartrecruiters(slug, etag=None, *, start_offset=0, max_pages_override
                      "experience_level": exp_level,
                      "_detail_spec": {"provider": "smartrecruiters", "slug": slug,
                                       "id": post_id, "experience_level": exp_level}})
+    _archive_rows("sr", slug, _slug_to_name(slug), archived)
     return AtsFetchResult(
         _slug_to_name(slug), jobs, new_etag,
         "partial" if partial else "changed", partial_failure,
@@ -560,6 +588,9 @@ def fetch_workable(slug, etag=None):
     if not isinstance(d, dict) or "jobs" not in d:
         return None
     name = d.get("name") or _slug_to_name(slug)
+    _archive_rows("wk", slug, name, d["jobs"], lambda j: {
+        "title": j.get("title"),
+        "location": ", ".join(str(x) for x in [j.get("city"), j.get("country")] if x)})
     jobs = []
     for j in d["jobs"]:
         jobs.append({"id": j.get("shortcode") or j.get("id"), "title": j.get("title", ""),
@@ -585,6 +616,10 @@ def fetch_ats_detail(spec):
         if data is None:
             return None, "retry"
         text = data.get("content") or ""
+        _archive_rows("gh", slug, _slug_to_name(slug), [(data, {
+            "title": data.get("title"),
+            "location": (data.get("location") or {}).get("name"),
+            "description": text})], kind="detail")
         experience = extract_experience_from_jd(text)
         return {"experience": experience, "experience_raw": experience,
                 "experience_source": "jd_numeric" if experience else None,
@@ -601,6 +636,14 @@ def fetch_ats_detail(spec):
             if value:
                 parts.append(value)
         text = "\n".join(parts)
+        _archive_rows("sr", slug, _slug_to_name(slug), [(data, {
+            "title": data.get("name"),
+            "location": ", ".join(x for x in [
+                (data.get("location") or {}).get("city"),
+                (data.get("location") or {}).get("region"),
+                (data.get("location") or {}).get("country")] if x),
+            "experience": (data.get("experienceLevel") or {}).get("label"),
+            "description": text})], kind="detail")
         jd_experience = extract_experience_from_jd(text)
         experience = jd_experience or smartrecruiters_exp(
             (spec or {}).get("experience_level"), "")
@@ -614,6 +657,10 @@ def fetch_ats_detail(spec):
         if data is None:
             return None, "retry"
         text = data.get("description") or data.get("full_description") or ""
+        _archive_rows("wk", slug, _slug_to_name(slug), [(data, {
+            "title": data.get("title"),
+            "location": ", ".join(x for x in [data.get("city"), data.get("country")] if x),
+            "description": text})], kind="detail")
         experience = extract_experience_from_jd(text)
         return {"experience": experience, "experience_raw": experience,
                 "experience_source": "jd_numeric" if experience else None,
@@ -622,6 +669,9 @@ def fetch_ats_detail(spec):
         text = _get_text(f"https://{slug}.breezy.hr/p/{ident}", timeout=20)
         if text is None:
             return None, "retry"
+        _archive_rows("bz", slug, _slug_to_name(slug), [(
+            {"id": ident, "url": f"https://{slug}.breezy.hr/p/{ident}", "html": text},
+            {"description": text})], kind="detail")
         # The public page is stable but tenants use different wrappers. Keep the most specific
         # description container when present; the v3 evidence extractor safely handles the
         # bounded page as a fallback and will return unavailable instead of employer prose.
@@ -653,7 +703,7 @@ def fetch_breezy(slug, etag=None):
                               retry_after_at)
     if not isinstance(d, list):
         return AtsFetchResult(_slug_to_name(slug), [], new_etag, "failed", "schema")
-    jobs = []
+    jobs, archived = [], []
     for j in d:
         loc = j.get("location") or {}
         if isinstance(loc, dict):
@@ -662,6 +712,7 @@ def fetch_breezy(slug, etag=None):
         else:
             loc_str = str(loc)
         jt = j.get("type")
+        archived.append((j, {"title": j.get("name"), "location": loc_str}))
         jobs.append({"id": j.get("_id") or j.get("id"), "title": j.get("name", ""), "location": loc_str,
                      "structured_places": [loc] if isinstance(loc, dict) else [],
                      "work_mode": "remote" if (j.get("is_remote") or
@@ -676,6 +727,7 @@ def fetch_breezy(slug, etag=None):
                      "publication_provenance": "breezy.published_date",
                      "_detail_spec": {"provider": "breezy", "slug": slug,
                                       "id": j.get("_id") or j.get("id")}})
+    _archive_rows("bz", slug, _slug_to_name(slug), archived)
     return AtsFetchResult(_slug_to_name(slug), jobs, new_etag)
 
 _KEKA_GUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -694,6 +746,12 @@ def fetch_keka(slug, etag=None):
     if d is None:
         return None            # transport/parse failure -> genuinely unhealthy
     raw = d if isinstance(d, list) else ((d or {}).get("data") or (d or {}).get("jobs") or [])
+    _archive_rows("ke", slug, _slug_to_name(slug), raw, lambda j: {
+        "title": j.get("title"),
+        "location": ", ".join(filter(None, [
+            str(x.get("city") or "") for x in (j.get("jobLocations") or [])
+            if isinstance(x, dict)])),
+        "description": j.get("description")})
     jobs = []
     for j in raw:
         if not isinstance(j, dict):
@@ -775,6 +833,12 @@ def fetch_zoho(slug, etag=None):
     if d is None:
         return None            # transport/parse failure -> genuinely unhealthy
     raw = ((d.get("data") if isinstance(d, dict) else None) or [])
+    _archive_rows("zr", slug, _slug_to_name(slug), raw, lambda j: {
+        "title": j.get("Posting_Title") or j.get("Job_Opening_Name"),
+        "location": ", ".join(str(x) for x in [j.get("City"), j.get("State"), j.get("Country")]
+                              if x),
+        "experience": j.get("Work_Experience"),
+        "description": j.get("Job_Description")})
     order = _zoho_date_order(raw)
     jobs = []
     for j in raw:
@@ -803,6 +867,8 @@ def fetch_greythr(slug, etag=None):
         return None            # transport/parse failure -> genuinely unhealthy
     raw = [j for j in ((d.get("data") if isinstance(d, dict) else None) or [])
            if isinstance(j, dict)]
+    _archive_rows("gt", slug, _slug_to_name(slug), raw, lambda j: {
+        "title": j.get("title"), "description": j.get("description")})
     jobs = [{"id": j.get("id") or j.get("slug"), "title": j.get("title", ""), "location": None,
              "url": _uniq_url(None, j.get("slug") or j.get("id"),
                               lambda i: f"https://{slug}.greythr.com/hire/jobs/{i}"),
@@ -859,6 +925,8 @@ def fetch_zappyhire(slug, etag=None, *, now=None):
         if not hits:
             stop_reason = "clean_eof"
             break
+        _archive_rows("zp", slug, _slug_to_name(slug), hits, lambda h: {
+            key: (h.get("_source") or {}).get(key) for key in ("title", "location", "description")})
         new_on_page = 0
         boundary_seen = null_tail = order_inversion = False
         for h in hits:

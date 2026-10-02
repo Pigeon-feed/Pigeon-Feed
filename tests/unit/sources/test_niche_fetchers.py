@@ -597,3 +597,43 @@ class TestNoFallbackSlugsAreShipped:
         for name in ("INTERNSHALA_CATS", "INTERNSHALA_INTERNSHIP_CATS", "CUTSHORT_SKILLS"):
             lst = getattr(niche, name)
             assert len(lst) == len(set(lst)), f"{name} has a duplicate"
+
+
+# --------------------------------------------------------------------------- listing archive hook
+class TestEveryItemIsArchived:
+    def test_unstop_items_the_seen_cache_already_knows(self, archive_spool):
+        vendor = [_unstop_row(1), _unstop_row(2)]
+        s = _Session([("unstop.com", _unstop_page(vendor))])
+        rows, _deferred, _meta = niche.fetch_target(s, _target("unstop", "jobs"), none_new)
+        assert rows == []
+        stored = archive_spool.rows()
+        assert [row["item"] for row in stored] == vendor
+        assert stored[0]["source"] == "unstop.com" and stored[0]["board"] == "unstop:jobs"
+
+    def test_internshala_cards_are_stored_once_by_their_link(self, archive_spool):
+        s = _Session([("internshala.com", _Resp(text=_cards(5)))])
+        niche.fetch_target(s, _target("internshala", "jobs", "it-jobs"), none_new)
+        stored = archive_spool.rows()
+        assert [row["item"]["url"] for row in stored] == [
+            f"https://internshala.com/job/detail/x-{i}" for i in range(5)]
+        assert stored[0]["item"]["company"] == "Infoware"
+        assert stored[0]["source"] == "internshala.com"
+
+    def test_a_known_internshala_page_is_not_parsed_for_the_archive(self, archive_spool):
+        """Field extraction is the costly half of an HTML page (115 ms against 3 ms for the
+        links). The archive must not bring that cost back on every sweep of a known page."""
+        s = _Session([("internshala.com", _Resp(text=_cards(5)))])
+        target = _target("internshala", "jobs", "it-jobs")
+        niche.fetch_target(s, target, none_new)
+        with patch("src.sources.niche._internshala_card") as parse:
+            niche.fetch_target(s, target, none_new)
+        parse.assert_not_called()
+        assert len(archive_spool.rows()) == 5
+
+    def test_a_new_card_is_parsed_once_for_both_the_archive_and_the_feed(self, archive_spool):
+        s = _Session([("internshala.com", _Resp(text=_cards(3)))])
+        with patch("src.sources.niche._internshala_card",
+                   wraps=niche._internshala_card) as parse:
+            rows, _deferred, _meta = niche.fetch_target(
+                s, _target("internshala", "jobs", "it-jobs"), all_new)
+        assert len(rows) == 3 and parse.call_count == 3

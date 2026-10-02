@@ -145,19 +145,6 @@ class WorkdayAdapter:
             # pipeline, so without counting them here the funnel starts half-way through.
             passing = []
             n_seen = n_not_india = 0
-            from src import archive
-            from src.pipeline.identity import native_key
-            wd_account = f"{b.get('host')}:{b.get('tenant')}:{b.get('site')}"
-
-            def _archive_dropped(row, decision):
-                """Rows dropped here never reach the pipeline; keep them in the archive."""
-                if archive.enabled():
-                    path = row.get("_externalPath")
-                    key = native_key("myworkdayjobs.com", wd_account, path) if path else None
-                    payload = {**row, "external_path": path, "company": b.get("company_name")}
-                    archive.record_board_rows([(key, payload)], stage="workday_board",
-                                              source="myworkdayjobs.com", decision=decision)
-
             for j in jobs:
                 url = j.get("url")
                 title = str(j.get("title") or "").strip()
@@ -168,7 +155,6 @@ class WorkdayAdapter:
                 location_facts = parse_location(loc, location_source="listing")
                 if location_facts.india_eligibility == "ineligible":
                     n_not_india += 1
-                    _archive_dropped(j, "non_india")
                     continue
                 seen.add(url)
                 if location_facts.india_eligibility == "eligible":
@@ -202,7 +188,6 @@ class WorkdayAdapter:
                     from datetime import datetime, timezone, timedelta
                     age = datetime.now(timezone.utc) - preliminary
                     if age > timedelta(hours=48) or age < -timedelta(minutes=5):
-                        _archive_dropped(p, "stale")
                         continue
                 if not p.get("_externalPath"):
                     continue

@@ -70,8 +70,9 @@ def test_digests_starting_with_a_zero_byte_round_trip(store):
     assert store.classify_listing_stubs([_stub(zero_key, zero_fp)], now=NOW)[zero_key] == \
         "unchanged"
     assert store.row(zero_key)["processed_fp"] == zero_fp
-    store.archive_remember([(zero_key, b"f")], now=NOW)
-    assert store.archive_changed([(zero_key, b"f")], now=NOW) == set()
+    zero_hash = bytes.fromhex("00" + "ab" * 15)                 # archive hashes are raw bytes
+    store.archive_remember([zero_hash], now=NOW)
+    assert store.archive_unseen([zero_hash], now=NOW) == set()
 
 
 # ------------------------------------------------------------------ slim rejected rows
@@ -187,11 +188,13 @@ def test_purge_deletes_only_expired_rows_in_both_tables(store):
     store.classify_listing_stubs([_stub(fresh=False)], now=NOW)          # expires in 7 days
     store.classify_listing_stubs([_stub("k-live")], now=NOW)
     _processed(store, "k-live")                                          # expires in 60 days
-    store.archive_remember([("a1", b"f")], now=NOW)                      # expires in 14 days
+    store.archive_remember([b"h" * 16], now=NOW)                         # expires in 14 days
     assert store.purge_expired(now=NOW + timedelta(days=8)) == 1
     assert store.row(KEY) is None and store.row("k-live") is not None
+    assert store.stats()["archive_rows"] == 1
     assert store.purge_expired(now=NOW + timedelta(days=Config.ARCHIVE_DEDUP_DAYS)) == 1
-    assert store.archive_changed([("a1", b"f")], now=NOW) == {"a1"}
+    assert store.stats()["archive_rows"] == 0
+    assert store.archive_unseen([b"h" * 16], now=NOW) == {b"h" * 16}
 
 
 def test_purge_works_in_small_batches(store):
@@ -201,13 +204,47 @@ def test_purge_works_in_small_batches(store):
     assert store.count() == 0
 
 
-def test_archive_changed_is_read_only_until_remembered(store):
-    items = [("a1", b"f1"), ("a2", b"f2")]
-    assert store.archive_changed(items, now=NOW) == {"a1", "a2"}
-    assert store.archive_changed(items, now=NOW) == {"a1", "a2"}
-    store.archive_remember(items, now=NOW)
-    assert store.archive_changed(items, now=NOW) == set()
-    assert store.archive_changed([("a1", b"f9")], now=NOW) == {"a1"}
+def test_archive_hashes_are_unseen_until_remembered(store):
+    """The check is read-only: a row is remembered only AFTER its archive write succeeded, so a
+    failed write is offered again instead of being skipped."""
+    one, two = b"1" * 16, b"2" * 16
+    assert store.archive_unseen([one, two, one], now=NOW) == {one, two}
+    assert store.archive_unseen([one, two], now=NOW) == {one, two}
+    store.archive_remember([one], now=NOW)
+    assert store.archive_unseen([one, two], now=NOW) == {two}
+    assert store.archive_unseen([], now=NOW) == set()
+
+
+def test_an_archive_hash_is_forgotten_after_the_dedup_window(store):
+    """After ARCHIVE_DEDUP_DAYS the same content is stored again. A hash seen again inside the
+    window does NOT extend it: only a real archive write calls archive_remember."""
+    one = b"1" * 16
+    store.archive_remember([one], now=NOW)
+    last_day = NOW + timedelta(days=Config.ARCHIVE_DEDUP_DAYS) - timedelta(minutes=1)
+    assert store.archive_unseen([one], now=last_day) == set()
+    assert store.archive_unseen([one], now=last_day + timedelta(minutes=2)) == {one}
+
+
+def test_the_archive_check_handles_more_hashes_than_one_query_holds(store):
+    hashes = [n.to_bytes(16, "big") for n in range(2500)]
+    store.archive_remember(hashes[:2000], now=NOW)
+    assert store.archive_unseen(hashes, now=NOW) == set(hashes[2000:])
+
+
+def test_the_old_archive_table_is_dropped_on_open(tmp_path):
+    """archive_seen (listing key -> fingerprint) was replaced by archive_hashes on 2026-10-02."""
+    import sqlite3
+    path = tmp_path / "listings.db"
+    old = sqlite3.connect(path)
+    old.execute("CREATE TABLE archive_seen (key BLOB PRIMARY KEY, fp BLOB, expires INTEGER)")
+    old.execute("INSERT INTO archive_seen VALUES (x'01', x'02', 1)")
+    old.commit()
+    old.close()
+    opened = ListingMemory(path)
+    tables = {row[0] for row in opened._conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert "archive_seen" not in tables and "archive_hashes" in tables
+    opened._conn.close()
 
 
 def test_the_file_survives_a_reopen_and_backs_up(tmp_path):

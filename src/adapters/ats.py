@@ -99,7 +99,6 @@ class AtsAdapter:
         from src.sources.ats import FETCHERS, ATS_SOURCE
         from src.pipeline.location_contract import parse_location
         from src.pipeline.identity import native_key
-        from src import archive
         from src.pipeline.freshness import evaluate as evaluate_freshness
         from src.sources.ats import _epoch_or_iso
 
@@ -180,18 +179,6 @@ class AtsAdapter:
                         "outcome": "failed", "failure_kind": "configuration", "ok": False}
             old_etag = b.get("etag")
             stream_counts = {"seen": 0, "not_india": 0}
-            source_name = ATS_SOURCE.get(code, code)
-            account = f"{code}:{b.get('slug', '')}"
-
-            def _archive_dropped(job, decision):
-                """Rows dropped here never reach the pipeline; keep them in the archive."""
-                if archive.enabled():
-                    listing_id = job.get("id")
-                    key = (native_key(source_name, account, listing_id)
-                           if listing_id is not None and str(listing_id).strip() else None)
-                    archive.record_board_rows([(key, job)], stage="ats_board",
-                                              source=source_name, decision=decision)
-
             def _retain_streamed(job):
                 """Discard foreign heavy-provider rows while their source object is current."""
                 stream_counts["seen"] += 1
@@ -202,7 +189,6 @@ class AtsAdapter:
                 )
                 if facts.india_eligibility == "ineligible":
                     stream_counts["not_india"] += 1
-                    _archive_dropped(job, "non_india")
                     return False
                 return True
 
@@ -316,7 +302,6 @@ class AtsAdapter:
                 if location_facts.india_eligibility == "ineligible":
                     if not stream_counts["seen"]:
                         n_not_india += 1
-                    _archive_dropped(j, "non_india")
                     continue
                 seen.add(url)
                 if location_facts.india_eligibility == "eligible":
@@ -337,10 +322,6 @@ class AtsAdapter:
                     freshness = evaluate_freshness(raw)
                     if (location_facts.india_eligibility != "eligible" or
                             freshness.decision != "fresh" or not raw.source_listing_id):
-                        _archive_dropped(j, (
-                            "location_unknown" if location_facts.india_eligibility != "eligible"
-                            else "identity_unresolved" if not raw.source_listing_id
-                            else freshness.decision))
                         continue
                     detail_debts.append({"job": j, "board": b, "company": company,
                                          "detail_spec": detail_spec,

@@ -188,3 +188,39 @@ class TestFailureCauseIsKept:
         adapter.commit()
         assert calls[0]["failure_kind"] == "rate_limited"
         assert calls[0]["error"] == "rate_limited http=429"
+
+
+# --------------------------------------------------------------- listing archive hook
+class TestEveryPostingIsArchived:
+    def test_list_postings_including_one_without_a_path(self, archive_spool):
+        postings = [
+            {"title": "Engineer", "locationsText": "Pune, India", "externalPath": "/job/p1",
+             "postedOn": "Posted 3 Days Ago", "bulletFields": ["R-1"]},
+            {"title": "Analyst", "locationsText": "2 Locations", "postedOn": "Posted 30+ Days Ago"},
+        ]
+
+        class Session:
+            def post(self, url, json=None, timeout=None):
+                return FakeResp({"jobPostings": postings, "total": 2})
+
+        page = workday.fetch_workday_page(Session(), "h.myworkdayjobs.com", "t", "s")
+        assert page.page_rows == 2
+        stored = archive_spool.rows()
+        assert [row["item"] for row in stored] == postings
+        assert {(row["source"], row["board"], row["kind"]) for row in stored} == {
+            ("myworkdayjobs.com", "h.myworkdayjobs.com:t:s", "list")}
+
+    def test_a_detail_page_is_archived_with_its_description(self, archive_spool):
+        payload = {"jobPostingInfo": {"title": "Engineer", "location": "Pune", "jobDescription": (
+            "<h2>Responsibilities</h2><p>Design and maintain payroll systems.</p>")}}
+
+        class Session:
+            @staticmethod
+            def get(_url, timeout=12):
+                return FakeResp(payload)
+
+        workday.fetch_workday_jd_detail(
+            Session(), "h.myworkdayjobs.com", "t", "s", "/job/engineer")
+        stored = archive_spool.rows()
+        assert len(stored) == 1 and stored[0]["kind"] == "detail"
+        assert stored[0]["item"] == payload

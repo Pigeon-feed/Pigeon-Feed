@@ -501,6 +501,22 @@ def _fetch(filter_new, http, want, hours, budget, term, location, now, continuat
                     blocked_reason=f"{type(e).__name__}: {str(e)[:150]}")
         return [], meta
 
+    # Every card that was fetched goes to the listing archive: before the depth budget, the
+    # seen-cache and the detail queue. A card has no description yet; its detail is archived
+    # separately when it is fetched (fetch_detail).
+    def beyond_budget(card):
+        try:
+            return _card_row(card, location, now=now)
+        except Exception:
+            return None             # a card the feed never evaluates must not fail the page
+
+    parsed = ([_card_row(c, location, now=now) for c in cards[:want]]
+              + [beyond_budget(c) for c in cards[want:]])
+    from src import archive
+    archive.record("linkedin.com", parsed, fields=lambda row: {
+        "title": row.get("title"), "company": row.get("company"),
+        "location": row.get("location")}, board=f"{term}|{location}")
+
     # Cards past the depth budget were fetched but never evaluated, so counting them would make
     # `rows_seen` disagree with `new_rows` about what this target actually looked at.
     cards = cards[:want]
@@ -510,11 +526,7 @@ def _fetch(filter_new, http, want, hours, budget, term, location, now, continuat
     meta["verdict"] = OK
 
     # Cheap first: hash the urls and ask the seen-cache before parsing or fetching anything.
-    built = []
-    for c in cards:
-        row = _card_row(c, location, now=now)
-        if row:
-            built.append(row)
+    built = [row for row in parsed[:want] if row]
     fresh_hashes = filter_new([_job_id(r["url"]) for r in built])
     rows = []
     for r in built:
@@ -568,6 +580,13 @@ def fetch_detail(row, proxy_url=None, http=None, pace_fn=None):
         if status != 200:
             return None, "retry_http"
         parsed = _parse_detail(body)
+        from src import archive
+        archive.record("linkedin.com", [(
+            {"id": row.get("id"), "url": row.get("url"), "title": row.get("title"),
+             "company": row.get("company"), "location": row.get("location"), **parsed},
+            {"title": row.get("title"), "company": row.get("company"),
+             "location": row.get("location"), "description": parsed.get("description")})],
+            kind="detail")
         if not parsed.get("description"):
             return None, "schema_failure"
         updated = dict(row)
