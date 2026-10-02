@@ -77,7 +77,7 @@ neighborhoods/tech-parks, and global-remote patterns.
 
 | Adapter | `name` | Transport | `source_scoped` | India gate |
 |---|---|---|---|---|
-| ATS (6 global + 4 India-native ATS) | `ats` | urllib JSON APIs | False | yes (job-level) |
+| ATS (6 global + 4 India-native ATS + Oracle Recruiting Cloud) | `ats` | urllib JSON APIs | False | yes (job-level) |
 | Workday | `workday` | curl_cffi JSON (`wday/cxs`) | False | yes (job-level) |
 | JobSpy (Indeed/LinkedIn/Naukri) | `jobspy` | native HTTP clients | False | retrieval-scoped |
 | LinkedIn | `jobspy` (same queue) | **our own guest-API client** | False | no (India-native) |
@@ -92,7 +92,8 @@ separate discoverer — see [architecture](./architecture.md#the-rss--enrichment
 
 Covers Greenhouse (`gh`), Lever (`lv`), Ashby (`as`), SmartRecruiters (`sr`), Workable (`wk`),
 Breezy (`bz`) — the 6 global — plus the 4 India-native ATS Keka (`ke`), Zoho Recruit (`zr`),
-greytHR (`gt`), Zappyhire (`zp`). Boards come from the SQLite registry
+greytHR (`gt`), Zappyhire (`zp`), and Oracle Recruiting Cloud (`oc`, whose slug is the tenant
+host; see [its own section](#oracle-recruiting-cloud-oc)). Boards come from the SQLite registry
 (`get_due_boards("ats", limit=ATS_MAX_BOARDS_PER_RUN)`); the `code:slug` board id selects the
 fetcher. Fetch is a `ThreadPoolExecutor(ATS_FETCH_WORKERS=32)`, one board per thread, wrapped in
 `in_current_context` so raw pool threads keep the `run_id`; results are written back to the
@@ -105,7 +106,7 @@ registry in **one batched transaction**.
   format for every row — falling back to DD/MM only if the board is entirely ambiguous. Guessing
   per-row mis-dates by up to ~11 months whenever both parts are ≤12, and a fresh job read as
   stale is dropped by the freshness gate — the same failure mode as the Ashby `publishedAt` bug.
-- **Selective durable details:** Greenhouse, SmartRecruiters, and Workable list rows are cheap.
+- **Selective durable details:** Greenhouse, SmartRecruiters, Workable and Oracle list rows are cheap.
   Only India/fresh candidates create idempotent SQLite `detail_work` units; their descriptions are
   fetched in a bounded drain and converted to `RawJob` independently. Lever and Ashby already
   carry duties in their list payload. See
@@ -114,7 +115,9 @@ registry in **one batched transaction**.
   Breezy): sends `If-None-Match`. A 304 is accepted only when the registry already has a complete
   snapshot produced by the same validator scope and classification version; it preserves that
   snapshot and advances cadence. Otherwise the stale validator is cleared and a full response is
-  required. Workable/Keka/Zoho/greytHR/Zappyhire have no ETag support (always full fetch).
+  required. Workable/Keka/Zoho/greytHR/Zappyhire/Oracle have no ETag support (always full
+  fetch). For Oracle this was tested, not assumed: no `ETag` or `Last-Modified` is sent, and
+  `If-None-Match` / `If-Modified-Since` get a full `200` on the listing and the detail.
 - **No board-local N+1 loop:** SmartRecruiters details are durable per-listing work, not the first
   N rows of each board. One failure retries only that posting and cannot block its siblings.
 - **Per-board pagination (`ATS_MAX_PAGES_PER_BOARD=30`).** A fetcher must never return only the
@@ -131,6 +134,73 @@ registry in **one batched transaction**.
   one, `$setOnInsert` no-ops the rest, and the whole company collapses to a single job. Fetchers
   return `""` when no per-job id exists; the adapter skips falsy URLs, so the cost is one
   posting instead of one board.
+
+#### Oracle Recruiting Cloud (`oc`)
+
+`fetch_oracle` in [`sources/ats.py`](../src/sources/ats.py) reads the public
+`hcmRestApi/.../recruitingCEJobRequisitions` JSON API. No auth, no POST, no browser. The board id
+is `oc:{host}` and the slug is the tenant **host** (`jpmc.fa.oraclecloud.com`), because Oracle
+has no vendor host with a tenant path.
+
+Everything below was measured on 2026-10-02 on three live tenants (Oracle, JPMorgan Chase, EXL).
+
+- **One host is one board.** The listing ignores `siteNumber`: no site, a retired site and a
+  site that does not exist return the same rows and the same total. A career site controls
+  branding only. This is why Oracle is an ATS fetcher and not a registry kind of its own (see
+  the [decisions log](./decisions-log.md)).
+- **`location=India` is the server-side scope** (`ATS_OC_LOCATION`). It returned exactly the
+  India rows on all three tenants (18, 324 and 2,234), and a full unscoped walk of two tenants
+  found no India row that the scope missed. A name the tenant does not know is ignored and the
+  whole board comes back, so the scope can cost requests but never jobs. The location contract
+  still runs on every row. Ten more tenants from the discovery tool (2026-10-03): one all-India
+  board matched exactly (155 of 155), seven returned zero rows, and two ignored the name and
+  returned their whole US board (40 and 8 rows).
+  - Do **not** resolve `selectedLocationsFacet` from the facet list. That list holds only the
+    most common locations (18 entries on Oracle's own tenant, none of them India), so the
+    lookup fails exactly where India is small.
+  - Do **not** use `keyword=India`. It is a full-text search and returns foreign postings.
+- **Paged, never capped.** 200 rows per request is the API's maximum (`limit=500` returns
+  200). A page is about 350 KB, so the board is read one page per dispatcher unit through
+  [`registry/board_scans.py`](../src/registry/board_scans.py), like SmartRecruiters
+  (`OFFSET_PAGED`). EXL had 2,234 India rows: 12 units. `TotalJobsCount` can differ from the
+  rows by one and is `0` on a page past the end, so a short or empty page also ends the walk.
+- **No 304.** See the ETag bullet above. A fast-tier board is read fully every 3 hours.
+- **The listing has a date and no description.** `PostedDate` is a calendar date
+  (`2026-10-02`), so the freshness policy is the 48-hour day policy. The description fields are
+  empty in every list row. Each India-eligible, fresh row therefore becomes a `detail_work`
+  unit, and `fetch_ats_detail` reads `recruitingCEJobRequisitionDetails` for the description,
+  the secondary locations, the workplace type and the job schedule. The boilerplate fields
+  `CorporateDescriptionStr` / `OrganizationDescriptionStr` are left out: they are the same
+  "about the company" text on every requisition.
+- **Country codes, not text.** Every row carries `PrimaryLocationCountry` and each secondary
+  location carries `CountryCode`. They go into `structured_places`, so `Indianapolis, IN,
+  United States` is foreign and a US requisition with a Bengaluru secondary location is kept.
+- **The job URL names no site.** `https://{host}/hcmUI/CandidateExperience/en/job/{id}` is
+  redirected by Oracle to the tenant's active career site, so the link stays right when a
+  tenant replaces its site.
+- **The company name comes from the catalog.** A host is not a company name, so the fetcher
+  returns none and the adapter uses the board's `company_name`.
+- **`expand=requisitionList...` is required.** Without it the answer is a valid `200` with no
+  row list. A board with no openings still sends the list, empty. A missing list is therefore
+  recorded as a `schema` failure and never as an empty board.
+
+**Discovery: [`tools/oracle_discover.py`](../tools/oracle_discover.py).** A pod code
+(`eeho`, `jpmc`) cannot be derived from a company name, so `ats_prober.py` does not fit. The
+tool harvests hosts from the Wayback CDX index, asks each host for its career sites
+(`recruitingCESites`), and keeps a host that has an `ORA_ACTIVE` site, a row list that parses
+and a non-zero total. Oracle's own dev and test pods are filtered by hostname. `has_india` is
+measured with the same `location=India` scope, and is trusted only when the returned rows
+really are in India. The catalog document is `oc:{host}` in `ats_boards`. `company_name` is
+the active site's name with the words around it removed ("JPMC Candidate Experience page" →
+"JPMC"); it is written only on insert, so a name corrected by hand survives a re-run.
+
+**Known limit: experience.** Many requisitions state no number of years, so the description
+parser returns nothing for them (8 of 30 on JPMorgan Chase, 12 of 30 on EXL). Oracle's own
+tenant states a career level (`Career Level - IC4`) instead. Nothing is invented for those rows.
+
+**Check it live:** `python tests/manual_tests/live_source_check.py oc` runs the fetcher, the
+location and freshness contracts and a few detail requests against three real tenants, with no
+Mongo and no writes.
 
 ### Workday ([`adapters/workday.py`](../src/adapters/workday.py) + [`sources/workday.py`](../src/sources/workday.py))
 
@@ -259,6 +329,56 @@ relative-date, else `None`.
   skills in `RawJob.extra`; the query or slug that found a job is provenance, not a role label.
 
 > **Full detail: [niche-adapter.md](./niche-adapter.md).**
+
+---
+
+## Adding an ATS platform
+
+A new company-board platform is almost never a new adapter. If ONE string addresses one board,
+it is a fetcher in [`sources/ats.py`](../src/sources/ats.py), and it gets the dispatcher lane,
+the leases, the paged scans, the detail queue and the registry for free. The string does not
+have to be a path segment: Oracle's is a whole host. A registry kind of its own (the Workday
+shape) costs changes in about 15 files, including the dispatcher, so it needs a measured
+reason, not a tidy-looking identity.
+
+Measure first, on at least three live tenants. Every item below was a real bug on a platform
+that was built from one tenant.
+
+1. **The fetcher.** `fetch_x(slug, etag=None)` returns `AtsFetchResult(company, jobs, etag,
+   outcome, failure_kind, ...)`. Use `_get_text_with_etag` / `_get_json` / `_get_text` for
+   HTTP: they pass the dispatcher's request gate and the 8 MiB response limit, and
+   `_get_text_with_etag` keeps the failure kind (`rate_limited`, `policy`, `absent`, `schema`).
+   A failed first page is `outcome="failed"`. A board with no openings is a success with no
+   rows. Never let a broken read look like an empty board.
+2. **Archive first.** Call `_archive_rows(code, slug, company, rows, fields)` where the
+   response is parsed, before any filter (guardrail 8).
+3. **Each job row** carries `id`, `title`, `location`, `structured_places` (with country codes
+   when the vendor sends them), `work_mode`, `url` (through `_uniq_url`), `published` (real
+   datetime or `None`, never `now()`), `source_posted_value`, `publication_precision`
+   (`exact` or `day`) and `publication_provenance`.
+4. **The description.** Either the list row carries it (`role_evidence_raw` +
+   `role_evidence_source`), or the row carries a `_detail_spec` and `fetch_ats_detail` gets a
+   branch for the provider. Declare the platform in
+   [`description_capabilities.py`](../src/sources/description_capabilities.py).
+5. **Paging.** Never return only the first page. If one page is large, or a board can have
+   thousands of rows, read one page per unit: add the code to `OFFSET_PAGED` and accept
+   `start_offset`, `max_pages_override` and `known_total`.
+6. **The maps.** `FETCHERS`, `ATS_NAME` and `ATS_SOURCE`, all three. Then the source domain in
+   `freshness.POLICIES` (an unregistered source is never deliverable), `_ATS_TOKENS` in
+   `pipeline/quality.py`, `_ATS` in `reporting/source_coverage.py`, and `ATS_CODE_KEY` in
+   `grafana/_dashboard_lib.py` (then run `grafana/build_dashboards.py`).
+7. **Conditional requests.** Test `If-None-Match` and `If-Modified-Since` on a live board. Use
+   the ETag path only when the vendor really answers `304`.
+8. **Discovery.** A fail-closed predicate in `tools/ats_prober.py`, pinned against known-real
+   and known-fake slugs, or a tool of its own when a slug cannot be guessed. A phantom board
+   uses a poll slot forever.
+9. **Tests and a live check.** Unit tests for the URL, paging to the end, empty versus broken,
+   the date and the archive; an adapter test through `board_scans` and `DetailAdapter`; and
+   sample boards in `tests/manual_tests/live_source_check.py`.
+
+A new ATS platform needs no switch of its own. It is enabled by `ATS_INGESTER_ENABLED` and by
+having boards in the catalog, and it delivers when `ATS_DELIVER` is on. Seeding the catalog is
+the moment it goes live.
 
 ---
 

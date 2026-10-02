@@ -9,8 +9,8 @@ page in [`docs/`](./docs/). Ground everything in the actual source — the `.pla
 ## What the feed is
 
 A **jobs-ingestion pipeline**. It fetches job postings from company ATS platforms (Greenhouse,
-Lever, Ashby, SmartRecruiters, Workable, Breezy, plus India-native Keka/Zoho/greytHR/Zappyhire),
-**Workday**, and RSS/Google-Alerts feeds; keeps legitimate India-relevant jobs across domains; and hands
+Lever, Ashby, SmartRecruiters, Workable, Breezy, Oracle Recruiting Cloud, plus India-native
+Keka/Zoho/greytHR/Zappyhire), **Workday**, and RSS/Google-Alerts feeds; keeps legitimate India-relevant jobs across domains; and hands
 the survivors to the **bot**, which does per-user matching and Telegram delivery.
 
 **Goal:** be the reliable, fresh, multi-domain India supply side — maximize *recall* of real jobs into a
@@ -96,7 +96,7 @@ These are load-bearing invariants. Violating one is a real incident, not a style
 | Page | What it covers |
 |---|---|
 | [architecture.md](./docs/architecture.md) | The 4-stage flow, scheduler, per-source isolation + circuit breaker, `run_context`/`run_id`, the RSS/enrichment path, two-service placement. |
-| [sources-and-adapters.md](./docs/sources-and-adapters.md) | The fetch-only `SourceAdapter` contract, `RawJob`, per-platform handling (ATS/Workday/JobSpy/Naukri/Niche/Wellfound), ETag/304, N+1 avoidance, the India gate, why tiered structured ingestion (not a browser/VLM agent). |
+| [sources-and-adapters.md](./docs/sources-and-adapters.md) | The fetch-only `SourceAdapter` contract, `RawJob`, per-platform handling (ATS/Workday/JobSpy/Naukri/Niche/Wellfound), ETag/304, N+1 avoidance, the India gate, **the checklist for adding an ATS platform**, why tiered structured ingestion (not a browser/VLM agent). |
 | [pipeline-and-filtering.md](./docs/pipeline-and-filtering.md) | The single-writer gauntlet (normalize→scam→dedup→embed→write), the historical category audit, and the gap-aware ledger. |
 | [multi-domain-source-expansion-plan.md](./docs/multi-domain-source-expansion-plan.md) | Accepted phased widening of ATS, Workday, niche, and JobSpy before matcher calibration. |
 | [job-centric-matcher-feed-contract-2026-09-09.md](./docs/job-centric-matcher-feed-contract-2026-09-09.md) | Feed-owned role-neutral evidence contract, four-adapter smoke, and coordinated Voyage cutover boundary. |

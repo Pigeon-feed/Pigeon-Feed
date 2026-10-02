@@ -96,7 +96,7 @@ class AtsAdapter:
     def fetch(self) -> List[RawJob]:
         from src.config import Config, in_current_context, logger
         from src.registry import boards as registry
-        from src.sources.ats import FETCHERS, ATS_SOURCE
+        from src.sources.ats import FETCHERS, ATS_SOURCE, OFFSET_PAGED
         from src.pipeline.location_contract import parse_location
         from src.pipeline.identity import native_key
         from src.pipeline.freshness import evaluate as evaluate_freshness
@@ -200,7 +200,7 @@ class AtsAdapter:
                         retain=_retain_streamed,
                         start_offset=int(continuation.get("offset") or 0),
                         page_size=continuation.get("page_size"), max_pages=1)
-                elif self.claimed_scan_work is not None and code == "sr":
+                elif self.claimed_scan_work is not None and code in OFFSET_PAGED:
                     continuation = self.claimed_scan_work.get("continuation") or {}
                     res = fetcher(
                         b["slug"], etag=continuation.get("etag") or old_etag,
@@ -358,7 +358,7 @@ class AtsAdapter:
                     job.get("url") or job.get("id") for job in jobs
                     if job.get("url") or job.get("id")]
                 reported_total = int(source_metadata.get("reported_total") or 0)
-                if code == "sr":
+                if code in OFFSET_PAGED:
                     result["total"] = reported_total
                 else:
                     # Lever does not publish a total.  A zero here tells the generation
@@ -374,7 +374,7 @@ class AtsAdapter:
                     if _lever_paged(code):
                         result["next_continuation"]["page_size"] = int(
                             source_metadata.get("next_page_size") or 250)
-                    if code == "sr":
+                    if code in OFFSET_PAGED:
                         result["next_continuation"]["reported_total"] = reported_total
                 carried_etag = ((self.claimed_scan_work.get("continuation") or {}).get("etag")
                                 if self.claimed_scan_work else None)

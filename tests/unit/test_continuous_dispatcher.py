@@ -137,6 +137,9 @@ def test_every_hidden_board_request_returns_to_the_broker(monkeypatch):
 @pytest.mark.parametrize("kind,insert_sql,expected_adapter", [
     ("ats", "INSERT INTO ats_boards(id,ats,slug,next_poll_at,source) "
             "VALUES('sr:acme','sr','acme',0,'test')", "AtsAdapter"),
+    ("ats", "INSERT INTO ats_boards(id,ats,slug,next_poll_at,source) "
+            "VALUES('oc:jpmc.fa.oraclecloud.com','oc','jpmc.fa.oraclecloud.com',0,'test')",
+     "AtsAdapter"),
     ("workday", "INSERT INTO workday_boards(id,host,tenant,site,next_poll_at,source) "
                 "VALUES('acme/external','acme.wd1.myworkdayjobs.com','acme',"
                 "'external',0,'test')", "WorkdayAdapter"),

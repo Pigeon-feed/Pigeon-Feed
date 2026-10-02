@@ -27,6 +27,18 @@ def test_day_precision_sources_get_48_hours_from_calendar_boundary():
     assert facts.deliverable_until == datetime(2026, 9, 21, tzinfo=timezone.utc)
 
 
+def test_oracle_list_date_is_a_calendar_day_clock():
+    """Oracle's `PostedDate` has no time, so it gets the day policy and never the exact one."""
+    posted = datetime(2026, 9, 19, tzinfo=timezone.utc)
+    facts = evaluate(_raw("oraclecloud.com", posted, publication_precision="day",
+                          publication_provenance="oracle.PostedDate"), now=NOW)
+    assert facts.decision == "fresh" and facts.freshness_policy == "ats-calendar-day-48h"
+    assert facts.deliverable_until == datetime(2026, 9, 21, tzinfo=timezone.utc)
+    mislabelled = evaluate(_raw("oraclecloud.com", posted, publication_precision="exact"),
+                           now=NOW)
+    assert (mislabelled.decision, mislabelled.reason) == ("no_date", "precision_mismatch")
+
+
 def test_missing_and_materially_future_dates_fail_closed():
     assert evaluate(_raw("greenhouse.io", None), now=NOW).decision == "no_date"
     assert evaluate(_raw("greenhouse.io", NOW + timedelta(hours=1)), now=NOW).reason == "future"

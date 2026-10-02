@@ -76,7 +76,7 @@ is now zero.
 
 ### ATS and Workday
 
-Greenhouse, SmartRecruiters, Workable, Breezy, and Workday create durable detail units only after
+Greenhouse, SmartRecruiters, Workable, Breezy, Oracle, and Workday create durable detail units only after
 the cheap list facts pass. Breezy uses its stable public job page because its list JSON normally
 contains no duties. Lever and Ashby already carry usable duties in their list response, while
 Keka, Zoho Recruit, and greytHR now map the description fields already present in their list
@@ -85,12 +85,12 @@ early rejection hint; the final stored publication time is the detail response's
 
 The complete scheduled-platform contract lives in
 [`sources/description_capabilities.py`](../src/sources/description_capabilities.py): every one of
-the 18 platforms is explicitly `inline`, `selective_detail`, or `title_only`. An unknown platform
+the 19 platforms is explicitly `inline`, `selective_detail`, or `title_only`. An unknown platform
 has no permissive default. Zappyhire is the one declared title-only source and persists the bounded
 reason `source_has_no_description_endpoint`.
 
 Large listing chains are durable too. [`registry/board_scans.py`](../src/registry/board_scans.py)
-owns one page at a time for Workday, Lever, and SmartRecruiters. Each successful page commits its
+owns one page at a time for Workday, Lever, SmartRecruiters, and Oracle. Each successful page commits its
 accepted rows and creates exactly one next offset; a restart resumes that offset rather than
 re-reading page one. The board's ETag, counts, and complete snapshot are updated only after the
 terminal page. A failed or expired page makes the generation incomplete and cannot publish a

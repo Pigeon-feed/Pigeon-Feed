@@ -2,8 +2,8 @@
 ATS source — the per-board fetch layer for the ATS adapter (adapters/ats.py).
 
 Pulls jobs DIRECTLY from public ATS job-board JSON APIs (Greenhouse / Lever / Ashby /
-SmartRecruiters / Workable / Breezy / Keka / Zoho / greytHR / Zappyhire). Every posting
-has a stable ATS id, so dedup is free (job _id = md5(url)).
+SmartRecruiters / Workable / Breezy / Keka / Zoho / greytHR / Zappyhire / Oracle Recruiting
+Cloud). Every posting has a stable ATS id, so dedup is free (job _id = md5(url)).
 
 Board DISCOVERY is no longer done here (Common Crawl + OSS-repo enumeration retired):
 boards are seeded externally by BigQuery into the Mongo catalog (`ats_boards`) and served
@@ -18,6 +18,7 @@ import codecs
 import time
 import random
 import hashlib
+import urllib.parse
 import urllib.request
 import urllib.error
 from dataclasses import dataclass
@@ -689,6 +690,35 @@ def fetch_ats_detail(spec):
                 "experience_source": "jd_numeric" if experience else None,
                 "role_evidence_raw": text,
                 "role_evidence_source": "breezy_public_job_page"}, "complete"
+    if provider == "oracle":
+        # A different resource from the listing. The site number is not needed here either.
+        data = _get_json(f"https://{slug}{_ORACLE_DETAIL_API}?onlyData=true&expand=all"
+                         f"&finder=ById;Id=%22{urllib.parse.quote(str(ident), safe='')}%22",
+                         timeout=30)
+        items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            return None, "retry"
+        if not items or not isinstance(items[0], dict):
+            return None, "permanent"   # a removed requisition answers 200 with no items
+        row = items[0]
+        # CorporateDescriptionStr / OrganizationDescriptionStr are left out on purpose: they are
+        # the same "about the company" text on every requisition, not this job's duties.
+        text = "\n".join(str(row[key]) for key in _ORACLE_DESCRIPTION_FIELDS if row.get(key))
+        _archive_rows("oc", slug, slug, [(row, {
+            "title": row.get("Title"), "location": row.get("PrimaryLocation"),
+            "description": text})], kind="detail")
+        experience = extract_experience_from_jd(text)
+        update = {"experience": experience, "experience_raw": experience,
+                  "experience_source": "jd_numeric" if experience else None,
+                  "role_evidence_raw": text, "role_evidence_source": "oracle_description"}
+        # Only overwrite a list value with a detail value that is really there.
+        for key, value in (("structured_places", _oracle_places(row)),
+                           ("work_mode", _ORACLE_WORK_MODE.get(
+                               str(row.get("WorkplaceTypeCode") or ""))),
+                           ("job_type", row.get("JobSchedule"))):
+            if value:
+                update[key] = value
+        return update, "complete"
     return None, "permanent"
 
 def _bz_part(v):
@@ -1016,14 +1046,152 @@ def fetch_zappyhire(slug, etag=None, *, now=None):
                   "scan_floor_ms": floor_ms},
     )
 
+_ORACLE_API = "/hcmRestApi/resources/latest/recruitingCEJobRequisitions"
+_ORACLE_DETAIL_API = "/hcmRestApi/resources/latest/recruitingCEJobRequisitionDetails"
+_ORACLE_PAGE_SIZE = 200     # the API's maximum: limit=500 still returns 200 rows (~350 KB)
+_ORACLE_WORK_MODE = {"ORA_ON_SITE": "onsite", "ORA_HYBRID": "hybrid", "ORA_REMOTE": "remote"}
+_ORACLE_DESCRIPTION_FIELDS = ("ExternalDescriptionStr", "ExternalResponsibilitiesStr",
+                              "ExternalQualificationsStr", "ShortDescriptionStr")
+
+
+def _oracle_places(row):
+    """Primary and secondary locations of one requisition, with Oracle's ISO country codes."""
+    places = []
+    if row.get("PrimaryLocation") or row.get("PrimaryLocationCountry"):
+        places.append({"name": str(row.get("PrimaryLocation") or "").strip(),
+                       "country_code": row.get("PrimaryLocationCountry")})
+    for item in row.get("secondaryLocations") or []:
+        if isinstance(item, dict) and (item.get("Name") or item.get("CountryCode")):
+            places.append({"name": str(item.get("Name") or "").strip(),
+                           "country_code": item.get("CountryCode")})
+    return places
+
+
+def fetch_oracle(slug, etag=None, *, start_offset=0, max_pages_override=None,
+                 known_total=None):
+    """Oracle Recruiting Cloud (ORC) public requisitions API. `slug` is the tenant HOST
+    (`jpmc.fa.oraclecloud.com`), because ORC has no vendor host with a tenant path.
+
+    Measured 2026-10-02 on three live tenants (Oracle, JPMorgan Chase, EXL):
+
+    * ONE HOST IS ONE BOARD. The listing ignores `siteNumber`: no site, a retired site and a
+      site that does not exist all return the same rows and the same total. A career site
+      controls branding only, so it is not part of the board identity.
+    * NO CONDITIONAL REQUESTS. The listing and the detail send no ETag and no Last-Modified, and
+      answer If-None-Match / If-Modified-Since with a full 200. Always a full fetch.
+    * `location=India` IS THE SERVER-SIDE SCOPE. It returned exactly the India rows on all three
+      tenants (18, 324 and 2,234 rows; every row had country `IN`), and a full unscoped walk
+      found no India row that the scope missed. A name the tenant does not know is ignored and
+      returns the whole board, so the scope can cost requests but never jobs.
+      Do NOT resolve `selectedLocationsFacet` from the facet list instead: that list holds only
+      the most common locations, so it has no India entry on a tenant where India is small.
+      Do NOT use `keyword=India`: it is a full-text search and returns foreign postings.
+    * PAGED. 200 rows per request, `offset` pages are disjoint, and `TotalJobsCount` is sent
+      on every page. One board had 2,234 India rows (12 pages), so the walk never stops at a
+      fixed depth. The count can differ from the rows by one, and it is 0 on a page past the
+      end, so a short or empty page also ends the walk.
+    * THE LISTING HAS NO DESCRIPTION AND ONLY A DATE. `PostedDate` is a calendar date and the
+      description fields are empty in every list row. The detail response has both, so each
+      row carries a `_detail_spec` (see `fetch_ats_detail`).
+    * `expand=requisitionList...` IS REQUIRED. Without it the response is a valid 200 with no
+      `requisitionList` key. A board with no openings still sends the key, with an empty list.
+    """
+    from src.config import Config
+    host = str(slug or "").strip().lower()
+    location = (getattr(Config, "ATS_OC_LOCATION", "India") or "").strip()
+    scope = f",location={urllib.parse.quote(location, safe='')}" if location else ""
+    max_pages = max(1, (max_pages_override if max_pages_override is not None else
+                        getattr(Config, "ATS_MAX_PAGES_PER_BOARD", 30)))
+    start_offset = max(0, int(start_offset or 0))
+    # Oracle's finder is `name;key=value,key=value` in ONE query parameter. The `;`, `,` and
+    # `=` must stay literal: Oracle rejects the finder when they are percent-encoded.
+    base = (f"https://{host}{_ORACLE_API}?onlyData=true"
+            "&expand=requisitionList.secondaryLocations"
+            f"&finder=findReqs;limit={_ORACLE_PAGE_SIZE},sortBy=POSTING_DATES_DESC{scope}")
+    content, seen_ids, total = [], set(), known_total
+    pages_read, terminal, partial, partial_failure = 0, False, False, None
+    for page in range(max_pages):
+        d, _, outcome, failure, retry_after_at = _get_text_with_etag(
+            f"{base},offset={start_offset + page * _ORACLE_PAGE_SIZE}", timeout=30)
+        head = None
+        if outcome == "changed":
+            items = d.get("items") if isinstance(d, dict) else None
+            head = items[0] if items and isinstance(items[0], dict) else None
+            if head is None or not isinstance(head.get("requisitionList"), list):
+                outcome, failure = "failed", "schema"
+        if outcome != "changed":
+            if not pages_read:
+                return AtsFetchResult("", [], None, outcome, failure, retry_after_at)
+            partial, partial_failure = True, failure or "schema"
+            break
+        page_rows = [r for r in head["requisitionList"] if isinstance(r, dict)]
+        pages_read += 1
+        reported = head.get("TotalJobsCount")
+        if isinstance(reported, (int, float)) and reported > 0:
+            total = int(reported)
+        # The archive company is the host: the fetcher does not know the catalog name.
+        _archive_rows("oc", host, host, page_rows, lambda r: {
+            "title": r.get("Title"), "location": r.get("PrimaryLocation"),
+            "description": r.get("ShortDescriptionStr")})
+        fresh = [r for r in page_rows if str(r.get("Id") or "") not in seen_ids]
+        if page_rows and not fresh:
+            partial, partial_failure = True, "schema"     # the API replayed a page
+            break
+        seen_ids.update(str(r.get("Id") or "") for r in fresh)
+        content.extend(fresh)
+        absolute_rows = start_offset + pages_read * _ORACLE_PAGE_SIZE
+        if (len(page_rows) < _ORACLE_PAGE_SIZE or
+                (total is not None and absolute_rows >= int(total))):
+            terminal = True
+            break
+    if not terminal and not partial and max_pages_override is None:
+        logger.warning("oracle board hit the page cap — postings beyond it were not fetched",
+                       extra={"service": "AtsSource", "operation": "fetch_oracle",
+                              "event_category": "source", "status": "truncated",
+                              "board_slug": host[:80], "fetched": len(content),
+                              "available": total, "max_pages": max_pages})
+        partial, partial_failure = True, "capacity"
+
+    jobs = []
+    for r in content:
+        rid = r.get("Id")
+        jobs.append({"id": rid, "title": str(r.get("Title") or "").strip(),
+                     "location": str(r.get("PrimaryLocation") or "").strip(),
+                     "structured_places": _oracle_places(r),
+                     "work_mode": _ORACLE_WORK_MODE.get(str(r.get("WorkplaceTypeCode") or "")),
+                     # No site in the URL: Oracle redirects this form to the tenant's ACTIVE
+                     # career site, so the link stays right when a tenant replaces its site.
+                     "url": _uniq_url(None, rid, lambda i: (
+                         f"https://{host}/hcmUI/CandidateExperience/en/job/{i}")),
+                     "job_type": r.get("JobType"),
+                     "published": _epoch_or_iso(r.get("PostedDate")),
+                     "source_posted_value": r.get("PostedDate"),
+                     "publication_precision": "day",
+                     "publication_provenance": "oracle.PostedDate",
+                     "_detail_spec": {"provider": "oracle", "slug": host, "id": rid}})
+    # Company "" lets the adapter use the catalog's company_name: a host is not a company name.
+    return AtsFetchResult(
+        "", jobs, None, "partial" if partial else "changed", partial_failure,
+        metadata={"page_count": pages_read, "visited_rows": len(content),
+                  "reported_total": int(total or 0),
+                  "next_offset": (None if terminal else
+                                  start_offset + pages_read * _ORACLE_PAGE_SIZE),
+                  "terminal": terminal})
+
+
 FETCHERS = {"gh": fetch_greenhouse, "lv": fetch_lever, "as": fetch_ashby, "sr": fetch_smartrecruiters,
             "wk": fetch_workable, "bz": fetch_breezy, "ke": fetch_keka, "zr": fetch_zoho, "gt": fetch_greythr,
-            "zp": fetch_zappyhire}
+            "zp": fetch_zappyhire, "oc": fetch_oracle}
 ATS_NAME = {"gh": "greenhouse", "lv": "lever", "as": "ashby", "sr": "smartrecruiters", "wk": "workable",
-            "bz": "breezy", "ke": "keka", "zr": "zoho", "gt": "greythr", "zp": "zappyhire"}
+            "bz": "breezy", "ke": "keka", "zr": "zoho", "gt": "greythr", "zp": "zappyhire",
+            "oc": "oracle"}
 ATS_SOURCE = {"gh": "greenhouse.io", "lv": "lever.co", "as": "ashbyhq.com", "sr": "smartrecruiters.com",
               "wk": "workable.com", "bz": "breezy.hr", "ke": "keka.com", "zr": "zohorecruit.com",
-              "gt": "greythr.com", "zp": "zappyhire.com"}
+              "gt": "greythr.com", "zp": "zappyhire.com", "oc": "oraclecloud.com"}
+# Platforms whose listing is read one durable page per dispatcher unit (registry/board_scans.py).
+# Each fetcher takes `start_offset`, `max_pages_override` and `known_total`, and reports
+# `next_offset` and `reported_total` in its metadata.
+OFFSET_PAGED = frozenset({"sr", "oc"})
 
 
 # ------------------------- helpers -------------------------

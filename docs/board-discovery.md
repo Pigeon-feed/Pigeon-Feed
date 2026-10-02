@@ -57,6 +57,7 @@ against a known-real *and* a known-fake slug before shipping.
 | [`company_candidates.py`](../tools/company_candidates.py) | Wikidata / Tranco / SEC / CC web-graph → candidate names |
 | [`ats_prober.py`](../tools/ats_prober.py) | Validates candidates against the live ATS API, upserts survivors, and retires dead boards |
 | [`bigquery_import.py`](../tools/bigquery_import.py) | HTTP Archive → **Workday** (see the caveat below) |
+| [`oracle_discover.py`](../tools/oracle_discover.py) | Internet Archive CDX → **Oracle Recruiting Cloud** hosts, each validated against its own API. Run by hand; not a `refresh_boards.py` stage, because an Oracle board is a host and not a slug. See [sources and adapters](./sources-and-adapters.md#oracle-recruiting-cloud-oc). |
 
 Monthly refresh:
 
@@ -71,7 +72,7 @@ resumable — completed crawls, CDX pages and probed slugs are all checkpointed.
 All tools default to dry-run; `--execute` writes. `--target dev|prod` is **required** with
 `--execute` (an early import silently used the prod URI by default and landed 161 boards in the
 wrong database). Upserts use `$setOnInsert`, so a re-import never clobbers live polling state.
-Board `_id`: ATS = `"{code}:{slug}"`, Workday = `"{tenant}/{site}"`.
+Board `_id`: ATS = `"{code}:{slug}"` (Oracle: `"oc:{host}"`), Workday = `"{tenant}/{site}"`.
 
 ---
 

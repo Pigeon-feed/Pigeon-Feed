@@ -700,3 +700,37 @@ saving (3 ms against 115 ms per page) is kept.
 **Why:** the corpus is the product; a filter or a "smart" change tracker at fetch time can only
 lose data. **Status:** implemented and tested; not deployed. See
 [listing memory and archive](listing-memory-and-archive.md).
+
+## 2026-10-03 — Oracle Recruiting Cloud is an ATS fetcher (`oc`), not a registry kind
+
+**Context.** PR #36 (2026-09-03) built Oracle as its own registry kind, like Workday: its own
+table, adapter and `ORACLE_ENABLED` / `ORACLE_DELIVER` switches. Its reason was that a board is
+a (host, site number) pair. The PR predates the dispatcher, so the code could not run on `main`.
+
+**Measured (2026-10-02, live: Oracle, JPMorgan Chase, EXL).**
+1. The listing ignores the site number. No site, a retired site and a site that does not exist
+   return the same rows. A board is one host, so one string addresses it.
+2. The PR resolved a per-tenant location id from the facet list. That list holds only the most
+   common locations: on Oracle's own tenant it has 18 entries and India is not one of them. The
+   PR then read the board unscoped with a 3-page cap (600 of 2,229 rows). `location=India` in
+   the finder gives the same totals as the facet id on every tenant, with no lookup.
+3. The 3-page cap cut EXL's 2,234 India rows to 600.
+4. The listing has a calendar date and no description; the detail has the description.
+5. No endpoint answers a conditional request with `304`.
+
+**Decided (founder).** Oracle is the ATS fetcher `oc` with board id `oc:{host}`. It reuses the
+ATS lane, the leases, the paged board scans, the detail queue and the archive hook. A registry
+kind of its own would have changed about 15 files, including the dispatcher, for an identity
+that the measurement shows is not real. There is no separate Oracle switch and no extra delivery
+gate: like every ATS platform it runs when `ATS_INGESTER_ENABLED` is on and its boards are in
+the catalog, and it delivers when `ATS_DELIVER` is on.
+
+**Also fixed while porting.** The experience parser read "a minimum of 15 years of education"
+(school years, a standard line in Indian BPO postings) as 15 years of experience: 2 of 30 live
+EXL postings.
+
+**Superseded — do not revive:** the `oracle_boards` table and `OracleAdapter`; the per-tenant
+facet lookup; a fixed page budget per board; the tech-only title gate in the Oracle adapter.
+
+**Status:** implemented and tested; not deployed; no Oracle board is in the catalog yet. See
+[sources and adapters](sources-and-adapters.md#oracle-recruiting-cloud-oc).

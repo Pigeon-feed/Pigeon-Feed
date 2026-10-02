@@ -119,7 +119,7 @@ One label, two alphabets. The **board** registry labels vendors with short codes
 registry and every ingest metric use domains:
 
 `gh`=greenhouse · `lv`=lever · `as`=ashby · `sr`=smartrecruiters · `wk`=workable ·
-`bz`=breezy · `ke`=keka · `zr`=zoho · `gt`=greythr · `zp`=zappyhire
+`bz`=breezy · `ke`=keka · `zr`=zoho · `gt`=greythr · `zp`=zappyhire · `oc`=oracle
 
 Panels that can show the short codes repeat this key in their description. Everything outside
 the board registry speaks domains only — `source` names the **adapter** (ats/workday/niche/…)

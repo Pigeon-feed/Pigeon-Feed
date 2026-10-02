@@ -28,6 +28,7 @@ DESCRIPTION_CAPABILITIES = {
     "workday": SELECTIVE_DETAIL,
     "linkedin": SELECTIVE_DETAIL,
     "breezy": SELECTIVE_DETAIL,
+    "oracle": SELECTIVE_DETAIL,
     "zappyhire": TITLE_ONLY,
 }
 
