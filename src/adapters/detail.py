@@ -4,7 +4,8 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from src.adapters.base import RawJob
-from src.pipeline.freshness import evaluate as evaluate_freshness
+from src.pipeline.freshness import (evaluate as evaluate_freshness,
+                                    precision_from_source_value)
 from src.registry import detail_work
 
 
@@ -76,6 +77,10 @@ class DetailAdapter:
             return []
         code = str(board.get("id") or "").split(":", 1)[0]
         from src.sources.ats import ATS_SOURCE
+        posted_value = job.get("source_posted_value")
+        precision = job.get("publication_precision")
+        if not precision and posted_value is not None:
+            precision = precision_from_source_value(posted_value)
         raw = RawJob(
             title=title, url=url, company=payload.get("company") or board.get("company_name") or "",
             location=str(job.get("location") or ""), job_type=job.get("job_type"),
@@ -96,7 +101,7 @@ class DetailAdapter:
             employer_requisition_id=job.get("employer_requisition_id"),
             source_posted_value=(str(job.get("source_posted_value"))
                                  if job.get("source_posted_value") is not None else None),
-            publication_precision=job.get("publication_precision"),
+            publication_precision=precision,
             publication_provenance=job.get("publication_provenance"),
             retrieval_target_id=str(board.get("id") or ""), retrieval_query=board.get("slug"),
             retrieval_query_kind="board_feed", retrieval_vocabulary_version="ats-board-catalog/v1",

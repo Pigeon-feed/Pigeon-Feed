@@ -99,7 +99,8 @@ class AtsAdapter:
         from src.sources.ats import FETCHERS, ATS_SOURCE
         from src.pipeline.location_contract import parse_location
         from src.pipeline.identity import native_key
-        from src.pipeline.freshness import evaluate as evaluate_freshness
+        from src.pipeline.freshness import (evaluate as evaluate_freshness,
+                                            precision_from_source_value)
         from src.sources.ats import _epoch_or_iso
 
         def _to_raw_job(j, board, company):
@@ -109,6 +110,10 @@ class AtsAdapter:
             if published is not None and not hasattr(published, "timestamp"):
                 published = _epoch_or_iso(published)
             code = (board.get("id") or "").split(":", 1)[0]
+            posted_value = j.get("source_posted_value")
+            precision = j.get("publication_precision")
+            if not precision and posted_value is not None:
+                precision = precision_from_source_value(posted_value)
             return RawJob(
                 title=title, url=j.get("url") or "",
                 company=company or board.get("company_name") or "",
@@ -131,7 +136,7 @@ class AtsAdapter:
                 employer_requisition_id=j.get("employer_requisition_id"),
                 source_posted_value=(str(j.get("source_posted_value"))
                                      if j.get("source_posted_value") is not None else None),
-                publication_precision=j.get("publication_precision"),
+                publication_precision=precision,
                 publication_provenance=j.get("publication_provenance"),
                 retrieval_target_id=str(board.get("id") or f"{code}:{board.get('slug', '')}"),
                 retrieval_query=board.get("slug"), retrieval_query_kind="board_feed",

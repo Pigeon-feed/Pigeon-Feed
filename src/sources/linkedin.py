@@ -231,7 +231,7 @@ def _card_id(card):
 
 
 def _card_published(card, now=None):
-    """The posting time, at the best precision LinkedIn offers -> (datetime|None, raw_text).
+    """The posting time and source precision -> (datetime|None, raw_text, precision).
 
     The relative text is preferred over the `datetime` attribute because it is strictly more
     precise: the attribute is a DATE ("2026-08-06") while the text carries the hour ("4 hours
@@ -244,9 +244,10 @@ def _card_published(card, now=None):
     """
     tag = card.find("time")
     if not tag:
-        return None, ""
+        return None, "", "unknown"
     raw = _text(tag)
     when = parse_relative_date(raw, now=now) if raw else None
+    precision = "hour" if re.search(r"\b(?:minutes?|mins?|hours?|seconds?|just now)\b", raw, re.I) else "day"
     if when is None:
         attr = tag.get("datetime")
         if attr:
@@ -254,7 +255,9 @@ def _card_published(card, now=None):
                 when = datetime.strptime(attr, "%Y-%m-%d").replace(tzinfo=timezone.utc)
             except ValueError:
                 when = None
-    return when, raw
+        precision = "day" if when is not None else "unknown"
+        raw = attr or raw
+    return when, raw, precision
 
 
 def _card_row(card, location, now=None):
@@ -266,7 +269,7 @@ def _card_row(card, location, now=None):
         card.find("span", class_="sr-only"))
     if not url or not title:
         return None
-    published, posted_text = _card_published(card, now=now)
+    published, posted_text, precision = _card_published(card, now=now)
     return {
         "id": jid,
         "title": title,
@@ -277,6 +280,10 @@ def _card_row(card, location, now=None):
         "location": _text(card.find("span", class_="job-search-card__location")) or "",
         "published": published,
         "posted_text": posted_text,
+        "source_posted_value": posted_text or None,
+        "publication_precision": precision,
+        "publication_provenance": ("linkedin.relative_text" if precision == "hour"
+                                   else "linkedin.time_date" if precision == "day" else None),
         # LinkedIn has no second "refreshed" clock the way Indeed does, so there is nothing
         # honest to put here. Left None rather than copied from `published`, which would make
         # the freshness sample look like a measurement it is not.

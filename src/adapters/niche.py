@@ -290,10 +290,11 @@ class NicheAdapter:
                                  if r.get("source_posted_value") is not None else None),
             source_created_at=r.get("source_created_at"),
             source_refreshed_at=r.get("source_refreshed_at"),
-            publication_precision="exact",
+            publication_precision=("exact" if tag in {"internshala", "cutshort"} else
+                                   r.get("publication_precision") or "unknown"),
             publication_provenance=("internshala.url_epoch" if tag == "internshala" else
                                     "cutshort.object_id" if tag == "cutshort" else
-                                    f"{tag}.published"),
+                                    r.get("publication_provenance")),
             retrieval_target_id=r.get("_retrieval_target_id"),
             retrieval_query=r.get("_retrieval_query"),
             retrieval_query_kind=r.get("_retrieval_query_kind"),

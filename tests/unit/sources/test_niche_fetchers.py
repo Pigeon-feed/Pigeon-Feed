@@ -209,12 +209,21 @@ class TestUnstopTarget:
         rows, _d, _m = niche.fetch_target(s, _target("unstop", "jobs"), all_new)
         assert rows[0]["published"] == "2026-07-29 00:38:24 GMT+0530"
 
-    def test_falls_back_to_updated_at_when_approved_missing(self):
+    def test_an_edit_cannot_replace_a_missing_publication_date(self):
         row = _unstop_row(1)
         row.pop("approved_date")
         s = _Session([("unstop.com", _unstop_page([row]))])
         rows, _d, _m = niche.fetch_target(s, _target("unstop", "jobs"), all_new)
-        assert rows[0]["published"] == "2026-07-29T00:38:24+05:30"
+        assert rows[0]["published"] is None
+        assert rows[0]["publication_precision"] == "unknown"
+        assert rows[0]["source_refreshed_at"] is not None
+
+    def test_a_posting_date_is_an_approved_fallback(self):
+        row = _unstop_row(1, approved_date=None, posting_date="2026-07-29")
+        s = _Session([("unstop.com", _unstop_page([row]))])
+        rows, _d, _m = niche.fetch_target(s, _target("unstop", "jobs"), all_new)
+        assert rows[0]["publication_precision"] == "day"
+        assert rows[0]["publication_provenance"] == "unstop.posting_date"
 
     def test_internships_are_entry_level(self):
         s = _Session([("unstop.com", _unstop_page([_unstop_row(1)]))])

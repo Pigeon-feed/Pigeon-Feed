@@ -57,6 +57,17 @@ def test_fetch_maps_precise_dates_location_and_experience():
     assert "sort: DATE" in calls[0]["query"]
 
 
+def test_indeed_rounded_publication_is_a_day_but_a_real_clock_is_exact():
+    rounded = datetime(2026, 9, 5, 5, tzinfo=timezone.utc)
+    exact = datetime(2026, 9, 5, 8, 37, tzinfo=timezone.utc)
+    day_row = indeed._row(dict(_raw("day"), datePublished=int(rounded.timestamp() * 1000)), "India")
+    exact_row = indeed._row(dict(_raw("clock"), datePublished=int(exact.timestamp() * 1000)), "India")
+    assert day_row["publication_precision"] == "day"
+    assert exact_row["publication_precision"] == "exact"
+    assert day_row["source_posted_value"] == int(rounded.timestamp() * 1000)
+    assert day_row["publication_provenance"] == "indeed.datePublished"
+
+
 def test_duplicate_keys_and_seen_cache_are_applied_before_emission():
     rows, meta = indeed.fetch_target(
         _target("software engineer"), lambda hashes: set(),

@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup
 
+from src.pipeline.freshness import precision_from_source_value
 from src.sources.coverage_catalogs import COVERAGE_CATALOG_VERSION
 from src.sources.http_limits import ensure_bounded
 
@@ -221,6 +222,7 @@ def _job_row(node, company):
         "accepted_remote_locations": accepted,
         "published": _epoch(node.get("liveStartAt")),
         "source_posted_value": node.get("liveStartAt"),
+        "publication_precision": precision_from_source_value(node.get("liveStartAt")),
         "job_type": node.get("jobType") or None,
         "experience": _experience(node),
         "experience_raw": _experience(node),

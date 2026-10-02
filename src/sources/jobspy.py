@@ -557,6 +557,11 @@ def _row_to_dict(r, site, location):
     raw = indeed_raw.get(r.get("id")) if site == "indeed" else None
     loc = (raw or {}).get("location") or _clean(r.get("location")) or None
     published = (raw or {}).get("published") or r.get("date_posted")
+    from src.sources.indeed import publication_precision as indeed_precision
+    # JobSpy itself discarded the clock before handing over date_posted. Even a Timestamp
+    # object here contains only a calendar date when the raw capture was unavailable.
+    precision = (indeed_precision(published) if raw and raw.get("published") else
+                 "day") if site == "indeed" else None
     return {
         "id": (raw or {}).get("id") or r.get("id"),
         "title": title,
@@ -579,6 +584,11 @@ def _row_to_dict(r, site, location):
         "source_refreshed_at": (raw or {}).get("on_indeed"),
         "job_type": _job_type(r, title),
         "published": published,
+        "source_posted_value": ((raw or {}).get("source_posted_value")
+                                if site == "indeed" else published) or published,
+        "publication_precision": precision,
+        "publication_provenance": ("indeed.datePublished" if raw and raw.get("published")
+                                   else "jobspy.date_posted" if site == "indeed" else None),
         # Read the experience out of the WHOLE description before it is truncated. Indeed
         # publishes no structured experience field at all (measured: `experience_range` and
         # `job_level` are empty on 2,879/2,879 jobs), so the title and the JD are the only

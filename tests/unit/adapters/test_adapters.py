@@ -181,7 +181,8 @@ class TestAtsAdapter:
         rec = mocker.patch("src.registry.boards.record_board_results")
         jobs_data = [{"title": "Backend Engineer", "location": "Bengaluru, India",
                       "url": "https://boards.greenhouse.io/acme/jobs/1",
-                      "job_type": "Full-time", "published": datetime(2026, 6, 1, tzinfo=timezone.utc)}]
+                      "job_type": "Full-time", "published": datetime(2026, 6, 1, tzinfo=timezone.utc),
+                      "source_posted_value": "2026-06-01"}]
         mocker.patch.dict("src.sources.ats.FETCHERS",
                           {"gh": lambda slug, etag=None: ("Acme Corp", jobs_data, None)})
 
@@ -193,6 +194,7 @@ class TestAtsAdapter:
         assert j.source == "greenhouse.io"
         assert j.source_tag == "https://boards.greenhouse.io/acme"
         assert j.published.year == 2026
+        assert j.publication_precision == "day"
         rec.assert_called_once()   # per-board outcome recorded back to the registry
 
     def test_no_due_boards_returns_empty(self, mocker):

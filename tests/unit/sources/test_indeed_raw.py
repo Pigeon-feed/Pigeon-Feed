@@ -34,6 +34,7 @@ class TestCapture:
         got = indeed_raw.get("abc")
         assert got["published"] == datetime(2026, 8, 5, 16, 36, 36, 949000, tzinfo=timezone.utc)
         assert got["published"].tzinfo is timezone.utc
+        assert got["source_posted_value"] == 1785947796949
 
     def test_the_real_city_is_kept(self):
         """This is the whole point: jobspy reported 'KA, IN' for 96.9% of Indeed jobs while the

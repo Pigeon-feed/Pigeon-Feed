@@ -536,10 +536,22 @@ class JobSpyAdapter:
 
     def _to_raw(self, r, target=None) -> Optional[RawJob]:
         from src.sources.jobspy import SITE_SOURCE, _pub
+        from src.pipeline.freshness import precision_from_source_value
         url, title = (r.get("url") or "").strip(), (r.get("title") or "").strip()
         if not url or not title:
             return None
         site = r.get("src", "")
+        precision = r.get("publication_precision")
+        if not precision and site == "linkedin":
+            # Queued detail units written before precision was carried still contain the
+            # original card text. Reclassify it on replay instead of dropping the unit.
+            precision = precision_from_source_value(
+                r.get("source_posted_value") or r.get("posted_text"))
+            if precision == "unknown" and r.get("published") is not None:
+                precision = "day"  # the HTML fallback is a date-only time attribute
+        elif not precision and site == "indeed":
+            from src.sources.indeed import publication_precision as indeed_precision
+            precision = indeed_precision(r.get("published"))
         # The India-native tier gets no `is_india` gate, on purpose: for these boards a bare
         # "Remote" means India-remote and re-filtering would discard real jobs. `is_foreign` is
         # the other half of that pair -- it only fires on a location that NAMES a country or
@@ -575,11 +587,12 @@ class JobSpyAdapter:
             india_context=bool(r.get("india_context", False)),
             source_listing_id=(str(r.get("id")) if r.get("id") is not None else None),
             source_account_id=site, identity_required=True,
-            source_posted_value=(str(r.get("published"))
-                                 if r.get("published") is not None else None),
-            publication_precision="exact",
-            publication_provenance=("naukri.createdDate" if site == "naukri"
-                                    else f"{site}.published"),
+            source_posted_value=(str(r.get("source_posted_value") or r.get("posted_text"))
+                                 if r.get("source_posted_value") or r.get("posted_text") else
+                                 str(r.get("published")) if r.get("published") is not None else None),
+            publication_precision=precision or ("exact" if site == "naukri" else "unknown"),
+            publication_provenance=r.get("publication_provenance") or (
+                "naukri.createdDate" if site == "naukri" else f"{site}.published"),
             source_activity_version=r.get("source_activity_version"),
             retrieval_target_id=(target or {}).get("id"),
             retrieval_query=((target or {}).get("slug") or "").partition("|")[0] or None,

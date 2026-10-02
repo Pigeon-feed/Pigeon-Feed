@@ -143,6 +143,8 @@ class TestParsing:
         row = nk._row(raw, "India")
         assert row["published"] == datetime(2026, 8, 8, 10, tzinfo=timezone.utc)
         assert row["source_activity_version"] == str(int(raw["createdDate"]))
+        assert row["source_posted_value"] == raw["createdDate"]
+        assert row["publication_precision"] == "exact"
 
     def test_observation_hash_uses_id_and_activity_not_mutable_url(self):
         base = {"id": "stable-id", "url": "https://naukri.example/old",
