@@ -48,6 +48,9 @@ Per-host paths and ports. These genuinely differ between machines.
 | Var | Default | Meaning |
 |---|---|---|
 | `REGISTRY_DB_PATH` | `data/registry.db` | Local SQLite: board catalog, live polling state, and the listing queue. **Must live on a Docker volume in prod** or a redeploy wipes it. |
+| `LISTING_DB_PATH` | `data/listings.db` | Local SQLite listing memory (was Atlas `source_listings` + `seen_jobs`). Same volume as the registry; losing it re-fetches descriptions for every open listing. |
+| `ARCHIVE_DIR` | `data/archive` | Spool for archive files waiting for upload, and the temporary backup copy. On the volume, so a restart loses no archived row. |
+| `REGISTRY_ALLOW_COLD_RECOVERY` | `0` in prod, `1` in dev | One-shot authorization for rebuilding a truly empty production registry. Routine deploys must leave it off. |
 | `METRICS_PORT` | `9109` | Prometheus `/metrics` port that Alloy scrapes. |
 
 ## Source switches
@@ -58,11 +61,11 @@ jobs as deliverable). **Both default OFF.** A source can run ingest-only (`*_ENA
 
 | Source | Enable | Deliver | Notes |
 |---|---|---|---|
-| ATS (Greenhouse/Lever/Ashby/SmartRecruiters/Workable/Breezy/…) | `ATS_INGESTER_ENABLED` | `ATS_DELIVER` | Registry-backed; 2-min tick draining a bounded batch. |
-| Workday | `WORKDAY_ENABLED` | `WORKDAY_DELIVER` | Registry-backed; 10-min tick. |
-| Niche (Unstop/Cutshort/Internshala) | `NICHE_ENABLED` | `NICHE_DELIVER` | Queue-backed; 2-min tick. See [niche-adapter](./niche-adapter.md). |
+| ATS (Greenhouse/Lever/Ashby/SmartRecruiters/Workable/Breezy/…) | `ATS_INGESTER_ENABLED` | `ATS_DELIVER` | Registry-backed continuous listing/detail lanes. |
+| Workday | `WORKDAY_ENABLED` | `WORKDAY_DELIVER` | Registry-backed continuous listing/detail lanes. |
+| Niche (Unstop/Cutshort/Internshala) | `NICHE_ENABLED` | `NICHE_DELIVER` | Durable continuous scan lanes. See [niche-adapter](./niche-adapter.md). |
 | JobSpy (Indeed/LinkedIn/Naukri) | `JOBSPY_ENABLED` | `JOBSPY_DELIVER` | One switch, three sites. **LinkedIn and Naukri both use our own clients**, not the library — see [linkedin-adapter](./linkedin-adapter.md) and [sources-and-adapters](./sources-and-adapters.md). Only Indeed still calls jobspy. A proxy is required for LinkedIn/Naukri unless `JOBSPY_ALLOW_DIRECT=1`. |
-| Wellfound (headed browser) | `WELLFOUND_ENABLED` | `WELLFOUND_DELIVER` | DataDome; needs xvfb. Intended for the second server. |
+| Wellfound (browserless) | `WELLFOUND_ENABLED` | `WELLFOUND_DELIVER` | Durable `curl_cffi` broad/residual scans. `WELLFOUND_FETCH_ONLY=1` validates transport without Mongo writes. Server IP by default (`WELLFOUND_ROUTE=phone` moves it to the phones); off by default. |
 | RSS / Google-Alerts | `RSS_ENABLED` (default **`1`**) | n/a | The one source ON by default. |
 
 Other switches:
@@ -71,8 +74,10 @@ Other switches:
 |---|---|---|
 | `DELIVERY_ENABLED` | `0` | Global kill switch for the delivery worker, the single component that pushes to the bot. On a multi-server split, exactly one server sets this. |
 | `FRESH_MODE` | `1` | Scheduled runs fetch shallow. Set `0` for a one-off deep backfill. |
-| `CATEGORY_LLM` | `0` | Groq fallback for titles the category rules cannot place. Off to spare shared quota. |
 | `CAPACITY_ALERT_ENABLED` | `1` | Atlas storage projection alert (admin-only). |
+| `WELLFOUND_FETCH_ONLY` | `0` | Fetch and complete durable Wellfound scans without pipeline/Mongo ingestion. Ignored for ingestion when `WELLFOUND_ENABLED=1`. |
+| `ARCHIVE_ENABLED` | `0` | Keep every fetched listing (India, foreign, stale, rejected) as hourly `.jsonl.gz` files in OCI Object Storage. Needs `OCI_BUCKET_NAME` and the bucket policy. See [listing memory and archive](listing-memory-and-archive.md). |
+| `LISTING_BACKUP_ENABLED` | `1` | Daily copy of the SQLite listing memory to the same bucket. ON by default (the file is the only copy of the listing memory); skipped in development mode. |
 
 `NAUKRI_ENABLED`, `NAUKRI_DELIVER` and `NAUKRI_HEADLESS` were **removed 2026-08-08**. Naukri is no
 longer a browser source of its own; it is gated by `JOBSPY_ENABLED` / `JOBSPY_DELIVER`. Two
@@ -211,19 +216,50 @@ Edit these in [`src/config.py`](../src/config.py) and deploy. Section numbers ma
 
 ## 5. Source pacing
 
-Every source is a **small tick** draining a **bounded batch**. Throughput is tick × batch; the
-batch also caps peak load, memory and wall-clock. **Raise the batch as a catalog grows, never
-the tick** — a longer tick collects everything that came due in that window and fires it at
-once, which is what produced the periodic CPU spikes.
+Structured production acquisition is continuous and durable. These fixed envelopes are safety
+contracts, not job-volume limiters. Tick/batch constants below remain only for the manual harness
+and `DISPATCHER_ENABLED=0` rollback.
 
-| Name | Value | Capacity/day |
+| Name | Value | Meaning |
 |---|---|---|
-| `ATS_TICK_MINUTES` / `ATS_MAX_BOARDS_PER_RUN` / `ATS_FETCH_WORKERS` | `2.0` / `80` / `8` | 57,600 board-fetches against ~37,900 boards |
-| `WORKDAY_TICK_MINUTES` / `WORKDAY_MAX_BOARDS_PER_RUN` / `WORKDAY_FETCH_WORKERS` | `10.0` / `8` / `4` | 1,152 against ~76 boards |
-| `NICHE_TICK_MINUTES` / `NICHE_MAX_TARGETS_PER_TICK` | `2.0` / `8` | 5,760 listing pages |
-| `NICHE_CUTSHORT_DETAIL_PER_TICK` | `3` | Cutshort's date lives on each job's own page. |
-| `JOBSPY_TICK_MINUTES` | `60.0` | Not queue-backed yet, so still whole-run. |
-| `SOURCE_MISFIRE_GRACE_CYCLES` | `1.0` | How late a tick may start and still run, as a multiple of its interval. APScheduler's default is 1 second, which drops any run that cannot start instantly. |
+| `DISPATCHER_ENABLED` | `True` | Use the continuous dispatcher; false is an explicit legacy/manual rollback. |
+| `DISPATCH_MAX_REQUESTS` / `DISPATCH_RESULT_HANDOFF` | `32` / `2` | Global request ceiling and fetched-result handoff size. |
+| `DISPATCH_DECODED_BYTES` | `32 MiB` | Shared decoded-result reservation until the single writer finishes. |
+| `DISPATCH_ASHBY_DECODED_BYTES` | `8 MiB` | Reservation and hard decoded limit of one streamed Ashby board visit (was the whole 32 MiB, which starved the ATS lane). |
+| `DISPATCH_LANE_BYTE_WAITERS` / `DISPATCH_BYTE_HOLD_AFTER_S` | `2` / `2.0` | Units short of bytes wait beside their lane so it keeps claiming work; after the delay the oldest waiter gets bytes held free for it. |
+| Per buffered HTTP response | `8 MiB` | Fixed A24 ceiling in code. Page-cap hits retry a smaller cursor page; unpageable Ashby streams with a 2 MiB per-posting ceiling. |
+| `DISPATCH_DIRECT_REQUESTS_PER_SECOND` | `5.95` | Direct-route planning envelope with reserve. |
+| `DISPATCH_GLOBAL_START_GAP_S` / `DISPATCH_HOST_START_GAP_S` | `0.05` / `0.25` | Minimum global and direct-host request-start gaps. |
+| `DISPATCH_ATS_HOST_INFLIGHT` / `DISPATCH_LEVER_HOST_INFLIGHT` | `4` / `2` | Per-vendor ATS in-flight ceilings. |
+| `DISPATCH_WORKDAY_TENANT_INFLIGHT` / `DISPATCH_AGGREGATOR_HOST_INFLIGHT` | `1` / `2` | Workday tenant and direct aggregator ceilings. |
+| `WELLFOUND_START_GAP_S` | `30` | One browserless Wellfound page start per 30 seconds; one request in flight. |
+| `PHONE_BOARD_HOURLY_BUDGET` | `{"linkedin": 404, "naukri": 71, "wellfound": 120}` | Hourly starts ONE phone may spend on ONE board. Each budget is independent: one board's traffic never takes another board's budget. Only the physical rules are shared per phone (one request in flight, the `JOBSPY_PROXY_PACE_SECONDS` start gap). LinkedIn 404: LinkedIn refuses bursts (the gap handles that) and no hourly wall has been measured, so this keeps what LinkedIn had before until its limit is measured; split into search/detail by observed detail debt with the search floor. Naukri 71: production needs ~41/h per phone and trouble started above ~1,200/h on one IP; `PROXY_SITE_HOURLY_CAP` 300/h still applies. Wellfound 120: one start per 30 s, used only with `WELLFOUND_ROUTE=phone`. 0 or no entry = no phone starts for that board. Plain constant (not env), like `PROXY_SITE_HOURLY_CAP`. |
+| `PHONE_BUDGET_BURST_S` | `300` | A (phone, board) bucket holds at most 5 minutes of its hourly rate, so an idle phone cannot fire a whole hour at once. A rolling-hour ledger makes the rate a hard hourly ceiling. |
+| `PHONE_RATE_BLOCK_FACTOR` / `PHONE_RATE_ERROR_FACTOR` | `0.5` / `0.7` | A block (429, captcha, 403, Naukri 406) multiplies that board's rate on that phone by 0.5. A transport error or timeout multiplies it by 0.7 (every board on the phone if the caller named no board). |
+| `PHONE_RATE_FLOOR_SHARE` | `0.10` | The adaptive rate never falls below 10% of the budget, so the phone keeps probing and can recover. Long rests after a block remain the proxy pool's per-board cooldown (`PROXY_BLOCKED_COOLDOWN_S`). |
+| `PHONE_RATE_GROW_INTERVAL_S` / `PHONE_RATE_GROW_STEP_SHARE` | `600` / `0.10` | After 10 minutes with no cut, a successful request with healthy latency adds 10% of the budget; then it waits 10 minutes again. Floor to full budget takes about 90 minutes. Never above the budget. |
+| `PHONE_RATE_HEALTHY_LATENCY_S` | `5.0` | The rate grows only while the phone's latency average is at or below this. |
+| `PHONE_LATENCY_EWMA_ALPHA` | `0.3` | Weight of the newest successful request in the per-phone latency average (same as the proxy pool's selection average). |
+| `PHONE_GAP_LATENCY_MAX_S` | `30` | The phone start gap is `max(JOBSPY_PROXY_PACE_SECONDS, latency average)`, capped at this. |
+| `WELLFOUND_ROUTE` | `direct` (env/Vault) | `direct`: Wellfound runs on the server IP, one start per `WELLFOUND_START_GAP_S` (as before). `phone`: each unit takes a healthy phone from the proxy pool (`choose(site="wellfound")`), route key `phone:{label}:wellfound`; outcomes are reported to the pool like LinkedIn detail; it is charged only to that phone's `wellfound` budget (never LinkedIn or Naukri) and paced per phone at `WELLFOUND_START_GAP_S`. With no healthy phone the work waits and a `no_attempt` is recorded; it never falls back to the server IP. |
+| `DISPATCH_PROCESSOR_CPU_CLOCK` | `thread` (env/Vault) | What the writer duty measures: `thread` = the writer's own CPU; `process` = the whole process (the old rule, which capped the feed at ~4.5k units/h). |
+| `DISPATCH_PROCESSOR_CPU_DUTY` | `0.15` (env/Vault) | Maximum CPU duty of the single parse/write lane (was `0.10` on the process clock). |
+| `DISPATCH_PROCESS_CPU_CEILING` | `0.5` (env/Vault) | Backstop: the writer pauses (max 2 s per unit) while the whole process used more CPU-seconds per second than this over `DISPATCH_PROCESS_CPU_WINDOW_S` (60 s). `0` = off. |
+| `DISPATCH_HEALTH_COALESCE_S` | `30` (env/Vault) | Repeated identical source-health writes are deferred up to this long per source; failures and changes are written at once. `0` = every unit. |
+| `DISPATCH_HANDOFF_PUT_TIMEOUT_S` | `0` (env/Vault) | How long the broker may block handing a result to a busy writer. `0` = never (was 0.1 s, which stalled starts 13-50% of the time under load). |
+| `DISPATCH_LEVER_PAGED` | `1` (env/Vault) | Lever boards page through a restart-safe board-scan generation (one 250-row page per unit, streamed India filter), like SmartRecruiters. The code used to test `"le"` while Lever's code is `"lv"`, so every Lever board took the one-unit path that holds all pages in memory. `0` restores that path. |
+| `DISPATCH_SELECTOR` | `wfq` (env/Vault) | Lane selection: `wfq` = weighted fair queueing (shares follow lane weights, 1 cost per unit); `deadline` = the old earliest-deadline rule (kill switch). |
+| `DISPATCH_URGENT_EXPIRY_S` | `0` (env/Vault) | Optional: scan/board-page work expiring within this many seconds may win, at most every other pick. `0` = off (never exercised in the load lab). |
+| `DISPATCH_MULTI_START_ATTEMPTS` | `0` (env/Vault) | Lane selections per broker pass after refusals. `0` = automatic (2 x lanes); `1` = the old one start per pass (kill switch). |
+| `DISPATCH_IDLE_LANE_BACKOFF_S` | `1.0` (env/Vault) | Kill switch at `0`. A lane whose claim was empty is not claimed again for this long (was every pass: ~233 registry transactions/s while idle). New work on an idle lane starts at most this much later. |
+| `DISPATCH_IDLE_SLEEP_S` | `0.05` | Broker sleep when no timer is pending (was `0.01`, but code clamped it to 0.05). |
+| `DISPATCH_HOST_CPU_SAMPLE_S` | `15` | How often host busy/steal is sampled into `feed_host_cpu_ratio`. |
+| `DISPATCH_FETCH_ERROR_BACKOFF` | `1` (env/Vault) | Kill switch. ON: a fetch that raises backs off that unit alone (scan pages and board pages use their durable retry with attempts and a dead state; plain boards push `next_poll_at` back 60 s doubling to 1 h; detail uses its freshness-bounded retry). The provider breaker is not charged. OFF: plain release, as before. A deploy stop (`dispatcher_stopping`) is always a plain release. |
+| `DISPATCH_FETCH_ERROR_BOARD_BASE_S` / `_MAX_S` | `60` / `3600` | First and maximum backoff for a recurring board whose fetch raised. |
+| `DISPATCH_FETCH_ERROR_ALERT_ATTEMPTS` | `8` | Consecutive exceptions on one board before it reports `dead` once (admin alert, rate-limited to one per provider+lane per 5 min). The board keeps retrying at the maximum backoff. |
+| `PROVIDER_BREAKER_EVIDENCE_WINDOW_S` | `300` | Window used to aggregate distinct-target provider failures. |
+| `JOBSPY_CATCHUP_MAX_HOURS` | `336` | Maximum lookback when an incomplete scan leaves a coverage watermark behind. |
+| legacy `*_TICK_*`, `*_MAX_*_PER_TICK`, `*_FETCH_WORKERS` | source-specific | Manual/rollback compatibility only while the dispatcher is enabled. |
 
 ## 6. Listing queue and seen-URL cache
 
@@ -231,9 +267,9 @@ once, which is what produced the periodic CPU spikes.
 |---|---|---|
 | `LISTING_TIER_{HOT,FAST,MEDIUM,SLOW,FLOOR}_H` | `1 / 2 / 4 / 8 / 24` | Pace queues in hours. A target's tier is earned from whether it produces new rows, clamped to its own floor. `FLOOR` is a hard rule: every page is fetched at least daily. |
 | `LISTING_SEED_WINDOW_S` | `1800` | Cold-start spread, so a freshly seeded queue does not all come due at once. |
-| `LISTING_SEEN_TTL_DAYS` | `7` | Deliberately shorter than the 10-day job retention, so a weekly re-parse picks up edits and the cache cannot drift out of step. |
+| `LISTING_SEEN_TTL_DAYS` | `7` | Not longer than the 7-day job retention, so a weekly re-parse picks up edits and the cache cannot drift out of step. |
 | `LISTING_MAX_RESOLVE_ATTEMPTS` | `3` | Failed second-step fetches before a row is retired. Without a cap, an unresolvable row crowds every new job out of the detail budget. |
-| `NICHE_ZERO_NEW_ALERT_TICKS` | `120` | Consecutive ticks reading listings but finding nothing new before warning (~4h). The seen-cache can only fail invisibly. |
+| `NICHE_ZERO_NEW_ALERT_HOURS` | `6` | Hours of reading listing pages with nothing new before warning, once per episode. Measured in time, not pages: one dispatcher unit is one page, and deep pages of a scan are normally all seen. The seen-cache can only fail invisibly. |
 
 ## 7. Board registry polling
 
@@ -241,9 +277,9 @@ once, which is what produced the periodic CPU spikes.
 |---|---|---|
 | `POLL_{FAST,MEDIUM,SLOW,FLOOR}_H` | `3 / 6 / 12 / 24` | Hybrid Priority Scheduler pace queues, in hours. |
 | `POLL_NEW_H` | `3` | Probation, before a board has been judged. |
-| `POLL_DORMANT_H` | `168` | 7d: alive but never yields India jobs. |
+| `POLL_DORMANT_H` | `20` | Maximum dormant observation interval. One-sided jitter can shorten it but never extend it beyond 20h. |
 | `POLL_PROBATION_CHECKS` | `3` | Empty-India checks before a board goes dormant. |
-| `POLL_MAX_BOARD_FAILURES` | `8` | Consecutive errors before a board is deactivated. |
+| `POLL_MAX_BOARD_FAILURES` | `8` | Legacy compatibility value. Fetch failures no longer deactivate catalog members. |
 | `REGISTRY_RECONCILE_H` | `6` | Fingerprint-gated sync of SQLite from the Mongo catalog. |
 | `REGISTRY_SEED_SPREAD_H` | `48` | First poll of a bulk seed, spread over this window. |
 
@@ -254,18 +290,34 @@ once, which is what produced the periodic CPU spikes.
 | `ATS_ENUM_CAP` / `WORKDAY_ENUM_CAP` | `2500` / `1500` | Slugs enumerated per host from Common Crawl during registry refresh. |
 | `ATS_MAX_PAGES_PER_BOARD` | `30` | Several ATS APIs cap a response, so without an offset loop a big board is silently truncated. |
 | `ATS_SR_COUNTRY` | `"in"` | SmartRecruiters server-side India scope: pages ~670 instead of ~5,700 on a big board. |
-| `ATS_SR_MAX_DETAIL_FETCHES` | `40` | Caps the SmartRecruiters per-posting JD fetch (an N+1). |
+| `ATS_DETAIL_UNITS_PER_TICK` | `80` | Maximum durable ATS detail debts drained per adapter tick; it limits requests, never matched jobs. |
+| `WORKDAY_DETAIL_UNITS_PER_TICK` | `80` | Maximum durable Workday detail debts drained per adapter tick. |
+| `ATS_SR_MAX_DETAIL_FETCHES` | `0` | Legacy compatibility only; SmartRecruiters now uses the shared ATS detail ledger. |
 | `JOBSPY_HOURS_OLD` | `48` | JobSpy's own recency filter. |
 | `NICHE_UNSTOP_MAX_PAGES` | `40` | Page-discovery rails. Not coverage settings — the tier policy keeps deep pages cheap; these only stop discovery growing without bound. |
+| `NICHE_UNSTOP_PAGE_SIZE` | `100` | Code-owned A29 contract. Promoted after repeated live 30-vs-100 windows showed equal-or-better fresh unique recall with about two-thirds fewer requests; it is not an environment override. |
 | `NICHE_INTERNSHALA_MAX_PAGES` | `100` | |
 | `NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES` | `20` | |
+| `NICHE_CUTSHORT_MAX_PAGES` | `80` | Safety rail for official Cutshort JSON pagination. |
 
-## 9. Dedup ledger
+## 9. Listing memory and archive
+
+See [listing memory and archive](listing-memory-and-archive.md).
 
 | Name | Value | Meaning |
 |---|---|---|
-| `LEDGER_GAP_DAYS` | `21` | A key seen again within this gap is a continuous repost and is dropped. Seen after a longer gap, it is a new hiring cycle and is delivered as fresh. |
-| `SEEN_TTL_DAYS` | `60` | Forget a key not seen for this long. |
+| `LEDGER_GAP_DAYS` | `45` | A listing seen again within this gap is the same hiring cycle (a repost is dropped, a return is not new). After a longer gap it is a new cycle and is delivered as fresh. |
+| `SOURCE_LISTING_TTL_DAYS` | `60` | A listing stored as a job is forgotten this long after it was last seen. Must stay above `LEDGER_GAP_DAYS` (45). Open listings are refreshed on every poll. Also carries the old `seen_jobs` clock. |
+| `LISTING_UNPROCESSED_TTL_DAYS` | `7` | A listing never stored (foreign, stale, undated, unknown location; ~85% of rows) keeps a slim row this long after it was last seen. |
+| `ARCHIVE_DEDUP_DAYS` | `14` | A content hash (source + company + title + location + experience + description) is remembered this long. While it is remembered, the same content is not stored again. |
+| `ARCHIVE_FILE_HOURS` | `8` | One archive file per source per window of this many hours (UTC, from 00:00): three files per source per day. May be 1, 2, 3, 4, 6, 8, 12 or 24; another value is treated as 8. Rows wait on the server's disk for up to one window. |
+| `ARCHIVE_RETRY_MAX_MB` | `8` | Rows whose spool write failed (full disk, I/O error) wait in memory up to this size; above it the oldest are dropped and counted. |
+| `ARCHIVE_UPLOAD_ALERT_HOURS` | `6` | After this many hours of failed uploads the admins are alerted (and again at the same interval). |
+| `ARCHIVE_MAX_LOCAL_MB` | `2048` | If uploads keep failing, the oldest finished spool files are deleted above this size. |
+| `ARCHIVE_PREFIX` | `archive/v2` | Object name prefix: `<prefix>/dt=<date>/hour=<hour>/<source>.jsonl.gz`. Version 2 = one record per fetched item, as the source sent it. |
+| `LISTING_BACKUP_PREFIX` | `backups/listing-memory` | Object name prefix for the daily SQLite backup. |
+| `OCI_BUCKET_NAME` | `pigeon-feed-bucket` | Object Storage bucket for the archive and the backup. Not a secret: access comes from the bucket policy. |
+| `OCI_OBJECT_NAMESPACE` | `axbixnx1thd9` | Tenancy namespace (GetNamespace is used only if this is empty). |
 
 ## 10. Reliability and capacity
 
@@ -274,6 +326,15 @@ once, which is what produced the periodic CPU spikes.
 | `CIRCUIT_FAIL_THRESHOLD` | `3` | Consecutive failing runs before a source's breaker opens. |
 | `CIRCUIT_COOLDOWN_MINUTES` | `60` | How long the breaker stays open. |
 | `CAPACITY_LIMIT_MB` | `512` | Atlas M0 free tier. |
-| `CAPACITY_ALERT_JOBS_PER_DAY` | `15000` | Alert fires on a projection, not today's disk: every job has a 10-day TTL, so steady state is retention × daily ingest. ~2.6 KB/job on disk gives ~19.7k/day at the limit; 15k leaves ~25% headroom. |
+| `CAPACITY_ALERT_JOBS_PER_DAY` | `30000` | Alert fires on a projection, not today's disk: every job has a 2-day TTL, so steady state is retention × daily ingest. At ~4.7 KB/job (uncompressed data + index, which is what M0 bills) the limit is ~41k/day; 30k leaves ~25% headroom. The check reads `dataSize`, not the compressed `storageSize`. |
 | `CAPACITY_ALERT_PROJECTED_PCT` | `75` | Projected-usage threshold that triggers the alert. |
 | `CAPACITY_CHECK_H` | `24` | Once a day is plenty. |
+
+Maintenance intervals are persisted in SQLite rather than counted from process start. The fixed
+`registry_snapshot` task is due every 60 seconds; local catalog reconciliation is due every six
+hours; remote Cutshort and Wellfound catalogs refresh weekly; janitor and listing-cache prune are
+due daily. `REGISTRY_RECONCILE_H` and
+`CAPACITY_CHECK_H` supply the two configurable durable intervals above. One 30-second
+`maintenance_lane` only pumps due work and never owns the schedule, so a deploy cannot reset or
+repeat these clocks. See
+[durable-maintenance-and-provider-observability](./durable-maintenance-and-provider-observability.md).

@@ -32,3 +32,9 @@
 LICENSE
 README.md
 temp_files/
+.venv/
+.uv-cache/
+.pytest_cache/
+graphify-out/
+data/
+tests/

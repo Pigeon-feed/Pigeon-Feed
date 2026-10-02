@@ -35,8 +35,8 @@ SWITCHES = [
     "ATS_INGESTER_ENABLED", "ATS_DELIVER", "WORKDAY_ENABLED", "WORKDAY_DELIVER",
     "NICHE_ENABLED", "NICHE_DELIVER", "JOBSPY_ENABLED", "JOBSPY_DELIVER",
     "WELLFOUND_ENABLED", "WELLFOUND_DELIVER",
-    "RSS_ENABLED", "DELIVERY_ENABLED", "CATEGORY_LLM", "CAPACITY_ALERT_ENABLED",
-    "FRESH_MODE",
+    "RSS_ENABLED", "DELIVERY_ENABLED", "CAPACITY_ALERT_ENABLED",
+    "FRESH_MODE", "ARCHIVE_ENABLED", "LISTING_BACKUP_ENABLED",
 ]
 
 # Tuning values that MUST NOT be readable from the environment.
@@ -48,13 +48,18 @@ CONSTANTS = [
     "JOBSPY_TICK_MINUTES", "JOBSPY_HOURS_OLD", "SOURCE_MISFIRE_GRACE_CYCLES",
     "LISTING_TIER_HOT_H", "LISTING_TIER_FAST_H", "LISTING_TIER_MEDIUM_H",
     "LISTING_TIER_SLOW_H", "LISTING_TIER_FLOOR_H", "LISTING_SEED_WINDOW_S",
-    "LISTING_SEEN_TTL_DAYS", "LISTING_MAX_RESOLVE_ATTEMPTS", "NICHE_ZERO_NEW_ALERT_TICKS",
+    "LISTING_SEEN_TTL_DAYS", "LISTING_MAX_RESOLVE_ATTEMPTS", "NICHE_ZERO_NEW_ALERT_HOURS",
     "POLL_FAST_H", "POLL_MEDIUM_H", "POLL_SLOW_H", "POLL_FLOOR_H", "POLL_NEW_H",
     "POLL_DORMANT_H", "POLL_PROBATION_CHECKS", "POLL_MAX_BOARD_FAILURES",
     "REGISTRY_RECONCILE_H", "REGISTRY_SEED_SPREAD_H",
     "ATS_ENUM_CAP", "WORKDAY_ENUM_CAP", "ATS_MAX_PAGES_PER_BOARD", "ATS_SR_COUNTRY",
     "ATS_SR_MAX_DETAIL_FETCHES", "NICHE_UNSTOP_MAX_PAGES", "NICHE_INTERNSHALA_MAX_PAGES",
-    "NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES", "LEDGER_GAP_DAYS", "SEEN_TTL_DAYS",
+    "NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES", "LEDGER_GAP_DAYS",
+    "SOURCE_LISTING_TTL_DAYS", "LISTING_UNPROCESSED_TTL_DAYS", "ARCHIVE_DEDUP_DAYS",
+    "ARCHIVE_FILE_HOURS", "ARCHIVE_RETRY_MAX_MB", "ARCHIVE_UPLOAD_ALERT_HOURS",
+    "ARCHIVE_MAX_LOCAL_MB",
+    "ARCHIVE_PREFIX",
+    "LISTING_BACKUP_PREFIX", "OCI_BUCKET_NAME", "OCI_OBJECT_NAMESPACE",
     "CIRCUIT_FAIL_THRESHOLD", "CIRCUIT_COOLDOWN_MINUTES", "CAPACITY_LIMIT_MB",
     "CAPACITY_ALERT_JOBS_PER_DAY", "CAPACITY_ALERT_PROJECTED_PCT", "CAPACITY_CHECK_H",
 ]
@@ -101,10 +106,12 @@ class TestSwitchesStayInTheEnvironment:
         a reload re-runs load_dotenv(), which repopulates the developer's own .env and would
         make this pass or fail depending on whose machine it ran on.
 
-        RSS_ENABLED, CAPACITY_ALERT_ENABLED and FRESH_MODE are the documented on-by-default
-        exceptions; every source switch must be off.
+        RSS_ENABLED, CAPACITY_ALERT_ENABLED, FRESH_MODE, ARCHIVE_ENABLED and
+        LISTING_BACKUP_ENABLED are the documented on-by-default exceptions; every other
+        source switch must be off.
         """
-        on_by_default = {"RSS_ENABLED", "CAPACITY_ALERT_ENABLED", "FRESH_MODE"}
+        on_by_default = {"RSS_ENABLED", "CAPACITY_ALERT_ENABLED", "FRESH_MODE",
+                         "ARCHIVE_ENABLED", "LISTING_BACKUP_ENABLED"}
         m = re.search(rf'_flag\(\s*"{name}"\s*(?:,\s*"([01])")?\s*\)', _SRC)
         assert m, f"{name} is not declared with _flag()"
         declared_on = m.group(1) == "1"
@@ -121,7 +128,8 @@ class TestSecretsAndDeploymentStayInTheEnvironment:
     def test_secret_is_env_readable(self, name):
         assert name in ENV_NAMES, "credentials can never be constants"
 
-    @pytest.mark.parametrize("name", ["REGISTRY_DB_PATH", "METRICS_PORT"])
+    @pytest.mark.parametrize("name", ["REGISTRY_DB_PATH", "METRICS_PORT", "LISTING_DB_PATH",
+                                      "ARCHIVE_DIR"])
     def test_per_host_setting_is_env_readable(self, name):
         assert name in ENV_NAMES, "these genuinely differ between machines"
 

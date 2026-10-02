@@ -46,10 +46,20 @@ SOURCE_SWITCHES: Tuple[Tuple[str, str], ...] = (
 OTHER_SWITCHES: Tuple[str, ...] = (
     "RSS_ENABLED",
     "DELIVERY_ENABLED",
-    "CATEGORY_LLM",
-    "CATEGORY_PROSE_STRICT",
     "CAPACITY_ALERT_ENABLED",
     "FRESH_MODE",
+    "REGISTRY_ALLOW_COLD_RECOVERY",
+    "WELLFOUND_FETCH_ONLY",
+    # Listing archive + listing-memory backup to OCI Object Storage (2026-09-30).
+    "ARCHIVE_ENABLED",
+    "LISTING_BACKUP_ENABLED",
+    # Test/measurement escape hatch for residential networks. Production leaves this OFF so
+    # LinkedIn/Naukri never burn the OCI datacenter IP when the phone routes are unavailable.
+    "JOBSPY_ALLOW_DIRECT",
+    # Dispatcher kill switches (2026-09-27 capacity work). Each defaults ON; turning one OFF in
+    # Vault + restart restores the previous behaviour without a redeploy.
+    "DISPATCH_FETCH_ERROR_BACKOFF",
+    "DISPATCH_LEVER_PAGED",
     # NAUKRI_HEADLESS was removed 2026-08-08 with the headed-browser Naukri source. There is no
     # browser left to run headed or headless.
 )

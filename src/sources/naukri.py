@@ -53,7 +53,7 @@ search row already carries everything:
 
   | field | LinkedIn | Naukri |
   |---|---|---|
-  | posting time | relative text, parsed | `createdDate`, exact epoch millis |
+  | activity time | relative text, parsed | precise `createdDate` source-activity clock |
   | experience | a SECOND request per job | `experienceText` / `minimumExperience` inline |
   | description | a SECOND request per job | `jobDescription` inline |
   | rows per request | 10 | **100** |
@@ -110,6 +110,7 @@ why an early coverage measurement built on that feed was thrown away.
 import base64
 import hashlib
 import html as _htmllib
+import math
 import re
 import time
 from datetime import datetime, timezone
@@ -120,7 +121,6 @@ from src.config import Config, logger
 # own latency toward the gap and can borrow the pool's per-phone clock. Both encode measurements
 # that were expensive to get; importing them keeps the two clients from drifting apart.
 from src.sources.linkedin import TransportError, _externally_paced, _paced
-from src.pipeline import precision
 from src.sources.jobspy import BLOCKED, BROKEN, EMPTY, OK, PROXY_ERROR
 
 BASE = "https://www.naukri.com"
@@ -153,6 +153,25 @@ DEPARTMENTS = {
     15: "UX, Design & Architecture",
 }
 
+# Every department ID exposed by Naukri's own facet response in the 2026-09-05 live probe.
+# Production gives each department its own durable scan root; keyword searches are now
+# delivery-disabled residual controls rather than the coverage backbone.
+ALL_DEPARTMENTS = {
+    1: "BFSI", 2: "Customer Success, Service & Operations", 3: "Data Science & Analytics",
+    4: "Engineering - Hardware & Networks", 5: "Engineering - Software & QA",
+    6: "Finance & Accounting", 7: "Human Resources", 8: "IT & Information Security",
+    9: "Marketing & Communication", 10: "Product Management",
+    11: "Production, Manufacturing & Engineering", 12: "Project & Program Management",
+    13: "Quality Assurance", 14: "Sales & Business Development",
+    15: "UX, Design & Architecture", 16: "Administration & Facilities",
+    18: "Construction & Site Engineering", 19: "Consulting", 20: "Content & Editorial",
+    23: "Environment, Health & Safety", 24: "Food, Beverage & Hospitality",
+    25: "Healthcare & Life Sciences", 26: "Legal & Regulatory", 27: "Media Production",
+    28: "Merchandising, Retail & eCommerce", 29: "Procurement & Supply Chain",
+    30: "Research & Development", 32: "Security Services", 36: "Teaching & Training",
+    37: "Other",
+}
+
 # A queue slug whose term begins with this asks for a DEPARTMENT sweep rather than a keyword
 # search. It rides the existing (term x location) target model instead of adding a second one.
 DEPARTMENT_PREFIX = "dept:"
@@ -164,8 +183,6 @@ _REFUSAL_STATUSES = {403, 429, 503}
 
 _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
-
-
 def _cfg(name, default):
     return getattr(Config, name, default)
 
@@ -299,11 +316,11 @@ def _placeholders(row):
 
 
 def _published(row, now=None):
-    """`createdDate` is epoch MILLIS and exact. Returns (datetime_utc, raw_label).
+    """Parse raw ``createdDate`` epoch millis -> ``(datetime_utc, raw_label)``.
 
-    This is the field the whole product is built on, and Naukri simply hands it over -- no
-    relative-text parsing, no `--new` class to miss, no 98% loss. `footerPlaceholderLabel`
-    ("Just Now", "3 Days Ago") is kept only as the human-readable raw, never parsed.
+    Naukri uses this as its current source-activity clock.  It is deliberately not called an
+    original publication time: recruiters can refresh an existing native listing.  The
+    ``footerPlaceholderLabel`` is retained only as human-readable provenance, never parsed.
     """
     cd = row.get("createdDate")
     label = row.get("footerPlaceholderLabel") or ""
@@ -320,6 +337,48 @@ def _published(row, now=None):
         return datetime.fromtimestamp(ms, tz=timezone.utc), label
     except (OverflowError, OSError, ValueError):
         return None, label
+
+
+def _publication_clocks(row):
+    """Return the one approved Naukri clock as ``(source_activity, None)``.
+
+    Some native IDs happen to start with six digits that look like ``DDMMYY``.  That prefix is
+    opaque identity, not publication evidence.  Using it as a date rejected genuinely renewed
+    hiring and contradicted the central Naukri freshness policy.  ``createdDate`` is therefore
+    the sole 24-hour activity clock; the stable full ``jobId`` and global 45-day ledger decide
+    whether that activity belongs to the same continuous hiring cycle.
+
+    The compatibility tuple remains because callers share the two-clock shape with other
+    sources.  Naukri intentionally has no inferred original/refresh pair.
+    """
+    created, _label = _published(row)
+    return created, None
+
+
+def _activity_version(row):
+    """Stable representation of the source activity revision for the local seen cache."""
+    value = row.get("createdDate")
+    if value is None:
+        return ""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value).strip()
+    return str(int(number)) if number.is_integer() else str(number)
+
+
+def _observation_hash(row):
+    """Cache one native listing *activity version*, not its mutable display URL.
+
+    Stable ID alone is the Mongo ledger identity.  This shorter-lived SQLite cache includes the
+    activity version so a recruiter refresh reaches that ledger exactly once.  A missing native
+    ID still gets a deterministic cache key, but remains visible to the pipeline as
+    ``identity_unresolved`` and is never delivery eligible.
+    """
+    native_id = str(row.get("id") or "").strip()
+    activity = str(row.get("source_activity_version") or "").strip()
+    fallback = str(row.get("url") or "").strip()
+    return _job_id(f"naukri\0{native_id or fallback}\0{activity}")
 
 
 def _experience(row):
@@ -348,7 +407,8 @@ def _row(raw, location, now=None):
         return None
     url = (BASE + jd_url) if jd_url.startswith("/") else jd_url
     url = url.split("?")[0]
-    published, posted_text = _published(raw, now=now)
+    published, source_refreshed_at = _publication_clocks(raw)
+    _created, posted_text = _published(raw, now=now)
     ph = _placeholders(raw)
     return {
         "id": jid,
@@ -356,19 +416,23 @@ def _row(raw, location, now=None):
         "url": url,
         "company": (raw.get("companyName") or "").strip(),
         # Naukri states the city itself, including "Hybrid - Kochi, Thiruvananthapuram".
-        "location": ph.get("location") or "India",
+        "location": ph.get("location") or "",
         "published": published,
+        "source_posted_value": raw.get("createdDate"),
+        "publication_precision": "exact" if published is not None else "unknown",
+        "publication_provenance": "naukri.createdDate",
         "posted_text": posted_text,
-        # `createdDate` is epoch MILLIS: a real instant, not a rounded date.
-        "published_precision": precision.EXACT,
-        # Naukri has no second "refreshed" clock, so there is nothing honest to put here.
-        "source_refreshed_at": None,
+        "source_refreshed_at": source_refreshed_at,
+        "source_activity_version": _activity_version(raw),
         "job_type": "Full-time",     # Internship is decided, word-bounded, by the pipeline
         "experience": _experience(raw),
+        "experience_raw": _experience(raw),
         # Naukri publishes `experienceText` / `minimumExperience` as structured fields, so this
         # is the board's own number, not something read out of prose.
-        "experience_source": ("structured" if _experience(raw) else None),
+        "experience_source": ("structured_numeric" if _experience(raw) else None),
         "extra": _clean(raw.get("jobDescription"))[:400],
+        "role_evidence_raw": _clean(raw.get("jobDescription"))[:8000],
+        "role_evidence_source": "naukri_inline_description",
         "skills": (raw.get("tagsAndSkills") or "").strip(),
         "salary": ph.get("salary"),
         # Nothing is ever owed here: the search row is already complete. Set explicitly so the
@@ -386,9 +450,11 @@ def is_department_target(term):
 
 
 def _department_gids(term):
-    """`dept:5` -> [5]; `dept:tech` -> every tech department."""
+    """`dept:5` -> [5]; `dept:tech` -> tech; `dept:all` -> every published department."""
     body = (term or "")[len(DEPARTMENT_PREFIX):].strip()
-    if body in ("", "tech", "all"):
+    if body == "all":
+        return list(ALL_DEPARTMENTS)
+    if body in ("", "tech"):
         return list(DEPARTMENTS)
     out = []
     for part in body.split(","):
@@ -424,13 +490,10 @@ def _params(term, location, page):
 
 
 def _age_hours(row, now_ms):
-    cd = row.get("createdDate")
-    if cd is None:
+    published, _refreshed = _publication_clocks(row)
+    if published is None:
         return None
-    try:
-        return (now_ms - float(cd)) / 3.6e6
-    except (TypeError, ValueError):
-        return None
+    return (now_ms / 1000.0 - published.timestamp()) / 3600.0
 
 
 # ---------------------------------------------------------------- fetch
@@ -459,7 +522,8 @@ def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, h
     else:
         paced = http
     try:
-        return _fetch(filter_new, paced, want, hours, term, location, now)
+        return _fetch(filter_new, paced, want, hours, term, location, now,
+                      continuation=target.get("_scan_continuation"))
     finally:
         if session is not None:
             try:
@@ -468,18 +532,27 @@ def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, h
                 pass
 
 
-def _fetch(filter_new, http, want, hours, term, location, now):
+def _fetch(filter_new, http, want, hours, term, location, now, continuation=None):
     import json as _json
 
     meta = {"verdict": EMPTY, "rows_seen": 0, "new_rows": 0, "blocked_reason": "",
             "pages": 0, "detail_calls": 0}
     now_ms = (now.timestamp() * 1000) if now is not None else time.time() * 1000
     collected, seen_ids = [], set()
-    page = 1
+    # The combined department feed is mostly date-sorted but includes promoted/republished
+    # rows out of order.  One old card must not terminate the whole walk.  Keyword and tech
+    # department searches were measured strictly monotonic and retain the cheaper early stop.
+    broad_departments = term == "dept:all"
+    max_pages = max(1, math.ceil(want / PAGE_SIZE) + (2 if broad_departments else 0))
+    one_page = continuation is not None
+    consecutive_old_pages = int((continuation or {}).get("old_page_streak") or 0)
+    page = int((continuation or {}).get("page") or 1)
+    last_batch_size = 0
+    terminal_reason = None
     try:
-        while len(collected) < want:
-            status, body = http(SEARCH_URL, _params(term, location, page))
+        while len(collected) < want and page <= max_pages:
             meta["pages"] += 1
+            status, body = http(SEARCH_URL, _params(term, location, page))
             bad = _verdict_for_status(status)
             if bad:
                 reason = f"HTTP {status} on search"
@@ -510,7 +583,17 @@ def _fetch(filter_new, http, want, hours, term, location, now):
                             blocked_reason="200 with no jobDetails key (shape changed?)")
                 return [], meta
             if not batch:
+                terminal_reason = "empty_page"
                 break                      # a genuinely empty answer
+            # Every row of the page goes to the listing archive, before the age cutoff and
+            # the seen-cache.
+            from src import archive
+            archive.record("naukri.com", batch, fields=lambda raw: {
+                "title": raw.get("title"), "company": raw.get("companyName"),
+                "location": _placeholders(raw).get("location"),
+                "experience": _experience(raw),
+                "description": raw.get("jobDescription")}, board=f"{term}|{location}")
+            last_batch_size = len(batch)
             stop = False
             fresh_on_page = 0
             for raw in batch:
@@ -528,11 +611,20 @@ def _fetch(filter_new, http, want, hours, term, location, now):
                     continue
                 collected.append(raw)
                 fresh_on_page += 1
-            if stop or fresh_on_page == 0:
+            if broad_departments:
+                consecutive_old_pages = consecutive_old_pages + 1 if fresh_on_page == 0 else 0
+                if consecutive_old_pages >= 2:
+                    terminal_reason = "two_old_pages"
+                    break
+            elif stop or fresh_on_page == 0:
+                terminal_reason = "freshness_boundary"
                 break
             if len(batch) < PAGE_SIZE:
+                terminal_reason = "short_page"
                 break                      # short page: the feed is exhausted
             page += 1
+            if one_page:
+                break
     except Exception as e:
         verdict = PROXY_ERROR if _is_transport(e) else BROKEN
         meta.update(verdict=verdict, blocked_reason=f"{type(e).__name__}: {str(e)[:150]}")
@@ -540,6 +632,16 @@ def _fetch(filter_new, http, want, hours, term, location, now):
 
     collected = collected[:want]
     meta["rows_seen"] = len(collected)
+    if one_page:
+        can_continue = (terminal_reason is None and last_batch_size >= PAGE_SIZE and
+                        page <= max_pages)
+        meta["next_continuation"] = ({
+            "page": page, "cursor": None,
+            "offset": int((continuation or {}).get("offset") or 0) + last_batch_size,
+            "old_page_streak": consecutive_old_pages,
+        } if can_continue else None)
+        meta["terminal_reason"] = (None if can_continue else
+                                   terminal_reason or "depth_limit")
     if not collected:
         return [], meta
     meta["verdict"] = OK
@@ -549,11 +651,12 @@ def _fetch(filter_new, http, want, hours, term, location, now):
         row = _row(raw, location, now=now)
         if row:
             built.append(row)
-    # Cheap first: hash the urls and ask the seen-cache before building anything else.
-    fresh_hashes = filter_new([_job_id(r["url"]) for r in built])
+    # Cheap first: let a changed Naukri activity version reach the global cycle ledger once.
+    # URL-only caching hid valid refreshes before the approved 45-day decision could run.
+    fresh_hashes = filter_new([_observation_hash(r) for r in built])
     rows = []
     for r in built:
-        h = _job_id(r["url"])
+        h = _observation_hash(r)
         if h not in fresh_hashes:
             continue
         r["url_hash"] = h

@@ -1,0 +1,22 @@
+[
+  {
+    "input": {
+      "title": "Senior C++ / .NET Engineer",
+      "role_evidence_text": "Build C++ APIs.\n.NET is required; Java is not required.",
+      "role_evidence_units": ["Build C++ APIs.", ".NET is required; Java is not required."],
+      "role_evidence_version": "role-evidence/v3"
+    },
+    "library_key": "d1979b691fe43eaafbaa96f59773f73a258b6d252c7c849ea92b54e599364d14",
+    "structural_key": "62485b6803c8374b700cefaf06f50cdfcd42eea36a0b17f295ebb733a4614d68"
+  },
+  {
+    "input": {
+      "title": "Frontend Engineer",
+      "role_evidence_text": "Build React UI.\nTest accessible web clients.",
+      "role_evidence_units": ["Build React UI.", "Test accessible web clients."],
+      "role_evidence_version": "role-evidence/v3"
+    },
+    "library_key": "9d90049cb2250812a523d53c31e3c41d03069bb8ea9c80c3a020ad145a584bbb",
+    "structural_key": "aff8b581e58dc8fc6faa28249e837b4d7785024246e872cd3ec9c57b4f6ed84a"
+  }
+]

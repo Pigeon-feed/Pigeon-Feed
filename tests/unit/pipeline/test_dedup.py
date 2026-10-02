@@ -64,7 +64,7 @@ class TestDedupAndLedger:
         survivors, reposts = mock_db.dedup_and_ledger(
             [make_job(_id="a", dedup_key="k1", source="greenhouse.io")])
         assert len(survivors) == 1 and reposts == 0
-        assert mock_db.seen_jobs.find_one({"_id": "k1"}) is not None
+        assert mock_db.listings.delivery_eligible_at(["k1"]).get("k1") is not None
 
     def test_keyless_kept(self, mock_db):
         survivors, _ = mock_db.dedup_and_ledger([

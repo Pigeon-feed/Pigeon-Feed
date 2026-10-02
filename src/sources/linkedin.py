@@ -57,14 +57,12 @@ from bs4 import BeautifulSoup
 
 from src.config import Config, logger
 from src.pipeline.experience import extract_experience_from_jd
-from src.pipeline import precision
-from src.pipeline.ghost import parse_relative_date_precise
+from src.pipeline.ghost import parse_relative_date
 # The verdict vocabulary is shared with the rest of the tier. It lives in sources/jobspy.py for
 # historical reasons -- that module owns the queue's term/location matrix and the target model
 # as well as the library call. Importing it here is safe: jobspy.py only imports THIS module
 # lazily, inside fetch_target, so there is no cycle.
-from src.sources.jobspy import (BLOCKED, BROKEN, EMPTY, OK, PROXY_ERROR, REFUSAL_STATUSES,
-                                _TRANSPORT_MARKERS, is_transport)
+from src.sources.jobspy import BLOCKED, BROKEN, EMPTY, OK, PROXY_ERROR
 
 BASE = "https://www.linkedin.com"
 SEARCH_URL = f"{BASE}/jobs-guest/jobs/api/seeMoreJobPostings/search"
@@ -79,14 +77,20 @@ _EMPTY_BODY_BYTES = 200
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 
-# Statuses LinkedIn uses to refuse -- the shared set, so "what does a refusal look like" has one
-# answer across the tier. 999 is LinkedIn's long-standing anti-automation code.
-_REFUSAL_STATUSES = REFUSAL_STATUSES
+# Statuses LinkedIn uses to refuse. 999 is its long-standing anti-automation code.
+_REFUSAL_STATUSES = {403, 429, 999}
 
-# Substrings that mean the request never reached LinkedIn. This module used to keep its OWN copy
-# of the list; the curl_cffi wordings below were learned here and never travelled back to the
-# jobspy path, which left Indeed unable to recognise a read timeout as transport at all. One list
-# now, owned next to the verdict constants it feeds.
+# Substrings that mean the request never reached LinkedIn. Same list of causes the jobspy path
+# learned the hard way, minus everything specific to that library's logging.
+_TRANSPORT_MARKERS = ("proxyerror", "unable to connect to proxy", "tunnel connection failed",
+                      "max retries exceeded", "connecttimeout", "readtimeout", "timed out",
+                      "connection broken", "connection refused", "connection aborted",
+                      "connection reset", "newconnectionerror", "nameresolutionerror",
+                      "sslerror", "curlerror", "operation timed out",
+                      # curl_cffi's wording, measured on a live phone that went offline
+                      # mid-run. Nothing above matched any of it.
+                      "failed to connect", "could not connect", "failed to perform",
+                      "curl: (", "timeout")
 
 # LinkedIn's seniority values. "Not Applicable" is the DEFAULT on most postings -- 6 of 8 in the
 # first sample -- and it is not an experience statement. Left in, `normalize_experience` matches
@@ -227,11 +231,7 @@ def _card_id(card):
 
 
 def _card_published(card, now=None):
-    """The posting time, at the best precision LinkedIn offers -> (dt|None, raw_text, tier).
-
-    The tier is what stops the minute being rendered as if LinkedIn had stated it: "4 hours ago"
-    is parsed to `now - 4h`, so the minutes and seconds in the result are OURS. See
-    src/pipeline/precision.py.
+    """The posting time and source precision -> (datetime|None, raw_text, precision).
 
     The relative text is preferred over the `datetime` attribute because it is strictly more
     precise: the attribute is a DATE ("2026-08-06") while the text carries the hour ("4 hours
@@ -244,20 +244,20 @@ def _card_published(card, now=None):
     """
     tag = card.find("time")
     if not tag:
-        return None, "", None
+        return None, "", "unknown"
     raw = _text(tag)
-    when, prec = parse_relative_date_precise(raw, now=now) if raw else (None, None)
+    when = parse_relative_date(raw, now=now) if raw else None
+    precision = "hour" if re.search(r"\b(?:minutes?|mins?|hours?|seconds?|just now)\b", raw, re.I) else "day"
     if when is None:
         attr = tag.get("datetime")
         if attr:
             try:
                 when = datetime.strptime(attr, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-                # The attribute is a bare DATE. It parses to midnight, which is not a time
-                # LinkedIn ever stated, so the row must not be rendered as a wall clock.
-                prec = precision.DAY
             except ValueError:
                 when = None
-    return when, raw, prec or precision.DAY
+        precision = "day" if when is not None else "unknown"
+        raw = attr or raw
+    return when, raw, precision
 
 
 def _card_row(card, location, now=None):
@@ -269,7 +269,7 @@ def _card_row(card, location, now=None):
         card.find("span", class_="sr-only"))
     if not url or not title:
         return None
-    published, posted_text, published_precision = _card_published(card, now=now)
+    published, posted_text, precision = _card_published(card, now=now)
     return {
         "id": jid,
         "title": title,
@@ -277,17 +277,20 @@ def _card_row(card, location, now=None):
         "company": _text(card.find("h4", class_="base-search-card__subtitle")),
         # Measured 91.7% "City, State, India" over 60 fresh jobs -- LinkedIn states the city
         # itself, so none of Indeed's query-city reconstruction is needed here.
-        "location": _text(card.find("span", class_="job-search-card__location")) or "India",
+        "location": _text(card.find("span", class_="job-search-card__location")) or "",
         "published": published,
         "posted_text": posted_text,
-        # "4 hours ago" is hour-resolution; the datetime attribute is a date. Either way the
-        # minute in `published` was computed by us, not stated by LinkedIn. See
-        # src/pipeline/precision.py.
-        "published_precision": published_precision,
+        "source_posted_value": posted_text or None,
+        "publication_precision": precision,
+        "publication_provenance": ("linkedin.relative_text" if precision == "hour"
+                                   else "linkedin.time_date" if precision == "day" else None),
         # LinkedIn has no second "refreshed" clock the way Indeed does, so there is nothing
         # honest to put here. Left None rather than copied from `published`, which would make
         # the freshness sample look like a measurement it is not.
         "source_refreshed_at": None,
+        # Every configured LinkedIn retrieval shard is inside India. This context admits a
+        # bare "Remote" card while explicit foreign-only place evidence still fails closed.
+        "india_context": True,
         "job_type": "Full-time",     # Internship is decided, word-bounded, by the pipeline
         "experience": None,
         "extra": "",
@@ -332,8 +335,11 @@ def _apply_detail(row, detail):
         # because the requirement lives in a Qualifications section far down the page.
         from_jd = extract_experience_from_jd(desc)
         if from_jd:
-            row["experience"], row["experience_source"] = from_jd, "jd"
+            row["experience"], row["experience_raw"] = from_jd, from_jd
+            row["experience_source"] = "jd_numeric"
         row["extra"] = desc[:400]
+        row["role_evidence_raw"] = desc[:8000]
+        row["role_evidence_source"] = "linkedin_description"
     sen = (detail.get("seniority") or "").strip()
     if not row.get("experience") and sen:
         # A weaker signal than the JD, so it is only consulted when the JD said nothing -- and
@@ -345,7 +351,8 @@ def _apply_detail(row, detail):
         from src.pipeline.experience import smartrecruiters_exp
         mapped = smartrecruiters_exp(sen)
         if mapped:
-            row["experience"], row["experience_source"] = mapped, "board_label"
+            row["experience"], row["experience_raw"] = mapped, mapped
+            row["experience_source"] = "board_label"
     emp = (detail.get("employment_type") or "").strip()
     if emp:
         row["job_type"] = emp
@@ -395,7 +402,8 @@ def _is_transport(err):
     """
     if isinstance(err, TransportError):
         return True
-    return is_transport(f"{type(err).__name__}: {err}")
+    low = f"{type(err).__name__}: {err}".lower()
+    return any(m in low for m in _TRANSPORT_MARKERS)
 
 
 def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, http=None,
@@ -409,6 +417,8 @@ def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, h
 
     term, location = _split_slug(target.get("slug", ""))
     want = int(results if results is not None else results_for("linkedin"))
+    if not term or target.get("query_kind") in {"geography_backbone", "nationwide_control"}:
+        want = max(want, int(_cfg("LINKEDIN_BACKBONE_MAX_RESULTS", 200)))
     hours = int(hours if hours is not None else _cfg("JOBSPY_HOURS_OLD", 6))
     budget = int(detail_budget if detail_budget is not None
                  else _cfg("LINKEDIN_DETAIL_PER_TARGET", 5))
@@ -433,7 +443,9 @@ def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, h
     else:
         paced = http
     try:
-        return _fetch(filter_new, paced, want, hours, budget, term, location, now)
+        continuation = target.get("_scan_continuation")
+        return _fetch(filter_new, paced, want, hours, budget, term, location, now,
+                      continuation=continuation)
     finally:
         # AFTER enrichment, not after the page walk. An earlier version closed the session at
         # the end of the paging block, so every detail request then failed with SessionClosed
@@ -446,10 +458,12 @@ def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, h
                 pass
 
 
-def _fetch(filter_new, http, want, hours, budget, term, location, now):
+def _fetch(filter_new, http, want, hours, budget, term, location, now, continuation=None):
     meta = {"verdict": EMPTY, "rows_seen": 0, "new_rows": 0, "blocked_reason": "",
             "pages": 0, "detail_calls": 0}
-    cards, seen_ids, start = [], set(), 0
+    cards, seen_ids = [], set()
+    start = int((continuation or {}).get("offset") or 0)
+    one_page = continuation is not None
     try:
         while len(cards) < want:
             params = {"keywords": term, "location": location, "start": start,
@@ -458,8 +472,8 @@ def _fetch(filter_new, http, want, hours, budget, term, location, now):
                       "sortBy": "DD"}
             if hours > 0:
                 params["f_TPR"] = f"r{hours * 3600}"
-            status, body = http(SEARCH_URL, params)
             meta["pages"] += 1
+            status, body = http(SEARCH_URL, params)
             bad = _verdict_for_status(status)
             if bad:
                 meta.update(verdict=bad, blocked_reason=f"HTTP {status} on search")
@@ -486,11 +500,29 @@ def _fetch(filter_new, http, want, hours, budget, term, location, now):
             if fresh_on_page == 0:
                 break                 # the walk stopped producing anything new
             start += PAGE_SIZE
+            if one_page:
+                break
     except Exception as e:
         verdict = PROXY_ERROR if _is_transport(e) else BROKEN
         meta.update(verdict=verdict,
                     blocked_reason=f"{type(e).__name__}: {str(e)[:150]}")
         return [], meta
+
+    # Every card that was fetched goes to the listing archive: before the depth budget, the
+    # seen-cache and the detail queue. A card has no description yet; its detail is archived
+    # separately when it is fetched (fetch_detail).
+    def beyond_budget(card):
+        try:
+            return _card_row(card, location, now=now)
+        except Exception:
+            return None             # a card the feed never evaluates must not fail the page
+
+    parsed = ([_card_row(c, location, now=now) for c in cards[:want]]
+              + [beyond_budget(c) for c in cards[want:]])
+    from src import archive
+    archive.record("linkedin.com", parsed, fields=lambda row: {
+        "title": row.get("title"), "company": row.get("company"),
+        "location": row.get("location")}, board=f"{term}|{location}")
 
     # Cards past the depth budget were fetched but never evaluated, so counting them would make
     # `rows_seen` disagree with `new_rows` about what this target actually looked at.
@@ -501,11 +533,7 @@ def _fetch(filter_new, http, want, hours, budget, term, location, now):
     meta["verdict"] = OK
 
     # Cheap first: hash the urls and ask the seen-cache before parsing or fetching anything.
-    built = []
-    for c in cards:
-        row = _card_row(c, location, now=now)
-        if row:
-            built.append(row)
+    built = [row for row in parsed[:want] if row]
     fresh_hashes = filter_new([_job_id(r["url"]) for r in built])
     rows = []
     for r in built:
@@ -515,12 +543,71 @@ def _fetch(filter_new, http, want, hours, budget, term, location, now):
         r["url_hash"] = h
         rows.append(r)
     meta["new_rows"] = len(rows)
+    if one_page:
+        fetched_count = len(cards)
+        more_depth = fetched_count >= PAGE_SIZE and start < want
+        meta["next_continuation"] = ({"page": int((continuation or {}).get("page") or 1) + 1,
+                                      "offset": start, "cursor": None,
+                                      "old_page_streak": 0}
+                                     if more_depth else None)
+        meta["terminal_reason"] = (None if more_depth else
+                                   "empty_page" if not fetched_count else
+                                   "depth_limit")
+        # Detail calls are separate durable phone work in dispatcher mode.  Mark every row
+        # that actually needs that evidence; the adapter withholds it until detail completes.
+        for row in rows:
+            row["detail_pending"] = bool(needs_detail(row.get("title")))
+        return rows, meta
     if not rows:
         return [], meta
 
     if budget > 0:
         rows = _enrich(rows, budget, http, meta)
     return rows, meta
+
+
+def fetch_detail(row, proxy_url=None, http=None, pace_fn=None):
+    """Fetch exactly one LinkedIn detail fragment and fold it into a copied row."""
+    timeout = float(_cfg("LINKEDIN_TIMEOUT_SECONDS", 25))
+    session = None
+    if http is None:
+        session = _session(proxy_url)
+        http = _default_http(session, timeout)
+    if session is not None:
+        request = (_paced(http, float(_cfg("LINKEDIN_PACE_SECONDS", 1.5)))
+                   if pace_fn is None else _externally_paced(http, pace_fn))
+    else:
+        request = http
+    try:
+        status, body = request(DETAIL_URL.format(row.get("id")), None)
+        if status in {404, 410}:
+            return None, "gone"
+        if status in {403, 429}:
+            return None, f"blocked_{status}"
+        if status != 200:
+            return None, "retry_http"
+        parsed = _parse_detail(body)
+        from src import archive
+        archive.record("linkedin.com", [(
+            {"id": row.get("id"), "url": row.get("url"), "title": row.get("title"),
+             "company": row.get("company"), "location": row.get("location"), **parsed},
+            {"title": row.get("title"), "company": row.get("company"),
+             "location": row.get("location"), "description": parsed.get("description")})],
+            kind="detail")
+        if not parsed.get("description"):
+            return None, "schema_failure"
+        updated = dict(row)
+        _apply_detail(updated, parsed)
+        updated["detail_pending"] = False
+        return updated, "complete"
+    except Exception:
+        return None, "retry_transport"
+    finally:
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
 
 
 # Only an explicit YEARS figure in the title places the experience. A seniority WORD does not.

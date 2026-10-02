@@ -265,52 +265,6 @@ class TestExceptionsAreClassified:
                                      scrape=_scraper(raises=RuntimeError("boom")))
         assert rows == [] and meta["verdict"] == js.BROKEN
 
-    def test_the_indeed_read_timeout_is_transport_not_a_broken_scraper(self):
-        """THE regression, 2026-08-29. python-jobspy RAISED this against Indeed:
-
-            ReadTimeout: HTTPSConnectionPool(host='apis.indeed.com', port=443):
-                         Read timed out. (read timeout=10)
-
-        The raised-exception path classified with a two-token check ("Proxy" in the class name)
-        while the logged-failure path three lines away read the same wording through the marker
-        lists. So the identical failure was PROXY_ERROR when jobspy logged it and BROKEN when
-        jobspy raised it. BROKEN means "our code is wrong": it paged a human to go looking for
-        an Indeed shape change that never happened, and parked every target it touched.
-        """
-        class ReadTimeout(Exception):
-            pass
-        msg = ("HTTPSConnectionPool(host='apis.indeed.com', port=443): "
-               "Read timed out. (read timeout=10)")
-        _r, meta = js.fetch_target(_target(), ALL_NEW, scrape=_scraper(raises=ReadTimeout(msg)))
-        assert meta["verdict"] == js.PROXY_ERROR,             "a ten-second network blip is not a scraper that needs fixing"
-
-    def test_a_raised_failure_and_a_logged_failure_agree(self):
-        """The two paths must not be able to drift apart again -- that drift IS the bug."""
-        class Boom(Exception):
-            pass
-        for wording in ("Read timed out. (read timeout=10)",
-                        "Max retries exceeded: unable to connect to proxy",
-                        "Failed to perform, curl: (28) Could not connect to server",
-                        "NameResolutionError: failed to resolve host"):
-            _r, raised = js.fetch_target(_target(), ALL_NEW,
-                                         scrape=_scraper(raises=Boom(wording)))
-            _r2, logged = js.fetch_target(_target(), ALL_NEW,
-                                          scrape=_scraper(rows=[], log=wording))
-            assert raised["verdict"] == logged["verdict"] == js.PROXY_ERROR,                 f"raised={raised['verdict']} logged={logged['verdict']} for {wording!r}"
-
-    def test_a_millisecond_count_is_not_a_403(self):
-        """The refusal codes used to be bare substrings, so curl's "after 21403 ms" made a
-        plain timeout look like a refusal -- and a refusal is the one verdict that must NOT be
-        retried soon. Word-bounded now (guardrail #3)."""
-        class Boom(Exception):
-            pass
-        msg = ("Failed to connect to asc1.proxi.es port 2197 after 21403 ms: "
-               "Could not connect to server.")
-        _r, meta = js.fetch_target(_target(), ALL_NEW, scrape=_scraper(raises=Boom(msg)))
-        assert meta["verdict"] == js.PROXY_ERROR
-        assert js.is_block("429 too many requests"), "a real code still reads as a refusal"
-        assert not js.is_block("connected after 4290 ms")
-
 
 class TestSeenCacheGate:
     def test_known_rows_are_not_rebuilt(self):
@@ -406,7 +360,8 @@ class TestSearchMatrix:
         """
         assert js.locations_for("naukri") == ["India"]
         naukri = [s for s in js.seed_specs() if s["kind"] == "naukri"]
-        assert len(naukri) == len(js.terms_for("naukri")) + 1      # + the department sweep
+        from src.sources.naukri import ALL_DEPARTMENTS
+        assert len(naukri) == len(js.terms_for("naukri")) + len(ALL_DEPARTMENTS)
 
     @pytest.mark.parametrize("site", ["indeed", "linkedin", "naukri"])
     def test_every_site_holds_the_same_freshness_floor(self, site):
@@ -553,3 +508,18 @@ class TestTheBudgetCanSustainTheTierItPromises:
         spent = Config.JOBSPY_MAX_TARGETS_PER_TICK * 1.6
         usable = Config.JOBSPY_TICK_MINUTES * 60 * 0.75
         assert spent <= usable * 0.6, "leave most of the tick for the proxied boards"
+
+
+# --------------------------------------------------------------- listing archive hook
+def test_library_rows_are_archived_even_when_the_feed_keeps_none(archive_spool):
+    """The generic python-jobspy path (a site without its own client) archives every row the
+    library returned, before the seen-cache, with NaN cells stored as null."""
+    vendor = [_row(1), _row(2, company=float("nan"), job_url="")]
+    rows, meta = js.fetch_target(_target(site="glassdoor"), NONE_NEW,
+                                 scrape=_scraper(rows=vendor))
+    assert rows == [] and meta["rows_seen"] == 2
+    stored = archive_spool.rows()
+    assert [row["item"]["title"] for row in stored] == ["Backend Engineer 1",
+                                                        "Backend Engineer 2"]
+    assert stored[0]["item"] == vendor[0] and stored[1]["item"]["company"] is None
+    assert stored[0]["board"] == "software engineer|India" and stored[0]["kind"] == "list"

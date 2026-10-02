@@ -14,46 +14,11 @@ import re
 import hashlib
 from datetime import datetime, timezone, timedelta
 
-from src.pipeline import precision
-
-
-# Boards FLOOR a relative hour: "4 hours ago" is shown from 4h00m right up to 4h59m. Measured
-# on LinkedIn over 5 days of production, 2,458 rows scraped while still under an hour old: the
-# displayed minute value runs the full 0-59 range (384 rows in 0-9, 236 in 40-49, and plenty in
-# 50-59) before the card flips to "1 hour ago". A board that ROUNDED would never show a value
-# above 29.
-#
-# Landing on the bare hour therefore claimed every such job was up to 59 minutes NEWER than it
-# was, always in the same direction. Half an hour is the middle of the interval the board
-# actually named: it removes the bias and halves the worst case to +/-30 min.
-#
-# Only the HOUR unit. "3 days ago" is NOT shifted: a half-day offset can move the value onto the
-# previous CALENDAR DAY, and a day-precision row is rendered as a date -- so the shift that helps
-# here would print the wrong day there.
-_HOUR_MIDPOINT = timedelta(minutes=30)
-
 
 def parse_relative_date(text, now=None):
     """Parse platform 'posted X ago' / 'Posted 3 Days Ago' strings into a real UTC
     datetime, so the freshness gate works for sources that don't give ISO dates.
     Returns None if unparseable (caller decides). NEVER returns now() as a guess.
-
-    Use `parse_relative_date_precise` when you also need to know how much of the answer is
-    real: "3 days ago" is answered with TODAY's time of day, so it looks exact and is not.
-    """
-    return parse_relative_date_precise(text, now)[0]
-
-
-def parse_relative_date_precise(text, now=None):
-    """As `parse_relative_date` -> (datetime_or_None, precision_or_None).
-
-    The precision is the point. This function answers "3 days ago" with `now - 3 days`, which
-    carries the CURRENT time of day -- a date wearing a timestamp -- and LinkedIn, Workday and
-    Internshala all reach it. Returning the matched unit's resolution alongside the value is
-    what stops that being rendered to a user as a wall clock. See src/pipeline/precision.py.
-
-    "today" is the sharpest case: it used to answer `now`, which reads as "posted this second".
-    It means the DAY, and is tagged as such.
 
     TOTAL BY CONTRACT: this must never raise. Callers (adapters/workday.py,
     adapters/naukri.py, sources/niche.py) invoke it inside per-job loops that are NOT
@@ -65,39 +30,39 @@ def parse_relative_date_precise(text, now=None):
     now = now or datetime.now(timezone.utc)
     t = str(text or "").strip().lower()
     if not t:
-        return None, None
+        return None
     if "just now" in t or "few seconds" in t or "few minutes" in t:
-        return now, precision.EXACT
+        return now
     # "45 minutes ago" used to collapse to exactly now, discarding up to 59 minutes. Read the
     # number when there is one; a bare "minutes ago" still means "essentially just now".
     m = re.search(r"(\d+)\s*(?:minutes?|mins?)\b", t)
     if m:
         try:
-            return now - timedelta(minutes=int(m.group(1))), precision.EXACT
+            return now - timedelta(minutes=int(m.group(1)))
         except (OverflowError, ValueError):
-            return None, None
+            return None
     if re.search(r"\bminute", t):
-        return now, precision.EXACT
+        return now
     if "today" in t or "just posted" in t:
-        return now, precision.DAY
+        return now
     if "yesterday" in t:
-        return now - timedelta(days=1), precision.DAY
+        return now - timedelta(days=1)
     # Singular "an hour ago" is ONE hour -- it used to fall into the "few hours" bucket and
     # get aged by 3h. Checked before the "few" branch; "a few hours" can't match "a hour".
     if re.search(r"\ban?\s+hour\b", t):
-        return now - timedelta(hours=1) - _HOUR_MIDPOINT, precision.HOUR
+        return now - timedelta(hours=1)
     if re.search(r"\bfew\s+hours?\b", t) or (re.search(r"\bhours?\s+ago\b", t) and not re.search(r"\d", t)):
-        return now - timedelta(hours=3), precision.HOUR   # "a few hours ago" -> recent
+        return now - timedelta(hours=3)    # "a few hours ago" -> recent
     m = re.search(r"(\d+)\s*\+?\s*(hour|day|week|month|year)", t)
     if m:
         n, unit = int(m.group(1)), m.group(2)
         try:
             if unit == "hour":
-                return now - timedelta(hours=n) - _HOUR_MIDPOINT, precision.HOUR
-            return now - timedelta(days=n * {"day": 1, "week": 7, "month": 30, "year": 365}[unit]), precision.DAY
+                return now - timedelta(hours=n)
+            return now - timedelta(days=n * {"day": 1, "week": 7, "month": 30, "year": 365}[unit])
         except (OverflowError, ValueError, KeyError):
-            return None, None   # nonsense magnitude -> unknown date, same as an unparseable string
-    return None, None
+            return None   # nonsense magnitude -> unknown date, same as an unparseable string
+    return None
 
 # ---------------- 1. hard-reject rail (scam by definition) ----------------
 _HARD_REJECT_RE = re.compile(
@@ -190,7 +155,7 @@ def dedup_key(title, company, location="", experience=None):
     of them differ in seniority. Every one is a city suffix or punctuation.
 
     THE TIME COMPONENT is in `db.dedup_and_ledger`, not here: a key seen again within
-    `LEDGER_GAP_DAYS` (21) is a repost and dropped; seen again after that it is a new hiring
+    `LEDGER_GAP_DAYS` (45) is a repost and dropped; seen again after that it is a new hiring
     cycle and delivered as fresh.
 
     `location` and `experience` are accepted and DELIBERATELY IGNORED. Keeping them in the

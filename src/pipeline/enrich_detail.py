@@ -186,6 +186,9 @@ def _apply(db, doc, detail, out):
     if emp:
         update["job_type"] = normalize_job_type(emp, title)
         update["job_types"] = canonical_job_types(emp, title)
+        update["job_type_raw"] = emp[:120]
+        update["job_type_source"] = "source"
+        update["job_type_confidence"] = "reported"
 
     db.jobs.update_one({"_id": doc["_id"]}, {"$set": update})
     if banded:

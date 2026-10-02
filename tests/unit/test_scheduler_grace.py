@@ -10,8 +10,10 @@ The one that mattered most was `detail_enrich_job`: the second-chance experience
 """
 import inspect
 import re
+from datetime import datetime, timedelta, timezone
 
 import pytest
+from apscheduler.triggers.interval import IntervalTrigger
 
 import main
 
@@ -51,8 +53,9 @@ def test_every_scheduled_job_is_singleton_and_coalesces():
 def test_the_jobs_we_expect_are_all_there():
     """Guards the two properties above against silently passing on an empty match."""
     ids = set(_job_ids())
+    assert {"maintenance_lane", "detail_enrich_job", "delivery_job"} <= ids
     assert {"janitor_job", "capacity_check", "registry_reconcile", "registry_gauges",
-            "detail_enrich_job", "delivery_job", "listing_seen_prune"} <= ids
+            "listing_seen_prune"}.isdisjoint(ids), "durable tasks must have one owner"
 
 
 # ------------------------------------------------------------------ the helper itself
@@ -72,3 +75,24 @@ def test_grace_is_never_the_apscheduler_default():
     """1 second is the value that caused the bug; the helper must never produce it."""
     for m in (0.001, 0.5, 1, 4, 20, 60, 10_000):
         assert main._grace(minutes=m) >= 60
+
+
+def test_recurring_jobs_do_not_use_positive_jitter():
+    assert "jitter=" not in SOURCE
+
+
+def test_detail_and_delivery_phases_never_collide_over_a_day():
+    start = datetime(2026, 9, 20, tzinfo=timezone.utc)
+    detail = IntervalTrigger(minutes=4, start_date=start + timedelta(seconds=75))
+    delivery = IntervalTrigger(minutes=15, start_date=start + timedelta(seconds=105))
+
+    def fires(trigger):
+        points, previous, now = [], None, start
+        while True:
+            nxt = trigger.get_next_fire_time(previous, now)
+            if nxt is None or nxt >= start + timedelta(days=1):
+                return points
+            points.append(nxt)
+            previous, now = nxt, nxt
+
+    assert set(fires(detail)).isdisjoint(fires(delivery))

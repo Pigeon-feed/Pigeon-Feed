@@ -6,6 +6,10 @@ Auto-discovered by pytest (tests/conftest.py). Provides:
   - `make_job(**overrides)`: factory for a valid JobSchema
 """
 import os
+import re
+import tempfile
+import uuid
+from pathlib import Path
 
 # A unit test must never touch the network. It did: `mongomock.MongoClient.__init__` hands the
 # URI to pymongo's own `parse_uri`, which for a `mongodb+srv://` host does a REAL DNS SRV
@@ -25,6 +29,40 @@ from datetime import datetime, timezone
 
 from src.database.db import Database
 from src.database.schemas import JobSchema
+
+# The process Temp ACL can be unreadable inside the Windows workspace sandbox. Several legacy
+# tests call tempfile.mkdtemp() directly, so route the stdlib factory (without mutating global
+# TEMP/TMP environment variables) to a writable repo-local test area.
+_TEST_TEMP_ROOT = Path("tests/.generated/tmp").resolve()
+_TEST_TEMP_ROOT.mkdir(parents=True, exist_ok=True)
+tempfile.tempdir = str(_TEST_TEMP_ROOT)
+
+
+def _sandbox_mkdtemp(suffix=None, prefix=None, dir=None):
+    """tempfile.mkdtemp without the mode-0700 ACL translation that breaks this sandbox."""
+    root = Path(dir or tempfile.tempdir)
+    name = f"{prefix or 'tmp'}{uuid.uuid4().hex}{suffix or ''}"
+    path = root / name
+    path.mkdir(parents=True)
+    return str(path)
+
+
+tempfile.mkdtemp = _sandbox_mkdtemp
+
+
+@pytest.fixture
+def tmp_path(request):
+    """Writable per-test directory that works under the Windows workspace sandbox.
+
+    Pytest's standard fixture creates mode-0700 directories under the process Temp folder.
+    Under CreateProcessAsUserW those directories can become inaccessible to the same test
+    process. Keeping unique fixtures inside the repo preserves isolation without that ACL edge.
+    Generated content is ignored by collection and may be cleared between runs.
+    """
+    name = re.sub(r"[^a-zA-Z0-9_.-]+", "-", request.node.name)[:70]
+    path = Path("tests/.generated/tmp") / f"{name}-{uuid.uuid4().hex}"
+    path.mkdir(parents=True)
+    return path
 
 
 @pytest.fixture(autouse=True)
@@ -73,46 +111,33 @@ def _no_outbound_alerts(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _fake_embedder():
-    """No unit test may load the real ONNX model. Autouse, so it cannot be forgotten.
+def _reset_db_singleton(monkeypatch):
+    """Database is a process-wide singleton; reset it around every test for isolation.
 
-    Embedding moved INLINE into `pipeline.ingest` on 2026-08-09, which means every test that
-    ingests anything now reaches the embedder. Without this the suite downloads a 69 MB model on
-    a cold CI runner and then runs real inference on every ingest test -- slow, and a network
-    dependency in a unit suite.
-
-    The fake is DETERMINISTIC and text-dependent: the same text always gives the same vector, and
-    different texts give different ones. So a test can still assert "this row got a vector" and
-    "these two rows got different vectors", which is all any unit test here needs.
-
-    Tests that must exercise the real wiring install their own double via `set_embedder` (the
-    contract tests do) -- this fixture is function-scoped, so it re-installs itself afterwards
-    and one test's `set_embedder(None)` cannot leak the real model into the next.
+    Every test also gets the in-memory client by default. Code under test that constructs
+    `Database()` itself (for example the ATS adapter's detail-novelty lookup) otherwise dialled
+    the placeholder URI above and hung until the CI timeout (PR #38, 2026-09-28). A test that
+    installs its own client still overrides this.
     """
-    import hashlib
-
-    from src.pipeline import embed as _embed
-
-    def fake(texts):
-        out = []
-        for t in texts:
-            h = hashlib.sha256((t or "").encode()).digest()
-            # stretch 32 bytes to EMBED_DIM floats in [-1, 1], deterministic per text
-            raw = (h * ((_embed.EMBED_DIM // len(h)) + 1))[:_embed.EMBED_DIM]
-            out.append([(b - 127.5) / 127.5 for b in raw])
-        return out
-
-    _embed.set_embedder(fake)
-    yield fake
-    _embed.set_embedder(None)
-
-
-@pytest.fixture(autouse=True)
-def _reset_db_singleton():
-    """Database is a process-wide singleton; reset it around every test for isolation."""
+    monkeypatch.setattr("src.database.db.MongoClient", mongomock.MongoClient)
+    # The SQLite listing memory is per Database instance; in memory, so every test starts empty.
+    monkeypatch.setattr("src.config.Config.LISTING_DB_PATH", ":memory:", raising=False)
+    # The archive is ON by default in production; a test that does not ask for it must not
+    # write spool files into the repository. Archive tests switch it on with a temp folder.
+    monkeypatch.setattr("src.config.Config.ARCHIVE_ENABLED", False, raising=False)
     Database._instance = None
     yield
     Database._instance = None
+
+
+@pytest.fixture(autouse=True)
+def _reset_phone_rates():
+    """The adaptive per-(phone, board) rates are process-wide memory, like the proxy pool.
+    Without a reset, a block reported in one test would slow the same phone label in the next."""
+    from src.sources.phone_rates import reset_controller
+    reset_controller()
+    yield
+    reset_controller()
 
 
 @pytest.fixture
@@ -120,6 +145,64 @@ def mock_db(mocker):
     """In-memory Database backed by mongomock — real query behaviour, no external Mongo."""
     mocker.patch("src.database.db.MongoClient", mongomock.MongoClient)
     return Database()
+
+
+class _ArchiveSpool:
+    """What the listing archive wrote in a test: the spool files and their decoded records."""
+
+    def __init__(self, root):
+        self.root = root
+
+    def files(self):
+        return sorted(self.root.rglob("*.jsonl.gz"))
+
+    def rows(self):
+        import gzip
+        import json
+        found = []
+        for path in self.files():
+            with gzip.open(path, "rt", encoding="utf-8") as handle:
+                found.extend(json.loads(line) for line in handle)
+        return found
+
+    def items(self, kind=None):
+        return [row["item"] for row in self.rows() if kind is None or row["kind"] == kind]
+
+
+@pytest.fixture
+def archive_spool(tmp_path, monkeypatch, mock_db):
+    """The listing archive switched ON, writing to a temp folder (it is off in other tests)."""
+    from src import archive
+    monkeypatch.setattr("src.config.Config.ARCHIVE_ENABLED", True, raising=False)
+    monkeypatch.setattr("src.config.Config.ARCHIVE_DIR", str(tmp_path / "archive"),
+                        raising=False)
+    for name, value in (("_retry", []), ("_retry_bytes", 0), ("_error_logged", False),
+                        ("_upload_failing_since", None), ("_upload_alerted_at", None)):
+        monkeypatch.setattr(archive, name, value)
+    return _ArchiveSpool(tmp_path / "archive" / "pending-v2")
+
+
+def set_listing_rows(db, _key=None, **values):
+    """Test-only: set columns on listing-memory rows -- one (`_key`) or all -- e.g. to age a
+    listing or clear a clock. Datetimes are stored as epoch milliseconds, like the store does.
+    """
+    from src.database.listing_memory import _blob
+    params = [int(v.timestamp() * 1000) if isinstance(v, datetime) else v
+              for v in values.values()]
+    sets = ", ".join(f"{name} = ?" for name in values)
+    where = ""
+    if _key is not None:
+        where, params = " WHERE key = ?", params + [_blob(_key)]
+    with db.listings._lock:
+        db.listings._conn.execute(f"UPDATE listing_memory SET {sets}{where}", params)
+
+
+def only_listing(db):
+    """Test-only: the single listing-memory row, decoded."""
+    rows = db.listings._conn.execute("SELECT key FROM listing_memory").fetchall()
+    assert len(rows) == 1, f"expected one listing row, found {len(rows)}"
+    from src.database.listing_memory import _unblob
+    return db.listings.row(_unblob(rows[0]["key"]))
 
 
 def make_job(**overrides):

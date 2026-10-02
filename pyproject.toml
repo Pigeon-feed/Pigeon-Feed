@@ -9,10 +9,8 @@ dependencies = [
     "apscheduler>=3.11.2",
     "beautifulsoup4>=4.14.3",
     "curl-cffi>=0.7.0",
-    "fastembed>=0.8.0",
     "feedparser>=6.0.12",
-    # 1.26.3 exactly is what python-jobspy pins; fastembed/onnxruntime accept it too, so
-    # this floor lets both coexist (a >=2.4.4 floor forces a numpy that jobspy rejects).
+    # 1.26.3 exactly is what python-jobspy pins.
     "numpy>=1.26.3",
     "oci>=2.174.0",
     "openai>=2.36.0",

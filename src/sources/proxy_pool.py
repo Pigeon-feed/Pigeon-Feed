@@ -28,7 +28,8 @@ starts everyone healthy, which is the right default (a restart is also the cheap
 a stuck state).
 
 Indeed never asks for a proxy -- it works from a plain IP -- so phone capacity is spent only on
-LinkedIn and Naukri, the boards that actually need it.
+LinkedIn and Naukri, the boards that actually need it (and Wellfound when WELLFOUND_ROUTE=phone).
+How many starts each board may take per phone is budgeted in phone_rates.py.
 """
 import threading
 import time
@@ -187,8 +188,12 @@ class ProxyPool:
         now = now if now is not None else time.time()
         unknown = float(_cfg("PROXY_UNKNOWN_LATENCY_S", 1.0))
         with self._lock:
+            from src.registry import health
             usable = [p for p in self._proxies
-                      if p.label != exclude and p.healthy(now, site)]
+                      if p.label != exclude and p.healthy(now, site)
+                      and not health.is_open("device", p.label, now=now)
+                      and not (site and health.is_open(
+                          "phone_route", f"{p.label}:{site}", now=now))]
             if not usable:
                 return None, None
             gap = float(_cfg("JOBSPY_PROXY_PACE_SECONDS", 1.6))
@@ -244,7 +249,20 @@ class ProxyPool:
         """
         now = now if now is not None else time.time()
         with self._lock:
-            return [p.label for p in self._proxies if p.healthy(now, site)]
+            from src.registry import health
+
+            def cooling(scope_type, scope_id):
+                # Capacity inspection must not claim a half-open probe. `choose()` owns that
+                # state transition; doing it here could reserve the only probe and then make
+                # the immediately following choose see it as unavailable.
+                row = health.get(scope_type, scope_id)
+                return bool(row and row.get("state") == "open" and
+                            float(row.get("cooldown_until") or 0) > now)
+
+            return [p.label for p in self._proxies
+                    if p.healthy(now, site)
+                    and not cooling("device", p.label)
+                    and not (site and cooling("phone_route", f"{p.label}:{site}"))]
 
     def all_benched(self, now=None):
         """True when every configured proxy is cooling down. The caller degrades to the
@@ -272,8 +290,15 @@ class ProxyPool:
         `requests` is how many HTTP calls this report covers -- the caller reports once per target
         but a target may page several times. It feeds the per-board hourly allowance, which only
         means anything if it counts requests rather than targets.
+
+        Every outcome also feeds the adaptive per-(phone, board) rate (phone_rates.py): a block
+        halves that board's rate on this phone, an error cuts it, and a healthy success lets it
+        grow back toward the board's budget.
         """
         now = now if now is not None else time.time()
+        if any(x.label == label for x in self._proxies):
+            from src.sources.phone_rates import get_controller
+            get_controller().note(label, outcome, site=site, latency_ms=latency_ms, now=now)
         with self._lock:
             p = next((x for x in self._proxies if x.label == label), None)
             if p is None:
@@ -285,6 +310,10 @@ class ProxyPool:
             if outcome == OK:
                 p.note_latency(latency_ms)
                 p.failures = 0
+                from src.registry import health
+                health.close("device", p.label, now=now)
+                if site:
+                    health.close("phone_route", f"{p.label}:{site}", now=now)
                 return
             p.failures += 1
             if outcome == BLOCKED:
@@ -302,6 +331,12 @@ class ProxyPool:
                     logger.warning("Proxy benched for one site", extra={
                         "event": "proxy_site_benched", "service": "ProxyPool",
                         "proxy": p.label, "site": site, "cooldown_s": int(cooldown)})
+                    from src.registry import health
+                    health.record(
+                        "phone_route", f"{p.label}:{site}", state="open", now=now,
+                        cooldown_until=now + cooldown, consecutive_failures=1,
+                        reason_code="policy",
+                    )
                     return
             else:
                 p.errors += 1
@@ -309,6 +344,12 @@ class ProxyPool:
                     return                     # transient; let it try again
                 cooldown = float(_cfg("PROXY_ERROR_COOLDOWN_S", 300))
             p.cooldown_until = now + cooldown
+            from src.registry import health
+            health.record(
+                "device", p.label, state="open", now=now,
+                cooldown_until=now + cooldown, consecutive_failures=p.failures,
+                reason_code="transport",
+            )
             logger.warning("Proxy benched", extra={
                 "event": "proxy_benched", "service": "ProxyPool", "proxy": p.label,
                 "outcome": outcome, "failures": p.failures, "cooldown_s": int(cooldown)})
@@ -334,102 +375,7 @@ class ProxyPool:
         return wait
 
 
-class Throttle:
-    """Finds how much the phones can actually take, instead of us guessing it.
-
-    The coverage matrix is set by the product requirement, so this is the only thing that adapts
-    to capacity. Classic AIMD: back off multiplicatively on trouble, ramp up additively while
-    clean. Multiplicative down and additive up because being wrong costs differently in the two
-    directions -- overshooting burns a personal phone, undershooting only means a slower sweep.
-
-    **What counts as trouble was measured, not assumed.** Across ~60 LinkedIn calls through one
-    mobile proxy on 2026-08-05, at concurrency 1 through 6, the board issued ZERO blocks. Not one.
-    What actually varied -- enormously -- was the mobile link: one session ran 20 calls with a
-    single error, and half an hour later 12 of 12 failed with connect and read timeouts, on the
-    same phone and the same query set. Serial calls failed 5 times in 12 in that window too, so it
-    was the link degrading rather than the load.
-
-    So a throttle that only watched for blocks would sit at full rate through a total outage,
-    which is exactly backwards. It backs off on the transport error RATE as well, and that is the
-    signal that does the real work here. Blocks are still handled -- if LinkedIn ever does start
-    refusing us, that must not need a code change to notice.
-    """
-
-    def __init__(self, start=None, floor=None):
-        self.factor = float(start if start is not None else _cfg("PROXY_THROTTLE_START", 0.5))
-        self.floor = float(floor if floor is not None else _cfg("PROXY_THROTTLE_FLOOR", 0.15))
-        self.clean_ticks = 0
-        self.best_seen = self.factor
-        self._lock = threading.RLock()
-
-    def budget(self, configured):
-        """The number of proxied targets this tick may claim."""
-        with self._lock:
-            return max(1, int(round(float(configured) * self.factor)))
-
-    def concurrency(self, configured):
-        """How many proxied requests may be in flight at once.
-
-        Driven by the same factor as the budget, so a degrading link narrows both at once. That
-        matters: measured, extra concurrency on a healthy link roughly doubled throughput, and on
-        a degraded link it took the failure rate from 42% to 100%. Dropping back to serial is the
-        correct response to a bad link, not a penalty.
-        """
-        with self._lock:
-            return max(1, int(round(float(configured) * self.factor)))
-
-    def note_tick(self, blocked=False, attempts=0, errors=0):
-        """One tick's proxied outcome. The single entry point the adapter uses."""
-        if blocked:
-            self.note_block()
-            return
-        rate = (float(errors) / attempts) if attempts else 0.0
-        if attempts and rate >= float(_cfg("PROXY_ERROR_BACKOFF_RATE", 0.34)):
-            self._back_off("errors", extra={"attempts": attempts, "errors": errors,
-                                            "error_rate": round(rate, 2)})
-            return
-        self.note_clean_tick(attempts > 0)
-
-    def note_block(self):
-        self._back_off("block")
-
-    def _back_off(self, why, extra=None):
-        with self._lock:
-            before = self.factor
-            self.factor = max(self.floor, self.factor * 0.5)
-            self.clean_ticks = 0
-            if self.factor != before:
-                logger.warning("Proxy throttle backed off", extra={
-                    "event": "proxy_throttle_down", "service": "ProxyPool", "reason": why,
-                    "from": round(before, 3), "to": round(self.factor, 3), **(extra or {})})
-
-    def note_clean_tick(self, did_work):
-        """A tick that used the proxies and saw no block. Ramps up slowly, and only after a few
-        clean ticks in a row, so one lucky request cannot undo a real backoff."""
-        if not did_work:
-            return
-        with self._lock:
-            self.clean_ticks += 1
-            need = int(_cfg("PROXY_THROTTLE_RAMP_TICKS", 5))
-            if self.clean_ticks < need or self.factor >= 1.0:
-                return
-            before = self.factor
-            self.factor = min(1.0, self.factor + 0.1)
-            self.clean_ticks = 0
-            self.best_seen = max(self.best_seen, self.factor)
-            logger.info("Proxy throttle ramped up", extra={
-                "event": "proxy_throttle_up", "service": "ProxyPool",
-                "from": round(before, 3), "to": round(self.factor, 3),
-                "best_seen": round(self.best_seen, 3)})
-
-    def stats(self):
-        with self._lock:
-            return {"factor": round(self.factor, 3), "best_seen": round(self.best_seen, 3),
-                    "clean_ticks": self.clean_ticks}
-
-
 _pool = None
-_throttle = None
 _pool_lock = threading.Lock()
 
 
@@ -446,19 +392,10 @@ def get_pool():
         return _pool
 
 
-def get_throttle():
-    """Process-wide throttle. Like proxy health, it has to survive across ticks -- a per-tick
-    throttle would forget every block and re-discover the ceiling from scratch each time."""
-    global _throttle
-    with _pool_lock:
-        if _throttle is None:
-            _throttle = Throttle()
-        return _throttle
-
-
 def reset_pool():
-    """Test hook: drop the cached pool + throttle so the next get_pool() re-reads config."""
-    global _pool, _throttle
+    """Test hook: drop the cached pool so the next get_pool() re-reads config."""
+    global _pool
     with _pool_lock:
         _pool = None
-        _throttle = None
+    from src.sources.phone_rates import reset_controller
+    reset_controller()

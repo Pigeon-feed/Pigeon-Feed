@@ -26,8 +26,6 @@ from src import metrics
 from src.config import Config, logger
 from src.adapters.base import RawJob
 from src.notifier.admin_alerts import try_admin_alert
-from src.registry import pacing
-from src.sources.jobspy import verdict_for_exception
 # Module-level: the metrics call sites need it too, not just _to_raw. Maps the internal tag
 # (unstop/cutshort/internshala) to the domain the ingest metrics and Mongo already use, so a
 # vendor reads identically on every panel instead of appearing as three different names.
@@ -41,20 +39,17 @@ def _cfg(name, default):
 class NicheAdapter:
     name = "niche"
     needs_enrichment = False
-    # NOT source-scoped. Each job carries its platform's own skill / work-function text in
-    # RawJob.extra, so `classify_category` can judge it on real signal. A blanket
-    # `source_scoped = True` asserts the whole batch is already tech-filtered, which is simply
-    # untrue for Unstop -- its API has no category filter (category=, specialization= and
-    # course= are all ignored) and the fetcher applies none. Measured on a live run, 30% of
-    # intake was telecalling, telesales, personal-assistant and patent-filing roles.
-    source_scoped = False
-    # Unstop/Cutshort/Internshala `extra` is a STRUCTURED field -- a work-function or a
-    # skills list -- so a non-tech word in it really does describe the job and is allowed
-    # to veto. That is the opposite of jobspy's free JD prose.
-    extra_is_prose = False
+    # These platforms carry no category filter of their own -- Unstop's API ignores
+    # category=, specialization= and course=, and the fetcher applies none -- so intake is
+    # mixed by construction. That used to matter because a classifier had to judge each row;
+    # it no longer does. Mixed intake is now the point: the bot targets on the user's
+    # ideal-role vector, so a telecalling or personal-assistant role is supply for somebody
+    # rather than noise to drop.
 
     def __init__(self, sources: Optional[list] = None, fresh: bool = True,
-                 max_targets: Optional[int] = None, detail_budget: Optional[int] = None):
+                 max_targets: Optional[int] = None, detail_budget: Optional[int] = None, *,
+                 claimed_targets=None, claim_owner: Optional[str] = None,
+                 claimed_scan_work=None):
         # The queue is shared with every other listing source, so this is not cosmetic: it is
         # the filter that keeps this adapter inside its own three platforms. See fetch().
         self.sources = list(sources) if sources else list(SRC_DOMAIN)
@@ -63,10 +58,16 @@ class NicheAdapter:
                                else _cfg("NICHE_MAX_TARGETS_PER_TICK", 8))
         self.detail_budget = int(detail_budget if detail_budget is not None
                                  else _cfg("NICHE_CUTSHORT_DETAIL_PER_TICK", 3))
+        self.claimed_targets = (list(claimed_targets)
+                                if claimed_targets is not None else None)
+        self.claim_owner = claim_owner
+        self.claimed_scan_work = claimed_scan_work
         # Filled by fetch(), applied by commit() -- see commit() for why the split exists.
         self._pending_seen = []
         self._pending_results = []
         self._pending_resolved = []
+        self._pending_scan = []
+        self.run_outcome = "success"
 
     # ------------------------------------------------------------------ fetch
 
@@ -74,18 +75,30 @@ class NicheAdapter:
         from src.registry import listings
         from src.sources import niche as ns
 
-        # Idempotent: INSERT OR IGNORE, so it costs nothing on a warm queue and picks up any
-        # slug added since the last boot without touching live polling state.
-        if listings.count_targets("unstop") + listings.count_targets("internshala") == 0:
-            listings.seed_targets(ns.seed_specs())
-
         # ALWAYS filtered to this adapter's own platforms. `listing_targets` is shared with
         # JobSpy (and, later, the browser sources), and an unfiltered drain takes whatever is
         # due -- then fails on it, and marks it failed. Measured 2026-08-06: 43 x
         # `ValueError: unknown listing source: 'jobspy'`, with 23 jobspy rows backed off by an
         # adapter that cannot fetch them. Latent in production only because no jobspy targets
         # were seeded there yet.
-        due = listings.get_due_targets(self.max_targets, source=self.sources)
+        selector = listings.claim_due_targets if self.claim_owner else listings.get_due_targets
+        selector_kwargs = {"owner": self.claim_owner} if self.claim_owner else {}
+        if self.claimed_scan_work is not None:
+            scan_item = self.claimed_scan_work
+            continuation = dict(scan_item.get("continuation") or {})
+            due = [dict(scan_item, id=scan_item["root_target_id"],
+                        page=int(continuation.get("page") or 1),
+                        _scan_work_id=scan_item["work_id"])]
+        else:
+            due = self.claimed_targets if self.claimed_targets is not None else selector(
+            self.max_targets, source=self.sources, **selector_kwargs,
+            # This is one adapter but three independent vendors. A Cutshort outage must not
+            # consume all eight bounded slots and hide healthy Unstop/Internshala supply.
+            fair_by_source=True,
+            # Never consume the adapter's only slot with discovery. Production has eight;
+            # one-slot diagnostic/test ticks retain an established-work lane.
+            probe_reserve=min(int(_cfg("NICHE_PROBE_TARGETS_PER_TICK", 1)),
+                              max(0, self.max_targets - 1)))
         session = ns._session()
         out, attempted, ok_count = [], 0, 0
         per_source = {}
@@ -102,18 +115,29 @@ class NicheAdapter:
                     "event": "niche_target_failed", "service": "Niche", "source": src,
                     "target": target["id"], "error_type": type(e).__name__,
                     "error": str(e)[:200]})
-                # Classified, not collapsed: a fetcher that raised a timeout must cost this
-                # target one cycle, while one that raised on a shape change must cost it a day.
-                # See src/registry/pacing.py for what a single boolean here cost Indeed.
-                self._pending_results.append({
-                    "target": target,
-                    "outcome": pacing.outcome_for_verdict(verdict_for_exception(e))})
+                if target.get("_scan_work_id"):
+                    from src.registry import scans
+                    scans.retry(target["_scan_work_id"], owner=self.claim_owner,
+                                error=type(e).__name__, failure_kind="transient")
+                else:
+                    self._pending_results.append({"target": target, "outcome": "failed",
+                                                  "failure_kind": "transient"})
                 continue
 
             if not meta.get("ok"):
-                outcome = meta.get("outcome") or pacing.TRANSPORT
-                self._pending_results.append({"target": target, "outcome": outcome})
-                metrics.record_target_poll("niche", SRC_DOMAIN.get(src, src), outcome)
+                failure_kind = ("schema" if meta.get("outcome") in {
+                    "schema", "terminal_400"} else "capacity" if
+                    meta.get("outcome") == "response_too_large" else "transient")
+                if target.get("_scan_work_id"):
+                    from src.registry import scans
+                    scans.retry(target["_scan_work_id"], owner=self.claim_owner,
+                                error="provider_fetch_failed",
+                                failure_kind=failure_kind,
+                                retry_after_at=meta.get("retry_after_at"))
+                else:
+                    self._pending_results.append({"target": target, "outcome": "failed",
+                                                  "failure_kind": failure_kind})
+                metrics.record_target_poll("niche", SRC_DOMAIN.get(src, src), "error")
                 continue
             ok_count += 1
 
@@ -129,13 +153,25 @@ class NicheAdapter:
                     out.append(job)
                     self._pending_seen.append((src, r["url_hash"], r["url"]))
 
-            self._pending_results.append({
-                "target": target, "outcome": pacing.OK, "rows_seen": meta.get("rows_seen", 0),
-                "new_rows": meta.get("new_rows", 0), "exhausted": meta.get("exhausted", False)})
+            result = {
+                "target": target,
+                "outcome": "empty" if not meta.get("rows_seen", 0) else "changed",
+                "ok": True, "rows_seen": meta.get("rows_seen", 0),
+                "new_rows": meta.get("new_rows", 0), "exhausted": meta.get("exhausted", False)}
+            if target.get("_scan_work_id"):
+                next_page = int(target.get("page") or 1) + 1
+                continuation = ({"page": next_page, "cursor": None, "offset": 0,
+                                 "old_page_streak": 0}
+                                if meta.get("full_slate") and
+                                next_page <= ns.max_pages_for(src, kind) else None)
+                self._pending_scan.append((target["_scan_work_id"], result, continuation,
+                                           "provider_terminal" if continuation is None else None))
+            else:
+                self._pending_results.append(result)
 
             # A full slate means the listing continues past this page, so make sure the next
             # one exists. Depth is discovered rather than configured.
-            if meta.get("full_slate"):
+            if meta.get("full_slate") and not target.get("_scan_work_id"):
                 listings.ensure_next_page(
                     dict(target, floor_tier=ns.floor_tier_for(src, kind, int(target["page"]) + 1)),
                     ns.max_pages_for(src, kind))
@@ -171,10 +207,9 @@ class NicheAdapter:
             "queue_active": listings.count_targets(active_only=True)})
         self._check_starvation(listings, total_rows, total_new)
 
-        # Every target we tried failed -> a real run failure the circuit breaker can see.
-        # An EMPTY queue is not a failure (nothing was due); only attempted-and-all-failed is.
-        if attempted and not ok_count:
-            raise RuntimeError(f"all {attempted} niche targets failed this tick")
+        # A provider-local failure cannot trip the shared adapter breaker. Persist the target
+        # outcomes in commit() and expose a degraded run to the orchestrator instead.
+        self.run_outcome = ("degraded" if attempted and ok_count < attempted else "success")
         return out
 
     # ------------------------------------------------------------------ helpers
@@ -189,10 +224,12 @@ class NicheAdapter:
         once it is long enough to be implausible rather than merely quiet.
         """
         streak = listings.note_tick_yield(rows_seen, new_rows)
-        threshold = int(_cfg("NICHE_ZERO_NEW_ALERT_TICKS", 120))
-        # `== threshold`, not `>=`: fire ONCE when the streak crosses, not on every tick after.
-        if streak and streak == threshold:
-            hours = streak * float(_cfg("NICHE_TICK_MINUTES", 2.0)) / 60.0
+        hours = listings.hours_without_new(rows_seen, new_rows)
+        threshold = float(_cfg("NICHE_ZERO_NEW_ALERT_HOURS", 6))
+        # Judged by elapsed time, not page count (one dispatcher unit is one page; deep pages of
+        # a scan are all already seen). Fires ONCE per episode, not on every page after.
+        if (streak and int(rows_seen or 0) > 0 and hours >= threshold
+                and listings.claim_starvation_alert()):
             logger.warning("Listing tier has produced nothing new for many ticks", extra={
                 "event": "listing_starvation_suspected", "service": "Niche",
                 "consecutive_zero_new_ticks": streak, "rows_seen_this_tick": rows_seen,
@@ -201,20 +238,12 @@ class NicheAdapter:
             try_admin_alert(lambda c: c.send_listing_starvation_alert(streak, rows_seen, hours))
 
     def _resolve_deferred(self, session, listings, ns):
-        """Spend this tick's detail budget on listings whose date we still do not have."""
-        if self.detail_budget <= 0:
-            return []
-        rows, resolved = ns.resolve_cutshort_dates(session, self.detail_budget)
-        out = []
-        for r in rows:
-            job = self._to_raw(r, "cutshort")
-            if job is not None:
-                out.append(job)
-        self._pending_resolved.extend(resolved)
-        return out
+        """Retire the obsolete Cutshort detail queue without issuing detail requests."""
+        listings.discard_unresolved_source("cutshort")
+        return []
 
     def _to_raw(self, r, src) -> Optional[RawJob]:
-        from src.sources.niche import SRC_DOMAIN, _pub_precise
+        from src.sources.niche import SRC_DOMAIN, _pub
         url = (r.get("url") or "").strip()
         title = (r.get("title") or "").strip()
         if not url or not title:
@@ -222,12 +251,12 @@ class NicheAdapter:
         tag = r.get("src", src)
         # See the same guard in adapters/jobspy.py: the India-native tier is exempt from the
         # positive `is_india` gate, so it needs the negative one.
-        from src.pipeline.categorize import is_foreign
-        loc = r.get("location") or "India"
-        if is_foreign(loc):
-            metrics.errors_total.labels("NicheAdapter", "foreign_location").inc()
-            return None
-        published, published_precision = _pub_precise(r.get("published"))
+        loc = r.get("location") or ""
+        # `extra` is a discovery/search hint (Internshala and Cutshort populate it
+        # with skill tags).  Skills are not evidence of day-to-day duties and made
+        # unrelated occupations look applicable, so only source text explicitly
+        # identified as role evidence may enter the occupation-card pipeline.
+        evidence_raw = r.get("role_evidence_raw") or ""
         return RawJob(
             title=title,
             url=url,
@@ -236,19 +265,41 @@ class NicheAdapter:
             # A fetcher may KNOW the employment type from context the title does not carry --
             # everything under Internshala's /internships/ tree is an internship even when the
             # title reads "Android App Development".
-            job_type=r.get("job_type") or "Full-time",
-            published=published,
-            # Unstop states an exact stamp, Cutshort an ISO datetime, Internshala
-            # "3 days ago" -- and the last one parses to today's time of day, which is
-            # ours and not the board's. See src/pipeline/precision.py.
-            published_precision=published_precision,
+            job_type=r.get("job_type"),
+            published=_pub(r.get("published")),
             experience=r.get("exp"),
+            experience_raw=r.get("experience_raw") or r.get("exp"),
             # A niche board states the requirement on the card itself (Internshala's chip,
             # Unstop's field), so a value here is the board's own structured claim.
-            experience_source=("structured" if r.get("exp") else None),
+            experience_source=(r.get("experience_source") or
+                               ("structured_numeric" if r.get("exp") else None)),
             source=SRC_DOMAIN.get(tag, tag),
             source_tag=f"niche:{tag}",
             extra=(r.get("extra") or "")[:400],
+            role_evidence_raw=str(evidence_raw)[:8000],
+            role_evidence_kind=(r.get("role_evidence_kind") or "description"),
+            role_evidence_source=(r.get("role_evidence_source") or
+                                  (f"{tag}_description" if evidence_raw else None)),
+            raw_title=title, raw_location=r.get("location"), location_source="source",
+            work_mode=r.get("work_mode"), remote_scope=r.get("remote_scope"),
+            structured_places=r.get("structured_places"),
+            india_context=bool(r.get("india_context", True)),
+            source_listing_id=(str(r.get("id")) if r.get("id") is not None else None),
+            source_account_id=tag, identity_required=True,
+            source_posted_value=(str(r.get("source_posted_value"))
+                                 if r.get("source_posted_value") is not None else None),
+            source_created_at=r.get("source_created_at"),
+            source_refreshed_at=r.get("source_refreshed_at"),
+            publication_precision=("exact" if tag in {"internshala", "cutshort"} else
+                                   r.get("publication_precision") or "unknown"),
+            publication_provenance=("internshala.url_epoch" if tag == "internshala" else
+                                    "cutshort.object_id" if tag == "cutshort" else
+                                    r.get("publication_provenance")),
+            retrieval_target_id=r.get("_retrieval_target_id"),
+            retrieval_query=r.get("_retrieval_query"),
+            retrieval_query_kind=r.get("_retrieval_query_kind"),
+            retrieval_vocabulary_version=r.get("_retrieval_vocabulary_version"),
+            retrieval_role_id=r.get("_retrieval_role_id"),
         )
 
     # ------------------------------------------------------------------ commit
@@ -274,9 +325,20 @@ class NicheAdapter:
                 listings.mark_resolved(self._pending_resolved)
             if self._pending_results:
                 listings.record_target_results(self._pending_results)
+            if self._pending_scan:
+                from src.registry import scans
+                for work_id, result, continuation, terminal_reason in self._pending_scan:
+                    scans.complete(
+                        work_id, owner=self.claim_owner,
+                        rows_seen=result.get("rows_seen", 0),
+                        new_rows=result.get("new_rows", 0),
+                        next_continuation=continuation,
+                        terminal_reason=terminal_reason,
+                    )
         except Exception as e:
             logger.exception("Niche commit failed", extra={
                 "event": "niche_commit_failed", "service": "Niche",
                 "error_type": type(e).__name__, "error": str(e)[:200]})
         finally:
-            self._pending_seen, self._pending_results, self._pending_resolved = [], [], []
+            self._pending_seen, self._pending_results = [], []
+            self._pending_resolved, self._pending_scan = [], []

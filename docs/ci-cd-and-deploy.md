@@ -46,8 +46,11 @@ missing. This guards against the class of bug where a dep (historically `fastemb
 2. **build-push** (`needs: test`) — QEMU + Buildx build a **`linux/arm64`** image (the OCI box is
    Ampere/ARM) and push `:latest` + `:<sha>` to **GHCR** (`ghcr.io/pigeon-feed/pigeon-feed`),
    with GitHub Actions layer cache.
-3. **deploy** (`needs: build-push`) — SSH to the OCI box (`appleboy/ssh-action`), `docker login`
-   GHCR, `docker compose pull`, `docker compose up -d --remove-orphans`, prune, then a
+3. **deploy** (`needs: build-push`) — SSH to the OCI box (`appleboy/ssh-action`), discover the
+   exact named volume mounted at `/app/data` on the live `pigeon_feed` container, run SQLite
+   `quick_check` plus required-table checks inside that container, export the resolved physical
+   volume name, then `docker compose pull` and `docker compose up -d --remove-orphans`. A missing,
+   anonymous, or corrupt registry blocks replacement. After recreation it runs the
    **health gate**: poll `http://127.0.0.1:9109/metrics` up to 30× / 10s (~5 min) — the same
    endpoint Alloy scrapes, because `docker inspect`'s `.State.Health.Status` reads empty on this
    host. Failure dumps the last 80 log lines and exits 1.
@@ -130,27 +133,71 @@ volumes:
   - registry_data:/app/data     # persist the SQLite board registry across redeploys
 volumes:
   registry_data:
+    external: true
+    name: ${REGISTRY_VOLUME_NAME:-pigeon_feed_registry_data}
 ```
 
-The named `registry_data` volume mounts at `/app/data`, where `registry.db` lives. **Without it a
-redeploy wipes the board polling state.** It's recoverable (the box re-bootstraps from the Mongo
-catalog when the registry is empty), but that re-warms the whole poll schedule — so the volume is
-required, not optional. See [registry-and-scheduler](./registry-and-scheduler.md).
+The external named volume mounts at `/app/data`, where `registry.db` lives. Routine deploys derive
+`REGISTRY_VOLUME_NAME` from the running container, so changing the compose project name cannot
+silently create an empty replacement. A true cold recovery is deliberately manual: create the
+volume, bootstrap from the durable catalogs, validate counts/integrity, then deploy. Local compose
+users must create the default once with `docker volume create pigeon_feed_registry_data`.
 
 ---
 
 ## Rollback
 
 Re-run the deploy workflow (`workflow_dispatch`) pointing at an earlier tag/ref, or on the box:
-`IMAGE_TAG=<old-sha> docker compose up -d`.
+
+```bash
+REGISTRY_VOLUME_NAME=$(docker inspect pigeon_feed --format '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{.Name}}{{end}}{{end}}')   IMAGE_TAG=<old-sha> docker compose up -d
+```
+
+Without `REGISTRY_VOLUME_NAME`, compose fails with "external volume not found" (safe, but the
+rollback does not happen). An older image ignores registry columns it does not know.
 
 **Deploy secrets** (GitHub): `OCI_SSH_HOST`, `OCI_SSH_USER`, `OCI_SSH_KEY`, `OCI_DEPLOY_DIR`,
 `GHCR_USER`, `GHCR_PULL_TOKEN` (PAT, `read:packages`), `OCI_SECRET_ID`. `GITHUB_TOKEN` (image
 push) is automatic.
 
-> Note: `DEPLOY.md` predates the `production`-push trigger and calls deploy "manual", but the
-> authoritative trigger is in `deploy.yml`. (`README.Docker.md`, previously flagged here as stale
-> scaffold, was deleted on 2026-08-02.)
+---
+
+## Operator runbook
+
+These steps used to live in the root `DEPLOY.md` (removed 2026-09-30; its "manual deploy" and
+linux/amd64 notes were out of date).
+
+**One-time server setup.**
+- Docker + `docker compose` v2 installed; the SSH user is in the `docker` group.
+- The repo is cloned at `OCI_DEPLOY_DIR` (the deploy does a best-effort `git pull` to keep
+  `compose.yaml` current).
+- The container does **not** read `.env`: `compose.yaml` passes only `OCI_SECRET_ID`,
+  `DEVELOPMENT_MODE`, `METRICS_PORT` and `REGISTRY_DB_PATH`, and `.dockerignore` excludes `.env`.
+  Every secret, every enable switch and every `PROXY_URL_*` must be in the OCI Vault bundle. The
+  Vault parser reads one `KEY=VALUE` per line, so a list (for example Groq keys) must be one
+  comma-separated line.
+- The GHCR package must be readable by `GHCR_USER` (or public).
+
+**Switches.** Every source and delivery switch defaults OFF, so a deploy is inert until the Vault
+bundle sets them (`DELIVERY_ENABLED`, `*_ENABLED`, `*_DELIVER`, `ARCHIVE_ENABLED`). Restart after
+changing Vault. The deploy log prints the switches the live process resolved.
+
+**Grafana Alloy (one-time on the host).** Merge `config.alloy` into `/etc/alloy/config.alloy`,
+make sure the `alloy` user can read `/var/run/docker.sock` and has the `LOKI_*` environment, then
+`systemctl restart alloy`.
+
+**First deploy of a release that adds registry columns.** Startup adds the columns and gives
+every active board one recovery visit, released at 1,800 boards/hour with vendors interleaved.
+With ~20k active ATS boards that takes ~11 hours, so ATS freshness is below normal for that
+window and `feed_registry_oldest_check_age_seconds` can look red. Deploy at a quiet time.
+
+**Cold registry (volume lost).** The feed refuses to start (`cold_registry_detected`), so an
+empty registry is never adopted by accident. To recover deliberately: set
+`REGISTRY_ALLOW_COLD_RECOVERY=1` in Vault, deploy or restart once, wait for
+`Cold registry recovery authorized` in the logs, then remove the flag. The listing memory
+(`/app/data/listings.db`) is on the same volume; restore it from the newest
+`backups/listing-memory/` object in the bucket, or let it rebuild (the cost is extra detail
+requests, not duplicate pushes). See [listing memory and archive](listing-memory-and-archive.md).
 
 ---
 

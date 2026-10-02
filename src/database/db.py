@@ -1,6 +1,8 @@
 from pymongo import MongoClient, ASCENDING, DESCENDING, ReturnDocument, UpdateOne
+from pymongo.errors import DuplicateKeyError
 from datetime import datetime, timezone, timedelta
 import time
+from types import SimpleNamespace
 from typing import Optional, List, Dict
 from src.config import logger, Config
 from src.database.schemas import RssFeedSchema, JobSchema
@@ -23,6 +25,7 @@ class Database:
             cls._instance = super(Database, cls).__new__(cls)
             mongo_options = {
                 "serverSelectionTimeoutMS": 5000,
+                "socketTimeoutMS": Config.MONGO_SOCKET_TIMEOUT_MS,
             }
             cls._instance.client = MongoClient(Config.MONGO_URI, **mongo_options)
             try:
@@ -43,8 +46,11 @@ class Database:
             cls._instance.db = cls._instance.client["content_pipeline"]
             cls._instance.rss_feeds = cls._instance.db["rss_feeds"]
             cls._instance.jobs = cls._instance.db["jobs"]
-            cls._instance.seen_jobs = cls._instance.db["seen_jobs"]   # gap-aware repost ledger
             cls._instance.source_health = cls._instance.db["source_health"]
+            # Per-listing memory (novelty, revisions, episodes, repost clock) lives in SQLite on
+            # the OCI volume, not in Atlas. See src/database/listing_memory.py.
+            from src.database.listing_memory import ListingMemory
+            cls._instance.listings = ListingMemory()
             cls._instance._create_indexes()
             logger.info("Database initialized with indexes", extra={
                 "service": "Database",
@@ -111,34 +117,23 @@ class Database:
             [("status", ASCENDING), ("location", ASCENDING), ("job_type", ASCENDING)],
             sparse=True
         )
-        self.jobs.create_index([("status", ASCENDING), ("category", ASCENDING)])
         self.jobs.create_index([("dedup_key", ASCENDING)], sparse=True)
+        self.jobs.create_index([("source_listing_key", ASCENDING)], unique=True, sparse=True,
+                               name="source_listing_key_unique")
+        self.jobs.create_index([("deliverable_until", ASCENDING), ("delivered", ASCENDING)],
+                               sparse=True, name="delivery_boundary")
         # Phase 1 delivery poll: {status: processed, delivered: false}. The `delivered`
         # field and the `expireAt` TTL index land in Stage G / Stage I; this index is
         # prepared here so the delivery worker's poll is covered from day one.
         self.jobs.create_index([("status", ASCENDING), ("delivered", ASCENDING)])
-        # Rows with NO vector. There is no embedding sweep any more (removed 2026-08-10 --
-        # embedding is inline in pipeline.ingest), so this is no longer a queue that drains:
-        # it is the "which rows are broken" lookup, and it should always return nothing.
-        # Covers `failed` as well as `pending`, because a failed row is now the common case of
-        # the two and an index that missed it would send that count to a collection scan.
-        # PARTIAL, so it stays tiny as the jobs collection grows.
-        #
-        # EXPLICITLY NAMED, and this matters. The old index was auto-named `embedding_status_1`
-        # with `partialFilterExpression: {embedding_status: "pending"}`. Mongo refuses to
-        # recreate an existing index NAME with a different filter (IndexKeySpecsConflict, code
-        # 86) -- and because `_create_indexes` runs unguarded inside `Database.__new__`, that
-        # error does not degrade anything, it makes the whole service fail to construct a
-        # Database. Caught for real when this change first ran against the dev cluster.
-        # A new name sidesteps the conflict; the legacy index is then dropped separately so a
-        # failure to drop it costs a little disk and nothing else.
-        self.jobs.create_index(
-            [("embedding_status", ASCENDING)], name="embedding_status_novector",
-            partialFilterExpression={"embedding_status": {"$in": ["pending", "failed"]}})
+        # Dead since 2026-09-04: `category` no longer exists on a job, so this compound index
+        # can never be used and costs a write on every insert plus its share of the M0 index
+        # budget. Dropped best-effort, same as the one below -- a failure to drop costs a little
+        # disk and nothing else.
         try:
-            self.jobs.drop_index("embedding_status_1")
+            self.jobs.drop_index("status_1_category_1")
         except Exception:
-            pass        # already gone, or a fresh cluster that never had it
+            pass
         # The `detail_status: pending` sweep runs every DETAIL_ENRICH_MINUTES (4) -- 360 times a
         # day -- and had no index at all, so each run was a full collection scan. Partial, so it
         # indexes only the rows the sweep is looking for.
@@ -163,11 +158,14 @@ class Database:
         # `_ensure_ttl` reconciles instead of asserting: same value -> no-op, different value ->
         # drop and recreate.
         self._ensure_ttl(self.jobs, "expireAt", "expireAt_ttl", 0)
-        # seen_jobs ledger: gap-aware repost memory that OUTLIVES the shorter jobs TTL. TTL on
-        # last_seen (refreshed each ingest) -> a key not seen for SEEN_TTL_DAYS is forgotten, so
-        # its next appearance counts as new.
-        self._ensure_ttl(self.seen_jobs, "last_seen", "last_seen_ttl",
-                         getattr(Config, "SEEN_TTL_DAYS", 60) * 86400)
+        # Legacy indexes no current query uses (2026-09-30, M0 space): the ascending twin of
+        # status_1_processing_started_at_-1, and a plain `location` index that the bot's only
+        # location query -- an unanchored case-insensitive regex -- cannot use.
+        for legacy in ("status_1_processing_started_at_1", "location_1"):
+            try:
+                self.jobs.drop_index(legacy)
+            except Exception:
+                pass
         logger.debug("Database indexes created", extra={
             "service": "Database",
             "operation": "index_creation",
@@ -250,7 +248,61 @@ class Database:
         )
 
     # ------------------------------------------------------------------ Jobs
-    def add_jobs(self, jobs: List[JobSchema], per_platform: Optional[dict] = None) -> int:
+    def filter_detail_candidates(self, candidates, *, now=None):
+        """Return native listing keys that still require a mandatory detail request.
+
+        Discovery adapters call this once per fetched batch after identity/location/freshness
+        checks and before writing SQLite detail debt.  The durable listing memory is the
+        authority, so losing the local detail queue does not refetch descriptions for every open
+        job. A changed title or location is a material listing revision and is allowed through.
+        The same write advances cheap observation state only. It never marks the detail
+        processed or advances delivery/campaign clocks, so a failed detail or ingest remains
+        retryable.
+        """
+        return self.listings.filter_detail_candidates(candidates, now=now)
+
+    def classify_listing_stubs(self, stubs, *, now=None):
+        """One bulk novelty read and one bulk observation write for an ingest batch.
+
+        This is A07's durable source-listing state and A25's cheap gate. It intentionally
+        precedes JobSchema construction and never uses the expiring jobs collection as novelty
+        memory. The returned mapping is keyed by source_listing_key; unresolved observations use
+        their caller-provided observation key.
+        """
+        return self.listings.classify_listing_stubs(stubs, now=now)
+
+    def mark_source_listings_processed(self, schemas, *, now=None):
+        self.listings.mark_processed(schemas, now=now)
+
+    def start_listing_memory_import(self):
+        """Copy the old Atlas `source_listings` + `seen_jobs` into SQLite, once, in the background.
+
+        A no-op after it has finished (a marker row in the SQLite file). Fail-open: if it fails,
+        the feed runs on an empty memory, which costs extra detail requests, and the next boot
+        retries. The Atlas collections are dropped by the operator only after this reports
+        `listing_memory_import_complete`.
+        """
+        import threading
+        if self.listings.get_meta("mongo_import_done"):
+            return None
+
+        def _run():
+            try:
+                self.listings.import_from_mongo(self.db["source_listings"], self.db["seen_jobs"])
+            except Exception:
+                logger.exception("Listing memory import failed; will retry on next boot", extra={
+                    "event": "listing_memory_import_failed", "service": "ListingMemory"})
+
+        thread = threading.Thread(target=_run, name="listing-memory-import", daemon=True)
+        thread.start()
+        return thread
+
+    def add_jobs(self, jobs: List[JobSchema], per_platform: Optional[dict] = None,
+                 inserted_ids: Optional[set] = None,
+                 accepted_ids: Optional[set] = None,
+                 revised_ids: Optional[set] = None,
+                 new_episode_ids: Optional[set] = None,
+                 now: Optional[datetime] = None) -> int:
         """Bulk insert new jobs if they don't already exist (based on job_url).
 
         `per_platform`, when given, is filled in with the count of rows ACTUALLY INSERTED per
@@ -262,6 +314,7 @@ class Database:
         """
         if not jobs:
             return 0
+        now = now or datetime.now(timezone.utc)
 
         total_inserted = 0
         BATCH_SIZE = 100
@@ -270,20 +323,38 @@ class Database:
             batch = jobs[i:i+BATCH_SIZE]
             operations = []
             op_source = []          # parallel to `operations`: which source each op came from
+            op_job_ids = []
+            revisions = []
+            episodes = []
             for job in batch:
                 job_dict = self._dump_model(job)
                 if job_dict.get("_id"):
-                    operations.append(
-                        UpdateOne(
+                    if job_dict.get("listing_decision") == "material_revision":
+                        revisions.append((job, job_dict))
+                    elif job_dict.get("listing_decision") == "new_episode":
+                        episodes.append((job, job_dict))
+                    else:
+                        operations.append(UpdateOne(
                             {"_id": job_dict["_id"]},
                             {"$setOnInsert": job_dict},
                             upsert=True
-                        )
-                    )
-                    op_source.append(str(job_dict.get("source") or "?"))
+                        ))
+                        op_source.append(str(job_dict.get("source") or "?"))
+                        op_job_ids.append(str(job_dict["_id"]))
 
             if operations:
-                result = self.jobs.bulk_write(operations, ordered=False)
+                try:
+                    result = self.jobs.bulk_write(operations, ordered=False)
+                except TypeError:
+                    # mongomock may lag pymongo's UpdateOne signature. Keep production on one
+                    # unordered bulk command while preserving real write semantics in tests.
+                    upserted_ids = {}
+                    for index, op in enumerate(operations):
+                        one = self.jobs.update_one(op._filter, op._doc, upsert=op._upsert)
+                        if getattr(one, "upserted_id", None) is not None:
+                            upserted_ids[index] = one.upserted_id
+                    result = SimpleNamespace(
+                        upserted_count=len(upserted_ids), upserted_ids=upserted_ids)
                 total_inserted += result.upserted_count
                 if per_platform is not None:
                     try:
@@ -295,49 +366,199 @@ class Database:
                         # already succeeded.
                         logger.warning("Could not attribute inserts per platform", extra={
                             "service": "Database", "operation": "add_jobs"})
+                if inserted_ids is not None:
+                    for idx in (result.upserted_ids or {}):
+                        inserted_ids.add(op_job_ids[int(idx)])
+                if accepted_ids is not None:
+                    for idx in (result.upserted_ids or {}):
+                        accepted_ids.add(op_job_ids[int(idx)])
+
+            # A material revision is storage-only. Preserve delivery state and never use a
+            # successful/missing update as immediate-push permission.
+            for _job, job_dict in revisions:
+                mutable = dict(job_dict)
+                for field in ("_id", "first_seen", "added_at", "delivered",
+                              "delivery_episode_id"):
+                    mutable.pop(field, None)
+                result = self.jobs.update_one({"_id": job_dict["_id"]}, {"$set": mutable})
+                if getattr(result, "matched_count", 0) and revised_ids is not None:
+                    revised_ids.add(str(job_dict["_id"]))
+
+            # A genuine return after the gap is a new delivery episode. The episode ID was
+            # durably elected by source-listing classification; conditional update/upsert makes
+            # concurrent observations elect one accepted writer.
+            for job, job_dict in episodes:
+                listing_key = job_dict.get("source_listing_key")
+                episode_id = str(self.listings.pending_episode(listing_key, now=now) or "")
+                if not episode_id:
+                    logger.error("New delivery episode missing durable identity", extra={
+                        "event": "delivery_episode_identity_missing", "service": "Database"})
+                    continue
+                delivery_suppressed = bool(job_dict.get("delivered"))
+                job_dict["delivery_episode_id"] = episode_id
+                # Keep the row invisible to the ordinary delivery sweep until the source
+                # transition is durably elected. This closes the cross-collection crash gap.
+                job_dict["delivery_episode_state"] = "pending"
+                job_dict["delivered"] = True
+                setattr(job, "delivery_episode_id", episode_id)
+                setattr(job, "delivery_episode_state", "pending")
+                mutable = dict(job_dict)
+                mutable.pop("_id", None)
+                try:
+                    updated = self.jobs.update_one(
+                        {"_id": job_dict["_id"], "delivery_episode_id": {"$ne": episode_id}},
+                        {"$set": mutable}, upsert=False,
+                    )
+                    if not getattr(updated, "matched_count", 0):
+                        try:
+                            self.jobs.update_one(
+                                {"_id": job_dict["_id"]},
+                                {"$setOnInsert": job_dict}, upsert=True,
+                            )
+                        except DuplicateKeyError:
+                            # Another observer installed the same stable-ID episode.
+                            pass
+                except Exception:
+                    from src import metrics
+                    metrics.listing_storage_dispositions.labels(
+                        "episode_transition_failed").inc()
+                    raise
+
+                durable = self.jobs.find_one(
+                    {"_id": job_dict["_id"], "delivery_episode_id": episode_id},
+                    {"_id": 1, "delivery_episode_state": 1},
+                )
+                if not durable:
+                    from src import metrics
+                    metrics.listing_storage_dispositions.labels(
+                        "episode_transition_failed").inc()
+                    logger.error("New delivery episode was not durably recreated", extra={
+                        "event": "delivery_episode_write_missing", "service": "Database"})
+                    continue
+
+                claim_won = self.listings.claim_episode(listing_key, episode_id, now=now)
+                listing_state = self.listings.episode_state(listing_key, now=now)
+                if (listing_state.get("pending_episode_id") != episode_id
+                        or listing_state.get("episode_transition_claim_id") != episode_id):
+                    continue
+
+                # Any retry may finish an elected transition, but only the atomic claimant is
+                # returned as immediate-delivery permission. The pending-state predicate makes
+                # completion idempotent and prevents a late retry from resetting a sent row.
+                self.jobs.update_one(
+                    {"_id": job_dict["_id"], "delivery_episode_id": episode_id,
+                     "delivery_episode_state": "pending"},
+                    {"$set": {"delivery_episode_state": "ready",
+                              "delivered": delivery_suppressed}},
+                )
+                ready = self.jobs.find_one(
+                    {"_id": job_dict["_id"], "delivery_episode_id": episode_id,
+                     "delivery_episode_state": "ready"}, {"_id": 1})
+                if not ready:
+                    from src import metrics
+                    metrics.listing_storage_dispositions.labels(
+                        "episode_transition_failed").inc()
+                    continue
+
+                finalized = self.listings.finalize_episode(
+                    listing_key, episode_id, job_dict.get("summary_fingerprint"), now=now)
+                if not finalized:
+                    continue
+                if not claim_won:
+                    # A recovery completed another process's durable claim. The normal delivery
+                    # worker owns it; do not mint a second immediate handoff.
+                    continue
+                total_inserted += 1
+                if per_platform is not None:
+                    source = str(job_dict.get("source") or "?")
+                    per_platform[source] = per_platform.get(source, 0) + 1
+                if accepted_ids is not None:
+                    accepted_ids.add(str(job_dict["_id"]))
+                if new_episode_ids is not None:
+                    new_episode_ids.add(str(job_dict["_id"]))
 
         return total_inserted
 
-    def dedup_and_ledger(self, schemas, now=None, gap_days: Optional[int] = None):
+    def dedup_and_ledger(self, schemas, now=None, gap_days: Optional[int] = None, *,
+                         record: bool = True):
         """Gap-aware ledger dedup (replaces the old jobs-collection dedup + record_reposts).
 
         For each schema (needs .dedup_key + .source):
           - collapse WITHIN-batch by key, preferring an ATS-sourced member on a collision;
-          - a key last seen in the `seen_jobs` ledger within `gap_days` -> DROP (a recent /
-            continuous repost we already delivered);
-          - a key unseen, or last seen >= gap_days ago -> SURVIVOR (new, or a new-cycle repost
-            after a real gap -> treated as fresh, NOT demoted).
-        Records the ledger (first_seen/last_seen/repost_count) for EVERY key seen this run.
+          - a key with a delivery-eligible sighting within `gap_days` -> DROP (a recent /
+            continuous repost that entered the delivery pipeline);
+          - a key with no such sighting, or one older than `gap_days` -> SURVIVOR.
+
+        Observation and delivery suppression are deliberately separate. An ATS can expose a job
+        for months and may first be discovered after its 24-hour delivery window. That stale
+        sighting updates ``last_seen`` for diagnostics, but MUST NOT suppress a later fresh
+        LinkedIn/Indeed copy of the same opening. The old implementation used ``last_seen`` for
+        both facts, so every stale ATS poll renewed the suppression clock forever.
+
+        Records first/last observation for every key. ``last_delivery_eligible_at`` advances only
+        for a row whose real publish time is still inside the delivery window.
         Returns (survivors, reposts_dropped). Ledger write is best-effort.
         """
         now = now or datetime.now(timezone.utc)
         gap_days = gap_days if gap_days is not None else getattr(Config, "LEDGER_GAP_DAYS", 21)
         from src.pipeline.quality import is_ats_source
 
-        # within-batch collapse, ATS preferred on collision; keyless kept as-is
+        max_age = timedelta(hours=float(getattr(Config, "MAX_DELIVER_AGE_HOURS", 24)))
+
+        def _delivery_eligible(schema):
+            # ``delivered=True`` is also how ingest-only sources are represented before write.
+            if bool(getattr(schema, "delivered", False)):
+                return False
+            published = getattr(schema, "published_time", None)
+            deliverable_until = getattr(schema, "deliverable_until", None)
+            if published is None:
+                return False
+            if published.tzinfo is None:
+                published = published.replace(tzinfo=timezone.utc)
+            # Rolling migration: old rows/test fixtures predate the central freshness
+            # contract. Their historical exact-time rule remains the fallback only when the
+            # persisted per-source boundary is absent.
+            if deliverable_until is None:
+                deliverable_until = published + max_age
+            if deliverable_until.tzinfo is None:
+                deliverable_until = deliverable_until.replace(tzinfo=timezone.utc)
+            return published - timedelta(minutes=5) <= now <= deliverable_until
+
+        # Within-batch collapse. A fresh delivery-eligible copy beats a stale one; ATS source
+        # quality is only the tie-breaker. Otherwise a stale ATS row can hide a fresh aggregator
+        # row in the very batch where the latter should be rescued.
         within, keyless = {}, []
         for s in schemas:
-            k = getattr(s, "dedup_key", None)
+            k = getattr(s, "source_listing_key", None) or getattr(s, "dedup_key", None)
             if not k:
                 keyless.append(s)
                 continue
             cur = within.get(k)
             if cur is None:
                 within[k] = s
-            elif is_ats_source(getattr(s, "source", "")) and not is_ats_source(getattr(cur, "source", "")):
-                within[k] = s
+            else:
+                candidate_fresh = _delivery_eligible(s)
+                current_fresh = _delivery_eligible(cur)
+                if candidate_fresh and not current_fresh:
+                    within[k] = s
+                elif (candidate_fresh == current_fresh
+                      and is_ats_source(getattr(s, "source", ""))
+                      and not is_ats_source(getattr(cur, "source", ""))):
+                    within[k] = s
         keys = list(within.keys())
 
-        # ledger lookup: last_seen per key
-        last_seen = {}
-        for i in range(0, len(keys), 500):
-            for d in self.seen_jobs.find({"_id": {"$in": keys[i:i + 500]}}, {"last_seen": 1}):
-                last_seen[d["_id"]] = d.get("last_seen")
+        # Only prior delivery-eligible sightings suppress cross-source copies. Do not fall back to
+        # legacy ``last_seen``: that field is contaminated by stale polls, which is the defect
+        # this migration fixes. The trade-off is one possible duplicate immediately after deploy,
+        # which is safer than up to 21 days of silent recall loss.
+        # The clock lives on the listing row (the former `seen_jobs` collection, merged
+        # 2026-09-30).
+        last_delivery_eligible = self.listings.delivery_eligible_at(keys, now=now)
 
         cutoff = now - timedelta(days=gap_days)
         survivors, reposts = list(keyless), 0
         for k in keys:
-            ls = last_seen.get(k)
+            ls = last_delivery_eligible.get(k)
             if ls is not None and ls.tzinfo is None:
                 ls = ls.replace(tzinfo=timezone.utc)
             if ls is not None and ls >= cutoff:
@@ -345,24 +566,53 @@ class Database:
             else:
                 survivors.append(within[k])  # new, or a new-cycle repost after a gap -> fresh
 
-        # record the ledger for every key seen this run (survivors + reposts)
-        if keys:
-            def _uop(k):
-                return ({"_id": k},
-                        {"$set": {"last_seen": now}, "$inc": {"repost_count": 1},
-                         "$setOnInsert": {"first_seen": now}})
-            try:
-                self.seen_jobs.bulk_write(
-                    [UpdateOne(f, u, upsert=True) for f, u in map(_uop, keys)], ordered=False)
-            except Exception:
-                # mongomock's older bulk builder rejects pymongo's UpdateOne(sort=...) kwarg;
-                # fall back to per-doc upserts (still best-effort — never break ingest).
-                try:
-                    for f, u in map(_uop, keys):
-                        self.seen_jobs.update_one(f, u, upsert=True)
-                except Exception:
-                    logger.exception("seen_jobs ledger write failed", extra={"service": "Database"})
+        if record:
+            self.record_seen_jobs(list(within.values()), now=now)
         return survivors, reposts
+
+    def record_seen_jobs(self, schemas, *, now=None) -> None:
+        """Record observations only after the corresponding job write succeeded.
+
+        Dedup must inspect the ledger before writing jobs, but advancing the ledger before the
+        jobs write creates a loss window: a failed insert is treated as a repost on retry. The
+        pipeline therefore calls ``dedup_and_ledger(record=False)``, commits jobs, then invokes
+        this method. Direct/test callers keep the historical atomic-looking API via
+        ``record=True``.
+        """
+        now = now or datetime.now(timezone.utc)
+        max_age = timedelta(hours=float(getattr(Config, "MAX_DELIVER_AGE_HOURS", 24)))
+        by_key = {}
+        for schema in schemas:
+            key = getattr(schema, "source_listing_key", None) or getattr(schema, "dedup_key", None)
+            if key:
+                by_key[str(key)] = schema
+        if not by_key:
+            return
+
+        def _delivery_eligible(schema):
+            if bool(getattr(schema, "delivered", False)):
+                return False
+            published = getattr(schema, "published_time", None)
+            deliverable_until = getattr(schema, "deliverable_until", None)
+            if published is None:
+                return False
+            if published.tzinfo is None:
+                published = published.replace(tzinfo=timezone.utc)
+            if deliverable_until is None:
+                deliverable_until = published + max_age
+            if deliverable_until.tzinfo is None:
+                deliverable_until = deliverable_until.replace(tzinfo=timezone.utc)
+            return published - timedelta(minutes=5) <= now <= deliverable_until
+
+        # Only the delivery clock is ever read back. The old `seen_jobs` row also counted
+        # sightings (`repost_count`, `first_seen`, `last_seen`); nothing read them.
+        eligible = [key for key, schema in by_key.items() if _delivery_eligible(schema)]
+        try:
+            self.listings.record_delivery_eligible(eligible, now=now)
+        except Exception:
+            # Best-effort, as before: a missed clock can cost one duplicate, never a lost job.
+            logger.exception("Listing delivery clock write failed", extra={
+                "service": "Database"})
 
     def update_job_status(self, job_id: str, new_status: str, error_message: Optional[str] = None):
         """
@@ -460,12 +710,6 @@ class Database:
         ]
         SENSITIVE_PLATFORMS = ["indeed", "icims"]
 
-        HIGH_COMPETITION_CATEGORIES = [
-            "Software Engineering & Development",
-            "Data Science & AI",
-            "Product & Project Management"
-        ]
-
         now = datetime.now(timezone.utc)
         max_age_cutoff_time = now - timedelta(hours=MAX_AGE_THRESHOLD_HOURS)
 
@@ -501,14 +745,6 @@ class Database:
             # 3. Assign Scores
             {
                 "$addFields": {
-                    # Category Modifier
-                    "category_score": {
-                        "$cond": {
-                            "if": { "$in": ["$category", HIGH_COMPETITION_CATEGORIES] },
-                            "then": 10,
-                            "else": 0
-                        }
-                    },
                     # A. Time Score (Base Priority)
                     "time_score": {
                         "$switch": {
@@ -554,7 +790,7 @@ class Database:
             {
                 "$addFields": {
                     "final_priority_score": {
-                        "$add": ["$time_score", "$platform_modifier", "$consecutive_penalty", "$entropy", "$category_score"]
+                        "$add": ["$time_score", "$platform_modifier", "$consecutive_penalty", "$entropy"]
                     }
                 }
             },
@@ -727,7 +963,8 @@ class Database:
     # ------------------------------------------------------------------ Source health + circuit breaker
     def record_source_health(self, source: str, ok: bool, counts: Optional[Dict] = None,
                              error: Optional[str] = None, fail_threshold: int = 3,
-                             cooldown_minutes: int = 60) -> Dict:
+                             cooldown_minutes: int = 60,
+                             outcome: Optional[str] = None) -> Dict:
         """Upsert per-source health AND drive the circuit breaker (Phase 3).
 
         On success: reset the failure streak + clear any cooldown.
@@ -737,16 +974,30 @@ class Database:
         Returns {consecutive_failures, disabled_until, tripped} (tripped=True on the run
         that opens the breaker, so the caller fires exactly one alert)."""
         now = datetime.now(timezone.utc)
+        outcome = outcome or ("success" if ok else "failure")
+        if outcome in {"degraded", "deferred"}:
+            # Provider-local degradation and capacity deferral are useful run state, but
+            # neither is evidence that the entire adapter is dead.  Preserve the existing
+            # streak/cooldown instead of falsely resetting or incrementing it.
+            existing = self.source_health.find_one({"_id": source}) or {}
+            self.source_health.update_one({"_id": source}, {"$set": {
+                "last_run": now, "ok": True, "outcome": outcome,
+                "counts": counts or {}, "error": error,
+            }}, upsert=True)
+            return {"consecutive_failures": existing.get("consecutive_failures", 0),
+                    "disabled_until": existing.get("disabled_until"), "tripped": False}
         if ok:
             self.source_health.update_one({"_id": source}, {"$set": {
-                "last_run": now, "ok": True, "counts": counts or {}, "error": None,
+                "last_run": now, "ok": True, "outcome": outcome,
+                "counts": counts or {}, "error": None,
                 "consecutive_failures": 0, "disabled_until": None,
             }}, upsert=True)
             return {"consecutive_failures": 0, "disabled_until": None, "tripped": False}
 
         doc = self.source_health.find_one_and_update(
             {"_id": source},
-            {"$set": {"last_run": now, "ok": False, "error": error},
+            {"$set": {"last_run": now, "ok": False, "outcome": outcome,
+                      "error": error},
              "$inc": {"consecutive_failures": 1}},
             upsert=True, return_document=ReturnDocument.AFTER,
         )

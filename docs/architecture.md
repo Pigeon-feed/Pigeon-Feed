@@ -1,9 +1,15 @@
 # Architecture
 
-The feed is a long-lived worker process ([`main.py`](../main.py)) that ingests jobs from many
-sources, filters them to India-relevant tech roles, and hands them to the bot. Everything runs
-under one APScheduler `AsyncIOScheduler` with a **bounded blocking thread pool**
-(`ThreadPoolExecutor(max_workers=5)`) for the CPU/IO-bound jobs, plus one foreground async task.
+> **Implementation status (2026-09-21):** categories and local embeddings are absent. Structured
+> ingestion now resolves the versioned location, publication-time, and source-identity contracts
+> documented in [job truth contracts](job-truth-contracts.md) before costly processing. Coverage
+> coverage backbones are implemented but not deployed. Structured requests now
+> run through the [continuous source dispatcher](continuous-source-dispatcher.md).
+
+The feed is a long-lived worker process ([`main.py`](../main.py)) that ingests India-relevant
+jobs from many domains, rejects scams and evidence-backed repeats, and hands them to the bot.
+Maintenance, delivery retries, RSS, and rollback work use APScheduler's bounded blocking pool.
+Structured acquisition uses one globally bounded continuous dispatcher plus one writer.
 
 ---
 
@@ -19,17 +25,18 @@ under one APScheduler `AsyncIOScheduler` with a **bounded blocking thread pool**
 ```
 
 1. **Fetch** — a [source adapter](./sources-and-adapters.md) pulls `[RawJob]` from a platform.
-   Fetch-only: no DB, no push.
-2. **Ingest** — [`pipeline.ingest`](./pipeline-and-filtering.md) runs the gauntlet
-   (normalize → classify → scam-reject → dedup → **embed** → write) and is the **single writer**
-   of `jobs`. Embedding happens before the write, so a row never reaches Mongo without a vector.
-   Structured jobs land `status="processed"`.
+   Fetch-only with one explicit exception: providers that require mandatory job detail first
+   persist small continuation records in the local SQLite `detail_work` ledger. The bounded
+   list/detail flow is documented in [bounded discovery and details](./bounded-discovery-and-details.md).
+   Adapters still do not write Mongo or push.
+2. **Ingest** — [`pipeline.ingest`](./pipeline-and-filtering.md) runs cheap source-truth gates,
+   one bulk novelty lookup, scam rejection, deterministic normalization/evidence extraction, and
+   exact listing/revision writes. It is the **single writer** of structured `jobs`; no semantic
+   model runs on the feed. Structured jobs land `status="processed"`.
 3. **Enrich** — only the RSS path uses this. The discoverer writes `status="pending"` jobs; the
-   [enrichment worker](#the-rss--enrichment-path) fills them in (Jina + Groq + embed) and flips
-   them to `processed`. (Structured jobs are embedded INLINE by the pipeline, before the write;
-   a 15-minute sweep only retries rows whose inline embedding failed.)
+   [enrichment worker](#the-rss--enrichment-path) fills them in and flips them to `processed`.
 4. **Deliver** — the [delivery worker](./delivery.md) is the **single pusher**: it polls
-   `processed + undelivered + fresh` jobs and POSTs them to the bot, paced.
+   `processed + undelivered + eligible + source-policy-fresh` jobs and POSTs them to the bot.
 
 ### Components talk only through `jobs.status`
 
@@ -44,20 +51,29 @@ the delivery worker pushes).
 
 | Job | Trigger | Executor | Gate |
 |---|---|---|---|
-| Structured sources (one per enabled adapter) | interval `cadence_h` | blocking pool | per-source `*_ENABLED` |
+| Structured source dispatcher | continuous durable due-work loop | shared request pool + one writer | `DISPATCHER_ENABLED` and per-source `*_ENABLED` |
 | RSS discoverer | every 20 min | async | `RSS_ENABLED` (default on) |
 | Enrichment loop | foreground async | — | `RSS_ENABLED` |
-| Embedding retry sweep | every 15 min | blocking pool | always (idle when healthy) |
 | Delivery worker | every 15 min | blocking pool | `DELIVERY_ENABLED` |
 | Registry reconcile | `REGISTRY_RECONCILE_H` | blocking pool | ATS/Workday enabled |
 | Janitor | every 24h | blocking pool | always |
 
 At boot: `Config.validate()` (aborts if required creds missing), start the `/metrics` server,
-bootstrap the SQLite registry from the Mongo catalog if empty, then start the scheduler. If
+bootstrap/reconcile the SQLite catalogs, start the continuous dispatcher, then start the scheduler. If
 `RSS_ENABLED`, the enrichment loop runs as the **foreground task** that keeps the process alive
 (if it returns, the process — and the scheduler — dies, so its errors are caught *inside* the
 loop and retried). If RSS is off (structured-only run), the process idles on
 `asyncio.Event().wait()` to keep the scheduler alive.
+
+The aggregator manifests are source-native rather than role-query matrices: Naukri departments,
+Indeed's blank India stream, LinkedIn geographic shards, Internshala's native taxonomies,
+Cutshort's official broad pages, and Wellfound's India ring plus official role residuals. See
+[coverage backbones](coverage-backbones.md) and
+[Wellfound/Zappyhire](wellfound-and-zappyhire.md).
+
+Maintenance no longer uses process-relative six-hour/daily timers. Anchored due-times, fenced
+leases, and the exact provider/work-lane snapshot live in the same named SQLite registry; see
+[durable maintenance and provider observability](durable-maintenance-and-provider-observability.md).
 
 ---
 
@@ -68,7 +84,7 @@ loop and retried). If RSS is off (structured-only run), the process idles on
 - **try/except around everything.** A broken adapter is caught, logged
   (`source_run_failed`), and recorded to `source_health` — it can never affect the other
   sources. It returns `None`, not an exception.
-- **Circuit breaker.** Consecutive failures are tracked in `source_health`. After
+- **Circuit breaker.** Whole-adapter consecutive failures are tracked in `source_health`. After
   `CIRCUIT_FAIL_THRESHOLD` (3) failing runs, the breaker **opens**: `disabled_until = now +
   CIRCUIT_COOLDOWN_MINUTES` (60), and subsequent runs are skipped (`source_skipped_cooldown`) —
   no wasted fetches on a wedged source. Exactly **one admin alert** fires on the run that trips
@@ -77,9 +93,14 @@ loop and retried). If RSS is off (structured-only run), the process idles on
 - **Fail-open on infra errors.** Even `record_source_health` is wrapped — an alerting/health
   write failure must not break the run that triggered it.
 
+Queue-backed adapters also expose `success`, `degraded`, or `deferred`. Provider-local failures
+are persisted in SQLite and do not increment the shared adapter breaker; a LinkedIn outage must
+not suppress Indeed. `deferred` means capacity prevented an attempt, so it is not failure
+evidence. The durable `health_scopes` table holds provider/device/phone-route/contract state.
+
 On success it records health, fans the pipeline stats out to [metrics](./observability.md), and
-logs the canonical `source_run_complete` event (fetched, per_platform, unique, duplicates,
-per_category, per_experience, fetch_ms, pipeline_ms).
+logs the canonical `source_run_complete` event (fetched, per-platform counts, uniqueness,
+duplicates, per-experience counts, and timings). Category counters refer only to historical logs.
 
 ---
 
@@ -137,17 +158,17 @@ gauntlet:
                           │ shared Mongo `jobs`      │ HTTP POST /api/v1/job-alert
                           ▼                          ▼
    ┌───────────────── BOT (Render) ────────────────────────────┐
-   │  per-user matching · hourly cap · fingerprint dedup ·      │
+   │  durable hosted matching · pushed-event dedup · Telegram   │
    │  Telegram delivery                                         │
    └───────────────────────────────────────────────────────────┘
 ```
 
 - The feed runs on an **OCI 1 GB ARM** box (1 OCPU, 1 GB RAM, **2 GB swap**); the bot runs on **Render**.
 
-  The swap is what makes 1 GB workable, and it changes which failure to watch for. With swap the box does not usually OOM-kill; it slows down. On a single core that shows up as ticks taking longer and the scheduler falling behind, not as a crash — so **memory pressure here presents as a latency problem**, and the thing to read is tick duration and queue lag rather than any kill counter.
+  The swap is what makes 1 GB workable, and it changes which failure to watch for. With swap the box does not usually OOM-kill; it slows down. On a single core that shows up as work units taking longer and durable due age increasing, not as a crash — so **memory pressure here presents as a latency problem**, and the things to read are work-unit duration and queue due age rather than only a kill counter.
 - They share the **MongoDB `jobs`** collection and communicate over **HTTP**
   (`POST {BOT_SERVICE_URL}/api/v1/job-alert`, bearer `WORKER_API_KEY`).
-- The feed **delivers**; the bot **matches, caps, and dedups per user**. See
+- The feed **delivers**; the bot **matches, orders, and dedups per user without a count cap**. See
   [delivery](./delivery.md).
 
 ---
@@ -166,16 +187,7 @@ gauntlet:
 - **`run_id` via contextvars.** One correlation id threads a whole run's logs across await and
   thread boundaries with zero call-site plumbing — the raw-executor wrap (`in_current_context`)
   is the one place this is non-obvious, and it's deliberate.
-- **Bounded blocking pool.** A `max_workers=5` pool caps concurrent scheduled jobs on a 1 GB,
-  1-OCPU
-  box; the per-board fetch fan-out happens *inside* a source's own thread pool (ATS 8, Workday
-  4), not by flooding the scheduler.
-
-  Raised from 3 on 2026-08-08. The slots are mostly held by jobs that are ASLEEP rather than
-  working: a LinkedIn tick occupies one for up to 90s of its 120s interval and the detail-enrich
-  sweep for ~64s of its 240s, both spending over 90% of that waiting out a per-request pace they
-  owe to LinkedIn's rate limit, not to this box. Measured duty cycle across every scheduled job
-  is ~150% of one slot — fine on average, and not at the peak, where those two overlap and leave
-  a single slot for ats, niche and the embed sweep. A sleeping thread costs a stack; the thing
-  that would actually hurt this shape is concurrent WORK, and that stays bounded by the
-  per-source fetch pools, the proxy pacer and the per-tick batches.
+- **One bounded acquisition pool.** Structured adapters no longer create nested request pools.
+  The dispatcher applies a global 32-request ceiling, persisted route start budgets, a 32 MiB
+  decoded-data reservation, a two-result handoff, and one writer. The scheduler's five-thread
+  pool now serves maintenance/RSS/delivery and the explicit dispatcher-off rollback path.

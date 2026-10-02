@@ -41,3 +41,13 @@ def test_recovery_clears_cooldown(mock_db):
 
 def test_unknown_source_not_in_cooldown(mock_db):
     assert mock_db.is_source_in_cooldown("never_seen") is False
+
+
+def test_degraded_run_preserves_existing_failure_streak(mock_db):
+    mock_db.record_source_health("jobspy", ok=False)
+    result = mock_db.record_source_health(
+        "jobspy", ok=True, outcome="degraded", counts={"written": 4},
+    )
+    assert result["consecutive_failures"] == 1
+    doc = mock_db.source_health.find_one({"_id": "jobspy"})
+    assert doc["outcome"] == "degraded" and doc["consecutive_failures"] == 1

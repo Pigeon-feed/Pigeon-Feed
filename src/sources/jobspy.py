@@ -34,12 +34,15 @@ import logging
 import re
 import time
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from src.config import Config, logger
-from src.pipeline import precision
 from src.pipeline.experience import extract_experience_from_jd
 from src.sources import indeed_raw
+from src.sources.query_vocabulary import (QUERY_VOCABULARY_VERSION, SITE_ROLE_PROBES,
+                                          role_id_for_query)
+from src.sources.coverage_catalogs import (COVERAGE_CATALOG_VERSION,
+                                           LINKEDIN_GEO_SHARDS)
 
 SITE_SOURCE = {"indeed": "indeed.com", "naukri": "naukri.com", "linkedin": "linkedin.com",
                "glassdoor": "glassdoor.com", "google": "google.com"}
@@ -236,7 +239,8 @@ EXTRA_TERMS["naukri"] = EXTRA_TERMS["linkedin"]
 
 def terms_for(site):
     """The query list for one board: the shared base plus anything measured on that board."""
-    return CATEGORY_TERMS + EXTRA_TERMS.get(site, [])
+    return list(dict.fromkeys(CATEGORY_TERMS + EXTRA_TERMS.get(site, [])
+                              + SITE_ROLE_PROBES.get(site, [])))
 
 
 # Naukri publishes its OWN department taxonomy and lets us filter on it, which no other board in
@@ -248,17 +252,28 @@ def terms_for(site):
 # tech jobs, only 75% carried one of the four tech departments -- the rest sit in `Other` (the
 # employer never classified it) or under `Consulting`. The union of the two paths covers ~99% of
 # the population they sample from. See src/sources/naukri.py for the full measurement.
-DEPARTMENT_TERMS = {"naukri": ["dept:tech"]}
+DEPARTMENT_TERMS = {"naukri": []}
+
+
+def _all_naukri_department_terms():
+    """All source-owned departments, imported lazily to avoid a module cycle."""
+    from src.sources.naukri import ALL_DEPARTMENTS
+    return [f"dept:{department_id}" for department_id in sorted(ALL_DEPARTMENTS)]
 
 
 def department_specs(site, locations):
     """Queue targets for the department sweep, or [] for a board that has no such taxonomy."""
     out = []
-    for term in DEPARTMENT_TERMS.get(site, []):
+    terms = (_all_naukri_department_terms() if site == "naukri"
+             else DEPARTMENT_TERMS.get(site, []))
+    for term in terms:
         for loc in locations:
             out.append({"source": "jobspy", "kind": site, "slug": make_slug(term, loc),
-                        "page": 1, "floor_tier": floor_tier_for(site),
-                        "poll_tier": floor_tier_for(site)})
+                        "page": 1, "floor_tier": "hot", "poll_tier": "hot",
+                        "vocabulary_version": COVERAGE_CATALOG_VERSION,
+                        "state": "backbone", "query_kind": "department_backbone",
+                        "delivery_enabled": True,
+                        "canonical_role_id": role_id_for_query(term)})
     return out
 
 # Indian tech hubs. Each city returned mostly-different jobs from the country-wide query
@@ -301,23 +316,9 @@ DEFAULT_SITES = ["indeed", "linkedin", "naukri"]
 # request. A department target is the one that actually uses the depth.
 RESULTS_PER_QUERY = {"indeed": 100, "linkedin": 15, "naukri": 100}
 
-# Phrases that mean "refused", not "broken". Read out of the site's own log line.
-#
-# The refusal STATUS CODES are matched separately, word-bounded, by `_BLOCK_CODE_RE`. They used
-# to sit in this tuple as bare substrings and that is a live hazard on the exception path added
-# below: curl and urllib3 both quote elapsed milliseconds, so "Failed to connect ... after 21403
-# ms" contains "403" and a plain timeout would be read as a refusal -- the exact substring bug
-# family guardrail #3 exists for.
-_BLOCK_MARKERS = ("recaptcha", "too many requests", "captcha",
+# Substrings that mean "refused", not "broken". Read out of the site's own log line.
+_BLOCK_MARKERS = ("recaptcha", "429", "too many requests", "403", "406", "captcha",
                   "blocked", "rate limit", "forbidden")
-
-# 999 is LinkedIn's long-standing anti-automation code; the rest are the ordinary refusals.
-# The lookarounds are what stop a millisecond count or a port number matching.
-_BLOCK_CODE_RE = re.compile(r"(?<!\d)(403|406|429|999)(?!\d)")
-
-# The same codes as a set, for callers holding a real status rather than a log line. One
-# definition so a board added tomorrow reads refusal the way every other board already does.
-REFUSAL_STATUSES = frozenset({403, 406, 429, 999})
 
 # Substrings that mean "the request never reached the board" -- a dead phone, a dropped mobile
 # link, DNS, TLS. jobspy catches these internally and only LOGS them, exactly like it does with a
@@ -332,12 +333,6 @@ REFUSAL_STATUSES = frozenset({403, 406, 429, 999})
 # to the second phone and never degraded to Indeed-only; it raised a "scraper broken" admin alert
 # asking someone to fix a scraper that was fine; and the throttle counted a clean tick and stayed
 # at full rate. A dead phone must look like a dead phone.
-#
-# This is the ONE list for the whole tier. src/sources/linkedin.py used to keep a second, longer
-# copy of it, and the copies were the problem rather than either list: the curl_cffi wordings in
-# the second half below were learned from a live phone going offline on the LinkedIn path and
-# never travelled back here, so Indeed stayed blind to them. Two lists cannot agree for long --
-# linkedin and naukri now import this one.
 _TRANSPORT_MARKERS = ("proxyerror", "unable to connect to proxy", "tunnel connection failed",
                       "max retries exceeded", "connecttimeout", "readtimeout", "timed out",
                       # urllib3's retry line is always "after connection broken by '<Cause>'",
@@ -346,50 +341,7 @@ _TRANSPORT_MARKERS = ("proxyerror", "unable to connect to proxy", "tunnel connec
                       # messages quote the cause without the urllib3 wrapper.
                       "connection broken",
                       "connection refused", "connection aborted", "connection reset",
-                      "newconnectionerror", "nameresolutionerror", "sslerror",
-                      # curl_cffi's wording, measured on a live phone that went offline mid-run.
-                      # Nothing above matched any of it.
-                      "curlerror", "operation timed out", "failed to connect",
-                      "could not connect", "failed to perform", "curl: (", "timeout")
-
-
-def is_block(text):
-    """Does this text say the board REFUSED us? Phrase or word-bounded status code."""
-    low = (text or "").lower()
-    return any(m in low for m in _BLOCK_MARKERS) or bool(_BLOCK_CODE_RE.search(low))
-
-
-def is_transport(text):
-    """Does this text say the request never REACHED the board?"""
-    low = (text or "").lower()
-    return any(m in low for m in _TRANSPORT_MARKERS)
-
-
-def verdict_for_exception(e):
-    """A RAISED exception -> the same verdict vocabulary a LOGGED failure gets.
-
-    This function exists because those two paths disagreed, and the disagreement cost two days
-    of Indeed. `_verdict_from` below has always read a logged failure through the marker lists,
-    so a read timeout jobspy only LOGGED came back PROXY_ERROR. A read timeout jobspy RAISED hit
-    a two-token check -- `"Proxy" in type(e).__name__` -- fell through to BROKEN, and BROKEN is
-    the one verdict that means "our code is wrong".
-
-    Measured consequence, 2026-08-29: `ReadTimeout: HTTPSConnectionPool(host='apis.indeed.com',
-    port=443): Read timed out. (read timeout=10)` raised a false SCRAPER BROKEN alert asking a
-    human to check Indeed for a shape change, and parked every target it touched for 48 hours
-    (see src/registry/listing_tiers.py). Indeed's own recovery could not shorten that -- the feed
-    came back exactly 48h later, on our timer, not theirs.
-
-    Order matches `_verdict_from`: a refusal outranks transport noise, because a real 429 can
-    arrive wrapped in retry wording and hammering a board that already said no is the worse
-    mistake.
-    """
-    blob = f"{type(e).__name__}: {e}"
-    if is_block(blob):
-        return BLOCKED
-    if is_transport(blob):
-        return PROXY_ERROR
-    return BROKEN
+                      "newconnectionerror", "nameresolutionerror", "sslerror")
 
 
 def _cfg(name, default):
@@ -575,52 +527,21 @@ def _verdict_from(messages, rows):
     said no. A transport fault is checked next, because it is the difference between "the phone is
     dead" and "our scraper is broken" -- two problems with opposite fixes.
     """
-    blob = " ".join(messages)
-    if is_block(blob):
+    blob = " ".join(messages).lower()
+    if any(m in blob for m in _BLOCK_MARKERS):
         return BLOCKED
     # Rows outrank transport noise. urllib3 logs a warning for every RETRY, and a retry that then
     # succeeded is not a failure -- on a mobile link that is routine. Only a call that came back
     # empty AND complained about the connection is a real transport failure.
     if rows:
         return OK
-    if is_transport(blob):
+    if any(m in blob for m in _TRANSPORT_MARKERS):
         return PROXY_ERROR
     if blob:
         # It complained about something that is neither a refusal nor a failure to connect --
         # a shape change, most likely. This is the verdict that means "our problem".
         return BROKEN
     return EMPTY
-
-
-# Indeed rounds `datePublished` to the start of the day in its OWN timezone. Measured over 380
-# live jobs (2026-09-05, temp_files/indeed_dates): testing every whole-hour UTC offset, midnight
-# at UTC-05 explains 84.7% of them and no other offset explains more than 1.3% -- so it is a
-# FIXED US-Eastern-standard offset, not a DST-aware one, and 334 of the 380 carried zero
-# milliseconds. 05:00 UTC is 10:30 IST, which is why 62% of production Indeed cards told the
-# reader the employer posted at exactly 10:30 AM.
-_INDEED_DAY_OFFSET = timezone(timedelta(hours=-5))
-
-
-def _indeed_precision(published, on_indeed):
-    """How much of Indeed's `datePublished` is a real clock reading?
-
-    Rounded to midnight US-Eastern -> the value carries a DATE and nothing else. The one
-    exception is a listing that really was published at that instant, which `dateOnIndeed`
-    agreeing to the second proves: those keep EXACT. Measured at production's hours_old=6,
-    that split is 37% exact / 63% day, and the exact rows have a median true age of 2.3h --
-    which is Indeed's real freshness, and is in the same class as LinkedIn and Naukri.
-
-    No capture at all -> jobspy hands us its own `date_posted`, which it built with
-    strftime("%Y-%m-%d"). That is a date by construction.
-    """
-    if not isinstance(published, datetime):
-        return precision.DAY
-    local = published.astimezone(_INDEED_DAY_OFFSET)
-    if not (local.hour == 0 and local.minute == 0 and local.second == 0):
-        return precision.EXACT
-    if isinstance(on_indeed, datetime) and abs((on_indeed - published).total_seconds()) < 1:
-        return precision.EXACT       # published and listed at the same instant: a real reading
-    return precision.DAY
 
 
 def _row_to_dict(r, site, location):
@@ -634,20 +555,21 @@ def _row_to_dict(r, site, location):
     # src/sources/indeed_raw.py.
     jd_exp = extract_experience_from_jd(desc) if desc else None
     raw = indeed_raw.get(r.get("id")) if site == "indeed" else None
-    loc = (raw or {}).get("location") or _clean(r.get("location")) or "India"
+    loc = (raw or {}).get("location") or _clean(r.get("location")) or None
     published = (raw or {}).get("published") or r.get("date_posted")
-    on_indeed = (raw or {}).get("on_indeed")
-    # LinkedIn and Naukri answer from their own clients and set this themselves; only the
-    # jobspy path (Indeed) lands here.
-    published_precision = (_indeed_precision(_pub(published), on_indeed) if site == "indeed"
-                           else precision.EXACT)
+    from src.sources.indeed import publication_precision as indeed_precision
+    # JobSpy itself discarded the clock before handing over date_posted. Even a Timestamp
+    # object here contains only a calendar date when the raw capture was unavailable.
+    precision = (indeed_precision(published) if raw and raw.get("published") else
+                 "day") if site == "indeed" else None
     return {
+        "id": (raw or {}).get("id") or r.get("id"),
         "title": title,
         "url": url,
         "company": _clean(r.get("company")),
         # The query-city fallback only fires when Indeed gave a bare state code, which now only
         # happens if the raw capture is unavailable.
-        "location": _city_from_query(loc, location),
+        "location": loc,
         # When the BOARD last refreshed this listing (Indeed's `dateOnIndeed`).
         #
         # Not to be confused with three other things that sound similar and are unrelated:
@@ -659,11 +581,14 @@ def _row_to_dict(r, site, location):
         # refresh would then read as a new job. It feeds two measurements only: an honest ingest
         # lag (over listings never refreshed, where this equals `published`) and the share of a
         # tick that is recycled postings.
-        "source_refreshed_at": on_indeed,
-        # How much of `published` is real. See _indeed_precision.
-        "published_precision": published_precision,
+        "source_refreshed_at": (raw or {}).get("on_indeed"),
         "job_type": _job_type(r, title),
         "published": published,
+        "source_posted_value": ((raw or {}).get("source_posted_value")
+                                if site == "indeed" else published) or published,
+        "publication_precision": precision,
+        "publication_provenance": ("indeed.datePublished" if raw and raw.get("published")
+                                   else "jobspy.date_posted" if site == "indeed" else None),
         # Read the experience out of the WHOLE description before it is truncated. Indeed
         # publishes no structured experience field at all (measured: `experience_range` and
         # `job_level` are empty on 2,879/2,879 jobs), so the title and the JD are the only
@@ -671,12 +596,17 @@ def _row_to_dict(r, site, location):
         # after truncation would have found only 7.7% of the gap -- the requirement almost
         # always sits in a "Qualifications" section far past the 400th character.
         "experience": jd_exp,
-        "experience_source": "jd" if jd_exp else None,
+        "experience_raw": jd_exp,
+        "experience_source": "jd_numeric" if jd_exp else None,
         # The whole JD used to go through the classifier and the scam regex for every row.
         # Truncated like the niche tier: the first 400 characters carry the signal.
         "extra": desc[:400],
+        "role_evidence_raw": desc[:8000],
+        "role_evidence_source": f"{site}_description",
         "src": site,
         "source_tag": f"jobspy:{site}:{location}",
+        "india_context": site == "indeed",
+        "source_activity_version": str((raw or {}).get("on_indeed") or published or ""),
     }
 
 
@@ -705,6 +635,12 @@ def native_fetcher_for(site):
     if site == "linkedin":
         from src.sources import linkedin
         return linkedin.fetch_target
+    if site == "indeed":
+        # Taken 2026-09-05 so keyword-less discovery can request DATE ordering.  JobSpy's
+        # hardcoded RELEVANCE ordering fills Indeed's finite result window with older rows and
+        # cannot support a coverage comparator.
+        from src.sources import indeed
+        return indeed.fetch_target
     if site == "naukri":
         # Taken 2026-08-08. jobspy could NEVER reach Naukri -- it sends a hardcoded `Nkparam`
         # from 2024 and every request came back `406 recaptcha required`, from every IP, which
@@ -718,7 +654,7 @@ def native_fetcher_for(site):
 
 
 def fetch_target(target, filter_new, proxy_url=None, scrape=None, results=None, hours=None,
-                 pace_fn=None):
+                 pace_fn=None, detail_budget=None):
     """Fetch ONE (term x location x site) -> (rows, meta).
 
     `filter_new(url_hashes) -> set of hashes not processed before` is injected, so this module
@@ -736,7 +672,7 @@ def fetch_target(target, filter_new, proxy_url=None, scrape=None, results=None, 
         native = native_fetcher_for(site)
         if native is not None:
             return native(target, filter_new, proxy_url=proxy_url, results=results, hours=hours,
-                          pace_fn=pace_fn)
+                          pace_fn=pace_fn, detail_budget=detail_budget)
     term, location = _split_slug(target.get("slug", ""))
     results = int(results if results is not None else results_for(site))
     hours = int(hours if hours is not None else _cfg("JOBSPY_HOURS_OLD", 6))
@@ -755,11 +691,11 @@ def fetch_target(target, filter_new, proxy_url=None, scrape=None, results=None, 
                         proxies=[proxy_url] if proxy_url else None,
                         verbose=0)
     except Exception as e:
-        # Read through the SAME markers a logged failure gets. A KeyError on an unknown site name
-        # still lands on BROKEN, which is what that verdict is for; a read timeout no longer does.
         name = type(e).__name__
-        return [], dict(meta, verdict=verdict_for_exception(e),
-                        blocked_reason=f"{name}: {str(e)[:150]}")
+        if "Proxy" in name or "ProxyError" in str(e):
+            return [], dict(meta, verdict=PROXY_ERROR, blocked_reason=f"{name}: {str(e)[:150]}")
+        # KeyError on an unknown site name, or anything else the library throws at us.
+        return [], dict(meta, verdict=BROKEN, blocked_reason=f"{name}: {str(e)[:150]}")
 
     rows_seen = 0 if df is None or len(df) == 0 else len(df)
     verdict = _verdict_from(messages, rows_seen)
@@ -767,6 +703,16 @@ def fetch_target(target, filter_new, proxy_url=None, scrape=None, results=None, 
                 blocked_reason=(" | ".join(messages))[:200] if messages else "")
     if verdict in (BLOCKED, BROKEN) or not rows_seen:
         return [], meta
+
+    # Every row the library returned goes to the listing archive, before the seen-cache.
+    # (NaN cells become null: NaN is not valid JSON.)
+    from src import archive
+    archive.record(SITE_SOURCE.get(site, site), (
+        {str(k): (None if isinstance(v, float) and v != v else v) for k, v in dict(r).items()}
+        for _, r in df.iterrows()),
+        fields=lambda row: {key: _clean(row.get(key))
+                            for key in ("title", "company", "location", "description")},
+        board=f"{term}|{location}")
 
     # Cheap first: hash the urls and ask the cache before building anything.
     pairs = []
@@ -832,9 +778,8 @@ def locations_for(site):
     Indian companies post, so they are the last place to cut coverage -- and pre-shrinking the
     matrix to a guessed capacity guarantees we never learn the real one.
 
-    Coverage is now set by the product requirement. The phone's actual ceiling is discovered by
-    the adaptive throttle in proxy_pool (blocks halve the per-tick budget, clean ticks ramp it
-    back), which also reports what it settled on.
+    Coverage is now set by the product requirement. The shared dispatcher applies the measured
+    fixed per-phone budget; provider, route and device failures cool only their proven scope.
 
     Naukri is the exception, and only because it was MEASURED to lose nothing -- see
     _SINGLE_LOCATION_SITES.
@@ -869,26 +814,73 @@ def max_pages_for(site):
 
 
 def seed_specs(terms=None, locations=None, sites=None):
-    """One target per (term x location x site). Proxied sites get the shorter location list.
+    """Build versioned site-specific search targets.
 
-    Sizing, at the configured defaults:
-      indeed   22 terms x 12 locations       = 264 targets, 2h floor -> ~3,200 fetches/day
-      proxied  22 terms x  6 locations x 2   = 264 targets, 4h floor -> ~1,600 fetches/day
-    against per-tick budgets of 5 and 3 on a 2-minute tick (3,600 and 2,160/day). Both fit with
-    headroom, which is what keeps the queue drainable instead of permanently behind.
+    Established terms retain their measured location matrix. New cross-domain probes begin at
+    country level, so city multiplication is a recorded promotion decision rather than an
+    assumption that silently overruns source capacity.
     """
     sites = sites if sites is not None else DEFAULT_SITES
     out = []
     for site in sites:
+        if terms is None and locations is None:
+            if site == "indeed":
+                out.append({"source": "jobspy", "kind": site,
+                            "slug": make_slug("", "India"), "page": 1,
+                            "floor_tier": "hot", "poll_tier": "hot",
+                            "vocabulary_version": COVERAGE_CATALOG_VERSION,
+                            "state": "backbone", "query_kind": "country_backbone",
+                            "delivery_enabled": True, "canonical_role_id": None})
+            elif site == "linkedin":
+                for location in LINKEDIN_GEO_SHARDS:
+                    out.append({"source": "jobspy", "kind": site,
+                                "slug": make_slug("", location), "page": 1,
+                                "floor_tier": "hot", "poll_tier": "hot",
+                                "vocabulary_version": COVERAGE_CATALOG_VERSION,
+                                "state": "backbone", "query_kind": "geography_backbone",
+                                "delivery_enabled": True, "canonical_role_id": None})
+                out.append({"source": "jobspy", "kind": site,
+                            "slug": make_slug("", "India"), "page": 1,
+                            "floor_tier": "floor", "poll_tier": "floor",
+                            "vocabulary_version": COVERAGE_CATALOG_VERSION,
+                            "state": "shadow", "query_kind": "nationwide_control",
+                            "delivery_enabled": False, "canonical_role_id": None})
+            elif site == "naukri":
+                out.extend(department_specs(site, ["India"]))
+
+            # Keep the previous title matrix as a low-frequency, delivery-disabled comparator.
+            # It may be retired only from a machine-readable repeated residual-yield report.
+            for term in terms_for(site):
+                out.append({"source": "jobspy", "kind": site,
+                            "slug": make_slug(term, "India"), "page": 1,
+                            "floor_tier": "floor", "poll_tier": "floor",
+                            "vocabulary_version": COVERAGE_CATALOG_VERSION,
+                            "state": "shadow", "query_kind": "residual_control",
+                            "delivery_enabled": False,
+                            "canonical_role_id": role_id_for_query(term)})
+            continue
         # PER SITE: a term's value is a property of how that board indexes titles, and the
         # LinkedIn probe was not run against Indeed. See EXTRA_TERMS.
         site_terms = terms if terms is not None else terms_for(site)
         locs = locations if locations is not None else locations_for(site)
+        # Established evidence wins when a later cross-domain list happens to repeat a term.
+        # Without this subtraction, e.g. LinkedIn's already-measured ``program manager`` and
+        # ``quality engineer`` silently collapsed from the 12-city matrix to one India probe.
+        established = set(CATEGORY_TERMS) | set(EXTRA_TERMS.get(site, []))
+        probes = (set(SITE_ROLE_PROBES.get(site, [])) - established) if terms is None else set()
         for t in site_terms:
-            for loc in locs:
+            # New cross-domain probes start country-wide. City multiplication is earned only
+            # after it demonstrates incremental unique yield on this site.
+            term_locs = ["India"] if t in probes else locs
+            for loc in term_locs:
                 out.append({"source": "jobspy", "kind": site, "slug": make_slug(t, loc),
                             "page": 1, "floor_tier": floor_tier_for(site),
-                            "poll_tier": floor_tier_for(site)})
+                            "poll_tier": "floor" if t in probes else floor_tier_for(site),
+                            "vocabulary_version": QUERY_VOCABULARY_VERSION,
+                            "state": "probe" if t in probes else "established",
+                            "query_kind": "keyword",
+                            "delivery_enabled": True,
+                            "canonical_role_id": role_id_for_query(t)})
         # Only Naukri has these. They are added when the caller did not pin an explicit term
         # list, because a caller passing `terms=` is asking for exactly those queries.
         if terms is None:

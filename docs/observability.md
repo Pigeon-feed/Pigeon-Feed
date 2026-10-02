@@ -16,10 +16,10 @@ not a stream of narration:
 - Every significant operation emits a single log with a stable **snake_case `event`** field (the
   canonical discriminator) plus its counts: `source_run_complete`, `source_run_failed`,
   `source_skipped_cooldown`, `source_zero_fetch`, `pipeline_ingest_complete`,
-  `delivery_run_complete`, `embedding_sweep_complete`, `rss_discovery_complete`,
+  `delivery_run_complete`, `rss_discovery_complete`,
   `enrichment_cycle_complete`, `reconcile_failed`, `metrics_server_failed`, …
 - **Per-item logs are DEBUG or a summary counter — never standalone INFO.** A run of 800 boards
-  produces one `source_run_complete` with `per_platform`/`per_category`/`per_experience` maps,
+  produces one `source_run_complete` with `per_platform`/`per_experience` maps,
   not 800 info lines. (Set `LOG_LEVEL=DEBUG` to see per-item detail.)
 - **`run_id` is auto-injected.** `run_id` + `job_kind` are contextvars set by `run_context`, and
   a logging `Filter` stamps them on every record — so one run's logs (across await + thread
@@ -36,7 +36,6 @@ runs. Metrics hang off the **same stats dict the pipeline already logs** (`recor
 
 **Counters:** `feed_jobs_fetched_total{source,platform}`, `feed_jobs_deduped_total{source}`,
 `feed_jobs_dropped_total{source,reason}`, `feed_jobs_written_total{source,platform}`,
-`feed_jobs_written_category_total{source,category}`,
 `feed_jobs_written_experience_total{source,experience_band}`, `feed_reposts_total{source}`,
 `feed_source_runs_total{source,status}`, `feed_jobs_delivered_total{status}`,
 `feed_errors_total{service,kind}`, `feed_raw_items_seen_total{source,platform}`,
@@ -63,6 +62,11 @@ Two consequences worth knowing:
   status words (`ok`/`empty`/`blocked`/`broken` against the orchestrator's `success`/`error`).
   `sum()` over it double-counted one parent tick plus N target polls, and the dashboard's
   `$source` picker filled up with things that are not sources.
+- **`status` is `success`, `partial` or `error`.** A dispatcher unit whose adapter reports
+  `degraded` (it finished but lost part of its work) counts as `partial`, matching source health,
+  which does not count a degraded run as a failure. Every unit that is not `success` also logs one
+  WARNING `dispatcher_unit_degraded` with lane, provider, target id, failure kind, HTTP status or
+  exception class, and a short message. The target id is a log field only, never a label.
 - **Per-target outcomes live in `feed_target_polls_total`.** That is also where jobspy's real
   failure surface finally becomes a metric: `blocked` (the IP or query pattern was refused),
   `broken` (config or library-shape problem) and `empty` (a healthy "nothing new") used to be
@@ -95,15 +99,31 @@ means the inline path is failing, not that a sweep is catching up),
 > of the batch about to be pushed, which is capped at `DELIVERY_MAX_PER_RUN` — so the one gauge
 > whose job was to reveal a backlog saturated at 200 and never could.
 
-### The supply funnel, and why it used to start half-way
+### Dispatcher capacity metrics
 
-The **India gate and the tech-category gate run inside the adapter**, before `pipeline.ingest()`
-sees a row. So `feed_jobs_fetched_total` counts only the survivors, and everything the two biggest
-filters in the system rejected was counted nowhere. `feed_raw_items_seen_total` and
-`feed_gate_rejected_total{gate}` close that: the funnel now reads
+These tell whether the dispatcher, the writer or the box is the limit, without a load lab:
+
+| Metric | Meaning | Read it as |
+|---|---|---|
+| `feed_dispatch_claims_total{lane,result}` | Lane claim attempts (`hit`/`empty`); each is one registry transaction | `rate()` = claim transactions/s. Idle should stay near lanes/`DISPATCH_IDLE_LANE_BACKOFF_S`. |
+| `feed_dispatch_picks_total{lane,reason}` | Units chosen, by `floor` (service gap reached) or `order` | A lane picked mostly by `floor` is starved by the others. |
+| `feed_dispatch_writer_seconds_total{state}` | Writer thread time: `busy`, `duty_sleep`, `idle` | High `duty_sleep` with a backlog = the CPU duty is the limit; high `busy` = the writer is. |
+| `feed_dispatch_handoff_wait_seconds_total` | Broker time spent waiting to hand a result to the writer | Rising = the writer is behind and is blocking new starts. |
+| `feed_dispatch_fetch_exceptions_total{provider,lane,result}` | Fetches that raised in our code | `dead` needs a code fix; the alert fires too. |
+| `feed_phone_board_rate_per_hour{phone,board}` / `feed_phone_board_budget_per_hour{board}` / `feed_phone_latency_ewma_seconds{phone}` | The adaptive rate of each (phone, board), its budget ceiling, and the phone's latency average (see [continuous-source-dispatcher.md](./continuous-source-dispatcher.md#per-board-phone-budgets-2026-09-28)) | A rate well below its budget means that site has been refusing or the link erroring on that phone. |
+| `feed_phone_starts_total{kind,phone}` | Admitted phone starts per work class (`linkedin_query`, `linkedin_detail`, `naukri`, `wellfound`) and phone label | Per-phone Naukri volume: keep each phone under ~100/h and ~1,000/day until production telemetry proves more (a throttled phone is lost for the day). |
+| `feed_occupation_library_bytes` / `feed_occupation_library_last_backup_timestamp_seconds` | Permanent occupation-card library size and last integrity-checked backup (Section F) | Backup age = `time() - ...timestamp`. The backup is on the same volume (founder decision 2026-09-27): it covers corruption, not volume loss. |
+| `feed_host_cpu_ratio{mode}` | Host `busy` and `steal` share over the last ~15 s (`/proc/stat`) | Steal above ~0.1 means the burstable host, not the feed, is short of CPU. |
+
+### The supply funnel
+
+The **India gate runs inside ATS and Workday**, before `pipeline.ingest()` sees a row. So
+`feed_jobs_fetched_total` counts only its survivors. `feed_raw_items_seen_total` and
+`feed_gate_rejected_total{gate="not_india"}` expose that boundary. The category gate and its
+`not_tech` reason were deleted on 2026-09-04. The current funnel reads
 
 ```
-raw_items_seen → gate_rejected{not_india|not_tech} → jobs_fetched → jobs_deduped → jobs_written
+raw_items_seen → gate_rejected{not_india} → jobs_fetched → jobs_deduped → jobs_written
               → jobs_deliverability{fresh|too_old|no_date} → jobs_delivered
 ```
 
@@ -115,7 +135,7 @@ metric with two possible values could never show.
 
 ### The cardinality law
 
-> **Label only BOUNDED enums** — `source`, `category`, `experience_band`, `reason`, `status`,
+> **Label only BOUNDED enums** — `source`, `platform`, `experience_band`, `reason`, `status`,
 > `stage`, `service`, `kind`. **Never** label `job_id`, `url`, `company`, `title`, or `user_id`.
 
 An unbounded label explodes the time-series count (and, in Loki, the stream count). This law is
@@ -213,6 +233,14 @@ Alerting ownership is **deliberately split** so a single failure doesn't double-
   (`time() - max by (source)(feed_source_last_success_timestamp_seconds) > 3*3600`) catches a
   source that's silently stalled without tripping the breaker.
 
+Mandatory-detail telemetry is bounded by provider/outcome only. Exact state gauges expose
+pending, leased, retry-wait, complete-with-experience, complete-checked-unstated, posting-gone,
+and freshness-expired counts. Additional gauges expose oldest open age, completed-within-five-
+minutes ratio, late-at-twenty-minutes ratio, rolling LinkedIn debts/page, and current phone-class
+allocations. Histograms provide completion latency (including p50/p95 queries); counters record
+schema/ingestion failures, freshness expiry, and actual LinkedIn-query/LinkedIn-detail/Naukri
+starts. No job identity, URL, title, or company is a metric label.
+
 The app fires on the trip; the Grafana rule is the cross-run backstop — the observability query
 doc is kept as the single source of truth for who owns which alert.
 
@@ -270,6 +298,10 @@ A log shipper that drops in silence is worse than none: the dashboard just looks
   always the largest, so that expression returns the right number whether or not a given build
   emits the `ats` label. This matters because the label has already been reverted off main once,
   and a panel that breaks on a rollback is a panel you stop trusting.
+- **Provider/work-lane state is now the primary health boundary.** One exact cached SQLite
+  snapshot replaces vanished label children and measures lateness from durable due-times, including
+  never-polled work. A parent adapter success cannot hide a broken sibling provider. See
+  [durable maintenance and provider observability](durable-maintenance-and-provider-observability.md).
 - **Pull endpoint, not Pushgateway.** The feed is long-lived, so scraping gives `up`/TTL for
   free; Pushgateway would throw those away and is meant for short jobs.
 - **Alloy over promtail, host-native.** Alloy reads container logs via the Docker API (driver-

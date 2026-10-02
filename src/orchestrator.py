@@ -21,7 +21,6 @@ from src.adapters.ats import AtsAdapter
 from src.adapters.jobspy import JobSpyAdapter
 from src.adapters.niche import NicheAdapter
 from src.adapters.workday import WorkdayAdapter
-from src.adapters.wellfound import WellfoundAdapter
 
 
 def _fresh() -> bool:
@@ -98,7 +97,7 @@ SOURCES: List[SourceSpec] = [
     # for LinkedIn/Naukri because those share a single mobile phone and are limited by that IP
     # rather than by time. See docs/jobspy-adapter-design.md.
     SourceSpec("jobspy", lambda b: JobSpyAdapter(max_targets=b),
-               _cfg("JOBSPY_TICK_MINUTES", 2.0), _cfg("JOBSPY_MAX_TARGETS_PER_TICK", 20), 60,
+               _cfg("JOBSPY_TICK_MINUTES", 2.0), _cfg("JOBSPY_MAX_TARGETS_PER_TICK", 21), 60,
                "JOBSPY_ENABLED", "JOBSPY_DELIVER"),
     # Naukri used to sit here as its own headed-browser source. It was REMOVED 2026-08-08:
     # `jobapi/v3/search` turned out to gate on a single computable header, so Naukri now runs
@@ -106,10 +105,6 @@ SOURCES: List[SourceSpec] = [
     # proxy pool and the tiering it never had here. Keeping both would have fetched Naukri twice
     # and cost a Chromium, an xvfb display and a second server for the privilege.
     #
-    # WIP browser sources. They keep a whole-run cadence until each is hardened and moved onto
-    # the queue (a target there is one listing page). `batch=None` means "adapter default".
-    SourceSpec("wellfound", lambda b: WellfoundAdapter(),
-               180.0, None, 100, "WELLFOUND_ENABLED", "WELLFOUND_DELIVER"),
 ]
 
 SOURCES_BY_NAME: Dict[str, SourceSpec] = {s.name: s for s in SOURCES}
@@ -166,8 +161,6 @@ def run_source(spec: SourceSpec, db=None) -> Optional[dict]:
             t1 = time.perf_counter()
             stats = pipeline.ingest(
                 raws,
-                source_scoped=getattr(adapter, "source_scoped", False),
-                extra_is_prose=getattr(adapter, "extra_is_prose", False),
                 needs_enrichment=getattr(adapter, "needs_enrichment", False),
                 deliverable=spec.deliver,
                 db=db,
@@ -183,7 +176,9 @@ def run_source(spec: SourceSpec, db=None) -> Optional[dict]:
             if callable(commit):
                 commit(stats)
 
-            db.record_source_health(spec.name, ok=True, counts=stats, **_breaker_kwargs())
+            run_outcome = getattr(adapter, "run_outcome", "success")
+            db.record_source_health(spec.name, ok=True, outcome=run_outcome,
+                                    counts=stats, **_breaker_kwargs())
             metrics.record_ingest(spec.name, stats)
             # An adapter that gates (ATS/Workday) counts what it READ itself, because by the
             # time we get here the rejected rows are gone. One that does not gate passes every
@@ -198,12 +193,13 @@ def run_source(spec: SourceSpec, db=None) -> Optional[dict]:
             fetched = stats.get("fetched", 0) or 0
             logger.info("Source run complete", extra={
                 "event": "source_run_complete", "service": "Orchestrator", "source": spec.name,
-                "outcome": "ok" if fetched else "empty",
+                "outcome": (run_outcome if run_outcome != "success"
+                            else ("ok" if fetched else "empty")),
                 "fetched": fetched, "per_platform": per_platform,
                 "candidates": stats.get("candidates"), "unique": stats.get("unique"),
                 "duplicates": stats.get("deduped"), "reposts": stats.get("reposts"),
                 "written": stats.get("written"), "dropped": stats.get("dropped"),
-                "per_category": stats.get("per_category"), "per_experience": stats.get("per_experience"),
+                "per_experience": stats.get("per_experience"),
                 "deliverable": spec.deliver, "fetch_ms": fetch_ms, "pipeline_ms": pipeline_ms,
             })
             if not fetched:

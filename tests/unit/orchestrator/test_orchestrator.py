@@ -6,7 +6,6 @@ from src.orchestrator import SourceSpec, run_source, run_all, enabled_sources
 
 
 class _FakeAdapter:
-    source_scoped = True
     needs_enrichment = False
 
     def __init__(self, raws=None, exc=None):
@@ -17,6 +16,10 @@ class _FakeAdapter:
         if self._exc:
             raise self._exc
         return self._raws
+
+
+class _DegradedAdapter(_FakeAdapter):
+    run_outcome = "degraded"
 
 
 def _spec(adapter, name="test", flag="X", deliver_flag="Y", batch=None):
@@ -37,7 +40,6 @@ def test_run_source_runs_pipeline_and_records_ok(mocker):
     assert stats["written"] == 3
     orchestrator.pipeline.ingest.assert_called_once()
     # pipeline got the adapter's flags
-    assert orchestrator.pipeline.ingest.call_args.kwargs["source_scoped"] is True
     assert orchestrator.pipeline.ingest.call_args.kwargs["needs_enrichment"] is False
     assert "deliverable" in orchestrator.pipeline.ingest.call_args.kwargs
     db.record_source_health.assert_called_once()
@@ -57,6 +59,19 @@ def test_run_source_isolates_failure(mocker):
     assert db.record_source_health.call_args.kwargs["ok"] is False
 
 
+def test_run_source_records_provider_degradation_without_adapter_failure(mocker):
+    db = MagicMock()
+    db.is_source_in_cooldown.return_value = False
+    mocker.patch.object(orchestrator.pipeline, "ingest",
+                        return_value={"written": 1, "candidates": 1, "dropped": {}})
+    stats = run_source(_spec(_DegradedAdapter(raws=[1])), db=db)
+    assert stats["written"] == 1
+    assert db.record_source_health.call_args.kwargs == {
+        "ok": True, "outcome": "degraded", "counts": stats,
+        **orchestrator._breaker_kwargs(),
+    }
+
+
 def test_enabled_sources_respects_config(mocker):
     for spec in orchestrator.SOURCES:
         mocker.patch.object(orchestrator.Config, spec.enabled_flag, False, create=True)
@@ -65,14 +80,15 @@ def test_enabled_sources_respects_config(mocker):
     assert [s.name for s in enabled_sources()] == ["niche"]
 
 
-def test_registry_has_all_five_sources():
+def test_legacy_registry_has_only_dispatcher_rollback_sources():
     # "naukri" was removed 2026-08-08: it stopped being a headed-browser source of its own and
     # moved inside the JobSpy tier, which already serves it alongside Indeed and LinkedIn.
-    assert {s.name for s in orchestrator.SOURCES} == {
-        "ats", "jobspy", "niche", "workday", "wellfound"}
+    # Wellfound is no longer a whole-source three-hour job. Its bounded page work exists only
+    # in the continuous dispatcher, so putting it here would create a duplicate fetch path.
+    assert {s.name for s in orchestrator.SOURCES} == {"ats", "jobspy", "niche", "workday"}
 
 
-def test_run_all_runs_only_enabled(mocker):
+def test_run_all_does_not_revive_dispatcher_only_wellfound(mocker):
     for spec in orchestrator.SOURCES:
         mocker.patch.object(orchestrator.Config, spec.enabled_flag, False, create=True)
     mocker.patch.object(orchestrator.Config, "WELLFOUND_ENABLED", True, create=True)
@@ -80,4 +96,4 @@ def test_run_all_runs_only_enabled(mocker):
 
     results = run_all(db=MagicMock())
 
-    assert list(results.keys()) == ["wellfound"]
+    assert results == {}

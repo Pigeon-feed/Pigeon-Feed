@@ -39,7 +39,7 @@ def stats():
         _raw("QA Engineer", "cutshort.io", None),                               # no_date
         _raw("DevOps Engineer", "lever.co", NOW - timedelta(hours=1)),          # fresh
     ]
-    return pipeline.ingest(raws, source_scoped=False, deliverable=True, db=_FakeDB(), now=NOW)
+    return pipeline.ingest(raws, deliverable=True, db=_FakeDB(), now=NOW)
 
 
 def test_stats_is_bson_encodable(stats):

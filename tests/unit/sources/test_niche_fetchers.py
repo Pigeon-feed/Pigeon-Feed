@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 import pytest
 from unittest.mock import patch
 
+from src.config import Config
 from src.sources import niche
 
 
@@ -184,6 +185,16 @@ class TestSeenCacheGate:
 # --------------------------------------------------------------------------- unstop
 
 class TestUnstopTarget:
+    def test_page_size_stays_at_30_until_a29_equivalence_gate(self, monkeypatch):
+        monkeypatch.setattr(Config, "NICHE_UNSTOP_PAGE_SIZE", 30, raising=False)
+        s = _Session([("per_page=30", _unstop_page([]))])
+        niche._unstop_page(s, "jobs", 1)
+
+    def test_page_size_100_is_an_explicit_post_gate_setting(self, monkeypatch):
+        monkeypatch.setattr(Config, "NICHE_UNSTOP_PAGE_SIZE", 100, raising=False)
+        s = _Session([("per_page=100", _unstop_page([]))])
+        niche._unstop_page(s, "jobs", 1)
+
     def test_rows_are_mapped(self):
         s = _Session([("unstop.com", _unstop_page([_unstop_row(1)], last_page=3))])
         rows, _d, meta = niche.fetch_target(s, _target("unstop", "jobs"), all_new)
@@ -198,12 +209,21 @@ class TestUnstopTarget:
         rows, _d, _m = niche.fetch_target(s, _target("unstop", "jobs"), all_new)
         assert rows[0]["published"] == "2026-07-29 00:38:24 GMT+0530"
 
-    def test_falls_back_to_updated_at_when_approved_missing(self):
+    def test_an_edit_cannot_replace_a_missing_publication_date(self):
         row = _unstop_row(1)
         row.pop("approved_date")
         s = _Session([("unstop.com", _unstop_page([row]))])
         rows, _d, _m = niche.fetch_target(s, _target("unstop", "jobs"), all_new)
-        assert rows[0]["published"] == "2026-07-29T00:38:24+05:30"
+        assert rows[0]["published"] is None
+        assert rows[0]["publication_precision"] == "unknown"
+        assert rows[0]["source_refreshed_at"] is not None
+
+    def test_a_posting_date_is_an_approved_fallback(self):
+        row = _unstop_row(1, approved_date=None, posting_date="2026-07-29")
+        s = _Session([("unstop.com", _unstop_page([row]))])
+        rows, _d, _m = niche.fetch_target(s, _target("unstop", "jobs"), all_new)
+        assert rows[0]["publication_precision"] == "day"
+        assert rows[0]["publication_provenance"] == "unstop.posting_date"
 
     def test_internships_are_entry_level(self):
         s = _Session([("unstop.com", _unstop_page([_unstop_row(1)]))])
@@ -216,12 +236,13 @@ class TestUnstopTarget:
         rows, _d, _m = niche.fetch_target(s, _target("unstop", "jobs"), all_new)
         assert rows[0]["location"] == "Remote"
 
-    def test_extra_carries_workfunction_and_skills(self):
+    def test_extra_keeps_workfunction_but_never_required_skill_tags(self):
         row = _unstop_row(1, workfunction=[{"name": "AI Engineering"}],
                           required_skills=[{"skill": "PyTorch"}])
         s = _Session([("unstop.com", _unstop_page([row]))])
         rows, _d, _m = niche.fetch_target(s, _target("unstop", "jobs"), all_new)
-        assert "AI Engineering" in rows[0]["extra"] and "PyTorch" in rows[0]["extra"]
+        assert rows[0]["extra"] == "AI Engineering"
+        assert "PyTorch" not in rows[0]["extra"]
 
     def test_malformed_rows_are_skipped_not_fatal(self):
         s = _Session([("unstop.com", _unstop_page([_unstop_row(1), "junk", None]))])
@@ -259,45 +280,64 @@ def _cutshort_html(jobs):
 
 
 def _cs_job(i=1, **kw):
-    d = {"headline": f"Python Developer {i}", "publicUrl": f"https://cutshort.io/job/x-{i}",
+    created = int(datetime.now(timezone.utc).timestamp())
+    d = {"_id": f"{created:08x}{i:016x}",
+         "headline": f"Python Developer {i}", "publicUrl": f"https://cutshort.io/job/x-{i}",
          "companyDetails": {"name": "Acme"}, "locations": ["Bangalore"],
-         "expRange": {"min": 2}, "allSkills": ["Python", "Django"]}
+         "expRange": {"min": 2}, "allSkills": ["Python", "Django"],
+         "jobFactSummary": {"postedDate": datetime.now(timezone.utc).isoformat()},
+         "sanitizedComment": "Build and operate Python APIs."}
     d.update(kw)
     return d
 
 
 class TestCutshortTarget:
-    def test_listing_rows_are_deferred_not_emitted(self):
-        """Cutshort's listing carries no date at all, and a job with no date can never pass the
-        delivery gate. It is held unresolved rather than ingested, because `add_jobs` upserts
-        with `$setOnInsert` -- a document written with a null date would keep that null forever,
-        so a date resolved on a later tick could never reach Mongo."""
-        s = _Session([("cutshort.io", _Resp(text=_cutshort_html([_cs_job(1)])))])
+    def test_blank_skill_is_the_generic_jobs_feed(self):
+        s = _Session([("cutshort.io", _Resp(payload={"jobs": []}))])
+        niche.fetch_target(s, _target("cutshort", "skill", ""), all_new)
+        assert "/backend-api/webpage/jobs/startup-jobs?page=1" in s.calls[-1]
+
+    def test_listing_json_emits_complete_two_clock_row(self):
+        s = _Session([("cutshort.io", _Resp(payload={"jobs": [_cs_job(1)]}))])
         rows, deferred, meta = niche.fetch_target(
             s, _target("cutshort", "skill", "python"), all_new)
-        assert rows == [], "nothing is emitted until the date is known"
-        assert len(deferred) == 1 and meta["new_rows"] == 1
-        h, url, payload = deferred[0]
-        assert h == niche._job_id(url)
-        assert json.loads(payload)["company"] == "Acme", "the parsed row travels with it"
+        assert deferred == [] and len(rows) == 1 and meta["new_rows"] == 1
+        assert rows[0]["source_created_at"] is not None
+        assert rows[0]["source_refreshed_at"] is not None
+        assert rows[0]["role_evidence_source"] == "cutshort_listing_json"
 
-    def test_a_skill_slug_never_spawns_a_page_two(self):
-        """?page=N does not paginate on Cutshort -- SSR always renders page 1."""
+    def test_skill_tags_never_enter_extra_or_role_evidence(self):
+        row = _cs_job(1, allSkills=["UI Design", "UX Design"],
+                      sanitizedComment="Responsibilities: Build Android services.")
+        s = _Session([("cutshort.io", _Resp(payload={"jobs": [row]}))])
+        rows, _deferred, _meta = niche.fetch_target(
+            s, _target("cutshort", "skill", "design"), all_new)
+        assert rows[0]["extra"] == ""
+        assert rows[0]["role_evidence_raw"] == "Responsibilities: Build Android services."
+
+    def test_a_full_fresh_json_page_continues(self):
         s = _Session([("cutshort.io",
-                       _Resp(text=_cutshort_html([_cs_job(i) for i in range(50)])))])
+                       _Resp(payload={"jobs": [_cs_job(i) for i in range(50)]}))])
         _r, _d, meta = niche.fetch_target(s, _target("cutshort", "skill", "python"), all_new)
-        assert meta["full_slate"] is False
+        assert meta["full_slate"] is True
 
     def test_zero_min_experience_is_entry_level(self):
         s = _Session([("cutshort.io",
-                       _Resp(text=_cutshort_html([_cs_job(1, expRange={"min": 0})])))])
-        _r, deferred, _m = niche.fetch_target(s, _target("cutshort", "skill", "python"), all_new)
-        assert json.loads(deferred[0][2])["exp"] == "Entry-level"
+                       _Resp(payload={"jobs": [_cs_job(1, expRange={"min": 0})]}))])
+        rows, deferred, _m = niche.fetch_target(s, _target("cutshort", "skill", "python"), all_new)
+        assert deferred == [] and rows[0]["exp"] == "Entry-level"
 
     def test_transport_failure_is_not_exhaustion(self):
         s = _Session([("cutshort.io", None)])
         _r, _d, meta = niche.fetch_target(s, _target("cutshort", "skill", "python"), all_new)
         assert meta["ok"] is False and meta["exhausted"] is False
+
+    def test_catalog_target_400_is_a_failure_not_healthy_exhaustion(self):
+        s = _Session([("cutshort.io", _Resp(status=400))])
+        _r, _d, meta = niche.fetch_target(
+            s, _target("cutshort", "skill", "python"), all_new)
+        assert meta["ok"] is False and meta["exhausted"] is False
+        assert meta["outcome"] == "terminal_400"
 
 
 class TestCutshortDateResolution:
@@ -380,6 +420,18 @@ class TestCutshortDateResolution:
 # --------------------------------------------------------------------------- internshala
 
 class TestInternshalaTarget:
+    def test_about_job_is_evidence_and_skill_chips_are_not_collected(self):
+        page = _cards(1, skills="UI Design UX Design").replace(
+            "We launched this product 2 weeks ago and now need help.",
+            "Responsibilities: Build Android services and maintain release pipelines.",
+        )
+        s = _Session([("internshala.com", _Resp(text=page))])
+        rows, _d, _m = niche.fetch_target(
+            s, _target("internshala", "jobs", "information-technology-jobs"), all_new)
+        assert rows[0]["extra"] == ""
+        assert "Build Android services" in rows[0]["role_evidence_raw"]
+        assert rows[0]["role_evidence_source"] == "internshala_about_job"
+
     def test_company_is_not_glued_to_the_title(self):
         """`.company-name, .company` returned the first DOM-order match of the UNION -- the
         outer `.company` container -- producing 'Full Stack DeveloperInfoware' for every card."""
@@ -444,6 +496,11 @@ class TestInternshalaTarget:
         niche.fetch_target(s, _target("internshala", "jobs", "it-jobs", page=1), all_new)
         assert s.calls[-1] == "https://internshala.com/jobs/it-jobs/"
 
+    def test_blank_slug_is_the_generic_country_feed_without_a_double_slash(self):
+        s = _Session([("internshala.com", _Resp(text=_cards(1)))])
+        niche.fetch_target(s, _target("internshala", "jobs", "", page=2), all_new)
+        assert s.calls[-1] == "https://internshala.com/jobs/page-2/"
+
 
 # --------------------------------------------------------------------------- seeding / policy
 
@@ -456,7 +513,9 @@ class TestSeedingAndOrdering:
         for c in niche.INTERNSHALA_INTERNSHIP_CATS:
             assert ("internshala", "internships", c) in got
         for sk in niche.CUTSHORT_SKILLS:
-            assert ("cutshort", "skill", sk) in got
+            canonical = niche.CUTSHORT_CANONICAL_REPLACEMENTS.get(sk, sk)
+            assert (("cutshort", "skill", canonical) in got or
+                    ("cutshort", "skill", f"{canonical}-jobs") in got)
 
     def test_seed_starts_at_page_one_only(self):
         assert all(s["page"] == 1 for s in niche.seed_specs()), \
@@ -479,8 +538,40 @@ class TestSeedingAndOrdering:
         assert niche.is_recency_ordered("internshala", "jobs") is False
         assert niche.is_recency_ordered("unstop", "jobs") is False
 
-    def test_cutshort_depth_is_one_page(self):
-        assert niche.max_pages_for("cutshort", "skill") == 1
+    def test_cutshort_json_has_a_bounded_pagination_rail(self):
+        assert niche.max_pages_for("cutshort", "skill") == 80
+
+    def test_cutshort_catalog_reader_requires_and_returns_the_complete_official_index(self):
+        broad = list(niche.CUTSHORT_BROAD_SLUGS)
+
+        def response(url):
+            page = int(url.split("page=")[1].split("&")[0])
+            values = broad + [f"family-{i}-jobs" for i in range(18)]
+            rows = [{"slug": value} for value in values[(page - 1) * 18:page * 18]]
+            return _Resp({"data": rows, "pageCount": 2})
+
+        session = _Session([("backend-api/webpage/jobs", response)])
+        slugs, fingerprint = niche.fetch_cutshort_catalog(
+            session, page_size=18, minimum=18)
+        assert len(slugs) == 36 and len(session.calls) == 2
+        assert all(slug.endswith("-jobs") for slug in slugs)
+        assert len(fingerprint) == 64
+
+    def test_cutshort_catalog_accepts_the_official_mainlink_field(self):
+        payload = {"rows": [
+            {"mainlink": "https://cutshort.io/jobs/python-jobs?ref=catalog"},
+            {"mainlink": "/jobs/legal-jobs/"},
+        ]}
+        assert set(niche._cutshort_catalog_rows(payload)) == {"python-jobs", "legal-jobs"}
+
+    def test_cutshort_seed_filters_residuals_to_last_known_good_catalog(self):
+        catalog = list(niche.CUTSHORT_BROAD_SLUGS) + ["python-jobs"]
+        rows = [row for row in niche.seed_specs(cutshort_catalog=catalog)
+                if row["source"] == "cutshort"]
+        assert {row["slug"] for row in rows if row["query_kind"] == "broad_backbone"} == \
+            set(niche.CUTSHORT_BROAD_SLUGS)
+        assert {row["slug"] for row in rows if row["query_kind"] == "residual_control"} == \
+            {"python"}
 
 
 class TestNoFallbackSlugsAreShipped:
@@ -515,3 +606,43 @@ class TestNoFallbackSlugsAreShipped:
         for name in ("INTERNSHALA_CATS", "INTERNSHALA_INTERNSHIP_CATS", "CUTSHORT_SKILLS"):
             lst = getattr(niche, name)
             assert len(lst) == len(set(lst)), f"{name} has a duplicate"
+
+
+# --------------------------------------------------------------------------- listing archive hook
+class TestEveryItemIsArchived:
+    def test_unstop_items_the_seen_cache_already_knows(self, archive_spool):
+        vendor = [_unstop_row(1), _unstop_row(2)]
+        s = _Session([("unstop.com", _unstop_page(vendor))])
+        rows, _deferred, _meta = niche.fetch_target(s, _target("unstop", "jobs"), none_new)
+        assert rows == []
+        stored = archive_spool.rows()
+        assert [row["item"] for row in stored] == vendor
+        assert stored[0]["source"] == "unstop.com" and stored[0]["board"] == "unstop:jobs"
+
+    def test_internshala_cards_are_stored_once_by_their_link(self, archive_spool):
+        s = _Session([("internshala.com", _Resp(text=_cards(5)))])
+        niche.fetch_target(s, _target("internshala", "jobs", "it-jobs"), none_new)
+        stored = archive_spool.rows()
+        assert [row["item"]["url"] for row in stored] == [
+            f"https://internshala.com/job/detail/x-{i}" for i in range(5)]
+        assert stored[0]["item"]["company"] == "Infoware"
+        assert stored[0]["source"] == "internshala.com"
+
+    def test_a_known_internshala_page_is_not_parsed_for_the_archive(self, archive_spool):
+        """Field extraction is the costly half of an HTML page (115 ms against 3 ms for the
+        links). The archive must not bring that cost back on every sweep of a known page."""
+        s = _Session([("internshala.com", _Resp(text=_cards(5)))])
+        target = _target("internshala", "jobs", "it-jobs")
+        niche.fetch_target(s, target, none_new)
+        with patch("src.sources.niche._internshala_card") as parse:
+            niche.fetch_target(s, target, none_new)
+        parse.assert_not_called()
+        assert len(archive_spool.rows()) == 5
+
+    def test_a_new_card_is_parsed_once_for_both_the_archive_and_the_feed(self, archive_spool):
+        s = _Session([("internshala.com", _Resp(text=_cards(3)))])
+        with patch("src.sources.niche._internshala_card",
+                   wraps=niche._internshala_card) as parse:
+            rows, _deferred, _meta = niche.fetch_target(
+                s, _target("internshala", "jobs", "it-jobs"), all_new)
+        assert len(rows) == 3 and parse.call_count == 3

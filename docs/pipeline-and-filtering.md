@@ -1,14 +1,23 @@
 # Pipeline & filtering
 
+> **Current-state correction (2026-09-05):** the job-category classifier and the non-tech
+> category drop were deleted on 2026-09-04. The current corpus is multi-domain. The long
+> categorization material later on this page is retained only as a historical failure analysis;
+> it is not the active pipeline or the planned matching design.
+
 The ingest pipeline ([`src/pipeline/pipeline.py`](../src/pipeline/pipeline.py)) is the
 **single writer** of the `jobs` collection. It consumes `[RawJob]` from any structured adapter
 and runs a uniform gauntlet, then hands off to the delivery worker via `jobs.status`. It never
 pushes to the bot.
 
+The active location, publication-time, source-identity, revision, and cheap-gate contracts are
+documented in [job truth contracts](job-truth-contracts.md). Those contracts supersede the older
+URL/company-title assumptions retained in historical sections below.
+
 > **Two ingestion paths of different rigor.** Structured adapters (ATS/Workday/JobSpy/…) go
 > through `pipeline.ingest()` — the full gauntlet below. The **RSS path does NOT**: the RSS
 > discoverer writes `status="pending"` jobs straight to Mongo via `db.add_jobs`, and the
-> enrichment worker later fills them in (Jina + Groq + embed) and flips them to `processed`
+> enrichment worker later fills them in (Jina + Groq structured fields) and flips them to `processed`
 > without ever calling `pipeline.ingest()`. See [architecture](./architecture.md#the-rss--enrichment-path).
 
 ---
@@ -17,34 +26,43 @@ pushes to the bot.
 
 For each `RawJob`, in order:
 
-1. **Skip empties / within-batch URL dupes.** No URL or no title → skipped; a URL already
-   seen this batch → skipped.
-2. **Classify** (`categorize.classify_category`). Returns one of 8 tech categories, or `None`
-   to **drop as non-tech** (counted `dropped.nontech`). See [Categorization](#categorization).
-3. **Scam reject** (`ghost.hard_reject`). The **only hard drop** — outright scams (fees /
+1. **Build cheap truth facts.** Validate title/URL, derive `job-location/v1`, source-specific
+   freshness, exact source-listing identity, and a summary fingerprint.
+2. **Bulk novelty/applicability decision.** One source-listing read identifies terminal location,
+   date, identity, unchanged-poll, and evidence-backed repeat-campaign outcomes before expensive
+   normalization.
+3. **Scam reject** (`ghost.hard_reject`). The **only content hard drop** — outright scams (fees /
    deposits / WhatsApp-only / MLM / "selected without interview" / paid "typing" jobs). Counted
    `dropped.scam`.
 4. **Quality tier** (`quality.quality_tier`). A source-trust *label* only: `verified_ats` (came
    straight from a company ATS) or `likely_real` (everything else). Not a filter — nothing is
    dropped here.
-5. **Build `JobSchema`** (`to_schema`). Normalizes location/experience, sets `status`
+5. **Build `JobSchema`** (`to_schema`). Normalizes experience and job type, extracts bounded role
+   evidence, and writes the already-resolved identity/location/freshness facts. It sets `status`
    (`pending` if the source needs enrichment, else `processed`), `expireAt` (now + 10 days),
    `delivered` (`True` when the source is ingest-only, so the delivery worker skips it), and
    `dedup_key`.
-6. **Gap-aware ledger dedup** (`db.dedup_and_ledger`). Collapses cross-posts and drops
-   continuous reposts. See [Dedup](#dedup--the-gap-aware-ledger).
-7. **Bulk write** the survivors (`db.add_jobs`, `$setOnInsert` upsert by `_id`).
+6. **Exact identity/campaign handling.** Stable listing edits update one document; only
+   evidence-backed campaigns share a delivery identity. Company + title never deletes a job.
+7. **Disposition-aware write** (`db.add_jobs`). New durable rows, stored revisions, and same-ID
+   returns after the 45-day absence are distinct outcomes. A revision preserves delivery state and
+   cannot enter immediate delivery. A return uses one persistent, retryable episode transition.
+8. **Durable handoff.** Only genuinely inserted or newly elected episode rows that are still fresh
+   and applicable to the source are submitted to the non-blocking pusher. One bounded Mongo read
+   enforces that every handed-off ID still exists; the sweep remains the recovery authority.
 
-It returns and logs a canonical `pipeline_ingest_complete` event: `fetched`, `candidates`,
-`deduped`, `written`, `reposts`, `dropped_nontech`, `dropped_scam`, `per_category`,
-`per_experience`.
+It returns and logs a canonical `pipeline_ingest_complete` event including `fetched`,
+`candidates`, `deduped`, `written`, `reposts`, `dropped_scam`, embedding counts, and
+`per_experience`. Category and embedding counters belong only to historical logs.
 
 ### The filtering philosophy
 
-- **Corpus = recall-maximal; delivery = precision-maximal.** The pipeline keeps almost
-  everything tech (a vague or unknown role is *kept and ranked later*, not rejected). The only
-  thing thrown away at write time is a scam. Precision — which jobs a given user actually sees —
-  is the bot's job (per-user category/quality/volume matching).
+- **Corpus = recall-maximal; delivery = precision-maximal.** The pipeline keeps legitimate jobs
+  from every domain. A vague or unknown role is kept for later evaluation, not silently forced
+  into a category. Role relevance and user applicability are the bot's job.
+- **Precision is not a quota.** The bot may reject an irrelevant or inapplicable job, but once a
+  job passes those gates it must be delivered. There is no daily cap, top-K, percentile quota,
+  or diminishing bar.
 - **Scam is the only hard drop.** The 12-signal ghost filter and the
   `verified/likely/low/ghost` scheme were **deleted** as brittle (see
   [decisions-log](./decisions-log.md)). Repost/age-laundering moved to the `seen_jobs` ledger;
@@ -52,7 +70,13 @@ It returns and logs a canonical `pipeline_ingest_complete` event: `fetched`, `ca
 
 ---
 
-## Categorization
+## Historical categorization — deleted 2026-09-04
+
+> Everything in this section records the old technology-only classifier, its production audit,
+> and why it was removed. Do not use these category rules for ingestion, matching, query design,
+> or evaluation. The accepted replacement is described in
+> [multi-domain source expansion](multi-domain-source-expansion-plan.md) and the bot's
+> [personalization implementation plan](https://github.com/Pigeon-feed/pigeon-bot-service/blob/main/docs/personalization-implementation-plan.md).
 
 [`src/pipeline/categorize.py`](../src/pipeline/categorize.py). `classify_category(title, extra,
 source_scoped)` is **fail-safe toward keeping tech**, in strict order:
@@ -177,9 +201,8 @@ a prose-only job — and so does the only real user feedback in the data: apply-
 **869 jobs (2.21%) newly dropped, 84% of them confirmed non-software** by the independent
 lexicon; 28 re-bucketed; 28 newly kept; hand-reviewed false drops ≈ 10 titles. Replayed over
 the real deliveries that is **1,019 fewer pushes** and **45% of the visible noise** removed.
-All 2,290 tests pass; the pinned cases are in
-[`tests/unit/pipeline/test_category_prod_audit.py`](../tests/unit/pipeline/test_category_prod_audit.py),
-every title in it a real production row.
+At that historical point all 2,290 tests passed and the production cases were pinned in a
+category audit test. That test was removed with the classifier on 2026-09-04.
 
 Cause 4 ships **behind `CATEGORY_PROSE_STRICT`, default OFF**, because it cannot be measured
 offline: `extra` is only the first 400 characters of the description, which is often company
@@ -306,36 +329,50 @@ Two guards came with them, because widening a matcher widens its false positives
 Measured over the same 1,329 descriptions: coverage **63.0% → 66.7%**, 53 requirements newly
 found, 50 minimums corrected downward, 4 lost (three of them a company's age: 30+, 30+, 26+).
 
-**Provenance is now recorded.** `JobSchema.experience_source` says where the number came from:
-`jd` · `structured` (a board's own numeric range, e.g. Naukri) · `board_label` · `title` ·
-`None`. A `title` value is a placeholder, not an answer — it also marks the row
+**Canonical provenance is now recorded.** `experience_contract.py` writes the untouched bounded
+claim, exact fractional-year minimum/maximum, required/preferred semantics, zero/conflict/hard-max
+flags, and one of `jd_numeric` · `structured_numeric` · `board_label` · `derived_context` ·
+`title` · `unknown`. Missing provenance is `unknown`, never an assumed JD claim. A `title` value
+is a placeholder, not an answer — it also marks the row
 `detail_status="pending"` so the repair sweep revisits it, which it never did before (the old
 condition required an *empty* experience, so a title guess counted as settled).
+
+The bot receives these fields unchanged. Only `jd_numeric` and `structured_numeric` may hard-gate
+as employer numbers or appear on the card. Board labels and internship/fresher context remain
+separate evidence classes and cannot silently turn into numeric years.
 
 ---
 
 ## Dedup — the gap-aware ledger
 
-`dedup_key(title, company, location)` ([`ghost.py`](../src/pipeline/ghost.py)) normalizes away
-city/seniority/req-id/years so the same role cross-posted across boards maps to one key —
-**but keys on location too**, so the same role in different cities stays separately deliverable.
+`dedup_key(title, company, location)` is retained as a legacy/shadow candidate key only. Active
+identity comes from the native source listing, optional authoritative employer opening, and the
+high-precision campaign contract in [`identity.py`](../src/pipeline/identity.py).
 
 `db.dedup_and_ledger(schemas)` ([`db.py`](../src/database/db.py)) then:
 
-1. **Within-batch collapse** by key, preferring an **ATS-sourced** member on a collision (so an
-   Indeed repost of a Lever job doesn't win over the direct ATS posting).
-2. Look up each surviving key in the `seen_jobs` ledger.
-3. A key **last seen within `LEDGER_GAP_DAYS`** (default 21) → **drop** as a continuous repost
+1. **Within-batch collapse** by exact source listing (legacy documents may still use the fuzzy key).
+2. Look up each surviving key's delivery clock on its listing-memory row (the former `seen_jobs`
+   collection, merged into the SQLite listing memory on 2026-09-30).
+3. A delivery-eligible key **last seen within `LEDGER_GAP_DAYS`** (default 45) → suppress the
+   same activity cycle;
    we already delivered. A key unseen, or last seen **after a longer gap** → **survivor**
    (new, or a new hiring cycle → treated as fresh, *not* demoted).
-4. Record `{last_seen, first_seen, repost_count}` for every key seen this run (best-effort).
+4. After the job write succeeds, advance the delivery clock for rows that were delivery-eligible
+   (best-effort).
 
-The ledger has its own TTL (`SEEN_TTL_DAYS`, default 60) so a key not seen for that long is
+The clock lives on the listing row, which a stored listing keeps for `SOURCE_LISTING_TTL_DAYS`
+(60) after it was last seen, so a key not seen for that long is
 forgotten and its next appearance counts as new. See [data-model](./data-model.md).
 
 ---
 
-## Embedding
+## Historical local embedding design (retired 2026-09-10)
+
+Everything in this section through the retry-sweep discussion is retained only as the measurement
+record for the removed BGE path. `src/pipeline/embed.py`, fastembed/ONNX dependencies, model
+preload/cache, vector schema fields, and inline calls no longer exist. The active pipeline is the
+seven-stage gauntlet above and the bot owns hosted semantic inference.
 
 Jobs are embedded **inline, on the ingest path, before the Mongo write**
 ([`embed_schemas_inline`](../src/pipeline/embed.py)). `pipeline.ingest` runs it between the
@@ -475,12 +512,11 @@ and be stale the moment extraction filled the fields in. (`RSS_ENABLED=0` today.
 - **Recall corpus, precision delivery.** A vague role is *ranked, not rejected* — the feed's job
   is to have the job at all; the bot decides who sees it. Over-filtering here is unrecoverable
   (the job is gone); over-keeping is cheap (TTL + the bot's per-user gate).
-- **India gate at the adapter, not the pipeline.** Applying it globally in the pipeline would
-  wrongly drop India-native "Remote" postings. Only the *global* boards (ATS/Workday) need the
-  gate, and they apply it at fetch. This is a deliberate seam.
+- **One India verdict.** Adapters pass source evidence and may cheaply reject only an explicit
+  `ineligible` result. `location_contract.py` owns the authoritative tri-state decision; unknown
+  global rows remain non-deliverable rather than being guessed into India.
 - **Word-bounded regex everywhere.** The `.net`/`intern`/airport-code bug family (substring
   matches producing false positives) is guarded by boundary-anchored patterns and normalized
   keyword matching. An agent must not "simplify" these into substring checks.
-- **`dedup_key` includes location.** A multi-location role is genuinely multiple opportunities;
-  collapsing them would hide jobs. Cross-posts of the *same* (company, role, location) still
-  collapse.
+- **Location is evidence, not identity.** A single opening can have many cities and two separate
+  requisitions can share one city. Native listing/requisition evidence owns identity.

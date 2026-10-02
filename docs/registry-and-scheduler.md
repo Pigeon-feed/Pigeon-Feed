@@ -4,10 +4,16 @@ The feed polls tens of thousands of ATS/Workday boards. It does this without ham
 shared M0 Atlas cluster and without a thundering-herd of due boards, via a **two-store model**
 plus a **Hybrid Priority Scheduler (HPS)**.
 
+This page describes the ATS/Workday board registry that exists today. The accepted multi-domain
+work extends the same principles to JobSpy/niche query targets without forcing all schedulers into
+one table. See [multi-domain-source-expansion-plan](multi-domain-source-expansion-plan.md).
+
 Files: [`src/registry/db.py`](../src/registry/db.py) (SQLite connection + schema),
 [`src/registry/boards.py`](../src/registry/boards.py) (operations: due reads, batched writes,
 bootstrap, reconcile), [`src/registry/tiering.py`](../src/registry/tiering.py) (the pure HPS
-logic).
+logic), [`src/registry/outcomes.py`](../src/registry/outcomes.py) (typed result vocabulary),
+[`src/registry/health.py`](../src/registry/health.py) (bounded provider/device health), and
+[`src/registry/catalogs.py`](../src/registry/catalogs.py) (startup manifest adoption).
 
 ---
 
@@ -15,9 +21,9 @@ logic).
 
 | | Mongo catalog (`ats_boards` / `workday_boards`) | SQLite engine (`data/registry.db`) |
 |---|---|---|
-| Role | Durable **identity** + `has_india` signal | Hot **poll state** (`next_poll_at`, tier, failures, etag) |
+| Role | Durable **identity** + catalog membership | Hot board/listing/detail/scan/maintenance state and leases |
 | Survives box wipe? | Yes | No (re-bootstraps from catalog) |
-| Written by | BigQuery / Common Crawl tools, from a laptop | The scheduler's board ticks only |
+| Written by | BigQuery / Common Crawl tools, from a laptop | Continuous dispatcher, registry reconciliation, and durable maintenance |
 | On the Atlas connection cap? | Yes (rarely touched) | **No** — off-cluster entirely |
 | Direction | Read-only *input* to the registry | Never writes back to Mongo |
 
@@ -30,12 +36,12 @@ thousands of `next_poll_at` updates per hour off the free-tier cluster.
 > redeploy without it wipes the schedule; the box then re-bootstraps from the catalog (safe,
 > but re-warms the whole poll schedule). See [ci-cd-and-deploy](./ci-cd-and-deploy.md).
 
-**Concurrency model.** SQLite is single-writer, so a process-wide `RLock` serializes *all*
-registry access (reads included). This is contention-free because the registry is touched only
-by the scheduler's board ticks — `get_due_boards` before a fetch pool, `record_board_results`
-after. The fetch-pool threads do network I/O only, never touch the DB. Timestamps are Unix
-epoch seconds so the due query `WHERE is_active=1 AND next_poll_at <= :now` is a single indexed
-comparison (`ix_ats_due` / `ix_wd_due`).
+**Concurrency model.** SQLite is single-writer, so a process-wide `RLock` serializes registry
+transactions. The continuous dispatcher makes short atomic claims before network I/O and short
+completion/retry writes afterwards; workers never hold the SQLite lock across a request. Detail,
+scan-generation, provider-health, rate-token, and maintenance leases use the same rule. Timestamps
+are Unix epoch seconds so a due query such as
+`WHERE is_active=1 AND next_poll_at <= :now` remains one indexed comparison.
 
 ---
 
@@ -70,36 +76,25 @@ Plus two special queues that HPS never returns directly:
 
 - **`new`** — a probation board: gets a one-shot fast (`POLL_NEW_H` = 3h) check; HPS assigns its
   real queue after the first scrape.
-- **`dormant`** — alive but yields no India jobs. Re-checked rarely (`POLL_DORMANT_H` = 7d) so
-  tens of thousands of dead-for-India boards don't consume the daily poll budget.
+- **`dormant`** — alive but yields no India jobs. Re-observed within 20h so a newly opened job
+  still has time for retry, ingestion, matching, and delivery inside the 24h freshness window.
+  Jitter is one-sided: it may spread work earlier, never later than the deadline.
 
-### Axis 2 — failure backoff
+### Axis 2 — typed outcome and health state
 
-On a fetch error: increment `consecutive_failures`, back `next_poll_at` off, and **deactivate**
-the board (`is_active=0`) once failures reach `POLL_MAX_BOARD_FAILURES` (default 8). A later
-success resets the streak.
+Every board/query records one of `changed`, `empty`, `not_modified`, `partial`, `failed`, or
+`deferred`. `deferred` means no request was made and therefore does not advance the attempt or
+failure clock. Complete query successes advance the coverage watermark. Failures follow the
+bounded 5m → 20m → 1h → 6h → 12h → 20h retry ladder; 429 honors a later `Retry-After`; a first
+404/410 is confirmed after about 6h and then observed weekly. Configuration failures are
+quarantined until a new catalog generation releases them.
 
-**How far it backs off depends on WHY it failed**, and that distinction is load-bearing.
-`src/registry/pacing.py` owns one policy for both queues (this one and the listing queue):
-
-| outcome | means | backoff |
-|---|---|---|
-| `ok` | answered — rows or a healthy empty | normal cadence, the tier controller takes it |
-| `blocked` | the board refused us (429/403/406/captcha) | own cadence × 2^(n−1), **clamped to the daily floor** |
-| `transport` | we never reached it — timeout, dead proxy, DNS, TLS | same |
-| `broken` | our config, or the site's shape changed | floor × 2^(n−1), may exceed the floor; also alerts |
-
-The first failure therefore costs exactly **one normal cycle**, not double one, and only
-`broken` — the outcome that pages a human and will not fix itself — is allowed to sleep past the
-daily sweep. A caller that can only say `ok=False` paces as `transport`: the forgiving direction,
-on purpose.
-
-**Why it is written down this carefully.** On 2026-08-29 python-jobspy raised a ten-second
-`ReadTimeout` against `apis.indeed.com`. The source called it `broken`, and the listing queue
-computed its backoff from the *floor* tier and doubled it — so the first failure of an hourly
-Indeed target parked it for **48 hours**. Indeed recovered within minutes; the feed came back
-exactly 48h later, on our timer. ~34 hours of Indeed went missing because the queue was asleep,
-not because the board was down, and nothing said so: every log line read "healthy".
+Fetch health never writes `is_active=0`. Membership belongs only to the provider catalog or an
+explicit admin decision. Provider health is stored separately in `health_scopes`. The latest
+observation per target is retained for a bounded five-minute evidence window, allowing the
+one-unit dispatcher to prove a provider-wide schema/policy/transient failure across distinct
+targets without letting one unlucky target open the breaker. A LinkedIn failure therefore cannot
+pause healthy Indeed work in the same adapter.
 
 ### The single `next_poll_at` epoch
 
@@ -121,7 +116,7 @@ is stored for observability; the epoch is what's authoritative.
 When a scrape yields no India jobs (`apply_result`, empty branch): increment
 `probation_checks`. If the board had India recently (within 7d) it stays warm (HPS decays it).
 Otherwise, after `POLL_PROBATION_CHECKS` (default 3) sustained empties — or if it's a
-never-India probation board that's exhausted its window — it goes **`dormant`** (7-day
+never-India probation board that's exhausted its window — it goes **`dormant`** (at most 20-hour
 re-check). A board that had India long ago but not recently is let decay toward floor rather
 than aggressively re-probed. Any India job at all resets `probation_checks` and re-tiers it
 into a live queue.
@@ -162,14 +157,24 @@ frequency first.
 
 `main.py` wires two operations, both gated on the source being enabled:
 
-### Bootstrap (`bootstrap_from_mongo`)
+### Bootstrap and deliberate cold recovery (`bootstrap_from_mongo`)
 
-Runs at startup. **No-op if the table is already populated** — so it never clobbers live poll
-state; it only fills an empty registry (fresh box / wiped volume). Maps each catalog doc to a
-SQLite row: a board Mongo already knows has India is seeded into its right tier; a board Mongo
-checked and saw *no* India is seeded **`dormant`** (not aggressive `new` probation — that's for
-never-checked boards), so the first sweep prioritizes boards that actually yield India jobs. It
-stamps a baseline catalog fingerprint so the first reconcile no-ops.
+Runs at startup and is a no-op when the table is populated. An empty production table with a
+non-empty catalog raises `cold_registry_detected` unless the one-shot
+`REGISTRY_ALLOW_COLD_RECOVERY=1` authorization is present. Authorized recovery streams catalog
+rows into SQLite in batches of 500, treats legacy negative `has_india` as unknown, preserves
+catalog-inactive rows, clears old validators, and releases active first visits deterministically
+at 1,800/hour. First visits are interleaved by upstream host (ATS vendor, or Workday host): a
+vendor's k-th of n boards is due at k/n of the recovery window. Before 2026-09-26 they were released
+in `_id` order, so the first ~3,900 due boards were all Ashby (`as:*`) and every other vendor waited
+behind one host's in-flight limit. Each bounded ATS board claim reserves at least 25% of its slots for ordinary
+productive/retry work rather than allowing recovery to monopolize the lane. At 43,201 active ATS
+boards the projected first sweep exceeds 24 hours and
+recovery fails visibly instead of stretching the freshness promise. An `in_progress` marker makes
+an interrupted bootstrap resumable.
+
+A versioned India-classification change uses the same bounded recovery lane once. Complete
+observations clear `recovery_pending`; ordinary restarts preserve the exact learned schedule.
 
 ### Reconcile (`reconcile_from_mongo`)
 
@@ -184,22 +189,74 @@ refresh** (which updates Mongo from a laptop) reach the running server with **no
 - **On change:** ADD boards new in Mongo (as `new` probation, first poll spread across
   `REGISTRY_SEED_SPREAD_H` so a big batch doesn't all come due at once), RETIRE boards dropped
   from Mongo (`is_active=0`), and LEAVE existing boards' polling state untouched.
+- **Capacity admission before mutation.** An ATS candidate with more than 43,200 active boards is
+  rejected before inserts, reactivations, retirements, identity updates, or fingerprint writes.
+  The retained SQLite schedule therefore remains the exact last-known-good generation and the
+  unchanged rejected fingerprint is reconsidered on the next durable reconciliation. This is the
+  same 24-hour/1,800-first-visits-per-hour boundary used by deliberate cold recovery. Workday is
+  not assigned an invented board-count limit; it remains governed by the shared dispatcher.
 - **Truncation guard.** Retirement is skipped if the catalog looks truncated (< 50% of the
   known board count) — a half-written import can't nuke the registry.
 
 > **A recurring full migration is explicitly rejected.** The sync is event-driven
 > (bootstrap-if-empty + fingerprint-gated reconcile), not a periodic "re-import everything."
 > There is also an `upsert_seed` path for direct BigQuery seed rows that preserves polling state
-> and reactivates a failure-deactivated board when discovery re-sees it (an aliveness signal).
+> and releases a configuration quarantine when a changed catalog reasserts the board.
+
+### Workday case duplicates
+
+The Workday catalog can hold one career site under several letter cases (release soak: 49 of 176
+rows, for example `amgen/Careers` and `amgen/careers`). Workday serves both paths, so every copy
+was polled and walked separately. `dedupe_workday_case_duplicates()` keeps one active board per
+(host, tenant, site) compared case-insensitively: an already-active board first, then the latest
+success, then the most India jobs. The others become `is_active=0, last_status='duplicate'`; they
+are never deleted. It runs after bootstrap and on every reconcile, including an unchanged catalog,
+and reconcile never re-activates a `duplicate` row. If the kept board is retired, a duplicate
+takes over with a recovery visit, so the career site is not lost.
+
+### Code-defined provider manifests
+
+Niche, JobSpy, and Wellfound catalogs are adopted before their first target is claimed and then
+reconciled on a durable six-hour boundary.
+Each real provider has its own minimum size, required query kinds, version, fingerprint, and
+generation in `provider_catalogs`. Adoption is atomic. An unchanged version is a zero-write
+no-op; the same version with different contents is rejected; an invalid candidate retains that
+provider's last-known-good generation without blocking other providers. Adapter hot paths only
+claim work and record results—they never add or retire catalog members.
+
+### Aggregator scan generations
+
+Paginated aggregators share the durable state machine in
+[`registry/scans.py`](../src/registry/scans.py). Only page one/cursor zero remains a recurring
+catalog target. When it becomes due, the registry creates one non-overlapping generation and one
+work row. Each successful full page replaces that row with the next provider-specific continuation;
+a short/empty page closes the generation. A process death resumes from the lease instead of
+restarting the whole query or independently scheduling every deep page.
+
+The contract currently covers LinkedIn, Indeed, Naukri, Internshala, Unstop, Cutshort, and
+Wellfound. Wellfound uses separate broad-India and official-role lanes over the same generation
+state, with weighted 5:1 service and one request start every 30 seconds. It is
+claimed by the [continuous dispatcher](continuous-source-dispatcher.md). Failed continuations back
+off independently and end in an explicit incomplete terminal state after the bounded attempt rail.
+The next recurring due time remains anchored to the root's intended cadence, not completion time,
+so slow work is visible as overdue rather than silently drifting its schedule.
+
+### Durable maintenance schedules
+
+Six-hour and daily housekeeping no longer belong to APScheduler's process-relative clock. The
+`maintenance_tasks` table holds the anchored due boundary, success history, bounded failure retry,
+and fenced short lease. One 30-second low-priority pump runs at most one due task; missed pump ticks
+or deploys cannot erase debt. Catalog adoption and the first exact metrics snapshot remain
+boot-critical. Full contract: [durable maintenance and provider observability](durable-maintenance-and-provider-observability.md).
 
 ---
 
 ## Design decisions & rationale
 
-- **Two stores because M0 is the constraint.** The hot poll loop would blow the free-tier Atlas
+- **Two stores because M0 is the constraint.** The hot work loop would blow the free-tier Atlas
   connection cap; SQLite absorbs it locally. Mongo keeps only durable identity, so a box wipe
   loses nothing that can't be re-bootstrapped. The registry is ~25 MB — *not* the M0 strain (the
-  `jobs` embeddings × TTL are — see [data-model](./data-model.md)).
+  retained job documents and their indexes are — see [data-model](./data-model.md)).
 - **One `next_poll_at`, one due-query.** Collapsing both scheduling axes into a single indexed
   epoch keeps the scheduler dumb and cheap — no in-memory priority structures to get out of sync
   ("strong seams, dumb fillings").
@@ -207,10 +264,15 @@ refresh** (which updates Mongo from a laptop) reach the running server with **no
   3-live-queues + probation/dormant because it reacts to *observed India-hiring behavior* (did
   this board actually post India-tech jobs recently?) rather than a static schedule. See
   [decisions-log](./decisions-log.md).
-- **Discovery is recall-first; the registry prunes.** Discovery grabs every board with no geo/
-  rank hard-filter; the `is_india` job filter + the dormant tier retire the ones that never
-  yield India jobs. A useless board costs one 7-day re-check, not a per-cycle poll.
+- **Discovery is recall-first; cadence adapts without deleting membership.** Discovery grabs
+  every board with no geo/rank hard-filter; the `is_india` job filter plus the dormant tier keep
+  quiet boards cheap while still observing them before the freshness deadline.
 - **Deterministic jitter + spread offsets.** A bulk seed of 50k boards must not create a
   synchronized poll spike. md5-keyed determinism means the spread survives process restarts.
 - **Fingerprint-gated reconcile.** Diffing the whole catalog every 6h would be wasteful when it
   changes ~quarterly. The version stamp makes the common case a no-op.
+- **Query vocabularies have the same warm-state guarantee.** Provider manifests perform
+  idempotent add/preserve/retire reconciliation without resetting target cadence/history.
+- **Capacity is part of coverage correctness.** A role query that remains overdue beyond the
+  freshness SLA is not real coverage. Query scheduling will measure marginal unique yield, role
+  supply gaps, request/proxy cost, and queue lag rather than instantiate every role × city pair.

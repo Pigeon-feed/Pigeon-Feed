@@ -104,7 +104,6 @@ async def test_process_single_entry_creates_valid_jobschema(parser, feed, entry)
     assert isinstance(result, JobSchema)
     assert result.status == "pending"
     assert result.source == "lever"
-    assert result.category == "engineering"
     assert result.published_time.year == 2024
 
 

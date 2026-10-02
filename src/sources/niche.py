@@ -30,13 +30,21 @@ import json
 import time
 import random
 import hashlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from src.config import Config, logger
-from src.pipeline import precision
-from src.pipeline.ghost import parse_relative_date, parse_relative_date_precise
-from src.registry import pacing
-from src.sources.jobspy import REFUSAL_STATUSES as _REFUSAL_STATUSES, verdict_for_exception
+from src.pipeline.ghost import parse_relative_date
+from src.pipeline.freshness import precision_from_source_value
+from src.sources.http_limits import ensure_bounded, ResponseTooLarge
+from src.sources.query_vocabulary import (
+    CUTSHORT_ROLE_PROBES, INTERNSHALA_INTERNSHIP_PROBES, INTERNSHALA_JOB_PROBES,
+    QUERY_VOCABULARY_VERSION, role_id_for_query,
+)
+from src.sources.coverage_catalogs import (
+    COVERAGE_CATALOG_VERSION, CUTSHORT_BROAD_SLUGS,
+    CUTSHORT_CANONICAL_REPLACEMENTS, INTERNSHALA_INTERNSHIP_CATEGORIES,
+    INTERNSHALA_JOB_CATEGORIES,
+)
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 SRC_DOMAIN = {"unstop": "unstop.com", "internshala": "internshala.com", "cutshort": "cutshort.io"}
@@ -56,40 +64,22 @@ def _job_id(url):
 
 
 def _get(session, url, *, timeout=30, retries=1):
-    """GET with one retry -> (response, outcome). `response` is None when the fetch failed.
+    """GET with one retry. Returns the response, or None when the transport failed.
 
     `None` means "could not reach", never "was empty" — the callers depend on that distinction
     to tell a dead source from an exhausted listing. A single transient timeout on page 2 used
     to be indistinguishable from end-of-data and silently truncated the whole source.
-
-    `outcome` is why it failed, in the pacing vocabulary (src/registry/pacing.py), and it is the
-    second half of that same idea: a page the site REFUSED, a page we never reached, and a page
-    whose shape we could not read all used to arrive here as one undifferentiated None, so the
-    queue slept on all three identically. It is None on success.
     """
-    outcome = pacing.TRANSPORT
     for attempt in range(retries + 1):
         try:
             r = session.get(url, timeout=timeout)
-        except Exception as e:
+        except Exception:
             r = None
-            outcome = pacing.outcome_for_verdict(verdict_for_exception(e))
-        if r is not None:
-            status = getattr(r, "status_code", 0)
-            if status == 200:
-                return r, None
-            # A refusal is a status, not an exception. 5xx is the site being unwell rather than
-            # us being wrong, so it paces like transport: retrying soon is the right move.
-            outcome = pacing.BLOCKED if status in _REFUSAL_STATUSES else pacing.TRANSPORT
+        if r is not None and getattr(r, "status_code", 0) == 200:
+            return r
         if attempt < retries:
             time.sleep(0.4 + random.random() * 0.6)
-    return None, outcome
-
-
-def _failed(outcome):
-    """The meta a listing fetcher returns when it could not read the page."""
-    return {"ok": False, "outcome": outcome or pacing.TRANSPORT,
-            "exhausted": False, "full_slate": False}
+    return None
 
 
 # Unstop stamps `approved_date` as "2026-07-29 00:38:24 GMT+0530" — not ISO, so a bare
@@ -99,36 +89,24 @@ _GMT_OFFSET_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})\s*GMT(
 
 def _pub(v):
     """Parse a source's date into a real UTC datetime, or None. Never guesses now()."""
-    return _pub_precise(v)[0]
-
-
-def _pub_precise(v):
-    """As `_pub` -> (datetime|None, tier|None).
-
-    These three boards state the date three different ways -- Unstop an exact stamp with an
-    offset, Cutshort an ISO datetime, Internshala free text -- and the last of those reaches
-    `parse_relative_date`, which answers "3 days ago" with today's time of day. The tier says
-    which of those it was. See src/pipeline/precision.py.
-    """
     if not v:
-        return None, None                  # unknown -> freshness gate stays conservative
+        return None                        # unknown -> freshness gate stays conservative
     s = str(v).strip()
     m = _GMT_OFFSET_RE.match(s)
     if m:
         try:
             return datetime.fromisoformat(
-                f"{m.group(1)}T{m.group(2)}{m.group(3)}:{m.group(4)}").astimezone(timezone.utc),                 precision.EXACT
+                f"{m.group(1)}T{m.group(2)}{m.group(3)}:{m.group(4)}").astimezone(timezone.utc)
         except ValueError:
-            return None, None
+            return None
     try:
         dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
         if dt.tzinfo is None:      # naive -> assume UTC, not the machine's local zone
             dt = dt.replace(tzinfo=timezone.utc)
-        # A bare "2026-07-20" parses fine and means the DAY; only a clock makes it exact.
-        return dt.astimezone(timezone.utc), precision.for_raw_date(s)
+        return dt.astimezone(timezone.utc)
     except Exception:
         pass
-    return parse_relative_date_precise(s)  # "posted 3 days ago" etc.; (None, None) if unparseable
+    return parse_relative_date(s)          # "posted 3 days ago" etc.; None if unparseable
 
 
 # ---------------- Unstop ----------------
@@ -137,14 +115,15 @@ _UNSTOP_URL = ("https://unstop.com/api/public/opportunity/search-result"
                "?opportunity={opp}&per_page={per_page}&oppstatus=open&page={page}")
 
 
-def _unstop_extra(j):
-    """Skill/work-function text for RawJob.extra, so the classifier can judge the job on real
-    signal instead of the title alone. Unstop has NO server-side tech filter (category=,
-    specialization= and course= are all ignored — the row count never changes), so this text is
-    the only thing that separates a VLSI internship from a telecalling role."""
+def _unstop_workfunction(j):
+    """Keep the platform's occupation field, never its user-facing skill tags.
+
+    `required_skills` is an adversarial source of false role evidence: a job can mention UI,
+    Python, or sales as a supporting skill without being that occupation.  `workfunction` is a
+    structured occupation supplied by the employer and remains useful non-evidence metadata.
+    """
     wf = [(w or {}).get("name") or "" for w in (j.get("workfunction") or []) if isinstance(w, dict)]
-    sk = [(s or {}).get("skill") or "" for s in (j.get("required_skills") or []) if isinstance(s, dict)]
-    return " ".join(x for x in wf + sk if x)[:400]
+    return " ".join(x for x in wf if x)[:400]
 
 
 def _unstop_row(j, opp):
@@ -158,35 +137,53 @@ def _unstop_row(j, opp):
     else:
         exp = None
     loc = "Remote" if jd.get("type") == "wfh" else (
-        ", ".join(str(x) for x in (jd.get("locations") or [])) or "India")
+        ", ".join(str(x) for x in (jd.get("locations") or [])) or None)
     # `approved_date` is when the listing went LIVE. `updated_at` is a last-MODIFIED stamp that
     # any employer edit bumps: measured over 300 rows it ran >24h ahead of approved_date on 28%
     # of them (worst drift 144 days), which would launder a stale posting straight through the
-    # 24h freshness gate. Prefer the true go-live date; fall back only when it is absent.
-    published = j.get("approved_date") or j.get("updated_at") or j.get("posting_date")
-    return {"title": j.get("title", ""),
+    # 24h freshness gate. A modification is never proof of a new posting.
+    published = j.get("approved_date") or j.get("posting_date")
+    posted_field = "approved_date" if j.get("approved_date") else "posting_date"
+    evidence_raw = (j.get("details") or jd.get("description") or "")
+    return {"id": j.get("id") or j.get("opportunity_id"), "title": j.get("title", ""),
             "company": (j.get("organisation") or {}).get("name", ""),
             "location": loc,
             "url": j.get("seo_url") or j.get("public_url", ""),
-            "exp": exp, "published": published, "extra": _unstop_extra(j), "src": "unstop"}
+            "exp": exp, "experience_raw": exp,
+            "experience_source": ("derived_context" if exp == "Entry-level" else
+                                  "structured_numeric" if exp else None),
+            "published": published, "extra": _unstop_workfunction(j),
+            "source_posted_value": published,
+            "publication_precision": precision_from_source_value(published),
+            "publication_provenance": f"unstop.{posted_field}",
+            "source_refreshed_at": _pub(j.get("updated_at")),
+            "role_evidence_raw": str(evidence_raw)[:8000],
+            "role_evidence_source": "unstop_listing_details",
+            "src": "unstop", "india_context": True,
+            "work_mode": "remote" if jd.get("type") == "wfh" else None}
 
 
-def _unstop_page(session, opp, page, per_page=30):
+def _unstop_page(session, opp, page, per_page=None):
     """ONE Unstop listing page -> (items, meta). `items` are raw API dicts.
 
     The API is not ordered by recency (page 5 held rows four days older than page 17) and
     exposes no sort parameter, so no page is more valuable than another and every one of them
     has to be swept at the freshness target — see `floor_tier` in listing_tiers.py.
     """
-    r, why = _get(session, _UNSTOP_URL.format(opp=opp, per_page=per_page, page=page))
+    # A multi-window live gate on 2026-09-22 found 100-row paging non-inferior for fresh
+    # jobs, better for fresh internships, and about 3x cheaper in requests.  Keep this
+    # setting explicit so any future provider change can be rolled back to 30 deliberately.
+    per_page = int(per_page if per_page is not None else
+                   _cfg("NICHE_UNSTOP_PAGE_SIZE", 100))
+    if per_page not in {30, 100}:
+        raise ValueError("NICHE_UNSTOP_PAGE_SIZE must be 30 or 100")
+    r = _get(session, _UNSTOP_URL.format(opp=opp, per_page=per_page, page=page))
     if r is None:
-        return [], _failed(why)
+        return [], {"ok": False, "exhausted": False, "full_slate": False}
     try:
         d = (r.json() or {}).get("data") or {}
     except Exception:
-        # 200 that will not parse: the API's shape moved under us, which no amount of waiting
-        # fixes. That is what BROKEN is for.
-        return [], _failed(pacing.BROKEN)
+        return [], {"ok": False, "exhausted": False, "full_slate": False}
     rows = [j for j in (d.get("data") or []) if isinstance(j, dict)]
     last_page = d.get("last_page")
     # `last_page` is authoritative for where the listing ends, so a page beyond it is
@@ -238,6 +235,43 @@ CUTSHORT_SKILLS = ["python", "java", "javascript", "nodejs", "reactjs", "angular
 
 _NEXT_DATA_RE = re.compile(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S)
 _LD_DATE_RE = re.compile(r'"datePosted"\s*:\s*"([^"]+)"')
+_OBJECT_ID_RE = re.compile(r"^[0-9a-fA-F]{24}$")
+
+
+def _cutshort_objectid_time(value, *, now=None):
+    """Decode Cutshort's native Mongo ObjectId creation second.
+
+    This is the conservative delivery clock.  ``jobFactSummary.postedDate`` is a separate
+    refresh/promotion clock and must not make an old entity fresh again.
+    """
+    text = str(value or "").strip()
+    if not _OBJECT_ID_RE.fullmatch(text):
+        return None
+    try:
+        result = datetime.fromtimestamp(int(text[:8], 16), tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    current = current.astimezone(timezone.utc)
+    if result < datetime(2010, 1, 1, tzinfo=timezone.utc) or result > current + timedelta(minutes=5):
+        return None
+    return result
+
+
+def _cutshort_posted_date(job):
+    facts = job.get("jobFactSummary") or {}
+    value = facts.get("postedDate") if isinstance(facts, dict) else None
+    return _pub(value), value
+
+
+def _cutshort_cache_slot(*, now=None, seconds=3600):
+    """Stable CDN key inside one cadence window; changes exactly at the next boundary."""
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    return int(current.timestamp()) // max(60, int(seconds))
 
 
 def _cutshort_jobs(text):
@@ -270,7 +304,7 @@ def _cutshort_detail_date(session, url):
     /jobs/<category> (plural). Content sniffing was the alternative and it is weaker — the
     listing page contains __NEXT_DATA__ and ld+json too, just not for a job.
     """
-    r, _why = _get(session, url, timeout=20, retries=0)
+    r = _get(session, url, timeout=20, retries=0)
     if r is None:
         return None, "retry"
     final = str(getattr(r, "url", "") or "")
@@ -284,28 +318,160 @@ def _cutshort_detail_date(session, url):
     return None, "retry"
 
 
-def _cutshort_page(session, skill, page=1):
-    """ONE Cutshort skill listing -> (items, meta). `items` are raw job dicts from
-    `__NEXT_DATA__`.
+def _cutshort_page(session, skill, page=1, *, now=None):
+    """Read one real page from Cutshort's official JSON category contract.
 
-    Cutshort's `?page=N` does not paginate — SSR always renders page 1 — so a skill slug is a
-    single target and `full_slate` is always False. Breadth comes from the slug list.
+    The old SSR route ignored ``page=N`` and carried neither a trustworthy original clock nor
+    duties.  This endpoint returns native IDs, both clocks, duties, and disjoint pages.  A 400 is
+    never a healthy empty page for a production target: active targets were already validated by
+    the last-known-good catalog.  A 400 therefore means either that the catalog changed or the
+    endpoint contract moved.  Catalog reconciliation owns retirement; the fetch path only reports
+    the typed failure.
     """
-    r, why = _get(session, f"https://cutshort.io/jobs/{skill}-jobs", timeout=25)
-    if r is None:
-        return [], _failed(why)
-    items = [j for j in (_cutshort_jobs(r.text) or []) if isinstance(j, dict)]
-    return items, {"ok": True, "exhausted": not items, "full_slate": False}
+    slug = str(skill or "startup-jobs").strip("/")
+    if not slug.endswith("-jobs"):
+        slug += "-jobs"
+    slot = _cutshort_cache_slot(now=now)
+    url = (f"https://cutshort.io/backend-api/webpage/jobs/{slug}"
+           f"?page={max(1, int(page))}&_cw={slot}")
+    try:
+        r = session.get(url, timeout=25)
+        ensure_bounded(r)
+    except ResponseTooLarge:
+        return [], {"ok": False, "exhausted": False, "full_slate": False,
+                    "outcome": "response_too_large", "cache_slot": slot}
+    except Exception:
+        r = None
+    status = int(getattr(r, "status_code", 0) or 0) if r is not None else 0
+    if status == 400:
+        return [], {"ok": False, "exhausted": False, "full_slate": False,
+                    "outcome": "terminal_400", "cache_slot": slot}
+    if r is None or status != 200:
+        return [], {"ok": False, "exhausted": False, "full_slate": False,
+                    "outcome": "failed", "cache_slot": slot}
+    try:
+        payload = r.json() if callable(getattr(r, "json", None)) else json.loads(r.text)
+    except Exception:
+        try:
+            payload = json.loads(r.text)
+        except Exception:
+            return [], {"ok": False, "exhausted": False, "full_slate": False,
+                        "outcome": "schema", "cache_slot": slot}
+    found = _deep_find_jobs(payload)
+    if found is None:
+        return [], {"ok": False, "exhausted": False, "full_slate": False,
+                    "outcome": "schema", "cache_slot": slot}
+    items = [j for j in found if isinstance(j, dict)]
+    original_times = [_cutshort_objectid_time(j.get("_id") or j.get("id"), now=now)
+                      for j in items]
+    original_times = [value for value in original_times if value is not None]
+    current = now or datetime.now(timezone.utc)
+    current = (current.replace(tzinfo=timezone.utc) if current.tzinfo is None
+               else current.astimezone(timezone.utc))
+    useful_edge_open = bool(original_times and max(original_times) >= current - timedelta(hours=24))
+    return items, {"ok": True, "exhausted": not items,
+                   "full_slate": len(items) >= 50 and useful_edge_open,
+                   "outcome": "changed" if items else "empty", "cache_slot": slot}
+
+
+def _cutshort_catalog_rows(value):
+    """Extract canonical country/category slugs without binding to one wrapper name."""
+    out = []
+    if isinstance(value, dict):
+        raw = (value.get("slug") or value.get("urlSlug") or value.get("seoSlug") or
+               value.get("mainlink"))
+        if raw:
+            slug = str(raw).strip().split("?", 1)[0].split("#", 1)[0]
+            slug = slug.rstrip("/").split("/")[-1]
+            if slug.endswith("-jobs"):
+                out.append(slug)
+        for item in value.values():
+            out.extend(_cutshort_catalog_rows(item))
+    elif isinstance(value, list):
+        for item in value:
+            out.extend(_cutshort_catalog_rows(item))
+    return out
+
+
+def fetch_cutshort_catalog(session=None, *, page_size=250, minimum=3000):
+    """Read the complete official Cutshort category index or fail without a partial result."""
+    owned = session is None
+    session = session or _session()
+    collected, expected_pages = set(), None
+    try:
+        for page in range(1, 100):
+            url = ("https://cutshort.io/backend-api/webpage/jobs"
+                   f"?page={page}&pageSize={int(page_size)}")
+            try:
+                from src.dispatch.request_gate import before_request
+                before_request()
+                response = session.get(url, timeout=25)
+                ensure_bounded(response)
+                if int(getattr(response, "status_code", 0) or 0) != 200:
+                    raise RuntimeError(f"catalog HTTP {getattr(response, 'status_code', 0)}")
+                payload = (response.json() if callable(getattr(response, "json", None))
+                           else json.loads(response.text))
+            except Exception as exc:
+                raise RuntimeError(f"incomplete Cutshort catalog at page {page}: {exc}") from exc
+            slugs = _cutshort_catalog_rows(payload)
+            if page == 1:
+                for node in _walk_dicts(payload):
+                    for field in ("pageCount", "totalPages", "numPages"):
+                        if node.get(field) is not None:
+                            expected_pages = int(node[field])
+                            break
+                    if expected_pages:
+                        break
+            collected.update(slugs)
+            if expected_pages is not None and page >= expected_pages:
+                break
+            if expected_pages is None and len(slugs) < int(page_size):
+                break
+        if expected_pages is not None and page < expected_pages:
+            raise RuntimeError(f"truncated Cutshort catalog ({page}/{expected_pages} pages)")
+        if len(collected) < max(len(CUTSHORT_BROAD_SLUGS), int(minimum)):
+            raise RuntimeError(f"truncated Cutshort catalog ({len(collected)} slugs)")
+        missing_broad = sorted(set(CUTSHORT_BROAD_SLUGS) - collected)
+        if missing_broad:
+            raise RuntimeError("Cutshort catalog lost required broad roots: " +
+                               ", ".join(missing_broad))
+        fingerprint = hashlib.sha256("\n".join(sorted(collected)).encode()).hexdigest()
+        return sorted(collected), fingerprint
+    finally:
+        if owned:
+            session.close()
+
+
+def _walk_dicts(value):
+    if isinstance(value, dict):
+        yield value
+        for item in value.values():
+            yield from _walk_dicts(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _walk_dicts(item)
 
 
 def _cutshort_row(j):
     cd = j.get("companyDetails") or {}
-    return {"title": j.get("headline", ""),
+    native_id = j.get("_id") or j.get("id") or j.get("jobId")
+    created = _cutshort_objectid_time(native_id)
+    refreshed, refreshed_raw = _cutshort_posted_date(j)
+    duties = j.get("sanitizedComment") or ""
+    return {"id": native_id, "title": j.get("headline", ""),
             "company": cd.get("name") or cd.get("companyName") or "",
-            "location": ", ".join(str(l) for l in (j.get("locations") or [])) or "India",
+            "location": ", ".join(str(l) for l in (j.get("locations") or [])),
             "url": j.get("publicUrl", ""), "exp": _cutshort_exp(j.get("expRange")),
-            "published": None, "job_type": None,
-            "extra": " ".join(j.get("allSkills") or [])[:400], "src": "cutshort"}
+            "experience_raw": _cutshort_exp(j.get("expRange")),
+            "experience_source": ("structured_numeric"
+                                  if _cutshort_exp(j.get("expRange")) else None),
+            "published": created, "source_created_at": created,
+            "source_refreshed_at": refreshed,
+            "source_posted_value": str(native_id) if native_id is not None else None,
+            "job_type": None,
+            "role_evidence_raw": duties, "role_evidence_source": "cutshort_listing_json",
+            "extra": "", "src": "cutshort",
+            "india_context": True}
 
 
 def resolve_cutshort_dates(session, limit, pace=True):
@@ -483,15 +649,22 @@ def _internshala_card(c, internship=False):
     # full card text can match a date phrase inside the job description ("...launched 2 weeks
     # ago..."). The row also trails badges ("3 weeks agoFresher Job"), hence the leading match.
     m = _IS_DATE_RE.search(_txt(c.select_one(".detail-row-2")))
-    skills = " ".join(_txt(x) for x in c.select(".job_skills .job_skill, .job_skills span"))
-    return {"title": title,
+    duties = _txt(c.select_one(".about_job"))
+    return {"id": (c.get("internshipid") or c.get("data-internship-id") or
+                    c.get("data-id")), "title": title,
             "company": _txt(c.select_one(".company-name")),
-            "location": _txt(c.select_one(".row-1-item.locations")) or "India",
+            "location": _txt(c.select_one(".row-1-item.locations")) or "",
             "url": url,
             "exp": "Entry-level" if internship else _internshala_exp(c),
+            "experience_raw": "Entry-level" if internship else _internshala_exp(c),
+            "experience_source": ("derived_context" if internship else
+                                  "structured_numeric" if _internshala_exp(c) else None),
             "job_type": "Internship" if internship else None,
             "published": m.group(0) if m else None,
-            "extra": skills[:400], "src": "internshala"}
+            "extra": "", "src": "internshala", "india_context": True,
+            "role_evidence_raw": duties[:8000],
+            "role_evidence_source": "internshala_about_job",
+            "source_posted_value": m.group(0) if m else None}
 
 
 def _internshala_url(card):
@@ -513,15 +686,17 @@ def _internshala_url(card):
 def _internshala_page(session, tree, slug, page):
     """ONE Internshala listing page -> (cards, meta). Cards are un-parsed soup elements."""
     from bs4 import BeautifulSoup
-    url = (f"https://internshala.com/{tree}/{slug}/" if page == 1
-           else f"https://internshala.com/{tree}/{slug}/page-{page}/")
-    r, why = _get(session, url)
+    stem = f"https://internshala.com/{tree}/"
+    if slug:
+        stem += f"{slug}/"
+    url = stem if page == 1 else f"{stem}page-{page}/"
+    r = _get(session, url)
     if r is None:
-        return [], _failed(why)
+        return [], {"ok": False, "exhausted": False, "full_slate": False}
     try:
         cards = BeautifulSoup(r.text, "html.parser").select(".individual_internship")
     except Exception:
-        return [], _failed(pacing.BROKEN)
+        return [], {"ok": False, "exhausted": False, "full_slate": False}
     # A short slate is the last page of this slug; a full one means there is another.
     return cards, {"ok": True, "exhausted": not cards, "full_slate": len(cards) >= 40}
 
@@ -567,31 +742,66 @@ def max_pages_for(source, kind):
     if source == "unstop":
         return int(_cfg("NICHE_UNSTOP_MAX_PAGES", 40))
     if source == "cutshort":
-        return 1                                   # ?page=N does not paginate; SSR renders p1
+        return int(_cfg("NICHE_CUTSHORT_MAX_PAGES", 80))
     if kind == "internships":
         return int(_cfg("NICHE_INTERNSHALA_INTERNSHIP_MAX_PAGES", 20))
     return int(_cfg("NICHE_INTERNSHALA_MAX_PAGES", 100))
 
 
-def seed_specs():
-    """Page-1 targets for every slug. Depth is DISCOVERED from there (a full slate creates the
-    next page), so the queue grows to each listing's real shape instead of a hardcoded depth
-    that drifts — five Internshala job categories end by page ~12 while `it-jobs` runs past 160.
-    """
+def seed_specs(*, cutshort_catalog=None):
+    """Versioned source-native roots plus bounded delivery-disabled controls."""
     specs = []
+    official_cutshort = ({str(value).strip().strip("/").split("/")[-1]
+                          for value in cutshort_catalog}
+                         if cutshort_catalog else None)
+    def spec(source, kind, slug, *, tier="fast", state="established",
+             query_kind=None, delivery_enabled=True):
+        return {"source": source, "kind": kind, "slug": slug, "page": 1,
+                "floor_tier": floor_tier_for(source, kind, 1), "poll_tier": tier,
+                "vocabulary_version": COVERAGE_CATALOG_VERSION, "state": state,
+                "query_kind": (query_kind or
+                               ("country_backbone" if source == "unstop" else "slug")),
+                "delivery_enabled": bool(delivery_enabled),
+                "canonical_role_id": role_id_for_query(slug) if slug else None}
+
     for opp in ("jobs", "internships"):
-        specs.append({"source": "unstop", "kind": opp, "slug": "", "page": 1,
-                      "floor_tier": floor_tier_for("unstop", opp, 1), "poll_tier": "fast"})
-    for sk in CUTSHORT_SKILLS:
-        specs.append({"source": "cutshort", "kind": "skill", "slug": sk, "page": 1,
-                      "floor_tier": floor_tier_for("cutshort", "skill", 1), "poll_tier": "fast"})
-    for cat in INTERNSHALA_CATS:
-        specs.append({"source": "internshala", "kind": "jobs", "slug": cat, "page": 1,
-                      "floor_tier": floor_tier_for("internshala", "jobs", 1), "poll_tier": "fast"})
-    for cat in INTERNSHALA_INTERNSHIP_CATS:
-        specs.append({"source": "internshala", "kind": "internships", "slug": cat, "page": 1,
-                      "floor_tier": floor_tier_for("internshala", "internships", 1),
-                      "poll_tier": "hot"})
+        specs.append(spec("unstop", opp, "", state="backbone"))
+
+    for slug in CUTSHORT_BROAD_SLUGS:
+        if official_cutshort is not None and slug not in official_cutshort:
+            continue
+        specs.append(spec("cutshort", "skill", slug,
+                          tier="hot" if slug == "startup-jobs" else "fast",
+                          state="backbone", query_kind="broad_backbone"))
+    corrected = [CUTSHORT_CANONICAL_REPLACEMENTS.get(value, value)
+                 for value in list(CUTSHORT_SKILLS) + list(CUTSHORT_ROLE_PROBES)]
+    broad_keys = {value[:-5] if value.endswith("-jobs") else value
+                  for value in CUTSHORT_BROAD_SLUGS}
+    for slug in dict.fromkeys(corrected):
+        if slug in broad_keys or f"{slug}-jobs" in CUTSHORT_BROAD_SLUGS:
+            continue
+        if official_cutshort is not None and f"{slug}-jobs" not in official_cutshort:
+            continue
+        specs.append(spec("cutshort", "skill", slug, tier="floor", state="shadow",
+                          query_kind="residual_control", delivery_enabled=False))
+
+    job_categories = dict.fromkeys(
+        list(INTERNSHALA_JOB_CATEGORIES) + list(INTERNSHALA_CATS) +
+        list(INTERNSHALA_JOB_PROBES)
+    )
+    internship_categories = dict.fromkeys(
+        list(INTERNSHALA_INTERNSHIP_CATEGORIES) + list(INTERNSHALA_INTERNSHIP_CATS) +
+        list(INTERNSHALA_INTERNSHIP_PROBES)
+    )
+    for cat in job_categories:
+        specs.append(spec("internshala", "jobs", cat, state="backbone",
+                          query_kind="taxonomy_backbone"))
+    for cat in internship_categories:
+        specs.append(spec("internshala", "internships", cat, tier="hot",
+                          state="backbone", query_kind="taxonomy_backbone"))
+    for kind in ("jobs", "internships"):
+        specs.append(spec("internshala", kind, "", tier="floor", state="shadow",
+                          query_kind="country_control", delivery_enabled=False))
     return specs
 
 
@@ -627,6 +837,44 @@ def fetch_target(session, target, filter_new):
     if not meta["ok"] or not items:
         return [], [], meta
 
+    def parse(it):
+        if source == "unstop":
+            return _unstop_row(it, kind)
+        if source == "cutshort":
+            return _cutshort_row(it)
+        return _internshala_card(it, internship=(kind == "internships"))
+
+    # Every item of the page goes to the listing archive, before the seen-cache. Parsed rows
+    # are kept so the loop below does not parse an item twice.
+    parsed = {}
+    from src import archive
+    if archive.enabled():
+        def parsed_or_none(it):
+            try:
+                row = parsed[id(it)] = parse(it)
+                return row
+            except Exception:
+                return None             # not cached: the loop below parses it and raises as before
+
+        def card(it):
+            # An unparseable card is kept as its markup: nothing fetched is dropped.
+            return parsed_or_none(it) or {"html": str(it)[:20000]}
+
+        def archive_rows():
+            for url, it in zip(urls, items):
+                if isinstance(it, dict):        # Unstop, Cutshort: the vendor's JSON item
+                    row = parsed_or_none(it) or {}
+                    yield it, {"title": row.get("title"), "company": row.get("company"),
+                               "location": row.get("location"), "experience": row.get("exp"),
+                               "description": row.get("role_evidence_raw")}
+                else:
+                    # Internshala: an HTML card. Reading its fields is the costly half (see
+                    # _internshala_url), so the card is keyed by its link and parsed only when
+                    # the archive has not stored it yet.
+                    yield (lambda it=it: card(it)), {"fallback": url or _txt(it)[:2000]}
+        archive.record(SRC_DOMAIN.get(source, source), archive_rows(),
+                       board=f"{source}:{slug or kind}")
+
     pairs = [(u, it) for u, it in zip(urls, items) if u]
     fresh = filter_new([_job_id(u) for u, _ in pairs])
     meta["new_rows"] = len(fresh)
@@ -642,20 +890,14 @@ def fetch_target(session, target, filter_new):
         if h not in fresh or h in emitted:
             continue
         emitted.add(h)
-        if source == "unstop":
-            row = _unstop_row(it, kind)
-        elif source == "cutshort":
-            # Held, not emitted: the listing has no date field at all, and a job with no date
-            # can never pass the delivery gate. Carry the parsed row forward so the detail pass
-            # can emit it complete rather than re-fetching this listing.
-            row = _cutshort_row(it)
-            row["url_hash"] = h
-            deferred.append((h, u, json.dumps(row)))
-            continue
-        else:
-            row = _internshala_card(it, internship=(kind == "internships"))
+        row = parsed[id(it)] if id(it) in parsed else parse(it)
         if not row or not row.get("url") or not row.get("title"):
             continue        # unparseable card: left UNSEEN so a markup fix can recover it
         row["url_hash"] = h
+        row.update({"_retrieval_target_id": target.get("id"),
+                    "_retrieval_query": slug or kind,
+                    "_retrieval_query_kind": target.get("query_kind"),
+                    "_retrieval_vocabulary_version": target.get("vocabulary_version"),
+                    "_retrieval_role_id": target.get("canonical_role_id")})
         rows.append(row)
     return rows, deferred, meta

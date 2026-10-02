@@ -85,9 +85,8 @@ class JobWorkerService:
         """Initialize the job worker with all required services."""
         self.db = Database()
 
-        # Qdrant + sentence-transformers RETIRED (Phase 2): every job is embedded locally
-        # with fastembed into Mongo inline at the processed-flip, so this worker
-        # holds no vector store. (vector_store.py + torch/qdrant deps removed with CI/CD.)
+        # Role semantics belong to the bot's durable hosted matcher. This worker extracts
+        # bounded source evidence but holds no model or vector store.
         self.vector_store = None
 
         self.bot_service_url = Config.BOT_SERVICE_URL
@@ -155,31 +154,8 @@ class JobWorkerService:
                 return "null"
         return str(salary) if salary is not None else "null"
 
-    @staticmethod
-    def _inline_embedding(fields: dict) -> dict:
-        """Vector fields for an RSS row, built from its FINAL text. Never raises.
-
-        Returns `{}` on failure rather than a `pending` marker, so the row keeps whatever
-        status it already had -- there is no sweep to honour a promise of a retry.
-        """
-        from src.pipeline.embed import job_embed_text, embed_texts, to_bindata
-
-        text = job_embed_text(fields)
-        if not text:
-            return {}
-        try:
-            return {"embedding": to_bindata(embed_texts([text])[0]),
-                    "embedding_status": "done"}
-        except Exception:
-            logger.exception("RSS inline embedding failed; row ships with no vector", extra={
-                "event": "embed_inline_failed", "service": "JobWorkerService",
-                "event_category": "vector_storage"})
-            return {"embedding_status": "failed"}
-
     async def _store_job_embedding(self, job_id: str, text: str, metadata: dict) -> bool:
-        """Retired: the vector is written by `_inline_embedding`, in the same update that flips
-        the row to `processed`. No-op kept so the base worker's call sites are safe;
-        EnrichmentWorker (the one actually run) also overrides this."""
+        """Retired compatibility hook; production role semantics run on the bot."""
         return False
 
     async def process_one_job(self, job: JobSchema, job_id: str, batch_run_id: Optional[str] = None) -> None:
@@ -220,7 +196,6 @@ class JobWorkerService:
                     "title": parsed_data["clean_title"],
                     "job_url": job.job_url,
                     "company": parsed_data["extracted_company"],
-                    "category": job.category,
                     "location": parsed_data["extracted_location"],
                     "job_type": "", 
                     "experience_required": parsed_data["experience_level"],
@@ -294,53 +269,14 @@ class JobWorkerService:
                 "dedup_key": dedup_key(job.title, company, normalize_location(location)),
             }
 
-            # Embed HERE, in the same write that flips the row to `processed`.
-            #
-            # The RSS path does not go through `pipeline.ingest` (the discoverer calls
-            # `add_jobs` directly), so it does not get the pipeline's inline embedding -- and
-            # since the retry sweep was removed on 2026-08-10, nothing else would ever give
-            # these rows a vector. This is the equivalent hook for this path.
-            #
-            # It has to be at the FLIP, not at discovery: a discovered RSS row has no company,
-            # no location and no summary yet, so a vector built then would describe a mostly
-            # empty document and would be stale the moment extraction filled the fields in.
-            #
-            # Same contract as the structured path: never blocks the write, never raises.
-            update_data.update(self._inline_embedding({
-                "title": job.title, "company": company, "category": job.category,
-                "location": location, "job_summary": job_summary}))
-
             self.db.update_job_details(job_id, update_data)
-
-            vector_payload = {
-                "job_url": job.job_url,
-                "source": job.source,
-                "category": job.category,
-                "published_time": job.published_time.isoformat(),
-                "company": update_data["company"],
-                "location": update_data["location"],
-                "job_type": update_data["job_type"],
-                "experience_required": update_data["experience_required"],
-                "salary_range": update_data["salary_range"],
-                "tech_stack_must_have": update_data["tech_stack_must_have"],
-                "tech_stack_good_to_have": update_data["tech_stack_good_to_have"],
-            }
-
-            vector_success = await self._store_job_embedding(
-                job_id=job_id, text=text_content, metadata=vector_payload
-            )
-
-            if not vector_success:
-                logger.warning("Vector storage failed but continuing with alert send", extra={"service": "JobWorkerService", "event_category": "vector_storage", "job_id": job_id})
-
-            logger.debug("Job processed", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_id": job_id, "vector_success": bool(vector_success), "status": "processed", "batch_run_id": batch_run_id})
+            logger.debug("Job processed", extra={"service": "JobWorkerService", "event_category": "job_lifecycle", "job_id": job_id, "status": "processed", "batch_run_id": batch_run_id})
 
             alert_payload = {
                 "id": job_id,
                 "title": job.title,
                 "job_url": job.job_url,
                 "company": update_data["company"],
-                "category": job.category,
                 "location": update_data["location"],
                 "job_type": update_data["job_type"],
                 "experience_required": update_data["experience_required"],

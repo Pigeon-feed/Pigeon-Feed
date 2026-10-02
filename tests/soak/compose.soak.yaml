@@ -1,0 +1,125 @@
+# Local two-service release rehearsal. This file never changes production compose defaults.
+# Lives in tests/soak/ (moved 2026-09-30); every path below is relative to this folder.
+# It exercises the real continuous dispatcher and real dev Telegram delivery while isolating
+# bot state in a disposable local MongoDB.
+services:
+  mongo:
+    image: mongo:7
+    container_name: pigeon_soak_mongo
+    restart: "no"
+    command: ["mongod", "--quiet", "--bind_ip_all"]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - soak_bot_mongo:/data/db
+
+  bot_seed:
+    build:
+      context: ../../../bot
+    restart: "no"
+    env_file:
+      - ../../.env
+      - ../../../bot/.env
+    environment: &bot_environment
+      DEVELOPMENT_MODE: "1"
+      MONGO_URI_DEV: mongodb://mongo:27017/pigeon_soak
+      DB_NAME: pigeon_soak
+      PORT_DEV: "8000"
+      METRICS_TOKEN: ""
+      OPEN_ROLE_MATCHER_MODE: enforce
+      OUTBOX_RECOVERY_ENABLED: "0"
+      SOAK_SYNTHETIC_DELIVERY_ENABLED: "1"
+      SOAK_SYNTHETIC_USER_COUNT: "48"
+      # The current local pool contains thirteen independently owned test accounts. Quota
+      # independence is stated explicitly; runtime never infers it from key count.
+      MATCHER_GROQ_QUOTA_GROUP_IDS: soak-account-01,soak-account-02,soak-account-03,soak-account-04,soak-account-05,soak-account-06,soak-account-07,soak-account-08,soak-account-09,soak-account-10,soak-account-11,soak-account-12,soak-account-13
+    depends_on:
+      mongo:
+        condition: service_healthy
+    command: ["python", "-m", "tools.seed_soak_user", "--apply"]
+
+  bot:
+    build:
+      context: ../../../bot
+    container_name: pigeon_bot_soak
+    restart: "no"
+    cpus: 1.0
+    mem_limit: 512m
+    env_file:
+      - ../../.env
+      - ../../../bot/.env
+    environment: *bot_environment
+    depends_on:
+      bot_seed:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 12
+    logging: &soak_logging
+      driver: json-file
+      options:
+        max-size: 50m
+        max-file: "5"
+
+  server:
+    build:
+      context: ../..
+    container_name: pigeon_feed_soak
+    restart: "no"
+    cpus: 1.0
+    mem_limit: 1g
+    memswap_limit: 3g
+    mem_swappiness: 60
+    environment:
+      DEVELOPMENT_MODE: "1"
+      METRICS_PORT: "9109"
+      REGISTRY_DB_PATH: /app/data/registry.db
+      REGISTRY_ALLOW_COLD_RECOVERY: "1"
+      ATS_INGESTER_ENABLED: "1"
+      ATS_DELIVER: "1"
+      WORKDAY_ENABLED: "1"
+      WORKDAY_DELIVER: "1"
+      JOBSPY_ENABLED: "1"
+      JOBSPY_DELIVER: "1"
+      JOBSPY_ALLOW_DIRECT: "1"
+      JOBSPY_PROXIES: ""
+      NICHE_ENABLED: "1"
+      NICHE_DELIVER: "1"
+      WELLFOUND_ENABLED: "1"
+      WELLFOUND_DELIVER: "1"
+      WELLFOUND_FETCH_ONLY: "0"
+      RSS_ENABLED: "0"
+      DELIVERY_ENABLED: "1"
+      FRESH_MODE: "1"
+      BOT_SERVICE_URL_DEV: http://bot:8000
+      # Never borrow the production phones for this local rehearsal.
+      PROXY_URL_1: ""
+      PROXY_URL_2: ""
+      PROXY_URL_3: ""
+      PROXY_URL_4: ""
+      PROXY_URL_5: ""
+      PROXY_URL_6: ""
+      PROXY_URL_7: ""
+      PROXY_URL_8: ""
+    depends_on:
+      bot:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:9109:9109"
+    volumes:
+      - ../../.env:/app/.env:ro
+      - ../../temp_files:/app/temp_files
+      - soak_registry_data:/app/data
+    logging: *soak_logging
+
+volumes:
+  soak_registry_data:
+  soak_bot_mongo:

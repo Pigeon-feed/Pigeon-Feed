@@ -12,22 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import List, Optional, Protocol, runtime_checkable
-
-from src.registry import pacing
-
-
-def failed_board_result(board, why):
-    """The result row a board adapter returns when a fetch produced nothing, tagged with WHY.
-
-    `why` is a source verdict (src/sources/jobspy.verdict_for_exception) or a pacing outcome;
-    both land on an outcome. This exists because the ways a board fetch can fail -- unreachable,
-    refused, no fetcher for the platform, an API that no longer parses -- used to arrive at the
-    registry as one indistinguishable `ok: False`, and the queue then slept on all of them for
-    the same length of time. See src/registry/pacing.py for what that cost.
-    """
-    return {"board": board, "raws": [], "india_count": 0, "total": 0,
-            "ok": False, "outcome": pacing.outcome_for_verdict(why)}
+from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
 
 @dataclass
@@ -37,25 +22,22 @@ class RawJob:
     title: str
     url: str
     company: str = ""
-    location: str = "India"
+    location: Optional[str] = None
     job_type: Optional[str] = None
     published: Optional[datetime] = None   # real posted date, or None if unknown
-    # HOW MUCH of `published` the source actually stated: "exact" | "hour" | "day", or None when
-    # there is no date at all. Set at the parse site, next to the format that produced it -- the
-    # same shape as `experience` / `experience_source` below, and for the same reason.
-    #
-    # Without it every source's date is rendered to a user as a wall clock, and three of them do
-    # not have one: measured over 7 days, 62% of Indeed cards read "Posted: 10:30 AM IST" (which
-    # is midnight in New York) and 100% of Workable and Zoho Recruit cards read "5:30 AM IST"
-    # (midnight UTC). None of those times were ever published by anybody.
-    #
-    # An adapter that leaves it None is treated as "day", never "exact" -- see
-    # src/pipeline/precision.py. Assuming precision we do not have is the bug this ends.
-    published_precision: Optional[str] = None
     experience: Optional[str] = None
+    experience_raw: Optional[str] = None
     source: str = ""        # job domain, e.g. "greenhouse.io", "naukri.com"
     source_tag: str = ""    # provenance, e.g. "ats:greenhouse", "jobspy:indeed:India"
     extra: str = ""         # extra text (description/dept) to strengthen classification
+    # Role-neutral source evidence for the open-vocabulary matcher.  This is deliberately
+    # separate from `extra`: `extra` is a short legacy hygiene signal, while this field may
+    # carry enough of a source JD for the pipeline to select a bounded duties excerpt.
+    role_evidence_raw: str = ""
+    role_evidence_kind: str = "description"  # description | structured_role_signal
+    role_evidence_source: Optional[str] = None
+    role_evidence_pending: bool = False
+    role_evidence_unavailable_reason: Optional[str] = None
     # WHERE `experience` came from, so a stored number can be traced back to its evidence:
     #   "jd"          read out of the job description text
     #   "structured"  a numeric range the board publishes (Naukri's minimum/maximumExperience)
@@ -66,12 +48,47 @@ class RawJob:
     # title, and re-fetching those descriptions showed the guess agreeing 0 times out of 72.
     # Without this field there is no way to tell such a row from one the JD actually stated.
     experience_source: Optional[str] = None
+    # True only when a source description/detail was successfully read. It may still state no
+    # numeric requirement; that is a checked unknown, not a fetch failure.
+    experience_checked: bool = False
     # True when this row NEEDED its job description to place the experience and could not
     # get it -- a slow or benched proxy, a refused detail request. Without this the row is
     # written with an unknown experience, the scorer reads unknown as MATCH-ALL, and it is
     # sent to freshers and seniors alike. Nothing ever revisits it, because the structured
     # sources set needs_enrichment=False. The flag is what lets a later sweep finish the job.
     detail_pending: bool = False
+    # Discovery provenance. These explain how the job was found; matching must never treat them
+    # as the job's semantic label.
+    raw_title: Optional[str] = None
+    raw_location: Optional[str] = None
+    location_source: Optional[str] = None
+    retrieval_target_id: Optional[str] = None
+    retrieval_query: Optional[str] = None
+    retrieval_query_kind: Optional[str] = None
+    retrieval_vocabulary_version: Optional[str] = None
+    retrieval_role_id: Optional[str] = None
+    # A06: exact, structured geography. Retrieval scope never belongs here.
+    structured_places: Optional[List[Dict[str, Any]]] = None
+    work_mode: Optional[str] = None
+    remote_scope: Optional[str] = None
+    allowed_country_codes: Optional[List[str]] = None
+    india_context: bool = False
+    # A07: source identity is independent of title/location/description edits.
+    source_listing_id: Optional[str] = None
+    source_account_id: Optional[str] = None
+    identity_required: bool = False
+    canonical_apply_url: Optional[str] = None
+    employer_requisition_id: Optional[str] = None
+    # A18-A21: source clock semantics, carried without downstream reinterpretation.
+    source_posted_value: Optional[str] = None
+    publication_precision: Optional[str] = None
+    publication_provenance: Optional[str] = None
+    source_activity_version: Optional[str] = None
+    # Providers may expose more than one truthful clock.  Keep them distinct: the original
+    # source entity creation controls age, while a later refresh/promotion is audit evidence
+    # and must never launder an old opening back into the delivery window.
+    source_created_at: Optional[datetime] = None
+    source_refreshed_at: Optional[datetime] = None
 
 
 @runtime_checkable
@@ -79,11 +96,45 @@ class SourceAdapter(Protocol):
     """Structural type every source adapter satisfies."""
     name: str               # stable id, e.g. "jobspy", "naukri", "ats"
     needs_enrichment: bool  # False = structured (lands processed); True = RSS (pending)
-    source_scoped: bool     # True when the source already scoped to tech -> trust it
     # True when `RawJob.extra` is free job-description PROSE rather than a structured field
     # (a work-function, a skills list). The classifier trusts the two very differently -- see
-    # classify_category. Optional: adapters that do not set it are treated as structured.
-    extra_is_prose: bool
 
     def fetch(self) -> List[RawJob]:
         ...
+
+
+def failure_context(results) -> Dict[str, Any]:
+    """Bounded log fields for the first failed or partial board result of one unit.
+
+    A degraded unit used to be counted as an error with no cause anywhere in the logs.  These
+    fields go to log lines and durable retry rows only -- never to metric labels, because a
+    target id is unbounded (guardrail #5).
+    """
+    failed = [r for r in results or () if r.get("outcome") in {"failed", "partial"}]
+    if not failed:
+        return {}
+    first = failed[0]
+    board = first.get("board") or {}
+    return {
+        "target_id": str(board.get("id") or "")[:120],
+        "failure_kind": first.get("failure_kind") or "transient",
+        "http_status": first.get("http_status"),
+        "error_type": first.get("error_type"),
+        "error": str(first.get("error") or "")[:200] or None,
+        "failed_targets": len(failed),
+    }
+
+
+def describe_failure(context: Dict[str, Any]) -> str:
+    """One short line such as ``rate_limited http=429`` or ``transient ReadTimeout: ...``."""
+    parts = [str(context.get("failure_kind") or "transient")]
+    if context.get("http_status") is not None:
+        parts.append(f"http={context['http_status']}")
+    if context.get("error_type"):
+        detail = str(context["error_type"])
+        if context.get("error"):
+            detail += f": {context['error']}"
+        parts.append(detail)
+    elif context.get("error"):
+        parts.append(str(context["error"]))
+    return " ".join(parts)[:300]

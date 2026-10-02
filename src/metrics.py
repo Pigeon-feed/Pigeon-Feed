@@ -4,13 +4,15 @@ feed is a LONG-LIVED process (apscheduler + an infinite enrichment loop), so we 
 pull endpoint with prometheus_client.start_http_server(9109); the host-native Grafana Alloy
 scrapes it (NOT pushgateway — that's for jobs too short-lived to be scraped, which feed is
 not). Metrics hang off the SAME canonical stats dict the pipeline already logs, so there's
-no recomputation. Cardinality rule: label only BOUNDED enums (source, category,
+no recomputation. Cardinality rule: label only BOUNDED enums (source,
 experience_band, reason, status, stage) — NEVER job_id/url/company/user_id.
 
 Degrades gracefully: if prometheus_client is missing the whole module becomes no-ops so
 the app still runs.
 """
+import threading
 import time
+from typing import Optional
 
 try:
     from prometheus_client import Counter, Gauge, Histogram, start_http_server
@@ -48,7 +50,11 @@ jobs_fetched = Counter("feed_jobs_fetched_total", "Raw items fetched pre-pipelin
 jobs_deduped = Counter("feed_jobs_deduped_total", "Items dropped as DB duplicates", ["source"])
 jobs_dropped = Counter("feed_jobs_dropped_total", "Items dropped in the gauntlet", ["source", "reason"])
 jobs_written = Counter("feed_jobs_written_total", "Jobs written to Mongo", ["source", "platform"])
-jobs_written_category = Counter("feed_jobs_written_category_total", "Jobs written by category", ["source", "category"])
+listing_storage_dispositions = Counter(
+    "feed_listing_storage_dispositions_total",
+    "Durable listing write outcomes separated from delivery permission",
+    ["disposition"],
+)
 jobs_written_experience = Counter("feed_jobs_written_experience_total", "Jobs written by experience band", ["source", "experience_band"])
 reposts_total = Counter("feed_reposts_total", "Repost (age-laundering) hits", ["source"])
 # ONE TICK of one source, recorded by the orchestrator. `source` is the adapter name and
@@ -85,9 +91,175 @@ listing_rows_new = Counter("feed_listing_rows_new_total", "Listing rows not prev
                            ["source", "platform"])
 jobs_delivered = Counter("feed_jobs_delivered_total", "Delivery outcomes", ["status"])
 errors_total = Counter("feed_errors_total", "Errors by component", ["service", "kind"])
+work_units = Counter("feed_work_units_total", "Dispatcher work-unit outcomes",
+                     ["provider", "lane", "outcome"])
+# Capacity observability (2026-09-27).  These answer "is the dispatcher, the writer or the box
+# the limit?" without a load lab.
+dispatch_claims = Counter(
+    "feed_dispatch_claims_total", "Lane claim attempts (each is a registry transaction)",
+    ["lane", "result"],               # result: hit | empty
+)
+dispatch_picks = Counter(
+    "feed_dispatch_picks_total", "Units chosen by the lane selector, by why",
+    ["lane", "reason"],               # reason: floor (service gap reached) | order
+)
+dispatch_writer_seconds = Counter(
+    "feed_dispatch_writer_seconds_total", "Writer thread time by state",
+    ["state"],                        # state: busy | duty_sleep | idle
+)
+dispatch_handoff_wait_seconds = Counter(
+    "feed_dispatch_handoff_wait_seconds_total",
+    "Time the broker spent waiting to hand a finished fetch to the writer",
+)
+process_cpu_ratio = Gauge(
+    "feed_process_cpu_ratio",
+    "Feed process CPU-seconds per second over the writer's backstop window",
+)
+host_cpu_ratio = Gauge(
+    "feed_host_cpu_ratio", "Host CPU share over the last sample interval (all cores)",
+    ["mode"],                         # mode: busy | steal
+)
+_host_cpu_previous = None
+
+
+def sample_host_cpu(path="/proc/stat") -> bool:
+    """Publish host busy and steal ratios since the previous call.  Linux only; fail-open.
+
+    Steal is CPU the hypervisor gave to another tenant.  On a burstable OCI shape it is the
+    first sign that the box, not our code, is the limit.
+    """
+    global _host_cpu_previous
+    try:
+        with open(path, "r", encoding="ascii") as handle:
+            fields = handle.readline().split()
+        if not fields or fields[0] != "cpu":
+            return False
+        values = [int(value) for value in fields[1:9]]
+        values += [0] * (8 - len(values))
+        user, nice, system, idle, iowait, irq, softirq, steal = values
+        total = sum(values)
+        busy = user + nice + system + irq + softirq
+        previous, _host_cpu_previous = _host_cpu_previous, (total, busy, steal)
+        if previous is None or total <= previous[0]:
+            return False
+        span = float(total - previous[0])
+        host_cpu_ratio.labels("busy").set((busy - previous[1]) / span)
+        host_cpu_ratio.labels("steal").set((steal - previous[2]) / span)
+        return True
+    except Exception:
+        return False
+
+
+# Permanent occupation-card library (Section F): size and the last verified backup.  Backup age in
+# Grafana is time() - feed_occupation_library_last_backup_timestamp_seconds.  The backup lives on
+# the same volume (founder decision 2026-09-27): it protects against corruption, not volume loss.
+# Listing memory (SQLite, 2026-09-30) and the listing archive. Labels are bounded enums only.
+listing_memory_rows = Gauge(
+    "feed_listing_memory_rows", "Rows in the SQLite listing memory, by table", ["table"])
+listing_memory_bytes = Gauge(
+    "feed_listing_memory_bytes", "Size of the SQLite listing-memory file")
+listing_memory_purged = Counter(
+    "feed_listing_memory_purged_total", "Expired listing-memory rows deleted")
+listing_memory_last_backup = Gauge(
+    "feed_listing_memory_last_backup_timestamp_seconds",
+    "When the listing memory was last copied to Object Storage")
+archive_rows = Counter(
+    "feed_archive_rows_total", "Fetched rows offered to the archive, by outcome",
+    ["stage", "outcome"])   # stage: list | detail | check | write | remember
+                            # outcome: written | duplicate | error | retry_kept | lost
+archive_files = Counter(
+    "feed_archive_files_total", "Archive spool files, by outcome",
+    ["outcome"])                        # outcome: uploaded | failed | dropped
+archive_local_bytes = Gauge(
+    "feed_archive_local_bytes", "Archive bytes on the local disk waiting for upload")
+listing_memory_file_bytes = Gauge(
+    "feed_listing_memory_file_bytes", "SQLite listing-memory file sizes", ["file"])  # db | wal
+sqlite_op_seconds = Counter(
+    "feed_sqlite_op_seconds_total", "Wall seconds spent in SQLite store operations",
+    ["store", "op"])
+sqlite_ops = Counter(
+    "feed_sqlite_ops_total", "SQLite store operations", ["store", "op"])
+# CPU attribution (2026-10-01): host graphs show steal/busy but not WHICH work costs the CPU.
+# Thread CPU time (time.thread_time) of each dispatcher unit, split into fetch and ingest.
+work_unit_cpu_seconds = Counter(
+    "feed_work_unit_cpu_seconds_total", "Thread CPU seconds per dispatcher unit phase",
+    ["provider", "lane", "phase"])                       # phase: fetch | ingest
+archive_cpu_seconds = Counter(
+    "feed_archive_cpu_seconds_total", "Thread CPU seconds spent inside the listing archive",
+    ["stage"])                                           # stage: record | flush | upload
+
+_cpu_window_lock = threading.Lock()
+_cpu_window = {}
+
+
+def add_unit_cpu(provider, lane, phase, seconds) -> None:
+    """Count dispatcher CPU for Prometheus and for the 5-minute resource_snapshot log."""
+    try:
+        seconds = max(0.0, float(seconds))
+        work_unit_cpu_seconds.labels(provider=str(provider), lane=str(lane),
+                                     phase=str(phase)).inc(seconds)
+        with _cpu_window_lock:
+            key = f"{provider}/{lane}/{phase}"
+            _cpu_window[key] = _cpu_window.get(key, 0.0) + seconds
+    except Exception:
+        pass
+
+
+def take_cpu_window() -> dict:
+    """Return and reset the per-lane CPU seconds gathered since the last snapshot."""
+    global _cpu_window
+    with _cpu_window_lock:
+        window, _cpu_window = _cpu_window, {}
+    return window
+
+
+def record_sqlite_op(store, op, seconds) -> None:
+    try:
+        sqlite_op_seconds.labels(store=str(store), op=str(op)).inc(max(0.0, float(seconds)))
+        sqlite_ops.labels(store=str(store), op=str(op)).inc()
+    except Exception:
+        pass
+
+
+occupation_library_bytes = Gauge(
+    "feed_occupation_library_bytes", "Size of the permanent occupation-card library database",
+)
+occupation_library_last_backup = Gauge(
+    "feed_occupation_library_last_backup_timestamp_seconds",
+    "When the last integrity-checked library backup completed",
+)
+fetch_exceptions = Counter(
+    "feed_dispatch_fetch_exceptions_total",
+    "Fetches that raised inside our code, by what happened to the unit",
+    ["provider", "lane", "result"],   # result: backoff | dead | released | backoff_off
+)
+detail_work_transitions = Counter(
+    "feed_detail_work_transitions_total", "Durable detail-work outcomes",
+    ["provider", "outcome"],
+)
+detail_expired_without_evidence = Counter(
+    "feed_detail_expired_without_evidence_total",
+    "Jobs whose mandatory detail evidence expired before completion", ["provider"],
+)
+phone_starts = Counter(
+    "feed_phone_starts_total", "Admitted phone starts by protected work class and phone",
+    # `phone` is the proxy label (a handful of devices).  Without it, per-phone Naukri volume -
+    # the number that decides whether a phone gets throttled for the day - was not observable.
+    ["kind", "phone"],
+)
+work_unit_seconds = Histogram(
+    "feed_work_unit_duration_seconds", "Fetch plus ingest duration for one durable work unit",
+    ["provider", "lane"], buckets=(.05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60, 120, 300,
+                                   float("inf")))
+detail_completion_seconds = Histogram(
+    "feed_detail_completion_seconds", "Detail debt creation to terminal completion",
+    ["provider", "outcome"],
+    buckets=(30, 60, 120, 300, 600, 1200, 1800, 3600, 7200, 21600, 86400,
+             float("inf")),
+)
 
 # --- The supply funnel above the pipeline -----------------------------------
-# The India gate and the tech-category gate run INSIDE the ATS and Workday adapters, before
+# The India gate runs INSIDE the ATS and Workday adapters, before
 # pipeline.ingest() ever sees a row. That means `jobs_fetched` already counts only the
 # survivors, and the two biggest filters in the system were invisible: you could see 76 fetched
 # and 1 written but never that 3,000 postings were read to get there.
@@ -103,7 +275,7 @@ raw_items_seen = Counter(
     ["source", "platform"])
 gate_rejected = Counter(
     "feed_gate_rejected_total", "Raw postings rejected by a pre-pipeline gate",
-    ["source", "platform", "gate"])          # gate: not_india | not_tech
+    ["source", "platform", "gate"])          # gate: not_india
 
 # --- Deliverability: can a written job ever reach a user? -------------------
 # Delivery is gated on published_time being within MAX_DELIVER_AGE_HOURS. A job written with
@@ -112,6 +284,11 @@ gate_rejected = Counter(
 jobs_deliverability = Counter(
     "feed_jobs_deliverability_total", "Deliverability verdict at write time",
     ["source", "platform", "verdict"])       # verdict: fresh | too_old | no_date
+role_evidence_outcomes = Counter(
+    "feed_role_evidence_outcomes_total",
+    "Bounded occupation-evidence extraction outcomes",
+    ["platform", "status", "route"],
+)
 # Labelled by PLATFORM, not source: per-vendor staleness is the actionable version of this
 # (ashby averaged 736h when measured, zappyhire 1h) and `platform` implies `source` anyway.
 # ~20 vendors x 9 buckets is a few hundred series, which is within the cardinality rule.
@@ -164,6 +341,46 @@ embed_failures_total = Counter("feed_embed_failures_total",
 # at 200 and a genuine backlog of 5,000 still displayed 200 -- the one number that had to be
 # uncapped was the only one that was capped.
 delivery_queue_depth = Gauge("feed_delivery_queue_depth", "processed+undelivered+fresh awaiting delivery")
+detail_queue_state = Gauge(
+    "feed_detail_queue_state", "Exact durable detail units by provider and bounded state",
+    ["provider", "state"],
+)
+detail_oldest_pending_age = Gauge(
+    "feed_detail_oldest_pending_age_seconds", "Age of oldest open detail debt", ["provider"],
+)
+detail_within_five_ratio = Gauge(
+    "feed_detail_within_five_minutes_ratio", "Share of terminal detail work completed in 5m",
+    ["provider"],
+)
+detail_late_ratio = Gauge(
+    "feed_detail_late_twenty_minutes_ratio", "Share of terminal detail work completing at 20m+",
+    ["provider"],
+)
+phone_detail_debts_per_page = Gauge(
+    "feed_phone_detail_debts_per_linkedin_page", "Rolling LinkedIn detail debts per search page",
+)
+phone_capacity_allocation = Gauge(
+    "feed_phone_capacity_allocation_per_hour", "Dynamic protected phone starts per hour",
+    # kind: linkedin_query | linkedin_detail | naukri (the dynamic class split), plus
+    # <board>_budget = that board's per-phone budget x healthy phones (per_board mode).
+    ["kind"],
+)
+# Per-(phone, board) budgets and the adaptive rate inside them (src/sources/phone_rates.py).
+# `phone` is the proxy label (a handful of devices) and `board` one of the budgeted boards
+# (linkedin, naukri, wellfound), so both labels are bounded.
+phone_board_budget = Gauge(
+    "feed_phone_board_budget_per_hour", "Configured hourly starts one phone may spend on a board",
+    ["board"],
+)
+phone_board_rate = Gauge(
+    "feed_phone_board_rate_per_hour",
+    "Current adaptive hourly rate for one (phone, board); never above the board budget",
+    ["phone", "board"],
+)
+phone_latency_ewma = Gauge(
+    "feed_phone_latency_ewma_seconds", "Per-phone request latency average (EWMA) used for pacing",
+    ["phone"],
+)
 
 # --- Registry gauges --------------------------------------------------------
 # The board catalog lives in Mongo, but every polling VERDICT (has_india, poll_tier,
@@ -203,10 +420,56 @@ registry_never_checked = Gauge("feed_registry_never_checked", "Units never polle
 registry_blocked = Gauge("feed_registry_blocked", "Units with is_blocked=1", ["kind", "ats"])
 registry_failing = Gauge("feed_registry_failing", "Units with consecutive_failures>0", ["kind", "ats"])
 registry_oldest_check_age_seconds = Gauge(
-    "feed_registry_oldest_check_age_seconds", "Age of the least-recently-checked active unit", ["kind"])
+    "feed_registry_oldest_check_age_seconds", "True oldest due age from next_poll_at", ["kind"])
+
+# Provider-first exact durable snapshot. Labels are fixed implementation vocabularies; no query,
+# board, URL, cursor, generation or job identity is ever admitted here.
+provider_enabled = Gauge("feed_provider_enabled", "Configured provider/lane state",
+                         ["provider", "lane"])
+queue_units = Gauge("feed_queue_units", "Exact durable units by provider/lane/state",
+                    ["provider", "lane", "state"])
+queue_oldest_due = Gauge("feed_queue_oldest_due_age_seconds",
+                         "Age since the oldest currently due durable unit", ["provider", "lane"])
+queue_last_good = Gauge("feed_queue_last_good_service_timestamp_seconds",
+                        "Last durable useful service timestamp", ["provider", "lane"])
+registry_snapshot_completed = Gauge("feed_registry_snapshot_completed_timestamp_seconds",
+                                    "Last complete exact registry snapshot")
+registry_snapshot_duration = Gauge("feed_registry_snapshot_duration_seconds",
+                                   "Wall time of the last complete exact registry snapshot")
+maintenance_task_info = Gauge("feed_maintenance_task", "Durable maintenance task state",
+                              ["task", "state"])
+maintenance_overdue = Gauge("feed_maintenance_overdue_age_seconds",
+                            "Maintenance overdue age", ["task"])
+maintenance_last_success = Gauge("feed_maintenance_last_success_timestamp_seconds",
+                                 "Maintenance last successful completion", ["task"])
+maintenance_failure_streak = Gauge("feed_maintenance_failure_streak",
+                                   "Consecutive maintenance failures", ["task"])
+maintenance_runs = Counter("feed_maintenance_runs_total", "Maintenance outcomes",
+                           ["task", "outcome", "reason"])
+maintenance_run_seconds = Histogram(
+    "feed_maintenance_run_duration_seconds", "Maintenance task wall time", ["task"],
+    buckets=(.01, .05, .1, .25, .5, 1, 2.5, 5, 15, 30, 60, 300, 900, float("inf")))
+wellfound_catalog_refreshes = Counter(
+    "feed_wellfound_catalog_refreshes_total", "Wellfound role-catalog refresh outcomes",
+    ["outcome", "reason"],
+)
+wellfound_catalog_age = Gauge(
+    "feed_wellfound_catalog_age_seconds", "Age of the accepted Wellfound role catalog",
+)
+wellfound_catalog_last_attempt = Gauge(
+    "feed_wellfound_catalog_last_attempt_timestamp_seconds",
+    "Timestamp of the last Wellfound catalog refresh attempt",
+)
+wellfound_catalog_refresh_state = Gauge(
+    "feed_wellfound_catalog_refresh_state", "Last bounded Wellfound catalog refresh outcome",
+    ["outcome", "reason"],
+)
+
+_registry_snapshot_lock = threading.Lock()
+_wellfound_catalog_warning_day = None
 
 
-def refresh_registry_gauges() -> None:
+def refresh_registry_gauges() -> bool:
     """Re-read the local registry into the gauges. Cheap: a handful of GROUP BY counts over an
     indexed local SQLite table. Call it on a slow schedule (e.g. every 5 min) -- it is a snapshot
     of durable state, not an event stream, so scraping it faster buys nothing.
@@ -221,67 +484,152 @@ def refresh_registry_gauges() -> None:
     lock is reentrant, so holding it across the whole read is safe and keeps the snapshot
     internally consistent.
     """
+    started = time.monotonic()
     try:
         from src.registry import db as rdb
-    except Exception:
-        return
-    try:
+        from src.registry.snapshot import build
         with rdb._lock:
-            _refresh_registry_gauges_locked(rdb)
+            snapshot = build()
     except Exception:
-        return
-
-
-def _refresh_registry_gauges_locked(rdb) -> None:
-    """The body of refresh_registry_gauges. Caller must hold `rdb._lock`."""
+        return False
     try:
-        conn = rdb.connect()
+        with _registry_snapshot_lock:
+            _publish_registry_snapshot(snapshot, time.monotonic() - started)
+            _publish_detail_snapshot()
+        return True
     except Exception:
-        return
-    now = int(time.time())
-    # workday_boards has no `ats` column -- its platform is implicitly "workday".
-    for kind, table, ats_col in (("ats", rdb.ATS_TABLE, "ats"),
-                                 ("workday", rdb.WORKDAY_TABLE, "'workday'")):
-        try:
-            for ats, tier, n in conn.execute(
-                    f"SELECT COALESCE({ats_col},'?'), COALESCE(poll_tier,'unknown'), COUNT(*) "
-                    f"FROM {table} GROUP BY 1,2"):
-                registry_boards.labels(kind=kind, ats=str(ats), poll_tier=str(tier)).set(n)
-            for ats, india, active, icount, tcount in conn.execute(
-                    f"SELECT COALESCE({ats_col},'?'), COALESCE(SUM(has_india),0), "
-                    f"COALESCE(SUM(is_active),0), COALESCE(SUM(india_count),0), "
-                    f"COALESCE(SUM(total_count),0) FROM {table} GROUP BY 1"):
-                registry_boards_india.labels(kind=kind, ats=str(ats)).set(india)
-                registry_boards_active.labels(kind=kind, ats=str(ats)).set(active)
-                registry_india_jobs.labels(kind=kind, ats=str(ats)).set(icount)
-                registry_total_jobs.labels(kind=kind, ats=str(ats)).set(tcount)
-            for status, n in conn.execute(
-                    f"SELECT COALESCE(last_status,'never_polled'), COUNT(*) FROM {table} GROUP BY 1"):
-                registry_boards_status.labels(kind=kind, last_status=str(status)).set(n)
-            row = conn.execute(
-                f"SELECT COALESCE(SUM(CASE WHEN is_active=1 AND next_poll_at<=? THEN 1 ELSE 0 END),0),"
-                f" COALESCE(SUM(CASE WHEN last_checked_at IS NULL THEN 1 ELSE 0 END),0),"
-                f" COALESCE(SUM(is_blocked),0),"
-                f" COALESCE(SUM(CASE WHEN consecutive_failures>0 THEN 1 ELSE 0 END),0),"
-                f" MIN(CASE WHEN is_active=1 THEN last_checked_at END)"
-                f" FROM {table}", (now,)).fetchone()
-            registry_due_backlog.labels(kind=kind, ats="all").set(row[0] or 0)
-            registry_never_checked.labels(kind=kind).set(row[1] or 0)
-            registry_blocked.labels(kind=kind, ats="all").set(row[2] or 0)
-            registry_failing.labels(kind=kind, ats="all").set(row[3] or 0)
-            registry_oldest_check_age_seconds.labels(kind=kind).set(max(0, now - row[4]) if row[4] else 0)
-            for ats, backlog, blocked, failing in conn.execute(
-                    f"SELECT COALESCE({ats_col},'?'),"
-                    f" COALESCE(SUM(CASE WHEN is_active=1 AND next_poll_at<=? THEN 1 ELSE 0 END),0),"
-                    f" COALESCE(SUM(is_blocked),0),"
-                    f" COALESCE(SUM(CASE WHEN consecutive_failures>0 THEN 1 ELSE 0 END),0)"
-                    f" FROM {table} GROUP BY 1", (now,)):
-                registry_due_backlog.labels(kind=kind, ats=str(ats)).set(backlog)
-                registry_blocked.labels(kind=kind, ats=str(ats)).set(blocked)
-                registry_failing.labels(kind=kind, ats=str(ats)).set(failing)
-        except Exception:
-            continue          # a missing table/column must not break the other kind
-    refresh_listing_gauges(conn, now)
+        return False
+
+
+def _clear(metric):
+    clear = getattr(metric, "clear", None)
+    if clear:
+        clear()
+
+
+def _publish_detail_snapshot():
+    """Publish C11's bounded detail lifecycle without job-level labels."""
+    from src.registry import detail_work
+    _clear(detail_queue_state)
+    states = (
+        "pending", "leased", "retry_wait", "complete_with_experience",
+        "complete_checked_unstated", "posting_gone", "freshness_expired",
+    )
+    for provider in ("ats", "workday", "linkedin"):
+        snapshot = detail_work.flow_snapshot(provider)
+        for state in states:
+            detail_queue_state.labels(provider, state).set(
+                snapshot["states"].get(state, 0))
+        detail_oldest_pending_age.labels(provider).set(
+            snapshot["oldest_age_seconds"])
+        detail_within_five_ratio.labels(provider).set(
+            snapshot["within_five_ratio"])
+        detail_late_ratio.labels(provider).set(snapshot["late_ratio"])
+        if provider == "linkedin":
+            phone_detail_debts_per_page.set(snapshot["debts_per_page"])
+
+
+def _publish_registry_snapshot(snapshot, duration):
+    """Replace every bounded child set only after the full SQLite read succeeded."""
+    legacy = snapshot["legacy"]
+    metrics_to_replace = (
+        registry_boards, registry_boards_india, registry_boards_active,
+        registry_boards_status, registry_india_jobs, registry_total_jobs,
+        registry_due_backlog, registry_never_checked, registry_blocked,
+        registry_failing, registry_oldest_check_age_seconds, provider_enabled,
+        queue_units, queue_oldest_due, queue_last_good, maintenance_task_info,
+        maintenance_overdue, maintenance_last_success, maintenance_failure_streak,
+    )
+    for metric in metrics_to_replace:
+        _clear(metric)
+
+    for labels, value in legacy["boards"].items():
+        registry_boards.labels(kind=labels[0], ats=labels[1], poll_tier=labels[2]).set(value)
+    for labels, value in legacy["india"].items():
+        registry_boards_india.labels(kind=labels[0], ats=labels[1]).set(value)
+    for labels, value in legacy["active"].items():
+        registry_boards_active.labels(kind=labels[0], ats=labels[1]).set(value)
+    for labels, value in legacy["status"].items():
+        registry_boards_status.labels(kind=labels[0], last_status=labels[1]).set(value)
+    for labels, value in legacy["india_jobs"].items():
+        registry_india_jobs.labels(kind=labels[0], ats=labels[1]).set(value)
+    for labels, value in legacy["total_jobs"].items():
+        registry_total_jobs.labels(kind=labels[0], ats=labels[1]).set(value)
+    for labels, value in legacy["due"].items():
+        registry_due_backlog.labels(kind=labels[0], ats=labels[1]).set(value)
+    for kind, value in legacy["never"].items():
+        registry_never_checked.labels(kind=kind).set(value)
+    for labels, value in legacy["blocked"].items():
+        registry_blocked.labels(kind=labels[0], ats=labels[1]).set(value)
+    for labels, value in legacy["failing"].items():
+        registry_failing.labels(kind=labels[0], ats=labels[1]).set(value)
+    for kind, value in legacy["oldest_due"].items():
+        registry_oldest_check_age_seconds.labels(kind=kind).set(value)
+
+    for (provider, lane), value in snapshot["enabled"].items():
+        provider_enabled.labels(provider=provider, lane=lane).set(value)
+    for (provider, lane, state), value in snapshot["queue"].items():
+        queue_units.labels(provider=provider, lane=lane, state=state).set(value)
+    for (provider, lane), value in snapshot["oldest_due"].items():
+        queue_oldest_due.labels(provider=provider, lane=lane).set(value)
+    for (provider, lane), value in snapshot["last_good"].items():
+        queue_last_good.labels(provider=provider, lane=lane).set(value)
+
+    now = int(snapshot["created_at"])
+    for task, row in snapshot["maintenance"].items():
+        if not row["enabled"]:
+            state = "disabled"
+        elif int(row["lease_until"] or 0) > now:
+            state = "running"
+        elif int(row["next_due_at"]) > now:
+            state = "scheduled"
+        elif int(row["retry_not_before"] or 0) > now:
+            state = "retry_wait"
+        else:
+            state = "due"
+        maintenance_task_info.labels(task=task, state=state).set(1)
+        maintenance_overdue.labels(task=task).set(max(0, now - int(row["next_due_at"])))
+        maintenance_last_success.labels(task=task).set(int(row["last_success_at"] or 0))
+        maintenance_failure_streak.labels(task=task).set(int(row["failure_count"] or 0))
+    _publish_wellfound_catalog_snapshot(now)
+    registry_snapshot_duration.set(float(duration))
+    registry_snapshot_completed.set(now)
+
+
+def _publish_wellfound_catalog_snapshot(now):
+    """Expose accepted age separately from last attempt; warn once/day after eight days."""
+    global _wellfound_catalog_warning_day
+    from src.registry import source_catalogs
+
+    accepted = source_catalogs.load("wellfound_roles") or {}
+    updated_at = int(accepted.get("updated_at") or 0)
+    age = max(0, int(now) - updated_at) if updated_at else -1
+    wellfound_catalog_age.set(age)
+    attempt = source_catalogs.load_attempt("wellfound_roles") or {}
+    wellfound_catalog_last_attempt.set(int(attempt.get("attempted_at") or 0))
+    _clear(wellfound_catalog_refresh_state)
+    if attempt:
+        wellfound_catalog_refresh_state.labels(
+            str(attempt.get("outcome") or "unknown")[:32],
+            str(attempt.get("reason") or "unknown")[:64],
+        ).set(1)
+    if age >= 8 * 86400:
+        day = int(now) // 86400
+        if day != _wellfound_catalog_warning_day:
+            _wellfound_catalog_warning_day = day
+            from src.config import logger
+            logger.warning("Wellfound role catalog is stale", extra={
+                "event": "wellfound_catalog_stale", "service": "Registry",
+                "catalog_age_seconds": age, "warn_after_seconds": 8 * 86400,
+                "release_fail_after_seconds": 14 * 86400,
+                "last_attempt_outcome": str(attempt.get("outcome") or "missing")[:32],
+                "last_attempt_reason": str(attempt.get("reason") or "missing")[:64],
+            })
+
+
+def record_wellfound_catalog_refresh(outcome, reason):
+    """Event counter kept separate from the last-attempt gauge."""
+    wellfound_catalog_refreshes.labels(str(outcome)[:32], str(reason)[:64]).inc()
 
 
 # The niche adapter stores its VENDOR in `listing_targets.source` (unstop/cutshort/internshala)
@@ -301,75 +649,6 @@ def _listing_identity(source, kind):
     if source in _NICHE_VENDORS:
         return "niche", _NICHE_VENDORS[source]
     return str(source), str(source)
-
-
-def refresh_listing_gauges(conn, now: int) -> None:
-    """Export the LISTING queue (niche + jobspy) through the SAME registry gauges as boards.
-
-    A queue target is a listing page or a search query; a board is a company careers page. They
-    are different nouns but the same polling contract -- both carry poll_tier, next_poll_at,
-    last_checked_at, last_status, consecutive_failures and is_active -- so re-using the metric
-    names means every registry panel covers the queue-backed sources for free, split by
-    `kind` (niche / jobspy) instead of needing a parallel set of panels.
-
-    Deliberately NOT emitted for listing kinds: `blocked` (no is_blocked column) and the
-    india/total job counts (a listing target has no board-level job census). Leaving a gauge
-    unset is honest; setting it to 0 would assert something we did not measure.
-    """
-    try:
-        from src.registry.listings import TABLE
-    except Exception:
-        return
-    try:
-        rows = conn.execute(
-            f"SELECT source, kind, COALESCE(poll_tier,'unknown'), COALESCE(last_status,''),"
-            f" COUNT(*), COALESCE(SUM(is_active),0),"
-            f" COALESCE(SUM(CASE WHEN is_active=1 AND next_poll_at<=? THEN 1 ELSE 0 END),0),"
-            f" COALESCE(SUM(CASE WHEN last_checked_at IS NULL THEN 1 ELSE 0 END),0),"
-            f" COALESCE(SUM(CASE WHEN consecutive_failures>0 THEN 1 ELSE 0 END),0),"
-            f" MIN(CASE WHEN is_active=1 THEN last_checked_at END)"
-            f" FROM {TABLE} GROUP BY 1,2,3,4", (now,)).fetchall()
-    except Exception:
-        return                 # table not created yet (niche/jobspy never ran) -> nothing to say
-
-    tiers, active, backlog, never, failing, status, oldest = {}, {}, {}, {}, {}, {}, {}
-    for src, kind_col, tier, last_status, n, n_act, n_due, n_never, n_fail, min_seen in rows:
-        adapter, vendor = _listing_identity(src, kind_col)
-        tiers[(adapter, vendor, tier)] = tiers.get((adapter, vendor, tier), 0) + n
-        active[(adapter, vendor)] = active.get((adapter, vendor), 0) + n_act
-        backlog[(adapter, vendor)] = backlog.get((adapter, vendor), 0) + n_due
-        failing[(adapter, vendor)] = failing.get((adapter, vendor), 0) + n_fail
-        never[adapter] = never.get(adapter, 0) + n_never
-        # A never-polled target has last_status NULL; name it so it is not an empty label.
-        key = (adapter, last_status or "never_polled")
-        status[key] = status.get(key, 0) + n
-        if min_seen:
-            oldest[adapter] = min(oldest.get(adapter, min_seen), min_seen)
-
-    try:
-        for (adapter, vendor, tier), n in tiers.items():
-            registry_boards.labels(kind=adapter, ats=vendor, poll_tier=str(tier)).set(n)
-        for (adapter, vendor), n in active.items():
-            registry_boards_active.labels(kind=adapter, ats=vendor).set(n)
-        for (adapter, vendor), n in backlog.items():
-            registry_due_backlog.labels(kind=adapter, ats=vendor).set(n)
-        for (adapter, vendor), n in failing.items():
-            registry_failing.labels(kind=adapter, ats=vendor).set(n)
-        for (adapter, last_status), n in status.items():
-            registry_boards_status.labels(kind=adapter, last_status=last_status).set(n)
-        for adapter, n in never.items():
-            registry_never_checked.labels(kind=adapter).set(n)
-        # kind-level rollups, so `{ats="all"}` and `max by (kind)` mean the same thing here as
-        # they do for boards.
-        for adapter in {a for a, _ in active}:
-            registry_due_backlog.labels(kind=adapter, ats="all").set(
-                sum(v for (a, _), v in backlog.items() if a == adapter))
-            registry_failing.labels(kind=adapter, ats="all").set(
-                sum(v for (a, _), v in failing.items() if a == adapter))
-            registry_oldest_check_age_seconds.labels(kind=adapter).set(
-                max(0, now - oldest[adapter]) if adapter in oldest else 0)
-    except Exception:
-        return
 
 
 def record_ingest(source: str, stats: dict) -> None:
@@ -407,9 +686,6 @@ def record_ingest(source: str, stats: dict) -> None:
             if n:
                 jobs_deliverability.labels(source, str(plat), str(verdict)).inc(n)
 
-    for cat, n in (stats.get("per_category") or {}).items():
-        if n:
-            jobs_written_category.labels(source, cat).inc(n)
     for band, n in (stats.get("per_experience") or {}).items():
         if n:
             jobs_written_experience.labels(source, band).inc(n)
@@ -454,7 +730,7 @@ def record_listing_rows(source: str, platform: str, rows: int, new: int) -> None
         pass
 
 
-def record_gate(source: str, platform: str, seen: int, not_india: int, not_tech: int) -> None:
+def record_gate(source: str, platform: str, seen: int, not_india: int) -> None:
     """Record the pre-pipeline gate outcome for ONE board. Called from the adapter, which is
     the only place that still holds the rejected rows -- by the time the pipeline runs they
     are gone. Fail-open: a metrics error must never cost a board's jobs."""
@@ -463,14 +739,15 @@ def record_gate(source: str, platform: str, seen: int, not_india: int, not_tech:
             raw_items_seen.labels(source, platform).inc(seen)
         if not_india:
             gate_rejected.labels(source, platform, "not_india").inc(not_india)
-        if not_tech:
-            gate_rejected.labels(source, platform, "not_tech").inc(not_tech)
     except Exception:
         pass
 
 
-def record_source_run(source: str, ok: bool, duration_seconds: float) -> None:
-    source_runs.labels(source, "success" if ok else "error").inc()
+def record_source_run(source: str, ok: bool, duration_seconds: float,
+                      status: Optional[str] = None) -> None:
+    """Count one run.  ``status`` overrides the ok/error word; the dispatcher passes
+    ``partial`` for a degraded unit, which source health also does not treat as a failure."""
+    source_runs.labels(source, status or ("success" if ok else "error")).inc()
     source_run_seconds.labels(source).observe(duration_seconds)
     if ok:
         source_last_success.labels(source).set(time.time())

@@ -3,8 +3,8 @@
 Polls {status: processed, delivered: false} that are still FRESH (posted within
 MAX_DELIVER_AGE_HOURS), posts each once via BotClient, marks delivered, paced.
 Stale/unknown-date jobs are never delivered (the freshness filter excludes them; they
-are cleaned by the TTL later). Per-user cap + fingerprint dedup live on the BOT side
-(Stage H). Gated by DELIVERY_ENABLED (default OFF).
+are cleaned by the TTL later). Role semantics run asynchronously on the bot through cached
+hosted providers. Gated by DELIVERY_ENABLED (default OFF).
 """
 import time
 from datetime import datetime, timezone, timedelta
@@ -14,7 +14,6 @@ from src.config import Config, logger, run_context
 from src.database.db import Database
 from src import metrics
 from src.delivery.bot_client import BotClient, job_payload
-from src.pipeline import precision
 
 
 # How many candidates to read before interleaving. Reading exactly `max_deliver` would defeat
@@ -63,47 +62,34 @@ def deliver_pending(db=None, client=None, max_deliver: Optional[int] = None,
     # the pipeline no longer PRODUCES low_signal/likely_ghost (ghost retired, framework §9.5) — so
     # this gate now only filters LEGACY docs; per-user quality is the bot's source_bar.
     t0 = time.perf_counter()
-    # A job still OWED its description is held back briefly. Its experience is unknown, and the
-    # bot's scorer reads unknown as MATCH-ALL -- so sending it now means a fresher and a
-    # ten-year engineer both receive it, and one of them opens something out of their league.
-    # The enrichment sweep runs every few minutes, so the wait is short.
-    #
-    # It is a GRACE PERIOD, not a gate: past it the job is delivered anyway, unplaced. Being
-    # slightly less well targeted beats never being sent, and this source's whole value is being
-    # early. `$or` keeps every doc that never owed anything (detail_status missing or null).
-    grace = now - timedelta(minutes=float(getattr(Config, "DELIVER_DETAIL_GRACE_MINUTES", 20)))
-    # A DAY-precision row is given the benefit of its own uncertainty.
-    #
-    # Rounding a posting time to the start of a day can only ever move it BACKWARDS, so a job
-    # posted at 18:00 and stamped 00:00 reads eighteen hours older than it is. Gating that on a
-    # bare hour count drops jobs that are genuinely inside the window. Measured over 7 days of
-    # production: 12.1% of Indeed rows were already past the cutoff the moment we wrote them,
-    # and 21% of those sat in the 24-48h band where rounding is the whole explanation -- about
-    # 22 real jobs a day, on the one board where applying early matters most.
-    #
-    # Only `day` widens. `exact` and `hour` keep the plain cutoff (precision.WINDOW_SECONDS),
-    # and a legacy doc with no precision field matches only the first branch, so its behaviour
-    # is unchanged. Everything past the window is still dropped: this buys back the rounding,
-    # not the staleness.
-    day_cutoff = cutoff - timedelta(seconds=precision.window_seconds(precision.DAY))
-    fresh_enough = [{"published_time": {"$gte": cutoff}},
-                    {"published_precision": precision.DAY,
-                     "published_time": {"$gte": day_cutoff}}]
-    deliverable_q = {"status": "processed", "delivered": {"$ne": True},
-                     # The WIDEST bound, kept at the top level on purpose: `$or` branches are
-                     # planned separately, and this query also sorts on published_time. Leaving
-                     # the only range predicate inside an `$or` would cost the
-                     # {status, published_time} index and turn the queue-depth count into a
-                     # scan. This bound is redundant with the `$or` below and exists to be
-                     # indexable; the `$or` is what decides the actual rule.
-                     "published_time": {"$gte": day_cutoff},
-                     "quality_tier": {"$ne": "low_signal"},
-                     # Two independent OR groups, so they are $and-ed explicitly -- a second
-                     # "$or" key would silently replace the first.
-                     "$and": [{"$or": fresh_enough},
-                              {"$or": [{"detail_status": {"$ne": "pending"}},
-                                       {"first_seen": {"$lte": grace}},
-                                       {"first_seen": {"$exists": False}}]}]}
+    # C11: description-grounded experience is a hard precondition, not a 20-minute grace.
+    # The continuous dispatcher normally holds these rows before Mongo ingestion. This query is
+    # the rollback safety rail for dispatcher-off mode: a still-pending row can never reach the
+    # bot merely because its enrichment route stayed unavailable for twenty minutes.
+    deliverable_q = {
+        "status": "processed", "delivered": {"$ne": True},
+        "delivery_episode_state": {"$ne": "pending"},
+        "quality_tier": {"$ne": "low_signal"},
+        "$and": [
+            {"$or": [
+                {"freshness_policy_version": {"$exists": True},
+                 "deliverable_until": {"$gte": now},
+                 "published_time": {"$lte": now + timedelta(minutes=5)}},
+                {"freshness_policy_version": {"$exists": False},
+                 "published_time": {"$gte": cutoff}},
+            ]},
+            {"$or": [
+                {"location_contract_version": {"$exists": False}},
+                {"location_contract_version": "job-location/v1",
+                 "india_eligibility": "eligible"},
+            ]},
+            {"$or": [
+                {"identity_contract_version": {"$exists": False}},
+                {"identity_status": "resolved"},
+            ]},
+            {"detail_status": {"$ne": "pending"}},
+        ],
+    }
     # Oversample, then INTERLEAVE BY SOURCE.
     #
     # Oldest-first alone let a single source own every batch: one real run was 200/200 Naukri,

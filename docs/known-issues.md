@@ -1,5 +1,41 @@
 # Known Issues
 
+## Multi-domain calibration blockers — open (2026-09-05)
+
+Tracked implementation:
+[multi-domain-source-expansion-plan](multi-domain-source-expansion-plan.md).
+
+- **Workday is role-unfiltered but still safety-bounded.** It reads up to 50 20-row pages per
+  tenant. A tenant reporting more than 1,000 India-search results can still hide roles beyond that
+  rail; `workday_pagination_rail` makes the truncation observable.
+- **Workday listing breadth is bounded, but description enrichment is serial per host.** The
+  2026-09-08 delivery-disabled sweep used all 76 active production catalog rows (49 normalized
+  endpoints) in ordinary eight-board batches. A large tenant can return hundreds of India rows;
+  their description requests then pin that batch for many minutes, and the harness checkpoints
+  only after the batch completes. The final seven batches fetched 1,053 raw rows and took 23.4
+  minutes; their last batch fetched 749 and spent 18.6 minutes in source work. All 76 identities
+  were checked: 55 ended `ok`, 19 valid-empty, and two case aliases for the same Dell endpoint
+  ended `error`. This is source I/O latency rather than matcher compute. Keep the bounded production
+  batch/cadence, make enrichment resumable before relying on catalog-wide diagnostics, and do not
+  increase query count to hide the bottleneck.
+- **Niche is not one all-domain surface.** Unstop is mixed-domain, while current Cutshort and
+  Internshala slugs are technology-oriented.
+- **JobSpy is technology-query-driven.** Indeed/LinkedIn terms and Naukri's `dept:tech` sweep need
+  source-specific widening before calibration.
+- **Warm JobSpy registries do not reconcile vocabulary.** Terms added to code are seeded only when
+  the target table is empty; removed terms remain scheduled.
+- **The current proxied matrix is near theoretical capacity.** Fifty naive shared role terms add
+  roughly 7,800 required polls/day. Widening needs yield/cost/lag scheduling rather than all roles ×
+  all locations.
+- **Missing embeddings cross the current boundary.** The pipeline stores and pushes embedding
+  failures, and the current bot can match them without semantics. Add explicit status/version and
+  quarantine/retry behavior.
+- **Unknown job type is fabricated as full-time.** Pipeline normalization and several adapters use
+  that default, which can bypass the bot's hard job-type preference as domain coverage widens.
+
+These are production-readiness blockers for multi-domain calibration, not authorization to restore
+category filtering.
+
 ## Findings from the 2026-08-27 production audit
 
 Read-only replay of all 39,242 stored jobs (2026-08-16..26) and all 49,462 `delivery_events`,
@@ -43,7 +79,7 @@ Until the feed change above, "Madurai, Tamil Nadu" therefore matched a Chennai u
 emits the bare city so the fallback cannot fire on it, but the state map should probably apply
 only when the location names *no* city at all.
 
-### 2. Delivery volume is the multiplier on every quality problem — OPEN (bot)
+### 2. Historical volume finding — resolved as a precision contract, not a limiter
 
 One user received **29,076 pushes in 10 days**, peaking at **5,363 in a single day**. Across all
 7 active users: 49,462 pushes, **88 apply-clicks (0.18%)**. By the bot's own honest label,
@@ -51,11 +87,14 @@ One user received **29,076 pushes in 10 days**, peaking at **5,363 in a single d
 hourly (8) and daily (20) caps were removed on purpose (`bot/telegram_service/outbox.py`).
 
 This is the same finding as the "wide mode delivers weak matches" section below, now with the
-delivered numbers attached. Even a perfectly precise corpus at this volume reads as noise: at
-2,900 pushes/day, a 4% error rate is ~120 wrong jobs a day in one person's Telegram.
+delivered numbers attached. It establishes the cost of false-positive relevance decisions; it
+does **not** authorize a notification quota.
 
-**The classifier fix removes ~2% of pushes. It cannot fix 2,900/day.** That is a bot-side
-decision: raise the `wide` floor, or restore a daily cap, or both.
+**Accepted 2026-09-05:** do not restore a daily cap, top-K, percentile quota, diminishing bar,
+or digest suppression. Replace the relative membership gate with calibrated role admission and
+applicability gates, then send every passing job. A relevant market burst is product value; an
+irrelevant burst is a matching defect. See the bot's
+[personalization implementation plan](https://github.com/Pigeon-feed/pigeon-bot-service/blob/main/docs/personalization-implementation-plan.md).
 
 ### 3. The semantic signal barely discriminates — OPEN (bot)
 
@@ -156,7 +195,6 @@ The remaining **324 (274 delivered)** split two ways:
 | seen_jobs | 2.92 MB | 48K | **60d** (`SEEN_TTL_DAYS`, `feed/src/config.py:531`) |
 | delivery_events | 1.97 MB | 13K | 10d (`ts`, `bot/database/db.py:151`) |
 | job_stats | 1.02 MB | 8.3K | 10d (`last_event_ts`, `bot/database/db.py:164`) |
-| delivered_fingerprints | 315 KB / 942 KB index | 6.8K | **DELETED 2026-08-12 per `bot/database/db.py:141` but still present** — prune candidate |
 
 ### Why this is dangerous (the projection is optimistic)
 The projection at `feed/main.py:109` only models the `jobs` collection and freezes everything else:
@@ -173,14 +211,10 @@ projected_mb = other_mb + (ingest_24h * _RETENTION_DAYS * kb_per_job / 1024)
 ### Weekend effect (partial mitigation)
 The warning's 19,336/day is a single 24h sample assumed to repeat. Steady state follows the *average* day. Quiet weekends (few hundred/day) lower the average, so the real 10-day steady state may land near 90% rather than over. This is a coin-flip margin, not a guarantee — and `seen_jobs` keeps growing past day 10 regardless.
 
-### Dead weight to prune
-`delivered_fingerprints` still exists (942 KB index) although the bot code deleted it 2026-08-12 (`bot/database/db.py:141`). That is exactly the "prune untracked docs" the alert names.
-
 ### Recommended actions (not yet applied — awaiting monitor data)
 1. Lower `_RETENTION_DAYS` (10 → 5–7) in `feed/src/database/schemas.py:7` — biggest immediate win; halves `jobs` + `job_stats` footprint. (Note `feed/src/pipeline/pipeline.py:85` reads it too; keep in sync.)
 2. Narrow the broad match in onboarding (root cause of the 6,000+ volume) — fixes recall-vs-precision, not just storage.
-3. Prune the dead `delivered_fingerprints` collection.
-4. Plan to move off M0 — `seen_jobs` at 60-day TTL will outgrow any small tier regardless of jobs retention.
+3. Plan to move off M0 — `seen_jobs` at 60-day TTL will outgrow any small tier regardless of jobs retention.
 
 ### Decision
 Continue at current settings for 2 more days; observe actual growth (especially weekend dip) before editing code/TTL. Revisit 2026-08-17.
@@ -341,11 +375,8 @@ the pipeline ingests and runs correctly. Fix these in a future iteration.
   `processing` to **`failed`** (the enrichment loop re-picks `failed` jobs), but its docstring says
   it puts them "back to the queue" (implying `pending`). Behaviour is correct; the docstring lies.
   → Fix the docstring.
-- **`DEPLOY.md` is stale.** It still calls the deploy "manual" when the real trigger is the
-  `production`-branch push (see [ci-cd-and-deploy](./ci-cd-and-deploy.md)). → Update it.
-  (`README.Docker.md` was the other half of this item; it was default `docker init` scaffold
-  referencing port 8000 / amd64 and was deleted on 2026-08-02. `README.md` now carries the real
-  entry points.)
+- ~~**`DEPLOY.md` is stale.**~~ Resolved 2026-09-30: its still-valid operator steps moved into
+  [ci-cd-and-deploy](./ci-cd-and-deploy.md#operator-runbook) and the file was removed.
 
 ## Dead references
 

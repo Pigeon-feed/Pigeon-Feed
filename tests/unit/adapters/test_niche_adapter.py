@@ -46,6 +46,27 @@ def _meta(**kw):
     return m
 
 
+def test_skill_tags_are_not_promoted_to_role_evidence():
+    adapter = NicheAdapter(max_targets=1, detail_budget=0)
+    job = adapter._to_raw(_row(src="internshala", extra="UI Design, UX Design"),
+                          "internshala")
+    assert job.extra == "UI Design, UX Design"
+    assert job.role_evidence_raw == ""
+    assert job.role_evidence_source is None
+
+
+def test_explicit_niche_description_remains_role_evidence():
+    adapter = NicheAdapter(max_targets=1, detail_budget=0)
+    job = adapter._to_raw(_row(
+        src="internshala",
+        extra="UI Design",
+        role_evidence_raw="Responsibilities: Build Android services.",
+        role_evidence_source="internshala_description",
+    ), "internshala")
+    assert "Build Android services" in job.role_evidence_raw
+    assert job.role_evidence_source == "internshala_description"
+
+
 def _seed_all_due():
     """Seed the queue and make every target due NOW.
 
@@ -151,12 +172,12 @@ class TestHealthVerdicts:
                           ([_row(2)], [], _meta())], max_targets=2)
         assert len(out) == 1, "the healthy target must still deliver its jobs"
 
-    def test_all_targets_failing_raises_so_the_breaker_counts_it(self):
-        """Swallowing a total outage lets run_source record ok=True; the circuit breaker never
-        counts it and the zero-fetch alert is the only, much later, signal."""
+    def test_all_targets_failing_is_provider_degraded(self):
+        """Target failures remain durable without pausing every provider in the adapter."""
         _seed_all_due()
-        with pytest.raises(RuntimeError, match="niche targets failed"):
-            _drain([([], [], _meta(ok=False))] * 2, max_targets=2, seed=False)
+        adapter, out = _drain([([], [], _meta(ok=False))] * 2,
+                              max_targets=2, seed=False)
+        assert out == [] and adapter.run_outcome == "degraded"
 
     def test_an_exception_in_one_target_is_isolated(self):
         _a, out = _drain([ValueError("boom"), ([_row(2)], [], _meta())], max_targets=2)
@@ -193,13 +214,13 @@ class TestPageDiscovery:
         assert listings.count_targets() == before
 
     def test_discovery_stops_at_the_page_rail(self):
-        """Cutshort's ?page=N does not paginate at all, so a skill slug is a single target."""
+        """Cutshort JSON pagination grows one continuation but never past its safety rail."""
         from src.registry import listings
         _seed_all_due()
         target = _first_due("cutshort", "skill")
         before = listings.count_targets()
         self._tick_one(target, _meta(full_slate=True, rows_seen=50, new_rows=0))
-        assert listings.count_targets() == before
+        assert listings.count_targets() == before + 1
 
     def test_an_exhausted_page_is_deactivated_not_deleted(self):
         """If the listing grows again the page before it comes back full and re-activates
@@ -219,14 +240,12 @@ class TestPageDiscovery:
 
 
 class TestDeferredTwoStepRows:
-    def test_deferred_rows_are_cached_immediately_and_not_emitted(self):
-        """Nothing is being ingested for them yet, so recording them is safe — and it is what
-        stops the same listing being re-queued on every tick."""
+    def test_obsolete_cutshort_debt_is_discarded_without_a_detail_request(self):
         from src.registry import listings
         deferred = [("h1", "https://cutshort.io/job/x-1", '{"title":"Dev","url":"u"}')]
         _a, out = _drain([([], deferred, _meta(new_rows=1))], max_targets=1)
         assert out == []
-        assert listings.seen_stats()["unresolved"] == 1
+        assert listings.seen_stats()["unresolved"] == 0
 
 
 class TestRawJobMapping:
@@ -255,9 +274,9 @@ class TestRawJobMapping:
         _a, out = _drain([([_row(1, job_type="Internship")], [], _meta())], max_targets=1)
         assert out[0].job_type == "Internship"
 
-    def test_job_type_defaults_to_full_time(self):
+    def test_missing_job_type_stays_unknown(self):
         _a, out = _drain([([_row(1)], [], _meta())], max_targets=1)
-        assert out[0].job_type == "Full-time"
+        assert out[0].job_type is None
 
     def test_rows_missing_title_or_url_are_skipped(self):
         _a, out = _drain([([_row(1), _row(2, title=""), _row(3, url="")], [],
@@ -265,32 +284,12 @@ class TestRawJobMapping:
         assert len(out) == 1
 
 
-class TestClassificationOutcome:
-    """The point of dropping source_scoped: the classifier must judge on real signal."""
+class TestMixedIntakeIsKept:
+    """These platforms have no category filter of their own, so intake is mixed. That used to
+    need a classifier to judge each row; since 2026-09-04 mixed intake IS the point -- a
+    telecalling or personal-assistant role is supply for somebody, not noise to drop."""
 
-    def test_non_tech_title_is_dropped_without_the_blanket_trust(self):
-        from src.pipeline.categorize import classify_category
-        assert classify_category("Telecalling Executive", extra="Customer Support",
-                                 source_scoped=False) is None
-
-    def test_telecalling_now_drops_even_under_the_blanket_trust(self):
-        """This title used to be KEPT and relabelled software engineering whenever the source
-        was trusted, because neither "telecalling" (NON_TECH_RE only had "telecaller") nor
-        "customer support" was in the vocabulary."""
-        from src.pipeline.categorize import classify_category
-        assert classify_category("Telecalling Executive", extra="Customer Support",
-                                 source_scoped=True) is None
-
-    def test_blanket_trust_still_keeps_junk_the_vocabulary_cannot_name(self):
-        """...which is why source_scoped had to go rather than just growing the blocklist."""
-        from src.pipeline.categorize import classify_category
-        title, extra = "Personal Assistant", "Scheduling Calendar Management"
-        assert classify_category(title, extra=extra, source_scoped=False) is None
-        assert classify_category(title, extra=extra,
-                                 source_scoped=True) == "software engineering and development"
-
-    def test_extra_rescues_a_real_tech_job_the_title_alone_would_lose(self):
-        from src.pipeline.categorize import classify_category
-        assert classify_category("Application Development Internship",
-                                 extra="Software Development Debugging",
-                                 source_scoped=False) is not None
+    def test_the_adapter_no_longer_classifies_anything(self):
+        import src.adapters.niche as niche
+        assert not hasattr(niche.NicheAdapter, "source_scoped")
+        assert not hasattr(niche.NicheAdapter, "extra_is_prose")

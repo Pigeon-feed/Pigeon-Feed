@@ -1,0 +1,57 @@
+# Feed-only rehearsal: the same server settings as compose.soak.yaml (cold registry, every source
+# Lives in tests/soak/ (moved 2026-09-30); every path below is relative to this folder.
+# on, 1 CPU / 1 GiB, no production phones), but without the bot. DELIVERY_ENABLED=0, so jobs are
+# written to the dev database and not pushed. Used to compare dispatcher behaviour between feed
+# versions; it is not release evidence for the bot.
+services:
+  server:
+    build:
+      context: ../..
+    container_name: pigeon_feed_soak2
+    restart: "no"
+    cpus: 1.0
+    mem_limit: 1g
+    memswap_limit: 3g
+    environment:
+      DEVELOPMENT_MODE: "1"
+      METRICS_PORT: "9109"
+      REGISTRY_DB_PATH: /app/data/registry.db
+      REGISTRY_ALLOW_COLD_RECOVERY: "1"
+      ATS_INGESTER_ENABLED: "1"
+      ATS_DELIVER: "1"
+      WORKDAY_ENABLED: "1"
+      WORKDAY_DELIVER: "1"
+      JOBSPY_ENABLED: "1"
+      JOBSPY_DELIVER: "1"
+      JOBSPY_ALLOW_DIRECT: "1"
+      JOBSPY_PROXIES: ""
+      NICHE_ENABLED: "1"
+      NICHE_DELIVER: "1"
+      WELLFOUND_ENABLED: "1"
+      WELLFOUND_DELIVER: "1"
+      WELLFOUND_FETCH_ONLY: "0"
+      RSS_ENABLED: "0"
+      DELIVERY_ENABLED: "0"
+      FRESH_MODE: "1"
+      PROXY_URL_1: ""
+      PROXY_URL_2: ""
+      PROXY_URL_3: ""
+      PROXY_URL_4: ""
+      PROXY_URL_5: ""
+      PROXY_URL_6: ""
+      PROXY_URL_7: ""
+      PROXY_URL_8: ""
+    ports:
+      - "127.0.0.1:9110:9109"
+    volumes:
+      - ../../.env:/app/.env:ro
+      - ../../temp_files:/app/temp_files
+      - feed_soak_registry:/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: 50m
+        max-file: "5"
+
+volumes:
+  feed_soak_registry:

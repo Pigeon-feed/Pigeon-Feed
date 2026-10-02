@@ -125,10 +125,10 @@ def test_new_board_no_india_counts_down_then_dormant():
     assert u2["probation_checks"] == 2 and u2["poll_tier"] == "new"
     board.update(u2)
     u3 = T.apply_result(board, india_count=0, ok=True, total=5, now=NOW)
-    # probation exhausted with no India ever -> dormant (rare 7d re-check), not floor
+    # probation exhausted with no India ever -> dormant observation, not retirement
     assert u3["probation_checks"] == 3 and u3["poll_tier"] == "dormant"
-    # dormant cadence = POLL_DORMANT_H (default 7d), +-10%
-    assert NOW + int(168 * 3600 * 0.9) <= u3["next_poll_at"] <= NOW + int(168 * 3600 * 1.1)
+    # one-sided staggering never extends the accepted 20-hour observation deadline
+    assert NOW + int(20 * 3600 * 0.9) <= u3["next_poll_at"] <= NOW + 20 * 3600
 
 
 def test_dormant_board_reactivates_on_india():
@@ -165,7 +165,7 @@ def test_etag_304_keeps_existing_tier():
              "has_india": 1, "etag": "v1"}
     u = T.apply_result(board, india_count=0, ok=True, total=0, now=NOW, etag_changed=False)
     assert u["last_status"] == "not_modified"
-    assert u["india_count"] == 0  # no re-count
+    assert u["india_count"] == 5  # unchanged snapshot is preserved, not replaced by zero
     assert u["has_india"] == 1    # preserved
     # next_poll_at advanced by fast interval
     assert NOW < u["next_poll_at"] <= NOW + int(3 * 3600 * 1.1)
@@ -178,30 +178,17 @@ def test_error_increments_failures_and_backs_off():
     u = T.apply_result(board, india_count=0, ok=False, now=NOW)
     assert u["consecutive_failures"] == 1
     assert u["is_active"] == 1
-    # A bare `ok=False` from a caller that cannot say why paces as TRANSPORT -- the forgiving
-    # direction. The FIRST failure costs one normal cycle, not double one: medium(6h), +-10%.
-    assert u["last_status"] == "transport"
-    assert NOW + int(6 * 3600 * 0.9) <= u["next_poll_at"] <= NOW + int(6 * 3600 * 1.1)
+    assert u["last_status"] == "error"
+    # typed failure ladder starts at 5m, with one-sided staggering
+    assert NOW + int(5 * 60 * 0.9) <= u["next_poll_at"] <= NOW + 5 * 60
 
 
-def test_a_shape_change_sleeps_far_longer_than_a_timeout():
-    """The whole point of the vocabulary: an API that changed shape will not fix itself and
-    alerts a human, so it may sleep. A board we could not reach for ten seconds may not."""
-    board = {"id": "gh:why", "poll_tier": "medium", "last_india_seen": NOW - 2 * DAY,
-             "probation_checks": 0, "consecutive_failures": 0, "india_count": 0, "etag": None}
-    blip = T.apply_result(board, india_count=0, outcome="transport", now=NOW)
-    shape = T.apply_result(board, india_count=0, outcome="broken", now=NOW)
-    assert blip["next_poll_at"] < shape["next_poll_at"]
-    assert blip["next_poll_at"] <= NOW + int(6 * 3600 * 1.1), "a blip costs one cycle"
-    assert shape["next_poll_at"] >= NOW + int(24 * 3600 * 0.9), "a shape change costs a day"
-
-
-def test_error_deactivates_after_threshold():
+def test_error_never_changes_catalog_membership():
     board = {"id": "gh:dead", "poll_tier": "medium", "last_india_seen": NOW - 2 * DAY,
              "probation_checks": 0, "consecutive_failures": 7, "india_count": 0, "etag": None}
     u = T.apply_result(board, india_count=0, ok=False, now=NOW)
     assert u["consecutive_failures"] == 8
-    assert u["is_active"] == 0  # POLL_MAX_BOARD_FAILURES default 8
+    assert u["is_active"] == 1  # only catalog/admin decisions own membership
 
 
 def test_error_backoff_capped_at_14_days():

@@ -1,38 +1,32 @@
 # Delivery & the feed↔bot contract
 
-Delivery is a **separate, paced worker** ([`src/delivery/worker.py`](../src/delivery/worker.py))
-that is the **only** component that pushes jobs to the bot. The old in-fetcher push (jobs
-posted the moment they were scraped) was removed — ingestion and delivery are now fully
-decoupled through `jobs.status`.
+> **Accepted matching contract (2026-09-05, not implemented):** the bot will deliver every fresh,
+> relevant, applicable, deduplicated job—no cap, top-K, percentile quota, diminishing threshold, or
+> digest suppression. The feed must provide trustworthy semantic and field provenance; a missing
+> embedding must not silently become rules-only cross-domain delivery. See
+> [multi-domain-source-expansion-plan](multi-domain-source-expansion-plan.md) and the bot's
+> [personalization plan](https://github.com/Pigeon-feed/pigeon-bot-service/blob/main/docs/personalization-implementation-plan.md).
+
+Delivery has two triggers behind one durable contract. The non-blocking immediate pusher
+([`src/delivery/pusher.py`](../src/delivery/pusher.py)) is a latency optimization for rows whose
+database write just proved delivery permission. The paced sweep
+([`src/delivery/worker.py`](../src/delivery/worker.py)) is the durability authority and recovers
+anything the in-memory handoff loses. Adapters never post directly, and neither trigger may send a
+row that is absent from Mongo.
 
 Gated by `DELIVERY_ENABLED` (default OFF). Scheduled every 15 minutes.
 
 ---
 
-## How it works (`deliver_pending`)
+## How the durable sweep works (`deliver_pending`)
 
-1. **Query** `{status: "processed", delivered != True}` plus a freshness gate against
-   `cutoff = now - MAX_DELIVER_AGE_HOURS` (default 24h). A legacy `quality_tier != "low_signal"`
+1. **Query** processed, undelivered jobs whose persisted `deliverable_until` has not passed, whose
+   `job-location/v1` verdict is India-eligible, and whose source identity is resolved. Legacy rows
+   temporarily use the old 24-hour `published_time` fallback. A `delivery_episode_state=pending`
+   transition is also excluded until its durable episode election finishes. A legacy
+   `quality_tier != "low_signal"`
    clause remains but only filters *legacy* docs — the pipeline no longer produces
    `low_signal` (ghost retired).
-
-   **The gate is precision-aware.** A row whose source published only a DATE
-   (`published_precision == "day"`) gets a 24h window on top of the cutoff, because rounding a
-   posting time to the start of a day can only ever move it BACKWARDS — a job posted at 18:00
-   and stamped 00:00 reads eighteen hours older than it is. `exact` and `hour` rows get no
-   window, and a legacy document with no `published_precision` matches only the plain cutoff, so
-   its behaviour is unchanged. Everything past the window is still dropped: this buys back the
-   rounding, not the staleness.
-
-   Measured over 7 days of production before the change: 12.1% of Indeed rows were already past
-   the cutoff the moment we wrote them, and 21% of those sat in the 24–48h band where rounding
-   is the entire explanation — about **22 real jobs a day**, on the board where applying early
-   matters most. Workable and Zoho recover ~8 a fortnight each.
-
-   The widest bound (`published_time >= cutoff - 24h`) is ALSO kept at the top level of the
-   filter, redundantly. `$or` branches are planned separately and this query sorts on
-   `published_time`, so leaving the only range predicate inside the `$or` would cost the
-   `{status, published_time}` index and turn the queue-depth count into a scan.
 2. **Materialize the batch first** (`list(...)`), oldest-fresh-first (`sort published_time
    +1`), capped at `DELIVERY_MAX_PER_RUN` (200). It materializes before flipping `delivered`
    because iterating a live cursor over the same field it filters on can skip/re-yield docs,
@@ -46,26 +40,37 @@ Gated by `DELIVERY_ENABLED` (default OFF). Scheduled every 15 minutes.
 5. Log the canonical `delivery_run_complete` event: `considered`, `delivered`, `failed`,
    `oldest_age_min`, `duration_ms`.
 
-**Oldest-fresh-first** deliberately doesn't starve jobs about to age past the cutoff. **Stale
-or unknown-date jobs are never delivered** — the freshness filter excludes them (and
-`published_time = None` never satisfies `>= cutoff`); the TTL cleans them up later.
+**Oldest-fresh-first** deliberately doesn't starve jobs about to age past their source-policy
+boundary. **Stale, unknown-date, unknown-location, and unresolved-identity jobs are never
+delivered**; their observation/decision state remains available for repair and audit.
+
+### Storage disposition is not delivery permission
+
+[`Database.add_jobs`](../src/database/db.py) reports genuinely inserted rows, stored material
+revisions, and durably elected new episodes separately. Only a new insert or elected episode may
+use the immediate pusher. A title/location/content edit of the same source listing is stored in
+place while preserving `delivered`; it never becomes a second alert. If the ten-day job row is
+already gone, a non-upserting revision matches nothing and cannot be handed off.
+
+A same source listing returning after more than 45 days uses a persistent episode ID. The job is
+first written with delivery blocked, one observer atomically claims the source transition, and the
+job becomes `ready` only after that claim. A crash or failed Mongo write leaves the transition
+retryable. The immediate handoff performs one final bounded durable-ID read; any missing row is
+blocked and counted as the `push_without_durable_job` invariant violation.
 
 ---
 
-### The grace period for a row that still owes its description
+### A row that still owes its description is not deliverable
 
-`deliver_pending` holds back a job with `detail_status: "pending"` until it is
-`DELIVER_DETAIL_GRACE_MINUTES` (20) old. Such a row has an unknown experience, and the bot's
+`deliver_pending` always excludes a job with `detail_status: "pending"`. Such a row has an unknown experience, and the bot's
 scorer reads unknown as **match-all** — so sending it immediately means a fresher and a ten-year
 engineer both receive it, and one of them opens something out of their league.
 
-It is a **grace period, not a gate**. Past the window the job is delivered anyway, unplaced:
-slightly worse targeting beats never being sent, and being early is the whole value of the
-aggregator tier. The enrichment sweep runs every 4 minutes, so it usually wins the race.
-
-The clause is `$or` over `detail_status != pending`, `first_seen <= grace`, and `first_seen`
-missing — the last one because **every other source sets no `detail_status` at all** and must be
-unaffected.
+This is now a hard evidence gate in both dispatcher-on and rollback modes. The compatibility
+enrichment sweep may turn it into a checked row; elapsed time never does. If evidence cannot be
+obtained before the actual freshness boundary, the job expires without delivery. The Mongo query
+uses `detail_status != pending`; Mongo's `$ne` includes documents where the field is absent, so
+sources that never owed detail remain unaffected.
 
 ## The feed↔bot contract
 
@@ -78,19 +83,20 @@ Authorization: Bearer {WORKER_API_KEY}
 User-Agent: PigeonFeed-Delivery/1.0
 ```
 
-`job_payload(doc)` sends: `id` (md5 of the job URL — the bot's job identity everywhere),
-`dedup_key`, `title`, `job_url`, `company`, `category`, `location`, `job_type`, `job_types` (the
+`job_payload(doc)` sends the source `id` plus `delivery_identity` (the user-facing duplicate
+identity), source-listing/opening/campaign fields, all structured location/freshness facts,
+`dedup_key`, `title`, `job_url`, `company`, `location`, `job_type`, `job_types` (the
 M1 canonical set, e.g. `["full_time", "internship"]`), `experience_required`, `salary_range`,
 `job_summary`, `tech_stack_must_have[]`, `tech_stack_good_to_have[]`, `source`, `quality_tier`,
-`staffing_shell` (M4 blocklist mark, never drops), `embedding_b64` (M2 phase-2 signal),
-`published_time` (M2 freshness signal). A non-200 or transport error returns `False` (the job
+`staffing_shell` (M4 blocklist mark, never drops), bounded role-evidence text/status/route/hash/
+version, `experience_checked`, discovery provenance, and `published_time`. No local vector is sent. A non-200 or transport error returns `False` (the job
 stays undelivered and is retried next tick).
 
-**Batch response contract.** The bot's `/api/v1/job-alert/batch` answers `200` with
-`{"accepted", "matched", "enqueued", "failed", "failed_ids": [...]}`. Delivery flips
-`delivered=True` only for the ids NOT in `failed_ids` — per-job failures inside a 200 batch are
-re-sent by the retry sweep instead of being lost (the old count-only body marked the whole batch
-delivered and silently dropped the rejected jobs — audit fix 2026-08-12).
+**Batch response contract.** Intake protocol v2 returns explicit identity sets:
+`{"intake_protocol": 2, "accepted_ids": [...], "deferred_ids": [...], "failed_ids": [...]}`.
+Delivery flips `delivered=True` only for `accepted_ids`. A deferred matcher decision and a provider
+failure both remain `delivered:false` and are retried by the durable sweep. A 200 response without
+the v2 acknowledgement fails closed; deploy-order mismatch may delay a job but cannot lose it.
 
 `BOT_SERVICE_URL` / `WORKER_API_KEY` have dev and prod variants (`*_DEV` selected under
 `DEVELOPMENT_MODE=1`) — see [configuration](./configuration.md). The bot must share the same key.
@@ -103,13 +109,13 @@ Anti-spam is deliberately **split across the two services**:
 
 - **Feed side (this worker):** pushes each fresh, processed job **once**, paced, within the
   freshness window. It does not know or care about individual users.
-- **Bot side:** owns **per-user matching** (category / experience / location / quality bar /
-  the M1 one-way job-type gate), the M6 relevance model (per-user taste multipliers, honest
-  labels, logged exploration), and the **per-user delivery exclusion** backed by its `pushed`
-  event ledger — so the same role isn't re-sent to a user (the old fingerprint collection and
-  the hourly/daily caps were removed 2026-08-12).
+- **Bot side:** owns **per-user matching** (calibrated role admission, experience, location,
+  job type, freshness, and source-trust evidence), ranking, logged exploration, and the
+  **per-user delivery exclusion** backed by its `pushed` event ledger — so the same posting is
+  not re-sent to a user. It delivers every job that passes; it does not target a count.
 
-The feed **paces at the bot**, not per-user, because the bot owns the per-user volume decision.
+The feed **paces at the bot**, not per-user, because the bot owns matching, ordering, Telegram
+rate pacing, and deduplication. Neither service owns a target delivery count.
 
 ---
 
@@ -121,7 +127,8 @@ The feed **paces at the bot**, not per-user, because the bot owns the per-user v
   explicit no-op. One pusher means one place to reason about rate, retries, and freshness.
 - **Instant sends, not a digest.** Jobs are pushed as soon as they're fresh and processed, not
   batched into a daily digest — freshness is the product edge (an ATS req can close within
-  hours). The bot's per-user cap prevents the firehose from becoming spam.
+  hours). The bot filters each job on relevance/applicability and delivers every valid match;
+  there is no per-user cap.
 - **Materialize before mutate.** Flipping `delivered` while iterating the filtering cursor is a
   correctness bug (skipped/re-yielded docs) and a timeout risk under pacing. The batch is
   snapshotted first.

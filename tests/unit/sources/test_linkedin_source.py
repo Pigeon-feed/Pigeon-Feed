@@ -61,6 +61,43 @@ def _distinct_page(n):
     return re.sub(r"\d{10}", lambda m: str(int(m.group()) + n * 1000), SEARCH_HTML)
 
 
+class TestDurableDetailOutcomes:
+    @pytest.mark.parametrize("status", [404, 410])
+    def test_a_removed_posting_is_terminal_gone(self, li, status):
+        row, outcome = li.fetch_detail(
+            {"id": "123"}, http=lambda *_: (status, ""))
+        assert row is None and outcome == "gone"
+
+    @pytest.mark.parametrize("status", [403, 429])
+    def test_route_refusals_stay_retryable(self, li, status):
+        row, outcome = li.fetch_detail(
+            {"id": "123"}, http=lambda *_: (status, ""))
+        assert row is None and outcome == f"blocked_{status}"
+
+    def test_transport_and_other_http_failures_are_distinct_retry_debt(self, li):
+        assert li.fetch_detail({"id": "123"}, http=lambda *_: (503, "")) == (
+            None, "retry_http")
+
+        def timeout(*_):
+            raise TimeoutError("phone unavailable")
+
+        assert li.fetch_detail({"id": "123"}, http=timeout) == (
+            None, "retry_transport")
+
+    def test_200_with_a_parsed_description_is_complete_even_without_experience(self, li):
+        row, outcome = li.fetch_detail(
+            {"id": "123", "title": "Backend Engineer"},
+            http=lambda *_: (200, DETAIL_HTML.replace("3-5 years", "experience welcome")),
+        )
+        assert outcome == "complete"
+        assert row["detail_pending"] is False
+        assert row.get("role_evidence_raw") and row.get("extra")
+
+    def test_200_without_a_parseable_description_is_schema_debt(self, li):
+        assert li.fetch_detail({"id": "123"}, http=lambda *_: (200, "<html></html>")) == (
+            None, "schema_failure")
+
+
 class TestTheCardCarriesWhatJobspyLost:
     """Each of these is a field measured present on the live board and absent from jobspy."""
 
@@ -105,6 +142,22 @@ class TestTheCardCarriesWhatJobspyLost:
         assert hourly, "fixture should contain hour-precision cards"
         assert any(r["published"].hour or r["published"].minute for r in hourly), \
             "an hours-ago card must not collapse to midnight"
+
+    def test_relative_hour_precision_survives_the_search_row(self, li):
+        row = self._first(li)
+        assert row["posted_text"] == row["source_posted_value"]
+        assert row["publication_precision"] == "hour"
+        assert row["publication_provenance"] == "linkedin.relative_text"
+
+    def test_date_attribute_fallback_is_day_precision(self, li):
+        from bs4 import BeautifulSoup
+        html = ('<div class="base-search-card" data-entity-urn="urn:li:jobPosting:123">'
+                '<a class="base-card__full-link" href="https://linkedin.com/jobs/view/123"></a>'
+                '<h3 class="base-search-card__title">Engineer</h3>'
+                '<time datetime="2026-09-05">unrecognized posting label</time></div>')
+        row = li._card_row(BeautifulSoup(html, "html.parser").div, "India")
+        assert row["publication_precision"] == "day"
+        assert row["source_posted_value"] == "2026-09-05"
 
     def test_location_is_city_level(self, li):
         """LinkedIn states the city itself -- 91.7% "City, State, India" measured over 60 fresh
@@ -376,13 +429,11 @@ class TestTheSeam:
         from src.sources import jobspy as js
         assert js.native_fetcher_for("linkedin") is li.fetch_target
 
-    def test_indeed_stays_on_jobspy(self):
-        """Indeed is the one board jobspy still serves, and that is deliberate -- its scraper
-        reads a GraphQL endpoint that returns a full page at a time and it has been tested
-        rigorously. Naukri left for its own client 2026-08-08 (see test_naukri_source.py); the
-        seam is per-site precisely so one board can move without the others."""
+    def test_indeed_and_naukri_each_have_a_native_client(self):
+        """Indeed moved to a DATE-sorted native path for broad discovery; Naukri has its own
+        token-aware path.  The seam remains per-site."""
         from src.sources import jobspy as js
-        assert js.native_fetcher_for("indeed") is None
+        assert js.native_fetcher_for("indeed") is not None
         assert js.native_fetcher_for("naukri") is not None
 
     def test_there_is_no_fallback_to_jobspy_for_linkedin(self):
@@ -494,10 +545,13 @@ class TestTheSweepMeetsTheFreshnessTarget:
     TARGET_HOURS = 3.0           # the outer edge of what the product tolerates
 
     def _targets(self):
-        """LinkedIn's OWN term list. It is wider than the shared base: 27 terms were measured
-        on this board (and only this board) in the second probe round, all 27 paying."""
+        """The actual target matrix, including country-only cross-domain probes.
+
+        Multiplying every term by every city overstates the queue now that unproven terms start
+        at India-only and earn city expansion from measured incremental yield.
+        """
         from src.sources import jobspy as js
-        return len(js.terms_for("linkedin")) * len(js.DEFAULT_LOCATIONS)
+        return len(js.seed_specs(sites=["linkedin"]))
 
     def _sweep_hours(self, latency, concurrency, budget):
         from src.config import Config
@@ -519,17 +573,16 @@ class TestTheSweepMeetsTheFreshnessTarget:
             f"{self._targets()} targets sweep in {hours:.1f}h on a fast phone, past the "
             f"{self.TARGET_HOURS}h the product tolerates. Adding terms is not free here.")
 
-    def test_the_slow_phone_case_is_known_and_pinned(self):
-        """Honesty rail, not a pass/fail on quality. At the 3.9s median measured on an
-        INTERMITTENT phone the sweep does NOT meet the target, and that is the argument for a
-        second reliable device rather than for more tuning. If this ever starts passing, the
-        cost model changed and the numbers in the doc need re-deriving."""
+    def test_the_reduced_geography_backbone_also_fits_a_slow_phone(self):
+        """The source-native geography backbone replaced the title-by-city explosion. Even
+        the measured 3.9s phone must now fit the target; residuals are delivery-disabled
+        controls and may not silently restore the old production demand."""
         from src.config import Config
         hours = self._sweep_hours(3.9, Config.JOBSPY_PROXY_CONCURRENCY,
                                   Config.JOBSPY_PROXIED_PER_TICK)
-        assert hours > self.TARGET_HOURS, (
-            f"a 3.9s phone now sweeps in {hours:.1f}h -- better than when this was written; "
-            f"re-derive docs/linkedin-adapter.md 4b")
+        assert hours <= self.TARGET_HOURS, (
+            f"the {self._targets()}-root geography manifest needs {hours:.1f}h on a slow "
+            f"phone, beyond the {self.TARGET_HOURS}h freshness target")
 
     def test_spacing_aware_pacing_buys_most_of_the_headroom(self):
         """Guard against a regression to sleeping a flat pace AFTER each request.
@@ -711,3 +764,48 @@ class TestDoubleEncodedEntitiesReachTheReader:
         for r in rows:
             assert not _re.search(r"&[#a-zA-Z0-9]+;", r["title"]), r["title"]
             assert not _re.search(r"&[#a-zA-Z0-9]+;", r["company"]), r["company"]
+
+
+def test_scan_mode_fetches_one_search_page_and_returns_a_continuation(li):
+    calls = []
+    target = dict(_target(), _scan_continuation={"page": 1, "offset": 0,
+                                                  "cursor": None, "old_page_streak": 0})
+    rows, meta = li.fetch_target(target, ALL_NEW,
+                                 http=_http([(200, SEARCH_HTML)], calls=calls),
+                                 results=15, detail_budget=20)
+    assert meta["pages"] == 1
+    assert meta["next_continuation"]["offset"] == li.PAGE_SIZE
+    assert len(calls) == 1, "details are separate durable dispatcher units"
+    assert any(row["detail_pending"] for row in rows)
+
+
+# --------------------------------------------------------------- listing archive hook
+class TestEveryCardIsArchived:
+    def test_cards_past_the_depth_budget_and_known_cards(self, li, archive_spool):
+        """`results=2` evaluates two cards and the seen-cache knows both. The archive still
+        gets every card LinkedIn sent on the page."""
+        cards = len(li._cards(SEARCH_HTML))
+        assert cards > 2
+        rows, meta = li.fetch_target(_target(), lambda hs: set(), results=2,
+                                     http=_http([(200, SEARCH_HTML)]))
+        assert rows == [] and meta["rows_seen"] == 2
+        stored = archive_spool.rows()
+        assert {row["kind"] for row in stored} == {"list"}
+        assert stored[0]["source"] == "linkedin.com"
+        assert stored[0]["board"] == "software engineer|Bengaluru, India"
+        assert all(row["item"]["title"] and row["item"]["url"] for row in stored)
+        # One record per distinct card content (company + title + location).
+        distinct = {(row["item"].get("company"), row["item"]["title"], row["item"].get("location"))
+                    for row in stored}
+        assert len(stored) == len(distinct) > 2
+
+    def test_a_detail_page_is_archived_with_its_description(self, li, archive_spool):
+        row, outcome = li.fetch_detail(
+            {"id": "123", "title": "Backend Engineer", "company": "Acme", "location": "Pune",
+             "url": "https://www.linkedin.com/jobs/view/123"},
+            http=lambda *_: (200, DETAIL_HTML))
+        assert row is not None
+        stored = archive_spool.rows()
+        assert len(stored) == 1 and stored[0]["kind"] == "detail"
+        item = stored[0]["item"]
+        assert item["id"] == "123" and item["company"] == "Acme" and item["description"]

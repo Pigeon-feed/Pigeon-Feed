@@ -56,13 +56,13 @@ def test_job_schema_missing_required_fields():
         JobSchema(title="Engineer")
 
 
-def test_job_schema_defaults_expireat_10d_and_undelivered():
+def test_job_schema_defaults_expireat_2d_and_undelivered():
     from datetime import timedelta
     job = JobSchema(_id="x", title="SE", job_url="u", source_url="s", source="lever")
     assert job.delivered is False
     assert job.expireAt is not None
     delta = job.expireAt - datetime.now(timezone.utc)
-    assert timedelta(days=9) < delta <= timedelta(days=10)
+    assert timedelta(days=1) < delta <= timedelta(days=2)       # retention cut 10 -> 7 -> 2
 
 
 def test_job_schema_invalid_status_allowed_for_now():

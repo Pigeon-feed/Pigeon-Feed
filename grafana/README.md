@@ -108,9 +108,10 @@ Prometheus; the panels say "units".
 **Queue-only.** *Target poll verdicts* and *Listing rows: seen vs new* apply only to the
 queue-backed sources and read "niche/jobspy off" when they are not running.
 
-**No queue at all.** `naukri` and `wellfound` are whole-run browser fetchers with no per-item
-poll state, so they appear in every job-flow panel and in none of the registry ones. That is a
-property of those adapters, not a gap here.
+**Provider-first durable queues.** Naukri and Wellfound now use scan generations and page
+continuations, and mandatory details have their own debt lane. The first Engine row reads the
+exact durable `feed_queue_*` snapshot, including Wellfound broad/residual state and explicit
+disabled providers. The older `feed_registry_*` panels remain compatibility views.
 
 ## 7. Registry vocabulary
 
@@ -132,18 +133,23 @@ its parts, so `max` returns the kind-level total whether or not a build emits th
 rollback is a panel you stop trusting. Never `sum by (kind)` over those three gauges: that adds
 the rollup to its own parts and doubles the answer.
 
-## 8. Alerting (deliberately not built here)
+## 8. Alerting contract
 
 The old rule file was deleted rather than revised. It had never been applied, and enough of it
 was wrong that keeping it would have been worse than having nothing — most importantly it
 thresholded `feed_delivery_latency_seconds` in minutes, which is *job age at delivery*, runs to
 hours by design, and would therefore have paged continuously.
 
-When you do want alerts, the honest starting set is small:
+The honest starting set is small. Phase 6 adds the first four provider/maintenance conditions;
+the existing process and delivery conditions remain:
 
 | Condition | Metric | Why this one |
 |---|---|---|
 | Feed is not being scraped | `up{job="feed"} == 0` for 5m | everything else goes flat for this reason |
+| Exact snapshot is stale | `time() - feed_registry_snapshot_completed_timestamp_seconds > 120` | failed refresh keeps the last complete values and ages visibly |
+| A provider cannot serve due work | runnable queue plus provider-specific oldest-due SLA breach | count alone is not an outage; age plus inability to serve is |
+| Maintenance is starved | `feed_maintenance_overdue_age_seconds > 3600` | deploys no longer reset these clocks |
+| Phone work has no route | increase in `feed_work_units_total{outcome="no_attempt"}` | parent adapter liveness cannot hide it |
 | A source has stalled silently | `time() - max by (source) (feed_source_last_success_timestamp_seconds) > 3*3600` | the cross-run backstop the app's circuit breaker cannot see |
 | The pusher is wedged | p95 of `feed_pipeline_latency_seconds` > 30m | the latency we actually control — **not** the age one |
 | Delivery backlog is growing | `feed_delivery_queue_depth` > 500 for 30m | meaningful now the gauge is uncapped |
