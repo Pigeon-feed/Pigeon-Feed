@@ -57,6 +57,7 @@ TERMINAL_DECISIONS = frozenset({"identity_unresolved", "non_india", "location_un
                                 "no_date", "stale"})
 
 _BATCH = 500
+WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS listing_memory (
@@ -82,12 +83,13 @@ CREATE INDEX IF NOT EXISTS listing_memory_expires ON listing_memory(expires);
 CREATE INDEX IF NOT EXISTS listing_memory_identity
   ON listing_memory(delivery_identity, processed_at)
   WHERE delivery_identity IS NOT NULL AND processed_at IS NOT NULL;
-CREATE TABLE IF NOT EXISTS archive_seen (
-  key      BLOB PRIMARY KEY,
-  fp       BLOB NOT NULL,
+CREATE TABLE IF NOT EXISTS archive_hashes (
+  hash     BLOB PRIMARY KEY,
   expires  INTEGER NOT NULL
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS archive_seen_expires ON archive_seen(expires);
+CREATE INDEX IF NOT EXISTS archive_hashes_expires ON archive_hashes(expires);
+-- Replaced 2026-10-02 by archive_hashes (content hashes instead of listing keys).
+DROP TABLE IF EXISTS archive_seen;
 CREATE TABLE IF NOT EXISTS listing_memory_meta (
   name   TEXT PRIMARY KEY,
   value  TEXT
@@ -179,6 +181,12 @@ class ListingMemory:
         self._conn.row_factory = sqlite3.Row
         if self.path != ":memory:":
             self._conn.execute("PRAGMA journal_mode=WAL")
+            # SQLite writes every change to `<file>-wal` first and copies it into the database
+            # by itself about every 4 MB (a checkpoint). The WAL file keeps the largest size it
+            # ever reached; with this limit SQLite cuts it back after a checkpoint. In normal
+            # work the WAL stays near 4.5 MB (measured 2026-10-03), so this only matters after
+            # an unusual growth, for example a long read by the daily backup.
+            self._conn.execute(f"PRAGMA journal_size_limit={WAL_SIZE_LIMIT_BYTES}")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA busy_timeout=30000")
         self._conn.executescript(_DDL)
@@ -512,41 +520,37 @@ class ListingMemory:
                     {"key": _blob(key), "now": now_ms})
 
     # ------------------------------------------------------------------ archive dedup
-    def archive_changed(self, items, *, now=None):
-        """Keys from [(key, fingerprint_bytes)] whose archive fingerprint is new or changed.
+    def archive_unseen(self, hashes, *, now=None):
+        """The content hashes (bytes) the archive has NOT stored in the last ARCHIVE_DEDUP_DAYS.
 
         Read-only. The caller writes those rows to the archive and only then calls
-        `archive_remember`, so a failed write is retried instead of being skipped for
-        ARCHIVE_DEDUP_DAYS.
+        `archive_remember`, so a failed write is retried instead of being skipped.
         """
         now_ms = _ms(now or datetime.now(timezone.utc))
-        items = list(dict((str(k), bytes(fp)) for k, fp in items if k).items())
-        changed = set()
+        hashes = list(dict.fromkeys(bytes(h) for h in hashes))
+        unseen = set(hashes)
         with self._timed("archive_check"), self._lock:
-            for offset in range(0, len(items), _BATCH):
-                chunk = items[offset:offset + _BATCH]
+            for offset in range(0, len(hashes), _BATCH):
+                chunk = hashes[offset:offset + _BATCH]
                 marks = ",".join("?" * len(chunk))
-                known = {row["key"]: bytes(row["fp"]) for row in self._conn.execute(
-                    f"SELECT key, fp FROM archive_seen WHERE key IN ({marks}) AND expires > ?",
-                    [_blob(k) for k, _ in chunk] + [now_ms])}
-                changed.update(key for key, fp in chunk if known.get(_blob(key)) != fp)
-        return changed
+                for row in self._conn.execute(
+                        f"SELECT hash FROM archive_hashes WHERE hash IN ({marks}) "
+                        f"AND expires > ?", chunk + [now_ms]):
+                    unseen.discard(bytes(row["hash"]))
+        return unseen
 
-    def archive_remember(self, items, *, now=None):
-        """Remember [(key, fingerprint_bytes)] as archived. A remembered listing is archived again
-        only when its content changes or ARCHIVE_DEDUP_DAYS pass, so an open listing is
-        re-snapshotted at most that often instead of on every poll."""
+    def archive_remember(self, hashes, *, now=None):
+        """Remember content hashes as archived for ARCHIVE_DEDUP_DAYS. After that, the same
+        content is stored again the next time it is fetched; nothing else is tracked."""
         now_ms = _ms(now or datetime.now(timezone.utc))
         expires = now_ms + _days_ms(getattr(Config, "ARCHIVE_DEDUP_DAYS", 14))
-        rows = [(_blob(k), bytes(fp), expires) for k, fp in dict(
-            (str(k), fp) for k, fp in items if k).items()]
+        rows = [(bytes(h), expires) for h in dict.fromkeys(bytes(h) for h in hashes)]
         if not rows:
             return
         with self._timed("archive_remember"), self._lock, self._txn():
             self._conn.executemany(
-                """INSERT INTO archive_seen (key, fp, expires) VALUES (?, ?, ?)
-                   ON CONFLICT(key) DO UPDATE SET fp = excluded.fp, expires = excluded.expires""",
-                rows)
+                """INSERT INTO archive_hashes (hash, expires) VALUES (?, ?)
+                   ON CONFLICT(hash) DO UPDATE SET expires = excluded.expires""", rows)
 
     # ------------------------------------------------------------------ housekeeping
     def purge_expired(self, *, now=None, batch=5000, max_batches=200):
@@ -554,12 +558,12 @@ class ListingMemory:
         now_ms = _ms(now or datetime.now(timezone.utc))
         deleted = 0
         started = time.perf_counter()
-        for table in ("listing_memory", "archive_seen"):
+        for table, key in (("listing_memory", "key"), ("archive_hashes", "hash")):
             for _ in range(max_batches):
                 with self._lock:
                     cursor = self._conn.execute(
-                        f"""DELETE FROM {table} WHERE key IN (
-                              SELECT key FROM {table} WHERE expires <= ? LIMIT ?)""",
+                        f"""DELETE FROM {table} WHERE {key} IN (
+                              SELECT {key} FROM {table} WHERE expires <= ? LIMIT ?)""",
                         (now_ms, batch))
                 deleted += cursor.rowcount
                 if cursor.rowcount < batch:
@@ -593,7 +597,7 @@ class ListingMemory:
     def stats(self):
         with self._lock:
             rows = self._conn.execute("SELECT COUNT(*) FROM listing_memory").fetchone()[0]
-            archived = self._conn.execute("SELECT COUNT(*) FROM archive_seen").fetchone()[0]
+            archived = self._conn.execute("SELECT COUNT(*) FROM archive_hashes").fetchone()[0]
         def size(path):
             return os.path.getsize(path) if self.path != ":memory:" and os.path.exists(path) else 0
         return {"rows": rows, "archive_rows": archived, "bytes": size(self.path),

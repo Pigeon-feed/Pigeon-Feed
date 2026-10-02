@@ -661,3 +661,137 @@ class TestZappyhireNullSortSentinel:
         assert len(result.jobs) == 2
         assert result.outcome == "partial"
         assert result.metadata["frontier_complete"] is False
+
+
+# --------------------------------------------------------------- listing archive hook
+class TestEveryFetchedRowIsArchived:
+    """ARCHIVE_ENABLED: each fetcher hands EVERY row of a response to the listing archive at
+    the point where the response is parsed -- before the India gate, the age cutoff, the replay
+    guard and the detail queue. The vendor's item is stored unchanged."""
+
+    def test_greenhouse_rows_and_their_board(self, stub_http, archive_spool):
+        rows = [{"id": 1, "title": "Backend Engineer", "location": {"name": "Bengaluru"},
+                 "absolute_url": "https://x/1", "updated_at": "2026-09-20T00:00:00Z"},
+                {"id": 2, "title": "Sales Lead", "location": {"name": "London"},
+                 "absolute_url": "https://x/2", "updated_at": "2020-01-01T00:00:00Z"}]
+        stub_http({"greenhouse.io": {"jobs": rows, "name": "Acme"}})
+        ats.fetch_greenhouse("acme")
+        ats.fetch_greenhouse("acme")                              # the next poll: nothing new
+        stored = archive_spool.rows()
+        assert [row["item"] for row in stored] == rows
+        assert {(row["source"], row["board"], row["kind"]) for row in stored} == {
+            ("greenhouse.io", "gh:acme", "list")}
+
+    def test_lever_rows_the_india_gate_drops(self, stub_http, archive_spool):
+        payload = [
+            {"id": "in", "text": "Engineer", "hostedUrl": "https://x/in",
+             "categories": {"location": "Pune, India"}, "descriptionPlain": "India duties"},
+            {"id": "us", "text": "Engineer", "hostedUrl": "https://x/us",
+             "categories": {"location": "Austin, United States"},
+             "descriptionPlain": "Foreign duties"}]
+        stub_http({"lever.co": payload})
+        result = ats.fetch_lever("acme", retain=lambda job: "India" in job["location"])
+        assert [job["id"] for job in result.jobs] == ["in"]
+        assert archive_spool.items() == payload
+
+    def test_ashby_rows_the_stream_filter_drops(self, monkeypatch, archive_spool):
+        payload = [
+            {"id": "in", "title": "Engineer", "location": "Pune, India", "jobUrl": "https://x/in",
+             "descriptionPlain": "India duties"},
+            {"id": "de", "title": "Designer", "location": "Berlin, Germany",
+             "jobUrl": "https://x/de", "descriptionPlain": "Foreign duties"}]
+
+        def stream(url, array_key, *, etag=None, item_handler=None, **_kwargs):
+            kept = [row for row in map(item_handler, payload) if row is not None]
+            return kept, None, "changed", None, None
+
+        monkeypatch.setattr(ats, "_stream_json_array_with_etag", stream)
+        _name, jobs, _etag = ats.fetch_ashby("acme", retain=lambda job: "India" in job["location"])
+        assert [job["title"] for job in jobs] == ["Engineer"]
+        assert archive_spool.items() == payload
+        assert archive_spool.rows()[0]["board"] == "as:acme"
+
+    def test_ashby_rows_read_before_the_stream_broke_are_kept(self, monkeypatch, archive_spool):
+        def stream(url, array_key, *, etag=None, item_handler=None, **_kwargs):
+            item_handler({"id": "1", "title": "Engineer", "descriptionPlain": "Duties"})
+            raise ConnectionError("reset by peer")
+
+        monkeypatch.setattr(ats, "_stream_json_array_with_etag", stream)
+        with pytest.raises(ConnectionError):
+            ats.fetch_ashby("acme")
+        assert [item["id"] for item in archive_spool.items()] == ["1"]
+
+    def test_zappyhire_rows_older_than_the_window(self, stub_http, archive_spool):
+        old = 1_600_000_000_000                                   # 2020: far outside any window
+        hits = [{"_source": {"title": f"Engineer {n}", "job": n}, "sort": [old]}
+                for n in range(3)]
+        stub_http({"zappyhire": {"results": {"hits": hits}}})
+        _name, jobs, _etag = ats.fetch_zappyhire(
+            "acme", now=datetime(2026, 9, 30, tzinfo=timezone.utc))
+        assert jobs == []
+        assert archive_spool.items() == hits
+
+    @pytest.mark.parametrize("fetch,routes,source", [
+        ("fetch_smartrecruiters",
+         {"smartrecruiters.com": {"content": [
+             {"id": "p1", "name": "Engineer", "location": {"city": "Pune", "country": "in"},
+              "releasedDate": "2026-09-20"}], "totalFound": 1}}, "smartrecruiters.com"),
+        ("fetch_workable",
+         {"workable.com": {"name": "Acme", "jobs": [
+             {"shortcode": "W1", "title": "Engineer", "city": "Pune", "country": "India"}]}},
+         "workable.com"),
+        ("fetch_breezy",
+         {"breezy.hr": [{"_id": "b1", "name": "Engineer",
+                         "location": {"city": "Pune", "country": {"name": "India"}}}]},
+         "breezy.hr"),
+        ("fetch_keka",
+         {"__html__": "portal 12345678-1234-1234-1234-123456789abc here",
+          "embedjobs": [{"id": "k1", "title": "Engineer", "description": "Build Keka APIs."}]},
+         "keka.com"),
+        ("fetch_zoho",
+         {"zohorecruit.com": {"data": [
+             {"id": "z1", "Posting_Title": "Engineer", "City": "Pune",
+              "Date_Opened": "01/07/2026", "Job_Description": "Build Zoho APIs."}]}},
+         "zohorecruit.com"),
+        ("fetch_greythr",
+         {"greythr.com": {"data": [
+             {"id": "g1", "title": "Engineer", "description": "Build greytHR APIs."}]}},
+         "greythr.com"),
+    ])
+    def test_every_other_vendor_archives_its_rows(self, stub_http, archive_spool, fetch,
+                                                  routes, source):
+        stub_http(routes)
+        assert getattr(ats, fetch)("acme") is not None
+        vendor_rows = next(value for key, value in routes.items() if key != "__html__")
+        if isinstance(vendor_rows, dict):
+            vendor_rows = next(value for value in vendor_rows.values() if isinstance(value, list))
+        stored = archive_spool.rows()
+        assert [row["item"] for row in stored] == vendor_rows
+        assert stored[0]["source"] == source and stored[0]["kind"] == "list"
+
+    def test_a_detail_page_is_archived_as_a_second_fuller_record(self, stub_http,
+                                                                 archive_spool):
+        detail = {"id": "p1", "name": "Engineer", "location": {"city": "Pune", "country": "in"},
+                  "jobAd": {"sections": {"jobDescription": {
+                      "text": "Responsibilities: Build payment APIs."}}}}
+        stub_http({"smartrecruiters.com": detail})
+        update, status = ats.fetch_ats_detail({
+            "provider": "smartrecruiters", "slug": "acme", "id": "p1",
+            "experience_level": "Associate"})
+        assert status == "complete"
+        stored = archive_spool.rows()
+        assert len(stored) == 1 and stored[0]["kind"] == "detail"
+        assert stored[0]["item"] == detail and stored[0]["board"] == "sr:acme"
+
+    def test_an_archive_failure_never_costs_the_fetch(self, stub_http, archive_spool, mocker):
+        """Guardrail 2: fail-open. The archive is extra; the feed's own rows must still come."""
+        mocker.patch("src.archive._store", side_effect=RuntimeError("archive is broken"))
+        mocker.patch("src.archive.content_hash", side_effect=RuntimeError("archive is broken"))
+        stub_http({"lever.co": [{"id": "1", "text": "Engineer", "hostedUrl": "https://x/1"}]})
+        assert len(ats.fetch_lever("acme").jobs) == 1
+
+    def test_the_archive_switched_off_costs_nothing(self, stub_http, mocker, tmp_path):
+        store = mocker.patch("src.archive._store")
+        stub_http({"lever.co": [{"id": "1", "text": "Engineer", "hostedUrl": "https://x/1"}]})
+        assert len(ats.fetch_lever("acme").jobs) == 1
+        store.assert_not_called()

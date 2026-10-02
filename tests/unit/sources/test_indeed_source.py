@@ -119,3 +119,21 @@ def test_scan_mode_follows_one_cursor_per_work_unit():
     assert rows and len(calls) == 1
     assert meta["next_continuation"]["cursor"] == "next"
     assert meta["next_continuation"]["offset"] == 1
+
+
+# --------------------------------------------------------------- listing archive hook
+def test_every_result_is_archived_even_when_the_feed_keeps_none(archive_spool):
+    """Results older than the window and results the seen-cache already knows were dropped
+    before the old archive hook (in the pipeline) ever saw them."""
+    fresh, old = _raw("a"), _raw("b")
+    fresh["title"], old["title"] = "Backend Engineer", "Data Engineer"
+    old["datePublished"] = old["dateOnIndeed"] = NOW_MS - 30 * 86_400_000
+    rows, meta = indeed.fetch_target(
+        _target("software engineer"), lambda hashes: set(),            # nothing is new
+        http=lambda payload: (200, _response([fresh, old])), results=100, hours=6,
+        now=datetime(2026, 9, 5, 9, tzinfo=timezone.utc))
+    assert rows == []
+    stored = archive_spool.rows()
+    assert [row["item"] for row in stored] == [fresh, old]
+    assert stored[0]["source"] == "indeed.com" and stored[0]["kind"] == "list"
+    assert stored[0]["board"] == "software engineer|India"

@@ -49,7 +49,7 @@ Per-host paths and ports. These genuinely differ between machines.
 |---|---|---|
 | `REGISTRY_DB_PATH` | `data/registry.db` | Local SQLite: board catalog, live polling state, and the listing queue. **Must live on a Docker volume in prod** or a redeploy wipes it. |
 | `LISTING_DB_PATH` | `data/listings.db` | Local SQLite listing memory (was Atlas `source_listings` + `seen_jobs`). Same volume as the registry; losing it re-fetches descriptions for every open listing. |
-| `ARCHIVE_DIR` | `data/archive` | Spool for archive files waiting for upload, and the temporary backup copy. On the volume, so a restart loses no finished hour. |
+| `ARCHIVE_DIR` | `data/archive` | Spool for archive files waiting for upload, and the temporary backup copy. On the volume, so a restart loses no archived row. |
 | `REGISTRY_ALLOW_COLD_RECOVERY` | `0` in prod, `1` in dev | One-shot authorization for rebuilding a truly empty production registry. Routine deploys must leave it off. |
 | `METRICS_PORT` | `9109` | Prometheus `/metrics` port that Alloy scrapes. |
 
@@ -309,11 +309,12 @@ See [listing memory and archive](listing-memory-and-archive.md).
 | `LEDGER_GAP_DAYS` | `45` | A listing seen again within this gap is the same hiring cycle (a repost is dropped, a return is not new). After a longer gap it is a new cycle and is delivered as fresh. |
 | `SOURCE_LISTING_TTL_DAYS` | `60` | A listing stored as a job is forgotten this long after it was last seen. Must stay above `LEDGER_GAP_DAYS` (45). Open listings are refreshed on every poll. Also carries the old `seen_jobs` clock. |
 | `LISTING_UNPROCESSED_TTL_DAYS` | `7` | A listing never stored (foreign, stale, undated, unknown location; ~85% of rows) keeps a slim row this long after it was last seen. |
-| `ARCHIVE_DEDUP_DAYS` | `14` | An archived listing is written again only when it changes or after this many days. |
-| `ARCHIVE_MAX_TEXT_CHARS` | `20000` | Long text fields in an archive record are cut to this length. |
-| `ARCHIVE_FLUSH_BYTES` | `1048576` | Memory buffer size that triggers a write to the local spool. |
-| `ARCHIVE_MAX_LOCAL_MB` | `512` | If uploads keep failing, the oldest finished spool files are deleted above this size. |
-| `ARCHIVE_PREFIX` | `archive/v1` | Object name prefix: `<prefix>/dt=<date>/hour=<hour>/<source>.jsonl.gz`. |
+| `ARCHIVE_DEDUP_DAYS` | `14` | A content hash (source + company + title + location + experience + description) is remembered this long. While it is remembered, the same content is not stored again. |
+| `ARCHIVE_FILE_HOURS` | `8` | One archive file per source per window of this many hours (UTC, from 00:00): three files per source per day. May be 1, 2, 3, 4, 6, 8, 12 or 24; another value is treated as 8. Rows wait on the server's disk for up to one window. |
+| `ARCHIVE_RETRY_MAX_MB` | `8` | Rows whose spool write failed (full disk, I/O error) wait in memory up to this size; above it the oldest are dropped and counted. |
+| `ARCHIVE_UPLOAD_ALERT_HOURS` | `6` | After this many hours of failed uploads the admins are alerted (and again at the same interval). |
+| `ARCHIVE_MAX_LOCAL_MB` | `2048` | If uploads keep failing, the oldest finished spool files are deleted above this size. |
+| `ARCHIVE_PREFIX` | `archive/v2` | Object name prefix: `<prefix>/dt=<date>/hour=<hour>/<source>.jsonl.gz`. Version 2 = one record per fetched item, as the source sent it. |
 | `LISTING_BACKUP_PREFIX` | `backups/listing-memory` | Object name prefix for the daily SQLite backup. |
 | `OCI_BUCKET_NAME` | `pigeon-feed-bucket` | Object Storage bucket for the archive and the backup. Not a secret: access comes from the bucket policy. |
 | `OCI_OBJECT_NAMESPACE` | `axbixnx1thd9` | Tenancy namespace (GetNamespace is used only if this is empty). |

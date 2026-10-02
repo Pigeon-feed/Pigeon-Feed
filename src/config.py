@@ -712,19 +712,24 @@ class Config:
     LISTING_UNPROCESSED_TTL_DAYS = 7
 
     # --- Listing archive (ARCHIVE_ENABLED) ---
-    # An archived listing is written again only when its content changes or this many days
-    # pass, so an open listing is re-snapshotted at most this often, not on every poll.
+    # A content hash (source + company + title + location + experience + description) is
+    # remembered this long. While it is remembered the same content is not stored again; after
+    # that it is stored again the next time it is fetched. Nothing else is tracked.
     ARCHIVE_DEDUP_DAYS = 14
-    # Long free-text fields (descriptions) are cut to this many characters.
-    ARCHIVE_MAX_TEXT_CHARS = 20000
-    # In-memory buffer size that triggers a write to the local spool file.
-    ARCHIVE_FLUSH_BYTES = 1024 * 1024
+    # One file per source per window of this many hours (UTC, from 00:00). 8 = three files per
+    # source per day. Must cut a day into equal parts (1, 2, 3, 4, 6, 8, 12 or 24); another
+    # value is treated as 8. Rows wait on the server's disk for up to one window before upload.
+    ARCHIVE_FILE_HOURS = 8
+    # Rows whose spool write failed (full disk, I/O error) wait in memory up to this size.
+    ARCHIVE_RETRY_MAX_MB = 8
+    # After this many hours of failed uploads the admins are alerted, long before the cap below.
+    ARCHIVE_UPLOAD_ALERT_HOURS = 6
     # If uploads keep failing, the oldest finished local files are deleted above this size, so
-    # the archive can never fill the OCI disk.
-    ARCHIVE_MAX_LOCAL_MB = 512
+    # the archive can never fill the OCI disk. (~8 GB was free on 2026-10-01.)
+    ARCHIVE_MAX_LOCAL_MB = 2048
     # Object names: <prefix>/dt=YYYY-MM-DD/hour=HH/<source>.jsonl.gz (Hive-style partitions,
-    # readable directly by DuckDB/Spark).
-    ARCHIVE_PREFIX = "archive/v1"
+    # readable directly by DuckDB/Spark). v2 = one record per fetched item, as the source sent it.
+    ARCHIVE_PREFIX = "archive/v2"
     LISTING_BACKUP_PREFIX = "backups/listing-memory"
     # OCI Object Storage target for the archive and the backup. Not secrets: access is granted
     # by the bucket policy on the box's instance principal, not by these names.

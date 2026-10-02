@@ -231,8 +231,11 @@ def _job_row(node, company):
     }
 
 
-def parse_page(text):
-    """Return (rows, page_count) from only the resolved Query.talent result graph."""
+def parse_page(text, originals=None):
+    """Return (rows, page_count) from only the resolved Query.talent result graph.
+
+    `originals`, when given, receives (node, company) for EVERY job node on the page, before
+    the id/title and duplicate filters -- the listing archive keeps those too."""
     state = _next_data(text)
     talent = _talent_root(state)
     page_count = None
@@ -260,6 +263,8 @@ def parse_page(text):
             if (candidate.get("__typename") != "JobListingSearchResult" and
                     not _JOB_REF_RE.search(str(candidate.get("__typename") or ""))):
                 continue
+            if originals is not None:
+                originals.append((candidate, company))
             row = _job_row(candidate, company)
             if row and row["id"] not in seen:
                 seen.add(row["id"])
@@ -304,7 +309,16 @@ def fetch_target(session, target, filter_new):
         url = f"{BASE}/location/india?page={page}"
     else:
         url = f"{BASE}/role/l/{target.get('slug')}/india?page={page}"
-    rows, page_count = parse_page(_get(session, url))
+    originals = []
+    rows, page_count = parse_page(_get(session, url), originals)
+    from src import archive
+    companies = {id(node): company for node, company in originals}
+    archive.record("wellfound.com", (node for node, _company in originals), fields=lambda node: {
+        "title": node.get("title"), "company": companies[id(node)],
+        "location": ", ".join(_strings(node.get("locationNames") or node.get("locations"))),
+        "experience": _experience(node),
+        "description": node.get("description") or node.get("descriptionHtml")},
+        board=f"{target.get('kind')}:{target.get('slug') or ''}")
     if page_count is None and not continuation.get("reported_page_count") and not target.get(
             "_known_page_count"):
         raise WellfoundError("schema_failed", "missing page count")

@@ -661,3 +661,42 @@ there, and two of them cost RAM on a box that is short of it.
 
 **Not decided here:** whether to lower the dispatcher's pace to reduce total CPU (and so steal).
 **Status:** implemented and tested; not deployed.
+
+## 2026-10-02 — The archive keeps every fetched row; one content hash, no listing state
+
+**Decided (founder):** the archive is a product of its own: a complete corpus of job data for
+analytics and resale. Whatever a source hands to our code is archived. Cleaning is done later,
+when the data is used; it is not the feed's job.
+
+**Found (code audit).** Archive version 1 was fed from `pipeline.ingest` and from the ATS and
+Workday India gates, so it never saw: Indeed and Naukri rows older than the window or already in
+the seen-cache, LinkedIn cards past the depth budget or whose detail never completed, ATS and
+Workday listings waiting for a detail page, rows with blank fields, and the RSS path.
+
+**Done.**
+1. The hooks moved to the fetch layer (`src/sources/*`, `src/discovery/discoverer.py`): every
+   row of every response, before any filter. The original vendor item is stored (record v2,
+   prefix `archive/v2`). The pipeline's verdict is no longer stored.
+2. One dedup rule for every platform: a hash of source + company + title + location +
+   experience + description, remembered 14 days (`archive_hashes`, replacing `archive_seen`).
+3. **Rejected (founder):** tracking a listing's identity, "changed", "last seen" or "gone". Our
+   coverage of a platform is partial and aggregators re-list jobs under new ids, so that state
+   could not be kept accurate. Ids and URLs are not in the hash.
+4. Rows whose disk write failed wait in a bounded retry buffer; an admin alert fires after 6
+   hours of failed uploads; the spool cap is 2 GB (was 512 MB).
+5. **File windows (founder, 2026-10-03):** one file per source per 8 hours instead of per hour
+   (`ARCHIVE_FILE_HOURS`). About 1,400 uploads per month instead of about 10,000, and larger
+   files. Rows wait on the server's disk for up to 8 hours. Files above 8 MiB are uploaded
+   from disk, not from memory. Leftover version 1 spool files go up once under `archive/v1/`.
+6. **WAL (founder, 2026-10-03):** keep `journal_size_limit` (64 MiB), no forced checkpoint. The
+   WAL stays near 4.5 MB in normal work; a forced hourly checkpoint held the ingest lock and
+   could wait up to 30 s for the daily backup's read.
+
+**Measured:** hashing costs 61 microseconds per row (about 61 s of CPU per million rows per day).
+The content-only hash merges about 1% of list rows (same company, title and location, different
+vendor id). On Internshala the card is parsed only when it is not stored yet, so the seen-cache
+saving (3 ms against 115 ms per page) is kept.
+
+**Why:** the corpus is the product; a filter or a "smart" change tracker at fetch time can only
+lose data. **Status:** implemented and tested; not deployed. See
+[listing memory and archive](listing-memory-and-archive.md).

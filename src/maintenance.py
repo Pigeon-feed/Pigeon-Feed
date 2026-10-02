@@ -104,7 +104,7 @@ def run_listing_memory_purge():
         stats = store.stats()
         metrics.listing_memory_purged.inc(deleted)
         metrics.listing_memory_rows.labels("listing_memory").set(stats["rows"])
-        metrics.listing_memory_rows.labels("archive_seen").set(stats["archive_rows"])
+        metrics.listing_memory_rows.labels("archive_hashes").set(stats["archive_rows"])
         metrics.listing_memory_bytes.set(stats["bytes"])
         metrics.listing_memory_file_bytes.labels("db").set(stats["bytes"])
         metrics.listing_memory_file_bytes.labels("wal").set(stats.get("wal_bytes", 0))

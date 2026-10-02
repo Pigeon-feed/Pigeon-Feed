@@ -694,6 +694,16 @@ def fetch_target(target, filter_new, proxy_url=None, scrape=None, results=None, 
     if verdict in (BLOCKED, BROKEN) or not rows_seen:
         return [], meta
 
+    # Every row the library returned goes to the listing archive, before the seen-cache.
+    # (NaN cells become null: NaN is not valid JSON.)
+    from src import archive
+    archive.record(SITE_SOURCE.get(site, site), (
+        {str(k): (None if isinstance(v, float) and v != v else v) for k, v in dict(r).items()}
+        for _, r in df.iterrows()),
+        fields=lambda row: {key: _clean(row.get(key))
+                            for key in ("title", "company", "location", "description")},
+        board=f"{term}|{location}")
+
     # Cheap first: hash the urls and ask the cache before building anything.
     pairs = []
     for _, r in df.iterrows():

@@ -122,6 +122,9 @@ def _reset_db_singleton(monkeypatch):
     monkeypatch.setattr("src.database.db.MongoClient", mongomock.MongoClient)
     # The SQLite listing memory is per Database instance; in memory, so every test starts empty.
     monkeypatch.setattr("src.config.Config.LISTING_DB_PATH", ":memory:", raising=False)
+    # The archive is ON by default in production; a test that does not ask for it must not
+    # write spool files into the repository. Archive tests switch it on with a temp folder.
+    monkeypatch.setattr("src.config.Config.ARCHIVE_ENABLED", False, raising=False)
     Database._instance = None
     yield
     Database._instance = None
@@ -142,6 +145,41 @@ def mock_db(mocker):
     """In-memory Database backed by mongomock — real query behaviour, no external Mongo."""
     mocker.patch("src.database.db.MongoClient", mongomock.MongoClient)
     return Database()
+
+
+class _ArchiveSpool:
+    """What the listing archive wrote in a test: the spool files and their decoded records."""
+
+    def __init__(self, root):
+        self.root = root
+
+    def files(self):
+        return sorted(self.root.rglob("*.jsonl.gz"))
+
+    def rows(self):
+        import gzip
+        import json
+        found = []
+        for path in self.files():
+            with gzip.open(path, "rt", encoding="utf-8") as handle:
+                found.extend(json.loads(line) for line in handle)
+        return found
+
+    def items(self, kind=None):
+        return [row["item"] for row in self.rows() if kind is None or row["kind"] == kind]
+
+
+@pytest.fixture
+def archive_spool(tmp_path, monkeypatch, mock_db):
+    """The listing archive switched ON, writing to a temp folder (it is off in other tests)."""
+    from src import archive
+    monkeypatch.setattr("src.config.Config.ARCHIVE_ENABLED", True, raising=False)
+    monkeypatch.setattr("src.config.Config.ARCHIVE_DIR", str(tmp_path / "archive"),
+                        raising=False)
+    for name, value in (("_retry", []), ("_retry_bytes", 0), ("_error_logged", False),
+                        ("_upload_failing_since", None), ("_upload_alerted_at", None)):
+        monkeypatch.setattr(archive, name, value)
+    return _ArchiveSpool(tmp_path / "archive" / "pending-v2")
 
 
 def set_listing_rows(db, _key=None, **values):

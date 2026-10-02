@@ -830,6 +830,44 @@ def fetch_target(session, target, filter_new):
     if not meta["ok"] or not items:
         return [], [], meta
 
+    def parse(it):
+        if source == "unstop":
+            return _unstop_row(it, kind)
+        if source == "cutshort":
+            return _cutshort_row(it)
+        return _internshala_card(it, internship=(kind == "internships"))
+
+    # Every item of the page goes to the listing archive, before the seen-cache. Parsed rows
+    # are kept so the loop below does not parse an item twice.
+    parsed = {}
+    from src import archive
+    if archive.enabled():
+        def parsed_or_none(it):
+            try:
+                row = parsed[id(it)] = parse(it)
+                return row
+            except Exception:
+                return None             # not cached: the loop below parses it and raises as before
+
+        def card(it):
+            # An unparseable card is kept as its markup: nothing fetched is dropped.
+            return parsed_or_none(it) or {"html": str(it)[:20000]}
+
+        def archive_rows():
+            for url, it in zip(urls, items):
+                if isinstance(it, dict):        # Unstop, Cutshort: the vendor's JSON item
+                    row = parsed_or_none(it) or {}
+                    yield it, {"title": row.get("title"), "company": row.get("company"),
+                               "location": row.get("location"), "experience": row.get("exp"),
+                               "description": row.get("role_evidence_raw")}
+                else:
+                    # Internshala: an HTML card. Reading its fields is the costly half (see
+                    # _internshala_url), so the card is keyed by its link and parsed only when
+                    # the archive has not stored it yet.
+                    yield (lambda it=it: card(it)), {"fallback": url or _txt(it)[:2000]}
+        archive.record(SRC_DOMAIN.get(source, source), archive_rows(),
+                       board=f"{source}:{slug or kind}")
+
     pairs = [(u, it) for u, it in zip(urls, items) if u]
     fresh = filter_new([_job_id(u) for u, _ in pairs])
     meta["new_rows"] = len(fresh)
@@ -845,12 +883,7 @@ def fetch_target(session, target, filter_new):
         if h not in fresh or h in emitted:
             continue
         emitted.add(h)
-        if source == "unstop":
-            row = _unstop_row(it, kind)
-        elif source == "cutshort":
-            row = _cutshort_row(it)
-        else:
-            row = _internshala_card(it, internship=(kind == "internships"))
+        row = parsed[id(it)] if id(it) in parsed else parse(it)
         if not row or not row.get("url") or not row.get("title"):
             continue        # unparseable card: left UNSEEN so a markup fix can recover it
         row["url_hash"] = h

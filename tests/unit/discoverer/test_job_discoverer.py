@@ -76,3 +76,27 @@ async def test_run_once_handles_parser_failure(mock_rss_feed):
         # Verification: mark_rss_feed_checked MUST be called in the 'finally' block
         db_instance.mark_rss_feed_checked.assert_called_with(mock_rss_feed.id)
         db_instance.add_jobs.assert_not_called()
+
+
+# --- listing archive hook ---
+
+@pytest.mark.asyncio
+async def test_rss_entries_are_archived_by_their_link(mock_rss_feed, archive_spool, monkeypatch):
+    """An RSS entry is only a title and a link. Two entries with the same title are two jobs."""
+    monkeypatch.setattr("src.discovery.discoverer.DELAY_BETWEEN_FEEDS", 0)
+    jobs = [JobSchema(_id=f"id{n}", title="Software Engineer",
+                      job_url=f"https://upwork.com/jobs/{n}",
+                      source_url="https://example.com/rss/python", source="upwork.com",
+                      published_time=datetime.now(timezone.utc), status="pending")
+            for n in range(2)]
+    with patch("src.discovery.discoverer.Database"):
+        service = JobDiscovererService()
+        parser = AsyncMock()
+        parser.parse_feed = AsyncMock(return_value=jobs)
+        assert await service._fetch_with_staggering(mock_rss_feed, parser, "run") == jobs
+        jobs[0].published_time = datetime.now(timezone.utc)          # a later poll, same entries
+        await service._fetch_with_staggering(mock_rss_feed, parser, "run")
+    stored = archive_spool.rows()
+    assert [row["item"]["url"] for row in stored] == [
+        "https://upwork.com/jobs/0", "https://upwork.com/jobs/1"]
+    assert stored[0]["source"] == "rss" and stored[0]["board"] == mock_rss_feed.id

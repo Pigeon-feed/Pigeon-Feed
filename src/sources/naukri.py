@@ -582,6 +582,14 @@ def _fetch(filter_new, http, want, hours, term, location, now, continuation=None
             if not batch:
                 terminal_reason = "empty_page"
                 break                      # a genuinely empty answer
+            # Every row of the page goes to the listing archive, before the age cutoff and
+            # the seen-cache.
+            from src import archive
+            archive.record("naukri.com", batch, fields=lambda raw: {
+                "title": raw.get("title"), "company": raw.get("companyName"),
+                "location": _placeholders(raw).get("location"),
+                "experience": _experience(raw),
+                "description": raw.get("jobDescription")}, board=f"{term}|{location}")
             last_batch_size = len(batch)
             stop = False
             fresh_on_page = 0

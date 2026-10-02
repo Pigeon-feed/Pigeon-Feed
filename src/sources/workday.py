@@ -116,6 +116,11 @@ def fetch_workday_page(session, host, tenant, site, *, offset=0, search="India")
         return WorkdayFetchResult([], 0, "failed", "schema", int(offset), False, 0)
     postings = data.get("jobPostings") or []
     total = int(data.get("total") or 0)
+    # Every posting of the page goes to the listing archive, before any filter.
+    from src import archive
+    archive.record("myworkdayjobs.com", postings, fields=lambda posting: {
+        "title": posting.get("title"), "location": posting.get("locationsText")},
+        board=f"{host}:{tenant}:{site}", company=tenant)
     jobs = []
     for posting in postings:
         if not isinstance(posting, dict):
@@ -223,6 +228,11 @@ def fetch_workday_jd_detail(session, host, tenant, site, external_path, timeout=
         # Workday detail has jobPostingInfo.jobDescription (HTML)
         info = detail.get("jobPostingInfo") or detail
         jd = info.get("jobDescription") or info.get("description") or ""
+        from src import archive
+        archive.record("myworkdayjobs.com", [(detail, {
+            "title": info.get("title"), "location": info.get("location"),
+            "description": jd})], board=f"{host}:{tenant}:{site}", company=tenant,
+            kind="detail")
         places = []
         for value in (info.get("location"), info.get("primaryLocation"),
                       *(info.get("additionalLocations") or [])):

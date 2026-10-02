@@ -123,3 +123,17 @@ def test_seed_has_one_priority_backbone_and_official_residuals():
     assert specs[0]["kind"] == "broad" and specs[0]["poll_tier"] == "hot"
     assert {s["slug"] for s in specs[1:]} == {"backend-engineer", "accountant"}
     assert all(s["kind"] == "role" and s["poll_tier"] == "floor" for s in specs[1:])
+
+
+# --------------------------------------------------------------- listing archive hook
+def test_every_job_node_is_archived_even_when_the_feed_keeps_none(mocker, archive_spool):
+    mocker.patch("src.sources.wellfound._get", return_value=_page(page_count=1))
+    rows, _meta = wellfound.fetch_target(
+        object(), {"kind": "broad", "slug": "india", "page": 1}, lambda hashes: set())
+    assert rows == []
+    stored = archive_spool.rows()
+    assert len(stored) == 1 and stored[0]["source"] == "wellfound.com"
+    assert stored[0]["board"] == "broad:india"
+    item = stored[0]["item"]
+    assert item["id"] == "123" and item["description"] == "Build payment APIs."
+    assert item["minExperience"] == 2                         # the vendor's node, not our row

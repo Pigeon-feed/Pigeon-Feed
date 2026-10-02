@@ -199,6 +199,18 @@ def fetch_target(target, filter_new, proxy_url=None, results=None, hours=None, h
                 return [], meta
             if not results_page:
                 break
+            # Every result of the page goes to the listing archive, before the age cutoff,
+            # the depth limit and the seen-cache.
+            from src import archive
+            archive.record("indeed.com", (
+                wrapper.get("job") for wrapper in results_page if isinstance(wrapper, dict)),
+                fields=lambda job: {
+                    "title": job.get("title"),
+                    "company": (job.get("employer") or {}).get("name"),
+                    "location": (((job.get("location") or {}).get("formatted") or {})
+                                 .get("long") or (job.get("location") or {}).get("city")),
+                    "description": (job.get("description") or {}).get("html")},
+                board=f"{term}|{location}")
             added = 0
             for wrapper in results_page:
                 raw = wrapper.get("job") or {}
