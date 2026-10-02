@@ -643,3 +643,21 @@ SQLite on the OCI volume; every fetched listing is archived to OCI Object Storag
 
 **Why:** the only way to stay on the free tier without losing data. **Status:** implemented, tests
 written, not yet run or deployed. See [listing memory and archive](listing-memory-and-archive.md).
+
+## 2026-10-01 — CPU and disk attribution (measurement only)
+
+**Observed:** from ~08:00 UTC on 2026-09-30 the host showed constant disk reads (400-800 IO/s),
+iowait and higher CPU; steal stayed high since the 2026-09-28 release (7-day mean 12.2%, max 63%).
+Host graphs cannot say which work costs the CPU.
+
+**Done:** per-lane thread-CPU counters (fetch vs ingest), archive CPU, SQLite operation timing,
+DB/WAL sizes and a 5-minute `resource_snapshot` log that also reports swap-in/out, major page
+faults and the process's own disk reads. No behaviour change.
+
+**Rejected after measurement (2026-10-02):** an in-memory map for the archive, a 6-hour write
+throttle for listing memory and a larger SQLite cache. A two-day simulation at twice the estimated
+volume put the whole archive at about 1% of one core, so those changes solved a cost that is not
+there, and two of them cost RAM on a box that is short of it.
+
+**Not decided here:** whether to lower the dispatcher's pace to reduce total CPU (and so steal).
+**Status:** implemented and tested; not deployed.

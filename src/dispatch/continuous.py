@@ -857,6 +857,7 @@ class ContinuousDispatcher:
     # --------------------------------------------------------------- execution
     def _fetch(self, unit):
         started = time.perf_counter()
+        cpu_started = time.thread_time()
         try:
             from src.dispatch.request_gate import request_scope
             with run_context(f"dispatch_{unit.lane}"), \
@@ -866,6 +867,10 @@ class ContinuousDispatcher:
             return Fetched(unit, raws, int((time.perf_counter() - started) * 1000))
         except BaseException as exc:
             return Fetched(unit, [], int((time.perf_counter() - started) * 1000), exc)
+        finally:
+            # This thread's own CPU (parsing, gates, adapter work), not time spent waiting.
+            metrics.add_unit_cpu(unit.provider or unit.source_name, unit.lane, "fetch",
+                                 time.thread_time() - cpu_started)
 
     def _dispatch_loop(self):
         while not self.stop_event.is_set():
@@ -1283,6 +1288,7 @@ class ContinuousDispatcher:
                 except Exception:
                     pass
             started = time.perf_counter()
+            cpu_started = time.thread_time()
             try:
                 if unit.ingest_enabled:
                     stats = pipeline.ingest(
@@ -1296,6 +1302,8 @@ class ContinuousDispatcher:
                 commit = getattr(unit.adapter, "commit", None)
                 if callable(commit):
                     commit(stats)
+                metrics.add_unit_cpu(unit.provider or unit.source_name, unit.lane, "ingest",
+                                     time.thread_time() - cpu_started)
                 outcome = getattr(unit.adapter, "run_outcome", "success")
                 typed = ("empty_success" if not fetched.raws and outcome == "success" else
                          "partial" if outcome == "degraded" else

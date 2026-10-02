@@ -171,6 +171,54 @@ archive_files = Counter(
     ["outcome"])                        # outcome: uploaded | failed | dropped
 archive_local_bytes = Gauge(
     "feed_archive_local_bytes", "Archive bytes on the local disk waiting for upload")
+listing_memory_file_bytes = Gauge(
+    "feed_listing_memory_file_bytes", "SQLite listing-memory file sizes", ["file"])  # db | wal
+sqlite_op_seconds = Counter(
+    "feed_sqlite_op_seconds_total", "Wall seconds spent in SQLite store operations",
+    ["store", "op"])
+sqlite_ops = Counter(
+    "feed_sqlite_ops_total", "SQLite store operations", ["store", "op"])
+# CPU attribution (2026-10-01): host graphs show steal/busy but not WHICH work costs the CPU.
+# Thread CPU time (time.thread_time) of each dispatcher unit, split into fetch and ingest.
+work_unit_cpu_seconds = Counter(
+    "feed_work_unit_cpu_seconds_total", "Thread CPU seconds per dispatcher unit phase",
+    ["provider", "lane", "phase"])                       # phase: fetch | ingest
+archive_cpu_seconds = Counter(
+    "feed_archive_cpu_seconds_total", "Thread CPU seconds spent inside the listing archive",
+    ["stage"])                                           # stage: record | flush | upload
+
+_cpu_window_lock = threading.Lock()
+_cpu_window = {}
+
+
+def add_unit_cpu(provider, lane, phase, seconds) -> None:
+    """Count dispatcher CPU for Prometheus and for the 5-minute resource_snapshot log."""
+    try:
+        seconds = max(0.0, float(seconds))
+        work_unit_cpu_seconds.labels(provider=str(provider), lane=str(lane),
+                                     phase=str(phase)).inc(seconds)
+        with _cpu_window_lock:
+            key = f"{provider}/{lane}/{phase}"
+            _cpu_window[key] = _cpu_window.get(key, 0.0) + seconds
+    except Exception:
+        pass
+
+
+def take_cpu_window() -> dict:
+    """Return and reset the per-lane CPU seconds gathered since the last snapshot."""
+    global _cpu_window
+    with _cpu_window_lock:
+        window, _cpu_window = _cpu_window, {}
+    return window
+
+
+def record_sqlite_op(store, op, seconds) -> None:
+    try:
+        sqlite_op_seconds.labels(store=str(store), op=str(op)).inc(max(0.0, float(seconds)))
+        sqlite_ops.labels(store=str(store), op=str(op)).inc()
+    except Exception:
+        pass
+
 
 occupation_library_bytes = Gauge(
     "feed_occupation_library_bytes", "Size of the permanent occupation-card library database",

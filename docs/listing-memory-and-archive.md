@@ -169,3 +169,42 @@ GROUP BY ALL ORDER BY 3 DESC;
 ```
 
 `hive_partitioning` turns `dt=` and `hour=` in the path into columns.
+
+## Measurement (2026-10-01)
+
+From about 08:00 UTC on 2026-09-30 the host showed constant disk reads (400-800 IO/s), iowait
+and higher CPU; steal has been high since the 2026-09-28 release. Host graphs show that the box
+is busy but not which work is responsible, so the feed now measures its own cost. This section
+adds measurement only; it changes no behaviour.
+
+A two-day simulation of the archive at twice the estimated production volume (2026-10-02, exact
+production code) measured about 1% of one core, +16 MB of memory and no lost or duplicated row,
+so the archive is not expected to be the cause. The numbers below are what will show the cause.
+
+| Signal | Where | What it answers |
+|---|---|---|
+| `feed_work_unit_cpu_seconds_total{provider,lane,phase}` | Prometheus | Which lane/provider uses the CPU, split into fetch (network + parse) and ingest (pipeline + SQLite + archive). |
+| `feed_archive_cpu_seconds_total{stage}` | Prometheus | CPU inside the archive (record / flush). |
+| `feed_sqlite_op_seconds_total{store,op}`, `feed_sqlite_ops_total` | Prometheus | Time in each listing-memory operation (classify, detail_filter, archive_check, purge ...). |
+| `feed_listing_memory_file_bytes{file}` | Prometheus | Database and WAL size. |
+| `feed_host_cpu_ratio{mode}` (existing) | Prometheus | Host busy and steal. |
+| `resource_snapshot` log, every 5 minutes | Loki | Process CPU (cores), host busy/steal/iowait %, disk read/write IO/s and MB/s, swap-in/out and major page faults per second, the feed process's own disk reads and writes, RSS and swap, listing rows, DB and WAL size, archive spool size, and the top 8 lanes by CPU. |
+
+How to read the snapshot for the disk-read question:
+- `swap_in_pages_s` and `major_faults_s` high: memory thrashing (the kernel is re-reading
+  evicted pages); the fix is memory, not code speed.
+- `process_read_mb_s` close to `disk_read_mb_s`: the feed itself is reading the disk.
+- `process_read_mb_s` near zero while `disk_read_mb_s` is high: another process or swap.
+
+Useful queries:
+
+```text
+# Which lanes use the CPU (cores)
+topk(10, sum by (provider, lane, phase) (rate(feed_work_unit_cpu_seconds_total[15m])))
+# CPU inside the archive
+sum by (stage) (rate(feed_archive_cpu_seconds_total[15m]))
+# Time spent in SQLite per operation (seconds per second)
+sum by (op) (rate(feed_sqlite_op_seconds_total[15m]))
+# Loki: the 5-minute snapshots
+{container="pigeon_feed"} | json | event="resource_snapshot"
+```

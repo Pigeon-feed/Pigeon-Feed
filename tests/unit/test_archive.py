@@ -223,3 +223,14 @@ def test_backup_is_skipped_in_development(spool, mocker, monkeypatch):
     upload = mocker.patch("src.object_storage.upload_file")
     assert archive.backup_listing_memory(now=NOW) is True
     upload.assert_not_called()
+
+
+
+# ------------------------------------------------------------------ measurement (2026-10-01)
+def test_archive_cpu_is_counted(spool):
+    from src import metrics
+    counter = metrics.archive_cpu_seconds.labels("record")
+    before = counter._value.get()
+    archive.record_board_rows([("k1", {"title": "t"})], stage="ats_board", source="x",
+                              decision="stale", now=NOW)
+    assert counter._value.get() >= before

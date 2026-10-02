@@ -287,3 +287,14 @@ def test_database_import_thread_is_fail_open(mock_db, mocker):
     assert not thread.is_alive()
     mock_db.listings.set_meta("mongo_import_done", "yes")
     assert mock_db.start_listing_memory_import() is None
+
+
+
+# ------------------------------------------------------------------ measurement (2026-10-01)
+def test_store_operations_are_timed():
+    from src import metrics
+    store = ListingMemory(":memory:")
+    counter = metrics.sqlite_ops.labels(store="listing_memory", op="classify")
+    before = counter._value.get()
+    store.classify_listing_stubs([_stub()], now=NOW)
+    assert counter._value.get() == before + 1

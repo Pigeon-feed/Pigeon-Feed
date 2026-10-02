@@ -39,6 +39,7 @@ import os
 import re
 import shutil
 import threading
+import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -135,11 +136,30 @@ def _fail_open(stage, exc):
             "error_type": type(exc).__name__})
 
 
+_cpu = threading.local()           # CPU of flushes nested inside a record call, per thread
+
+
+def _count_cpu(stage, seconds):
+    """Thread CPU spent in the archive (feed_archive_cpu_seconds_total). Measurement only."""
+    try:
+        from src import metrics
+        metrics.archive_cpu_seconds.labels(stage).inc(max(0.0, seconds))
+    except Exception:
+        pass
+
+
+def _record_cpu(started, nested_before):
+    # A record call can trigger a flush; that time is counted under "flush", not twice.
+    nested = getattr(_cpu, "flush", 0.0) - nested_before
+    _count_cpu("record", time.thread_time() - started - nested)
+
+
 def record_raw_jobs(entries, *, now=None):
     """Archive listings as the pipeline saw them. `entries`: [(RawJob, listing_key, decision)]."""
     if not enabled():
         return
     now = now or datetime.now(timezone.utc)
+    started, nested_before = time.thread_time(), getattr(_cpu, "flush", 0.0)
     try:
         for raw, key, decision in entries:
             payload = dataclasses.asdict(raw) if dataclasses.is_dataclass(raw) else dict(
@@ -148,6 +168,8 @@ def record_raw_jobs(entries, *, now=None):
             _append(key, getattr(raw, "source", None), "ingest", decision, payload, now)
     except Exception as exc:
         _fail_open("ingest", exc)
+    finally:
+        _record_cpu(started, nested_before)
 
 
 def record_board_rows(rows, *, stage, source, decision, now=None):
@@ -158,12 +180,15 @@ def record_board_rows(rows, *, stage, source, decision, now=None):
     if not enabled():
         return
     now = now or datetime.now(timezone.utc)
+    started, nested_before = time.thread_time(), getattr(_cpu, "flush", 0.0)
     try:
         for key, row in rows:
             payload = {k: v for k, v in dict(row).items() if not str(k).startswith("_")}
             _append(key, source, stage, decision, payload, now)
     except Exception as exc:
         _fail_open(stage, exc)
+    finally:
+        _record_cpu(started, nested_before)
 
 
 # ---------------------------------------------------------------------------------- spool
@@ -187,6 +212,7 @@ def flush(*, now=None):
         batch, _buffer, _buffer_bytes = _buffer, [], 0
     if not batch:
         return 0
+    started = time.thread_time()
     try:
         from src import metrics
         with _write_lock:
@@ -214,6 +240,10 @@ def flush(*, now=None):
     except Exception as exc:
         _fail_open("flush", exc)
         return 0
+    finally:
+        spent = time.thread_time() - started
+        _cpu.flush = getattr(_cpu, "flush", 0.0) + spent
+        _count_cpu("flush", spent)
 
 
 def _closed_files(now):
