@@ -171,9 +171,6 @@ archive_files = Counter(
     ["outcome"])                        # outcome: uploaded | failed | dropped
 archive_local_bytes = Gauge(
     "feed_archive_local_bytes", "Archive bytes on the local disk waiting for upload")
-listing_memory_writes_skipped = Counter(
-    "feed_listing_memory_writes_skipped_total",
-    "Listing observations not rewritten because nothing changed and the row is recent", ["op"])
 listing_memory_file_bytes = Gauge(
     "feed_listing_memory_file_bytes", "SQLite listing-memory file sizes", ["file"])  # db | wal
 sqlite_op_seconds = Counter(

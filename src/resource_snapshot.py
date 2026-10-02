@@ -67,9 +67,34 @@ def _process_memory(path="/proc/self/status"):
             "swap_mb": round(out.get("VmSwap", 0) / 1048576, 1)}
 
 
+def _vm(path="/proc/vmstat"):
+    """Swap traffic and major page faults since boot. A major fault is a page the kernel had
+    to read back from disk: high numbers with little swap-out mean memory thrashing."""
+    wanted = {"pswpin": "swap_in", "pswpout": "swap_out", "pgmajfault": "major_faults"}
+    out = {}
+    with open(path, "r", encoding="ascii") as handle:
+        for line in handle:
+            name, _, value = line.partition(" ")
+            if name in wanted:
+                out[wanted[name]] = int(value)
+    return out
+
+
+def _process_io(path="/proc/self/io"):
+    """Bytes this process really read from / wrote to storage (not served from the cache)."""
+    out = {}
+    with open(path, "r", encoding="ascii") as handle:
+        for line in handle:
+            name, _, value = line.partition(":")
+            if name in ("read_bytes", "write_bytes"):
+                out[name] = int(value)
+    return out
+
+
 def _sample():
     sample = {"t": time.monotonic(), "proc_cpu": sum(os.times()[:2])}
-    for name, reader in (("host", _host_cpu), ("disk", _disk)):
+    for name, reader in (("host", _host_cpu), ("disk", _disk), ("vm", _vm),
+                         ("io", _process_io)):
         try:
             sample[name] = reader()
         except Exception:
@@ -110,6 +135,18 @@ def run_resource_snapshot():
                 fields["disk_read_mb_s"] = round(delta["read_bytes"] / seconds / 1048576, 3)
                 fields["disk_write_iops"] = round(delta["writes"] / seconds, 1)
                 fields["disk_write_mb_s"] = round(delta["write_bytes"] / seconds / 1048576, 3)
+            if current.get("vm") and previous.get("vm"):
+                for name, label in (("swap_in", "swap_in_pages_s"),
+                                    ("swap_out", "swap_out_pages_s"),
+                                    ("major_faults", "major_faults_s")):
+                    fields[label] = round(
+                        (current["vm"].get(name, 0) - previous["vm"].get(name, 0)) / seconds, 1)
+            if current.get("io") and previous.get("io"):
+                for name, label in (("read_bytes", "process_read_mb_s"),
+                                    ("write_bytes", "process_write_mb_s")):
+                    fields[label] = round(
+                        (current["io"].get(name, 0) - previous["io"].get(name, 0))
+                        / seconds / 1048576, 3)
             top = sorted(window.items(), key=lambda item: item[1], reverse=True)[:_TOP_LANES]
             fields["top_cpu_cores"] = {name: round(value / seconds, 3) for name, value in top}
             fields["attributed_cpu_cores"] = round(sum(window.values()) / seconds, 3)

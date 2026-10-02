@@ -710,19 +710,11 @@ class Config:
     # this long after it was last seen. It is only read to catch an old listing that comes back
     # with a fresh date, and ~85% of all listings are in this group (~100,000 new a day).
     LISTING_UNPROCESSED_TTL_DAYS = 7
-    # An unchanged observation rewrites its row at most this often (it only moves day-scale
-    # clocks). Cuts ~150,000 SQLite upserts a day to the rows that actually changed.
-    LISTING_TOUCH_MIN_HOURS = 6
-    # SQLite page cache for the listing memory, in KiB (default SQLite is ~2 MiB).
-    LISTING_DB_CACHE_KIB = 16384
 
     # --- Listing archive (ARCHIVE_ENABLED) ---
     # An archived listing is written again only when its content changes or this many days
     # pass, so an open listing is re-snapshotted at most this often, not on every poll.
     ARCHIVE_DEDUP_DAYS = 14
-    # In-process map of recently archived listings (~100 bytes each), so an unchanged row costs
-    # one hash and one lookup instead of JSON + SQLite. The SQLite table stays the authority.
-    ARCHIVE_RECENT_KEYS = 150_000
     # Long free-text fields (descriptions) are cut to this many characters.
     ARCHIVE_MAX_TEXT_CHARS = 20000
     # In-memory buffer size that triggers a write to the local spool file.

@@ -24,11 +24,15 @@ def test_snapshot_logs_host_disk_process_and_top_lanes(monkeypatch, mock_db):
     samples = iter([
         {"t": 0.0, "proc_cpu": 10.0,
          "host": {"total": 1000, "busy": 100, "iowait": 10, "steal": 50},
-         "disk": {"reads": 0, "read_bytes": 0, "writes": 0, "write_bytes": 0}},
+         "disk": {"reads": 0, "read_bytes": 0, "writes": 0, "write_bytes": 0},
+         "vm": {"swap_in": 100, "swap_out": 10, "major_faults": 0},
+         "io": {"read_bytes": 0, "write_bytes": 0}},
         {"t": 300.0, "proc_cpu": 160.0,
          "host": {"total": 2000, "busy": 500, "iowait": 60, "steal": 250},
          "disk": {"reads": 3000, "read_bytes": 300 * 1048576, "writes": 600,
-                  "write_bytes": 30 * 1048576}},
+                  "write_bytes": 30 * 1048576},
+         "vm": {"swap_in": 30100, "swap_out": 310, "major_faults": 6000},
+         "io": {"read_bytes": 150 * 1048576, "write_bytes": 15 * 1048576}},
     ])
     monkeypatch.setattr(snap, "_sample", lambda: next(samples))
     monkeypatch.setattr(snap, "_previous", None)
@@ -45,6 +49,11 @@ def test_snapshot_logs_host_disk_process_and_top_lanes(monkeypatch, mock_db):
     assert line["host_iowait_pct"] == 5.0
     assert line["disk_read_iops"] == 10.0 and line["disk_read_mb_s"] == 1.0
     assert line["top_cpu_cores"] == {"lever.co/ats/fetch": 0.1}
+    # The disk-read question: thrashing shows as swap-in and major faults; the feed's own share
+    # of the disk reads is process_read_mb_s (here half of the host's 1.0 MB/s).
+    assert line["swap_in_pages_s"] == 100.0 and line["swap_out_pages_s"] == 1.0
+    assert line["major_faults_s"] == 20.0
+    assert line["process_read_mb_s"] == 0.5 and line["process_write_mb_s"] == 0.05
     assert "listing_rows" in line and "listing_db_mb" in line
 
 
@@ -66,3 +75,12 @@ def test_proc_readers_parse_linux_formats(tmp_path):
         "   7       0 loop0 5 0 10 0 0 0 0 0 0 0 0\n", encoding="ascii")
     assert snap._disk(str(disk)) == {"reads": 100, "read_bytes": 2048 * 512,
                                      "writes": 50, "write_bytes": 1024 * 512}
+
+
+def test_vmstat_and_process_io_readers(tmp_path):
+    vm = tmp_path / "vmstat"
+    vm.write_text("nr_free_pages 100\npswpin 42\npswpout 7\npgmajfault 900\n", encoding="ascii")
+    assert snap._vm(str(vm)) == {"swap_in": 42, "swap_out": 7, "major_faults": 900}
+    io = tmp_path / "io"
+    io.write_text("rchar: 5\nwchar: 6\nread_bytes: 4096\nwrite_bytes: 8192\n", encoding="ascii")
+    assert snap._process_io(str(io)) == {"read_bytes": 4096, "write_bytes": 8192}

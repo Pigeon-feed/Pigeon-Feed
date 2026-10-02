@@ -170,47 +170,39 @@ GROUP BY ALL ORDER BY 3 DESC;
 
 `hive_partitioning` turns `dt=` and `hour=` in the path into columns.
 
-## Cost controls and measurement (2026-10-01)
+## Measurement (2026-10-01)
 
-After the first day in production, the host showed constant disk reads (400-800 IO/s), iowait
-and higher CPU from about 08:00 UTC on 2026-09-30. The likely causes were two costs that grew with
-every *fetched* row, not with every *new* row:
+From about 08:00 UTC on 2026-09-30 the host showed constant disk reads (400-800 IO/s), iowait
+and higher CPU; steal has been high since the 2026-09-28 release. Host graphs show that the box
+is busy but not which work is responsible, so the feed now measures its own cost. This section
+adds measurement only; it changes no behaviour.
 
-1. **Archive.** Every fetched listing -- including the thousands of foreign rows each Ashby or
-   Lever board re-streams on every poll -- was serialized to JSON and hashed before the
-   "already archived?" check, which then read SQLite. Now a cheap fingerprint of a few stable
-   fields is checked first against a bounded in-process map (`ARCHIVE_RECENT_KEYS`). A repeat
-   costs one hash and one lookup. Local benchmark, repeat poll of 5,000 rows with 5 KB
-   descriptions: 0.219 s CPU before, 0.047 s after. `archive_seen` stays the authority after a
-   restart. The fingerprint changed, so every open listing is archived once more after deploy.
-2. **Listing memory writes.** Every observation rewrote its row (~150,000 upserts a day). An
-   unchanged observation now rewrites at most every `LISTING_TOUCH_MIN_HOURS` (6); any change of
-   decision, material fields, identity or rejection is still written at once. Local benchmark:
-   5,000 unchanged stale listings polled again within 6 h write 0 rows. The WAL is capped
-   (`journal_size_limit`, 64 MiB) and truncated after each hourly purge, and the page cache is
-   16 MiB (`LISTING_DB_CACHE_KIB`).
-
-**Measurements added for the 24-hour comparison:**
+A two-day simulation of the archive at twice the estimated production volume (2026-10-02, exact
+production code) measured about 1% of one core, +16 MB of memory and no lost or duplicated row,
+so the archive is not expected to be the cause. The numbers below are what will show the cause.
 
 | Signal | Where | What it answers |
 |---|---|---|
 | `feed_work_unit_cpu_seconds_total{provider,lane,phase}` | Prometheus | Which lane/provider uses the CPU, split into fetch (network + parse) and ingest (pipeline + SQLite + archive). |
 | `feed_archive_cpu_seconds_total{stage}` | Prometheus | CPU inside the archive (record / flush). |
-| `feed_archive_rows_total{stage,outcome}` | Prometheus | `recent_hit` (cheap skip), `written`, `unchanged`, `error`. |
 | `feed_sqlite_op_seconds_total{store,op}`, `feed_sqlite_ops_total` | Prometheus | Time in each listing-memory operation (classify, detail_filter, archive_check, purge ...). |
-| `feed_listing_memory_writes_skipped_total{op}` | Prometheus | Rewrites saved by the touch window. |
 | `feed_listing_memory_file_bytes{file}` | Prometheus | Database and WAL size. |
 | `feed_host_cpu_ratio{mode}` (existing) | Prometheus | Host busy and steal. |
-| `resource_snapshot` log, every 5 minutes | Loki | Process CPU (cores), host busy/steal/iowait %, disk read/write IO/s and MB/s, RSS and swap, listing rows, DB and WAL size, archive spool size, and the top 8 lanes by CPU. |
+| `resource_snapshot` log, every 5 minutes | Loki | Process CPU (cores), host busy/steal/iowait %, disk read/write IO/s and MB/s, swap-in/out and major page faults per second, the feed process's own disk reads and writes, RSS and swap, listing rows, DB and WAL size, archive spool size, and the top 8 lanes by CPU. |
+
+How to read the snapshot for the disk-read question:
+- `swap_in_pages_s` and `major_faults_s` high: memory thrashing (the kernel is re-reading
+  evicted pages); the fix is memory, not code speed.
+- `process_read_mb_s` close to `disk_read_mb_s`: the feed itself is reading the disk.
+- `process_read_mb_s` near zero while `disk_read_mb_s` is high: another process or swap.
 
 Useful queries:
 
 ```text
 # Which lanes use the CPU (cores)
 topk(10, sum by (provider, lane, phase) (rate(feed_work_unit_cpu_seconds_total[15m])))
-# Archive CPU and how often it can skip cheaply
+# CPU inside the archive
 sum by (stage) (rate(feed_archive_cpu_seconds_total[15m]))
-sum by (outcome) (rate(feed_archive_rows_total[15m]))
 # Time spent in SQLite per operation (seconds per second)
 sum by (op) (rate(feed_sqlite_op_seconds_total[15m]))
 # Loki: the 5-minute snapshots
