@@ -70,6 +70,10 @@ PLATFORMS = {
            "board_url": "https://{slug}.greythr.com/hire/jobs"},
     "bz": {"mode": "host", "base": "breezy.hr",
            "board_url": "https://{slug}.breezy.hr"},
+    # iCIMS: subdomain per tenant, and the label usually has a prefix (`careers-acme`). The
+    # infra filter below only drops BARE labels such as `careers`, so prefixed ones pass.
+    "ic": {"mode": "host", "base": "icims.com",
+           "board_url": "https://{slug}.icims.com/jobs/search"},
     # --- global platforms, tenant in the path ---
     "gh": {"mode": "path",
            "hosts": ["job-boards.greenhouse.io", "boards.greenhouse.io"],

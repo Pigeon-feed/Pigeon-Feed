@@ -28,9 +28,10 @@ def test_every_scheduled_platform_has_one_explicit_description_capability():
         "linkedin": SELECTIVE_DETAIL,
         "breezy": SELECTIVE_DETAIL,
         "oracle": SELECTIVE_DETAIL,
+        "icims": SELECTIVE_DETAIL,
         "zappyhire": TITLE_ONLY,
     }
-    assert len(DESCRIPTION_CAPABILITIES) == 19
+    assert len(DESCRIPTION_CAPABILITIES) == 20
 
 
 def test_unknown_sources_fail_closed_and_title_only_reason_is_bounded():

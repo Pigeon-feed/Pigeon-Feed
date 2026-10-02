@@ -9,11 +9,13 @@ Common Crawl can only report boards it happened to crawl. Two large classes are 
     serves it fine: the embed token and the standalone slug are the SAME string.
 So we invert the problem: generate candidate slugs, then ask each ATS directly.
 
-SCOPE -- exactly the 11 platforms with working adapters. Nothing else is probed; adding a
-platform here without a fetcher in src/sources/ats.py would fill the catalog with boards the
-feed cannot read.
+SCOPE -- exactly the slug-shaped platforms with working adapters. Nothing else is probed;
+adding a platform here without a fetcher in src/sources/ats.py would fill the catalog with
+boards the feed cannot read.
     gh greenhouse | lv lever | as ashby | sr smartrecruiters | wk workable | bz breezy
-    ke keka | zr zoho | gt greythr | zp zappyhire | wd workday
+    ke keka | zr zoho | gt greythr | zp zappyhire | ic icims | wd workday
+Oracle Recruiting Cloud (`oc`) is not here: its board is a host that cannot be guessed from a
+company name. It has its own tool, tools/oracle_discover.py.
 
 VALIDATION IS THE WHOLE BALLGAME
 A status-code-only validator poisons the catalog. Measured 2026-07-28:
@@ -58,6 +60,8 @@ BOARD_URL = {
     "zr": "https://{slug}.zohorecruit.com/jobs/Careers",
     "gt": "https://{slug}.greythr.com/hire/jobs",
     "zp": "https://recruitcareers.zappyhire.com/{slug}",
+    # The slug is the whole subdomain label, prefix included: `careers-quest`, `uscareers-msci`.
+    "ic": "https://{slug}.icims.com/jobs/search",
 }
 ATS_CODES = list(BOARD_URL) + ["wd"]
 
@@ -105,7 +109,35 @@ async def _text(sess, url, method="GET", json_body=None, timeout=25):
         return 0, ""
 
 
+async def _browser_text(url, timeout=25, profile="chrome124"):
+    """(status, text) with a browser TLS handshake, off the event loop. status 0 = transport
+    failure. For a vendor that refuses aiohttp by its handshake (iCIMS: `405 Human
+    Verification` with any header set)."""
+    def _go():
+        try:
+            from curl_cffi import requests as creq
+        except ImportError:
+            # Must not look like "no board found": a missing package would report a clean
+            # run with 0 hits and the platform would never be seeded.
+            print("[prober] FATAL: curl_cffi is not installed; run `uv sync --frozen`.",
+                  file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            r = creq.Session(impersonate=profile).get(url, timeout=timeout)
+            return r.status_code, r.text
+        except Exception:
+            return 0, ""
+    return await asyncio.to_thread(_go)
+
+
 async def check(sess, code, slug):
+    if code == "ic":
+        # A subdomain that is not a tenant answers 404. Status alone is still not enough:
+        # measured 2026-10-03, some subdomains answer 200 with a 140-byte redirect stub and one
+        # with a portal page that lists no jobs. A rendered job card is the proof. This also
+        # rejects a real tenant with no opening today, the same trade-off as `wk` and `sr`.
+        s, t = await _browser_text(f"https://{slug}.icims.com/jobs/search?ss=1&in_iframe=1")
+        return s == 200 and "iCIMS_JobCardItem" in t, s
     if code == "gh":
         s, _ = await _text(sess, f"https://boards-api.greenhouse.io/v1/boards/{slug}")
         return s == 200, s

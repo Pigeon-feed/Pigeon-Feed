@@ -77,7 +77,7 @@ neighborhoods/tech-parks, and global-remote patterns.
 
 | Adapter | `name` | Transport | `source_scoped` | India gate |
 |---|---|---|---|---|
-| ATS (6 global + 4 India-native ATS + Oracle Recruiting Cloud) | `ats` | urllib JSON APIs | False | yes (job-level) |
+| ATS (6 global + 4 India-native ATS + Oracle Recruiting Cloud + iCIMS) | `ats` | urllib JSON APIs; curl_cffi for iCIMS | False | yes (job-level) |
 | Workday | `workday` | curl_cffi JSON (`wday/cxs`) | False | yes (job-level) |
 | JobSpy (Indeed/LinkedIn/Naukri) | `jobspy` | native HTTP clients | False | retrieval-scoped |
 | LinkedIn | `jobspy` (same queue) | **our own guest-API client** | False | no (India-native) |
@@ -92,8 +92,9 @@ separate discoverer — see [architecture](./architecture.md#the-rss--enrichment
 
 Covers Greenhouse (`gh`), Lever (`lv`), Ashby (`as`), SmartRecruiters (`sr`), Workable (`wk`),
 Breezy (`bz`) — the 6 global — plus the 4 India-native ATS Keka (`ke`), Zoho Recruit (`zr`),
-greytHR (`gt`), Zappyhire (`zp`), and Oracle Recruiting Cloud (`oc`, whose slug is the tenant
-host; see [its own section](#oracle-recruiting-cloud-oc)). Boards come from the SQLite registry
+greytHR (`gt`), Zappyhire (`zp`), Oracle Recruiting Cloud (`oc`, whose slug is the tenant
+host; see [its own section](#oracle-recruiting-cloud-oc)) and iCIMS (`ic`; see
+[its own section](#icims-ic)). Boards come from the SQLite registry
 (`get_due_boards("ats", limit=ATS_MAX_BOARDS_PER_RUN)`); the `code:slug` board id selects the
 fetcher. Fetch is a `ThreadPoolExecutor(ATS_FETCH_WORKERS=32)`, one board per thread, wrapped in
 `in_current_context` so raw pool threads keep the `run_id`; results are written back to the
@@ -106,7 +107,7 @@ registry in **one batched transaction**.
   format for every row — falling back to DD/MM only if the board is entirely ambiguous. Guessing
   per-row mis-dates by up to ~11 months whenever both parts are ≤12, and a fresh job read as
   stale is dropped by the freshness gate — the same failure mode as the Ashby `publishedAt` bug.
-- **Selective durable details:** Greenhouse, SmartRecruiters, Workable and Oracle list rows are cheap.
+- **Selective durable details:** Greenhouse, SmartRecruiters, Workable, Oracle and iCIMS list rows are cheap.
   Only India/fresh candidates create idempotent SQLite `detail_work` units; their descriptions are
   fetched in a bounded drain and converted to `RawJob` independently. Lever and Ashby already
   carry duties in their list payload. See
@@ -115,8 +116,8 @@ registry in **one batched transaction**.
   Breezy): sends `If-None-Match`. A 304 is accepted only when the registry already has a complete
   snapshot produced by the same validator scope and classification version; it preserves that
   snapshot and advances cadence. Otherwise the stale validator is cleared and a full response is
-  required. Workable/Keka/Zoho/greytHR/Zappyhire/Oracle have no ETag support (always full
-  fetch). For Oracle this was tested, not assumed: no `ETag` or `Last-Modified` is sent, and
+  required. Workable/Keka/Zoho/greytHR/Zappyhire/Oracle/iCIMS have no ETag support (always
+  full fetch). For Oracle this was tested, not assumed: no `ETag` or `Last-Modified` is sent, and
   `If-None-Match` / `If-Modified-Since` get a full `200` on the listing and the detail.
 - **No board-local N+1 loop:** SmartRecruiters details are durable per-listing work, not the first
   N rows of each board. One failure retries only that posting and cannot block its siblings.
@@ -134,6 +135,56 @@ registry in **one batched transaction**.
   one, `$setOnInsert` no-ops the rest, and the whole company collapses to a single job. Fetchers
   return `""` when no per-job id exists; the adapter skips falsy URLs, so the cost is one
   posting instead of one board.
+
+#### iCIMS (`ic`)
+
+`fetch_icims` in [`sources/ats.py`](../src/sources/ats.py) reads the HTML career site
+`https://{slug}.icims.com/jobs/search`. The slug is the whole subdomain label
+(`careers-quest`, `uscareers-msci`). Measured 2026-10-03 on 15 live tenants.
+
+- **A browser TLS handshake is required.** `urllib` gets `405 Human Verification` with any
+  User-Agent. `curl_cffi` as chrome120, 124, 131, 136, safari17 or firefox133 gets `200`; as
+  chrome110 or edge101 it gets `405`. `_get_text_as_browser` is the helper for this: it keeps
+  the request gate, the bounded read and the typed failure of the other HTTP helpers.
+- **`searchLocation=India` is a country filter** (`ATS_IC_LOCATION`). It returned exactly the
+  India rows on the three tenants that have them (Shure 7 of 7, Walter P Moore 30 of 30,
+  Quest 2 of 2) and zero rows on a tenant whose only "IN" is `US-IN-Indianapolis`.
+  `searchKeyword=India` is a text search and returns the Indianapolis rows; never use it.
+- **The card is configured by the tenant's theme.** The same field is in a header column on
+  one tenant and in a definition list on the next, so fields are read by their label, in both
+  shapes. The location label is "Location" or "Job Locations" on most tenants, split into
+  "Location : City" / "Location : State/Province" on one, and missing on two ("Metro Area",
+  "Address"). Under the country scope a row with no readable location is therefore still an
+  India row by the vendor's own filter (`india_context`); the job page's address replaces
+  that context. A theme can cost a location text, never a whole board.
+- **Location codes are read by position.** `APJ-IN-TG-Hyderabad` and `IN-KA-Bengaluru` are
+  India; `US-IN-Indianapolis` is Indiana. A two-part code is ambiguous (`IN-Bangalore` on one
+  tenant, `IN-Fort Wayne` on another). It is read as a country, which can only cost one detail
+  request: the job page's `addressCountry` is the location truth before a job is stored.
+- **The date is on the job page, not in the list.** The job page (with `in_iframe=1`) has a
+  JSON-LD `JobPosting` with `datePosted`, the description and the address. `datePosted` is a
+  calendar date (`2026-10-01T04:00:00.000Z`), so the policy is the 48-hour day policy. An
+  India row with no list date buys ONE detail request (`date_from_detail`); a card label such
+  as "3 weeks ago" is a `stale_hint` that saves it. See the rule in the
+  [decisions log](./decisions-log.md).
+- **`datePosted` can be generated.** A tenant that hides its posted date gets
+  `datePosted = time of the request minus two years`. Two requests four seconds apart
+  returned values four seconds apart. `_icims_posted` rejects it, so those jobs have no date
+  and are never delivered (Shure: all 7 India jobs).
+- **Paged, never capped.** 20 or 50 cards per page, by tenant; the pager states the page
+  count. One page per dispatcher unit (`OFFSET_PAGED`; the offset is the page number).
+- **No 304.** No `ETag`, no `Last-Modified`, `Cache-Control: no-store`.
+- **The company** is the name the site states (`<title>… Job Listings at Walter P Moore`).
+
+**Known limits.** India supply is small: in a sample of 120 live tenants, 2 had India jobs.
+The poll tier of an iCIMS board has no freshness signal, because the list has no date; it
+comes from the India row count (30 rows: every 3 hours; 2 rows: every 12 hours).
+
+**Discovery.** `tools/ats_prober.py` has the `ic` predicate (a rendered job card, through
+`curl_cffi`), and `cc_duckdb_import.py`, `wayback_import.py` and `mention_harvest.py` harvest
+`{slug}.icims.com` hosts. `ic` is not in the default monthly sweep; pass `--platform ic`.
+
+**Check it live:** `python tests/manual_tests/live_source_check.py ic --details 10`
 
 #### Oracle Recruiting Cloud (`oc`)
 
@@ -346,8 +397,10 @@ that was built from one tenant.
 
 1. **The fetcher.** `fetch_x(slug, etag=None)` returns `AtsFetchResult(company, jobs, etag,
    outcome, failure_kind, ...)`. Use `_get_text_with_etag` / `_get_json` / `_get_text` for
-   HTTP: they pass the dispatcher's request gate and the 8 MiB response limit, and
-   `_get_text_with_etag` keeps the failure kind (`rate_limited`, `policy`, `absent`, `schema`).
+   HTTP, or `_get_text_as_browser` for a vendor that refuses a plain client by its TLS
+   handshake (test several curl_cffi profiles before calling a host blocked). They pass the
+   dispatcher's request gate and the 8 MiB response limit, and the first and the last keep the
+   failure kind (`rate_limited`, `policy`, `absent`, `schema`).
    A failed first page is `outcome="failed"`. A board with no openings is a success with no
    rows. Never let a broken read look like an empty board.
 2. **Archive first.** Call `_archive_rows(code, slug, company, rows, fields)` where the
@@ -360,6 +413,9 @@ that was built from one tenant.
    `role_evidence_source`), or the row carries a `_detail_spec` and `fetch_ats_detail` gets a
    branch for the provider. Declare the platform in
    [`description_capabilities.py`](../src/sources/description_capabilities.py).
+   If the list has no date and the detail has one, set `date_from_detail` in the spec: an
+   India row then buys one detail request without a list date. Read the date critically:
+   a vendor can generate a value where the customer hides the real one (iCIMS does).
 5. **Paging.** Never return only the first page. If one page is large, or a board can have
    thousands of rows, read one page per unit: add the code to `OFFSET_PAGED` and accept
    `start_offset`, `max_pages_override` and `known_total`.

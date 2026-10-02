@@ -566,6 +566,9 @@ class Config:
     # It returned exactly the India rows on every tenant measured (2026-10-02). "" fetches the
     # whole board and lets the location contract filter it (same jobs, far more requests).
     ATS_OC_LOCATION = "India"
+    # iCIMS server-side scope: a COUNTRY NAME for `searchLocation`. Measured 2026-10-03: it is a
+    # country filter (no Indianapolis rows). "" reads the whole board.
+    ATS_IC_LOCATION = "India"
     # Legacy compatibility only. SmartRecruiters details are now durable work units governed by
     # ATS_DETAIL_UNITS_PER_TICK and no longer truncate after the first N postings on a board.
     ATS_SR_MAX_DETAIL_FETCHES = 0

@@ -320,13 +320,29 @@ class AtsAdapter:
                 detail_spec = j.get("_detail_spec")
                 if detail_spec:
                     freshness = evaluate_freshness(raw)
+                    # A platform whose list has no date learns it from the detail (decided
+                    # 2026-10-03; Workday already works this way). Such an India row buys ONE
+                    # detail request: the work is keyed by the listing, so it is not bought
+                    # again. `stale_hint` is the list saying the row is clearly old (a
+                    # "3 weeks ago" label), which saves that request.
+                    awaits_date = (bool(detail_spec.get("date_from_detail")) and
+                                   j.get("published") is None and
+                                   not detail_spec.get("stale_hint"))
                     if (location_facts.india_eligibility != "eligible" or
-                            freshness.decision != "fresh" or not raw.source_listing_id):
+                            not raw.source_listing_id or
+                            (freshness.decision != "fresh" and not awaits_date)):
                         continue
+                    deadline = freshness.deliverable_until
+                    if deadline is None and awaits_date:
+                        # No date yet, so no real boundary. If the row is fresh at all, its
+                        # window ends within 48 hours; after that a request could only
+                        # confirm a stale row, so the retries must stop there too.
+                        from datetime import datetime, timedelta, timezone
+                        deadline = datetime.now(timezone.utc) + timedelta(hours=48)
                     detail_debts.append({"job": j, "board": b, "company": company,
                                          "detail_spec": detail_spec,
-                                         "deliverable_until": freshness.deliverable_until.isoformat()
-                                         if freshness.deliverable_until else None})
+                                         "deliverable_until": deadline.isoformat()
+                                         if deadline else None})
                 else:
                     raws.append(raw)
 

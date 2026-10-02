@@ -3,7 +3,7 @@ ATS source — the per-board fetch layer for the ATS adapter (adapters/ats.py).
 
 Pulls jobs DIRECTLY from public ATS job-board JSON APIs (Greenhouse / Lever / Ashby /
 SmartRecruiters / Workable / Breezy / Keka / Zoho / greytHR / Zappyhire / Oracle Recruiting
-Cloud). Every posting has a stable ATS id, so dedup is free (job _id = md5(url)).
+Cloud / iCIMS). Every posting has a stable ATS id, so dedup is free (job _id = md5(url)).
 
 Board DISCOVERY is no longer done here (Common Crawl + OSS-repo enumeration retired):
 boards are seeded externally by BigQuery into the Mongo catalog (`ats_boards`) and served
@@ -18,17 +18,20 @@ import codecs
 import time
 import random
 import hashlib
+import threading
 import urllib.parse
 import urllib.request
 import urllib.error
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from html import unescape
 
 from src.config import logger
 from src.database.db import Database
 from src.pipeline.experience import extract_experience_from_jd, smartrecruiters_exp
 from src.sources.description_capabilities import title_only_reason
+from src.sources.http_limits import ResponseTooLarge, ensure_bounded, read_curl_bounded
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
 _CTX = ssl.create_default_context()
@@ -255,6 +258,70 @@ def _post_json(url, payload, headers, timeout=15):
         return e.code
     except Exception:
         return None
+
+
+_browser_local = threading.local()
+
+
+def _browser_session(profile):
+    """One curl_cffi session per worker thread and per profile. Sessions are not thread-safe."""
+    sessions = getattr(_browser_local, "sessions", None)
+    if sessions is None:
+        sessions = _browser_local.sessions = {}
+    if profile not in sessions:
+        from curl_cffi import requests as creq
+        sessions[profile] = creq.Session(impersonate=profile)
+    return sessions[profile]
+
+
+def _get_text_as_browser(url, *, profile, timeout=25):
+    """GET with a browser TLS fingerprint. Returns (text, outcome, failure_kind, retry_after_at).
+
+    For vendors that refuse a plain HTTP client by its TLS handshake, whatever headers it
+    sends. It keeps the rules of the helpers above: the dispatcher's request gate, the bounded
+    read and a typed failure. A missing curl_cffi is a `configuration` failure of our own, so
+    it can never be read as a dead board.
+    """
+    try:
+        from src.dispatch.request_gate import before_request
+        before_request()
+        session = _browser_session(profile)
+        try:
+            response, streamed = session.get(url, timeout=timeout, stream=True), True
+        except TypeError:                       # a test double without `stream`
+            response, streamed = session.get(url, timeout=timeout), False
+        try:
+            status = response.status_code
+            if status == 200:
+                if streamed and callable(getattr(response, "iter_content", None)):
+                    body = read_curl_bounded(response)
+                else:
+                    ensure_bounded(response)
+                    body = response.content
+                return body.decode("utf-8", "replace"), "changed", None, None
+            if status == 429:
+                return None, "failed", "rate_limited", _retry_after(
+                    response.headers.get("Retry-After"))
+            if status in (404, 410):
+                return None, "failed", "absent", None
+            if status in (401, 403, 405, 407):  # 405 is iCIMS's "Human Verification" page
+                return None, "failed", "policy", None
+            return None, "failed", "transient", None
+        finally:
+            close = getattr(response, "close", None)
+            if callable(close):
+                close()
+    except ImportError:
+        return None, "failed", "configuration", None
+    except ResponseTooLarge:
+        return None, "failed", "response_too_large", None
+    except Exception:
+        return None, "failed", "transient", None
+
+
+def _strip_tags(value):
+    """Visible text of an HTML fragment, entities decoded, whitespace collapsed."""
+    return re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]+>", " ", value or ""))).strip()
 
 
 def _uniq_url(primary, ident, build):
@@ -690,6 +757,8 @@ def fetch_ats_detail(spec):
                 "experience_source": "jd_numeric" if experience else None,
                 "role_evidence_raw": text,
                 "role_evidence_source": "breezy_public_job_page"}, "complete"
+    if provider == "icims":
+        return _icims_detail(spec)
     if provider == "oracle":
         # A different resource from the listing. The site number is not needed here either.
         data = _get_json(f"https://{slug}{_ORACLE_DETAIL_API}?onlyData=true&expand=all"
@@ -1179,19 +1248,338 @@ def fetch_oracle(slug, etag=None, *, start_offset=0, max_pages_override=None,
                   "terminal": terminal})
 
 
+_ICIMS_PROFILE = "chrome124"    # see fetch_icims: the vendor checks the TLS handshake
+# A card ends where the next one or the pager starts. Not at `</li>`: the teaser inside a card
+# can hold its own list, and cutting there loses the location that follows it.
+_ICIMS_CARD = re.compile(
+    r'<li class="iCIMS_JobCardItem[^"]*">(.*?)'
+    r'(?=<li class="iCIMS_JobCardItem|<div[^>]*class="[^"]*iCIMS_Paging|\Z)', re.S)
+_ICIMS_ANCHOR = re.compile(
+    r'<a\s+href="([^"]+)"[^>]*class="iCIMS_Anchor"[^>]*>.*?<h3[^>]*>(.*?)</h3>', re.S)
+# A card field is written in one of two shapes, and which one a tenant's theme uses for a
+# field is not predictable. Both carry the label, so both are read into one {label: value}.
+_ICIMS_HEADER_FIELD = re.compile(
+    r'field-label">([^<]*)</span>\s*<span([^>]*)>(.*?)</span>', re.S)
+_ICIMS_TAG_FIELD = re.compile(
+    r'<dt class="iCIMS_JobHeaderField">(.*?)</dt>\s*<dd class="iCIMS_JobHeaderData">(.*?)</dd>',
+    re.S)
+_ICIMS_PAGES = re.compile(r"Page\s*(?:<[^>]+>\s*)*\d+\s*(?:<[^>]+>\s*)*of\s*(?:<[^>]+>\s*)*(\d+)")
+_ICIMS_SITE_NAME = re.compile(r"<title>[^<]*?Job Listings at\s+([^<]*?)\s*</title>", re.I)
+_ICIMS_JOB_ID = re.compile(r"/jobs/(\d+)/")
+_ICIMS_STALE_LABEL = re.compile(
+    r"\b(?:[3-9]|\d{2,})\s+days?\s+ago\b|\b(?:weeks?|months?|years?)\s+ago\b", re.I)
+_LD_JSON = re.compile(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', re.S)
+# iCIMS writes a location as hyphen-separated codes, sometimes behind a super-region:
+# "US-OH-Dayton", "APJ-IN-TG-Hyderabad", "IN-Remote", "MY-Kuala Lumpur-Kuala Lumpur".
+_ICIMS_REGIONS = frozenset({"apj", "apac", "emea", "amer", "amers", "latam", "na", "anz", "eu"})
+# What iCIMS writes into an address part it has no value for. These are not places.
+_ICIMS_PLACEHOLDERS = frozenset({"UNAVAILABLE", "N/A", "NA", "NONE", "-", "TBD"})
+_ICIMS_AFFIXES = ("uscareers-", "careers-", "career-", "jobs-", "job-",
+                  "-careers", "-career", "-jobs")
+
+
+def _icims_fields(card):
+    """{label in lower case: (visible text, title attribute)} for every field of one card."""
+    fields = {}
+    for label, attrs, value in _ICIMS_HEADER_FIELD.findall(card):
+        title = re.search(r'title="([^"]*)"', attrs)
+        fields[_strip_tags(label).lower()] = (_strip_tags(value),
+                                              unescape(title.group(1)) if title else "")
+    for label, value in _ICIMS_TAG_FIELD.findall(card):
+        fields.setdefault(_strip_tags(label).lower(), (_strip_tags(value), ""))
+    return fields
+
+
+def _icims_field(fields, *suffixes):
+    """The first field whose label ends with one of `suffixes` ("Job Post Information* :
+    Posted Date" ends with "posted date")."""
+    for label, value in fields.items():
+        if label.endswith(suffixes):
+            return value
+    return ("", "")
+
+
+def _icims_location(fields):
+    """The location text of a card, whatever the tenant's theme calls it.
+
+    Measured on 12 tenants: the label is "Location" or "Job Locations" on most. One tenant
+    splits it into "Location : City" and "Location : State/Province (Full Name)", and two have
+    no location label at all ("Metro Area", "Address"). So an exact label is tried first, then
+    every label that starts with "location"; a card with neither has no location text.
+    """
+    exact = _icims_field(fields, "location", "locations")[0]
+    if exact:
+        return exact
+    return ", ".join(value for label, (value, _title) in fields.items()
+                     if label.startswith("location") and value)
+
+
+def _icims_places(raw):
+    """One structured place per location of a card, with the country read by POSITION.
+
+    The country code is the first segment, or the second behind a super-region. Position is
+    what tells `APJ-IN-Remote` (India) from `US-IN-Indianapolis` (Indiana), so the country is
+    decided here, where the format is known, and never by looking for `IN` in the text.
+    A value that is not in the code format is passed on as plain text.
+
+    A two-part code is ambiguous: `IN-Bangalore` is India on one tenant and `IN-Fort Wayne` is
+    Indiana on another. It is read as a country here, which can only cost one detail request:
+    the job page's own `addressCountry` replaces this reading before a job is stored.
+    """
+    places = []
+    for part in str(raw or "").split("|"):
+        part = part.strip()
+        segments = [s.strip() for s in part.split("-") if s.strip()]
+        if len(segments) > 1 and segments[0].lower() in _ICIMS_REGIONS:
+            segments = segments[1:]
+        if len(segments) > 1 and re.fullmatch(r"[A-Za-z]{2}", segments[0]):
+            places.append({"name": "-".join(segments[2:]) or segments[-1],
+                           "country_code": segments[0].upper()})
+        elif part:
+            places.append({"name": part})
+    return places
+
+
+def _icims_company(slug):
+    """`careers-quest` -> `Quest`: the name to use when the page states none."""
+    name = str(slug or "").strip().lower()
+    for affix in _ICIMS_AFFIXES:
+        if affix.startswith("-") and name.endswith(affix):
+            name = name[:-len(affix)] or name
+            break
+        if not affix.startswith("-") and name.startswith(affix):
+            name = name[len(affix):] or name
+            break
+    return _slug_to_name(name)
+
+
+def _icims_url(href, *, in_iframe):
+    """The job page URL with or without `in_iframe=1`. The page a person opens has no such
+    parameter; the JSON-LD block is only in the page that has it."""
+    parts = urllib.parse.urlsplit(unescape(str(href or "").strip()))
+    query = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+             if k != "in_iframe"]
+    if in_iframe:
+        query.append(("in_iframe", "1"))
+    return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
+
+
+def fetch_icims(slug, etag=None, *, start_offset=0, max_pages_override=None,
+                known_total=None):
+    """iCIMS career site. `slug` is the subdomain label (`careers-quest`). The offset of this
+    paged fetcher is the PAGE NUMBER, because that is what iCIMS pages by (`pr=N`).
+
+    Measured 2026-10-03 on live tenants:
+
+    * A BROWSER TLS HANDSHAKE IS REQUIRED. `urllib` gets `405 Human Verification` with any
+      User-Agent. curl_cffi as chrome120, 124, 131, 136, safari17 or firefox133 gets 200; as
+      chrome110 or edge101 it gets 405.
+    * NO CONDITIONAL REQUESTS. No ETag or Last-Modified, and `Cache-Control: no-store`.
+    * `searchLocation=India` IS A COUNTRY FILTER. It returned exactly the India rows of a
+      tenant that has them, and nothing on a tenant whose only "IN" is `US-IN-Indianapolis`.
+      Do NOT use `searchKeyword=India`: it is a text search and returns the Indianapolis rows.
+    * THE CARD IS THEME-CONFIGURED. The label of a field is mostly stable, its place in the
+      markup is not, and some tenants have no location label at all. Fields are read by label,
+      in both shapes the themes use. Under the country scope a row with no readable location
+      is still an India row by the vendor's own filter (`india_context`), so a theme can never
+      drop a whole board. The job page's address then replaces that context.
+    * THE CARD HAS NO RELIABLE DATE. Some tenants show a posted date, in a format that
+      depends on the tenant. The job page has an ISO `datePosted` in its JSON-LD block, next
+      to the description. So every India row carries a `_detail_spec` with
+      `date_from_detail`, and a label such as "3 weeks ago" becomes a `stale_hint` that saves
+      the request for a row that is clearly old. See `_icims_posted` for the tenants whose
+      `datePosted` is not a date at all.
+    * PAGE SIZE IS PER TENANT (20 or 50) and the pager states the page count.
+    """
+    from src.config import Config
+    location = (getattr(Config, "ATS_IC_LOCATION", "India") or "").strip()
+    scope = f"&searchLocation={urllib.parse.quote(location, safe='')}" if location else ""
+    max_pages = max(1, (max_pages_override if max_pages_override is not None else
+                        getattr(Config, "ATS_MAX_PAGES_PER_BOARD", 30)))
+    start_page = max(0, int(start_offset or 0))
+    base = f"https://{slug}.icims.com/jobs/search?ss=1&in_iframe=1{scope}"
+    company = _icims_company(slug)
+    cards, seen_ids, page_count = [], set(), None
+    pages_read, terminal, partial, partial_failure = 0, False, False, None
+    for page in range(start_page, start_page + max_pages):
+        text, outcome, failure, retry_after_at = _get_text_as_browser(
+            f"{base}&pr={page}", profile=_ICIMS_PROFILE)
+        rows = []
+        if outcome == "changed":
+            for card in _ICIMS_CARD.findall(text):
+                anchor = _ICIMS_ANCHOR.search(card)
+                job_id = _ICIMS_JOB_ID.search(anchor.group(1)) if anchor else None
+                rows.append({"id": job_id.group(1) if job_id else None,
+                             "href": anchor.group(1) if anchor else "",
+                             "title": _strip_tags(anchor.group(2)) if anchor else "",
+                             "fields": _icims_fields(card), "html": card})
+            # Two answers that are a 200 and still not a readable listing: a page with no
+            # iCIMS markup at all, and cards from which no job id can be read. Neither may be
+            # recorded as an empty board.
+            if "iCIMS_" not in text or (rows and not any(row["id"] for row in rows)):
+                outcome, failure = "failed", "schema"
+        if outcome != "changed":
+            if not pages_read:
+                return AtsFetchResult(company, [], None, outcome, failure, retry_after_at)
+            partial, partial_failure = True, failure or "schema"
+            break
+        pages_read += 1
+        name = _ICIMS_SITE_NAME.search(text)
+        if name:
+            company = _strip_tags(name.group(1)) or company
+        stated = _ICIMS_PAGES.search(text)
+        if stated:
+            page_count = int(stated.group(1))
+        _archive_rows("ic", slug, company, [
+            ({"id": row["id"], "url": _icims_url(row["href"], in_iframe=False),
+              "html": row["html"]},
+             {"title": row["title"],
+              "location": _icims_location(row["fields"]),
+              "description": _strip_tags(row["html"])}) for row in rows])
+        fresh = [row for row in rows if row["id"] not in seen_ids]
+        if rows and not fresh:
+            partial, partial_failure = True, "schema"     # the site replayed a page
+            break
+        seen_ids.update(row["id"] for row in fresh)
+        cards.extend(fresh)
+        # The pager ends the walk. A page with cards and no pager is followed by one more
+        # request, which comes back empty; that costs a request and never a row.
+        if not rows or (stated and page + 1 >= page_count):
+            terminal = True
+            break
+    if not terminal and not partial and max_pages_override is None:
+        logger.warning("icims board hit the page cap — postings beyond it were not fetched",
+                       extra={"service": "AtsSource", "operation": "fetch_icims",
+                              "event_category": "source", "status": "truncated",
+                              "board_slug": str(slug)[:80], "fetched": len(cards),
+                              "pages": page_count, "max_pages": max_pages})
+        partial, partial_failure = True, "capacity"
+
+    jobs = []
+    for row in cards:
+        raw_location = _icims_location(row["fields"])
+        label, stamp = _icims_field(row["fields"], "posted date")
+        href = row["href"]
+        jobs.append({"id": row["id"], "title": row["title"], "location": raw_location,
+                     "structured_places": _icims_places(raw_location),
+                     # The row came back under the vendor's country filter.
+                     "india_context": bool(scope),
+                     "url": _icims_url(href, in_iframe=False) if row["id"] else "",
+                     "job_type": _icims_field(row["fields"], "position type")[0] or None,
+                     # The clock is the job page's `datePosted`; see the docstring.
+                     "published": None, "source_posted_value": stamp or None,
+                     "publication_precision": "day",
+                     "publication_provenance": "icims.jsonld.datePosted",
+                     "_detail_spec": {"provider": "icims", "slug": slug, "id": row["id"],
+                                      "url": _icims_url(href, in_iframe=True),
+                                      "date_from_detail": True,
+                                      "stale_hint": bool(_ICIMS_STALE_LABEL.search(label))}})
+    return AtsFetchResult(
+        company, jobs, None, "partial" if partial else "changed", partial_failure,
+        metadata={"page_count": pages_read, "visited_rows": len(cards), "reported_total": 0,
+                  "next_offset": None if terminal else start_page + pages_read,
+                  "terminal": terminal})
+
+
+def _icims_posting(page):
+    """The `JobPosting` JSON-LD object of a job page, or None."""
+    for block in _LD_JSON.findall(page or ""):
+        try:
+            data = json.loads(block.strip())
+        except Exception:
+            continue
+        if isinstance(data, dict) and data.get("@type") == "JobPosting":
+            return data
+    return None
+
+
+def _icims_posted(posting, *, now=None):
+    """`datePosted` of a job page, or None when iCIMS generated the value.
+
+    A tenant that hides its posted date still gets a `datePosted` in the JSON-LD block: the
+    time of the request minus exactly two years. Measured 2026-10-03: two requests four
+    seconds apart returned values four seconds apart. A real value is a calendar date
+    (`...T04:00:00.000Z`). A generated value is not a posting date and must not become one.
+
+    `validThrough` does not tell the two apart: a real one is the next anniversary of the
+    posting date, which is one, two or more years after it.
+    """
+    posted = _epoch_or_iso(posting.get("datePosted"))
+    if posted is None:
+        return None
+    now = now or datetime.now(timezone.utc)
+    try:
+        two_years_on = posted.replace(year=posted.year + 2)
+    except ValueError:                   # 29 February
+        two_years_on = posted + timedelta(days=730)
+    if abs(now - two_years_on) < timedelta(minutes=10):
+        return None
+    return posted
+
+
+def _icims_detail(spec):
+    """(update, status) for one iCIMS job page. See `fetch_ats_detail`."""
+    slug, url = spec.get("slug"), spec.get("url")
+    if not url:
+        return None, "permanent"
+    page, outcome, failure, _retry_after_at = _get_text_as_browser(url, profile=_ICIMS_PROFILE)
+    if outcome != "changed":
+        return None, "permanent" if failure == "absent" else "retry"
+    posting = _icims_posting(page)
+    if posting is None:
+        return None, "permanent"        # the page answered and it is not a job posting
+    text = str(posting.get("description") or "")
+    places = []
+    locations = posting.get("jobLocation")
+    for item in locations if isinstance(locations, list) else [locations]:
+        address = item.get("address") if isinstance(item, dict) else None
+        if not isinstance(address, dict):
+            continue
+        parts = {key: str(address.get(key) or "").strip()
+                 for key in ("addressLocality", "addressRegion", "addressCountry")}
+        parts = {key: "" if value.upper() in _ICIMS_PLACEHOLDERS else value
+                 for key, value in parts.items()}
+        if any(parts.values()):
+            places.append({"name": parts["addressLocality"], "region": parts["addressRegion"],
+                           "country_code": parts["addressCountry"]})
+    _archive_rows("ic", slug, slug, [(posting, {
+        "title": posting.get("title"),
+        "location": ", ".join(p["name"] for p in places if p["name"]),
+        "description": text})], kind="detail")
+    experience = extract_experience_from_jd(text)
+    published = _icims_posted(posting)
+    update = {"experience": experience, "experience_raw": experience,
+              "experience_source": "jd_numeric" if experience else None,
+              "role_evidence_raw": text, "role_evidence_source": "icims_description",
+              "published": published,
+              "source_posted_value": posting.get("datePosted") if published else None}
+    if places:
+        # The job page's own address is the location truth. It replaces both the reading of
+        # the card and the "vendor filter said India" context of the list stage.
+        update["structured_places"] = places
+        if any(place["country_code"] for place in places):
+            update["india_context"] = False
+    if (posting.get("jobLocationType") == "TELECOMMUTE" or
+            any(p["name"].lower() == "remote" for p in places)):
+        update["work_mode"] = "remote"
+    return update, "complete"
+
+
 FETCHERS = {"gh": fetch_greenhouse, "lv": fetch_lever, "as": fetch_ashby, "sr": fetch_smartrecruiters,
             "wk": fetch_workable, "bz": fetch_breezy, "ke": fetch_keka, "zr": fetch_zoho, "gt": fetch_greythr,
-            "zp": fetch_zappyhire, "oc": fetch_oracle}
+            "zp": fetch_zappyhire, "oc": fetch_oracle, "ic": fetch_icims}
 ATS_NAME = {"gh": "greenhouse", "lv": "lever", "as": "ashby", "sr": "smartrecruiters", "wk": "workable",
             "bz": "breezy", "ke": "keka", "zr": "zoho", "gt": "greythr", "zp": "zappyhire",
-            "oc": "oracle"}
+            "oc": "oracle", "ic": "icims"}
 ATS_SOURCE = {"gh": "greenhouse.io", "lv": "lever.co", "as": "ashbyhq.com", "sr": "smartrecruiters.com",
               "wk": "workable.com", "bz": "breezy.hr", "ke": "keka.com", "zr": "zohorecruit.com",
-              "gt": "greythr.com", "zp": "zappyhire.com", "oc": "oraclecloud.com"}
+              "gt": "greythr.com", "zp": "zappyhire.com", "oc": "oraclecloud.com",
+              "ic": "icims.com"}
 # Platforms whose listing is read one durable page per dispatcher unit (registry/board_scans.py).
 # Each fetcher takes `start_offset`, `max_pages_override` and `known_total`, and reports
-# `next_offset` and `reported_total` in its metadata.
-OFFSET_PAGED = frozenset({"sr", "oc"})
+# `next_offset` and `reported_total` in its metadata. The offset is whatever the vendor pages
+# by: a row offset for SmartRecruiters and Oracle, a page number for iCIMS.
+OFFSET_PAGED = frozenset({"sr", "oc", "ic"})
 
 
 # ------------------------- helpers -------------------------

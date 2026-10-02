@@ -75,6 +75,7 @@ PLATFORMS = {
     "ke": {"mode": "domain", "domain": "keka.com"},
     "zr": {"mode": "domain", "domain": "zohorecruit.com"},
     "gt": {"mode": "domain", "domain": "greythr.com"},
+    "ic": {"mode": "domain", "domain": "icims.com"},     # 1,691 CDX pages on 2026-10-03
 }
 
 # shared with tools/cc_duckdb_import.py -- route segments and infra subdomains are not tenants

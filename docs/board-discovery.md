@@ -55,7 +55,7 @@ against a known-real *and* a known-fake slug before shipping.
 | [`wayback_import.py`](../tools/wayback_import.py) | Internet Archive CDX → candidate slugs |
 | [`mention_harvest.py`](../tools/mention_harvest.py) | Hacker News "Who is hiring?" → candidate slugs |
 | [`company_candidates.py`](../tools/company_candidates.py) | Wikidata / Tranco / SEC / CC web-graph → candidate names |
-| [`ats_prober.py`](../tools/ats_prober.py) | Validates candidates against the live ATS API, upserts survivors, and retires dead boards |
+| [`ats_prober.py`](../tools/ats_prober.py) | Validates candidates against the live ATS API, upserts survivors, and retires dead boards. iCIMS (`ic`) is supported but not in the default sweep: pass `--platform ic`. |
 | [`bigquery_import.py`](../tools/bigquery_import.py) | HTTP Archive → **Workday** (see the caveat below) |
 | [`oracle_discover.py`](../tools/oracle_discover.py) | Internet Archive CDX → **Oracle Recruiting Cloud** hosts, each validated against its own API. Run by hand; not a `refresh_boards.py` stage, because an Oracle board is a host and not a slug. See [sources and adapters](./sources-and-adapters.md#oracle-recruiting-cloud-oc). |
 

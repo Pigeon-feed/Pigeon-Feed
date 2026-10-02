@@ -734,3 +734,36 @@ facet lookup; a fixed page budget per board; the tech-only title gate in the Ora
 
 **Status:** implemented and tested; not deployed; no Oracle board is in the catalog yet. See
 [sources and adapters](sources-and-adapters.md#oracle-recruiting-cloud-oc).
+
+## 2026-10-03 — A list row with no date may buy one detail request; iCIMS is the fetcher `ic`
+
+**Context.** The ATS adapter bought a detail request only for an India row that the list
+already proved fresh. iCIMS (and classic SuccessFactors) have no date in the list; the date is
+on the job page. Under the old rule such a platform could never store a job. PR #36 worked
+around it by fetching every job page inside the fetcher, up to a fixed budget per visit.
+
+**Decided (founder, 2026-10-03).** An India row with no list date may buy ONE detail request
+to learn its date. This is the rule Workday already uses. In the adapter it is the
+`date_from_detail` flag of a row's `_detail_spec`:
+
+- only an India-eligible row with a native id and no list date qualifies;
+- the request is bought once: detail work is keyed by the listing, and a finished unit is not
+  queued again on later visits;
+- a `stale_hint` from the list (a "3 weeks ago" label) saves the request;
+- the debt gets a 48-hour deadline, the widest window a fresh row could still have, so a
+  failing request is not retried for ever;
+- the pipeline then decides from the job page's date: fresh is stored and delivered, stale and
+  dateless are dropped. Rows with a list date behave exactly as before.
+
+**Measured for iCIMS (2026-10-03, 15 live tenants).** Plain `urllib` is refused by the TLS
+handshake. `searchLocation=India` is a real country filter. Card fields move with the tenant's
+theme, and 3 of 12 tenants use a location label that a fixed label list does not find. One of
+three India tenants has a `datePosted` that iCIMS generates (request time minus two years). In
+a sample of 120 live tenants, 2 had India jobs.
+
+**Superseded — do not revive:** fetching job pages inside the list fetcher with a per-visit
+budget; the tech-only title gate inside `fetch_icims`; treating `datePosted` as a date without
+checking that it is stable.
+
+**Status:** implemented and tested; not deployed; no iCIMS board is in the catalog yet. See
+[sources and adapters](sources-and-adapters.md#icims-ic).

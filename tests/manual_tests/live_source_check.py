@@ -12,13 +12,15 @@ field, a page size or a date format. Those failures look like an empty board, no
 It runs the same three steps the feed runs for a board:
   1. the fetcher (the whole board, every page);
   2. the location and freshness contracts on every row;
-  3. for a platform with a detail step, the detail request for a few rows.
+  3. for a platform with a detail step, the detail request for a few rows. On a platform whose
+     date is only on the job page (iCIMS), the date of a row is known only after this step, so
+     the verdict for such a board is about the rows that were checked. Raise `--details`.
 
 USAGE (run from the feed/ directory)
     python tests/manual_tests/live_source_check.py                              # every sample
     python tests/manual_tests/live_source_check.py oc                           # one platform
     python tests/manual_tests/live_source_check.py oc jpmc.fa.oraclecloud.com   # one board
-    python tests/manual_tests/live_source_check.py oc --details 10              # more details
+    python tests/manual_tests/live_source_check.py ic --details 10              # more details
 
 WHAT THE VERDICT MEANS
     OK          India rows came back and at least one is inside the delivery window
@@ -46,14 +48,33 @@ SAMPLES = {
     "oc": ["jpmc.fa.oraclecloud.com",                       # 2 pages of India rows
            "fa-ewjt-saasfaprod1.fa.ocs.oraclecloud.com",    # EXL: 12 pages, mostly non-tech
            "eeho.fa.us2.oraclecloud.com"],                  # Oracle: few India rows, 1 page
+    "ic": ["careers-walterpmoore",     # 30 India rows on 2 pages, real dates on the job page
+           "careers-shure",            # 7 India rows; the job page date is GENERATED -> NO-DATE
+           "careers-quest",            # codes behind a super-region: APJ-IN-TG-Hyderabad
+           "careers-teksystems"],      # only US-IN-Indianapolis: EMPTY under the India scope
 }
+
+
+def _location(row):
+    from src.pipeline.location_contract import parse_location
+    return parse_location(
+        row.get("location"), structured_places=row.get("structured_places"),
+        work_mode=row.get("work_mode"), remote_scope=row.get("remote_scope"),
+        india_context=bool(row.get("india_context")), location_source="listing")
+
+
+def _clock(source, row):
+    from src.pipeline.freshness import evaluate
+    return evaluate(SimpleNamespace(
+        source=source, url=row.get("url") or "", published=row.get("published"),
+        source_posted_value=row.get("source_posted_value"),
+        publication_precision=row.get("publication_precision"),
+        publication_provenance=row.get("publication_provenance")))
 
 
 def check(code, slug, details=3):
     """One board. Returns (verdict, counts, sample lines)."""
     from src.config import Config
-    from src.pipeline.freshness import evaluate
-    from src.pipeline.location_contract import parse_location
     from src.sources import ats
 
     Config.ARCHIVE_ENABLED = False            # a check must not write archive files
@@ -75,52 +96,64 @@ def check(code, slug, details=3):
         return "FAILED", dict(counts, failure=getattr(result, "failure_kind", None)), []
 
     source = ats.ATS_SOURCE.get(code, code)
-    eligibility, freshness, india = Counter(), Counter(), []
+    eligibility, clocks, india, waiting = Counter(), Counter(), [], []
     for row in rows:
-        facts = parse_location(
-            row.get("location"), structured_places=row.get("structured_places"),
-            work_mode=row.get("work_mode"), remote_scope=row.get("remote_scope"),
-            india_context=bool(row.get("india_context")), location_source="listing")
+        facts = _location(row)
         eligibility[facts.india_eligibility] += 1
         if facts.india_eligibility != "eligible":
             continue
-        clock = evaluate(SimpleNamespace(
-            source=source, url=row.get("url") or "", published=row.get("published"),
-            source_posted_value=row.get("source_posted_value"),
-            publication_precision=row.get("publication_precision"),
-            publication_provenance=row.get("publication_provenance")))
-        freshness[f"{clock.decision}:{clock.reason}"] += 1
+        spec = row.get("_detail_spec") or {}
+        if spec.get("date_from_detail") and row.get("published") is None:
+            # The list has no date for this row. Its job page does (or does not).
+            if not spec.get("stale_hint"):
+                waiting.append(row)
+            continue
+        clock = _clock(source, row)
+        clocks[f"{clock.decision}:{clock.reason}"] += 1
         india.append((row, clock))
-    fresh = [(row, clock) for row, clock in india if clock.decision == "fresh"]
     counts.update(eligible=eligibility["eligible"], ineligible=eligibility["ineligible"],
-                  unknown=eligibility["unknown"], fresh=len(fresh), clock=dict(freshness),
+                  unknown=eligibility["unknown"],
                   no_url=sum(1 for row in rows if not row.get("url")),
                   with_detail_step=sum(1 for row in rows if row.get("_detail_spec")))
 
     lines = []
-    for row, clock in (fresh or india)[:max(0, details)]:
-        line = (f"{str(row.get('title'))[:44]:46} | {str(row.get('location'))[:26]:28} | "
-                f"{str(row.get('source_posted_value'))[:20]:20} | {clock.decision}")
+    fresh = [(row, clock) for row, clock in india if clock.decision == "fresh"]
+    sample = [row for row, _clock_facts in (fresh or india)][:max(0, details)]
+    checked = waiting[:max(0, details)]
+    for row in sample + checked:
         spec = row.get("_detail_spec")
+        line = (f"{str(row.get('title'))[:44]:46} | {str(row.get('location'))[:26]:28} | "
+                f"{str(row.get('source_posted_value'))[:20]:20}")
         if spec:
             update, status = ats.fetch_ats_detail(spec)
-            text = str((update or {}).get("role_evidence_raw") or "")
-            line += (f"\n          detail={status} description={len(text)} chars "
-                     f"experience={(update or {}).get('experience')!r} "
-                     f"job_type={(update or {}).get('job_type')!r}")
+            final = dict(row, **(update or {}))
+            clock = _clock(source, final)
+            if row in checked:
+                clocks[f"{clock.decision}:{clock.reason}"] += 1
+                india.append((final, clock))
+            text = str(final.get("role_evidence_raw") or "")
+            line += (f" | {clock.decision}\n          detail={status} description={len(text)} "
+                     f"chars experience={final.get('experience')!r} "
+                     f"job_type={final.get('job_type')!r} "
+                     f"india_after_detail={_location(final).india_eligibility}")
         else:
-            line += f"\n          description={len(str(row.get('role_evidence_raw') or ''))} chars"
+            line += (f" | {_clock(source, row).decision}\n          description="
+                     f"{len(str(row.get('role_evidence_raw') or ''))} chars")
         lines.append(line + f"\n          {row.get('url')}")
+    fresh = [(row, clock) for row, clock in india if clock.decision == "fresh"]
+    counts.update(fresh=len(fresh), clock=dict(clocks))
+    if waiting:
+        counts.update(date_on_job_page=len(waiting), job_pages_checked=len(checked))
 
     if outcome == "partial":
         return "PARTIAL", dict(counts, failure=getattr(result, "failure_kind", None)), lines
     if not rows:
         return "EMPTY", counts, lines
-    if not india:
+    if not eligibility["eligible"]:
         return "NO-INDIA", counts, lines
     if fresh:
         return "OK", counts, lines
-    if all(clock.decision == "no_date" for _row, clock in india):
+    if india and all(clock.decision == "no_date" for _row, clock in india):
         return "NO-DATE", counts, lines
     return "NO-FRESH", counts, lines
 
