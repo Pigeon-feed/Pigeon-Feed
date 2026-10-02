@@ -30,6 +30,7 @@ DESCRIPTION_CAPABILITIES = {
     "breezy": SELECTIVE_DETAIL,
     "oracle": SELECTIVE_DETAIL,
     "icims": SELECTIVE_DETAIL,
+    "taleo": SELECTIVE_DETAIL,
     "zappyhire": TITLE_ONLY,
 }
 

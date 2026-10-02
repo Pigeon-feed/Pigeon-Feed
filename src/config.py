@@ -569,6 +569,9 @@ class Config:
     # iCIMS server-side scope: a COUNTRY NAME for `searchLocation`. Measured 2026-10-03: it is a
     # country filter (no Indianapolis rows). "" reads the whole board.
     ATS_IC_LOCATION = "India"
+    # Taleo server-side scope: the NAME of a location facet value. Its id is per zone and is
+    # read from the zone's own facet list. "" reads the whole section.
+    ATS_TL_LOCATION = "India"
     # Legacy compatibility only. SmartRecruiters details are now durable work units governed by
     # ATS_DETAIL_UNITS_PER_TICK and no longer truncate after the first N postings on a board.
     ATS_SR_MAX_DETAIL_FETCHES = 0

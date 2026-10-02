@@ -77,7 +77,7 @@ neighborhoods/tech-parks, and global-remote patterns.
 
 | Adapter | `name` | Transport | `source_scoped` | India gate |
 |---|---|---|---|---|
-| ATS (6 global + 4 India-native ATS + Oracle Recruiting Cloud + iCIMS) | `ats` | urllib JSON APIs; curl_cffi for iCIMS | False | yes (job-level) |
+| ATS (6 global + 4 India-native ATS + Oracle Recruiting Cloud + iCIMS + Taleo) | `ats` | urllib JSON APIs; curl_cffi for iCIMS | False | yes (job-level) |
 | Workday | `workday` | curl_cffi JSON (`wday/cxs`) | False | yes (job-level) |
 | JobSpy (Indeed/LinkedIn/Naukri) | `jobspy` | native HTTP clients | False | retrieval-scoped |
 | LinkedIn | `jobspy` (same queue) | **our own guest-API client** | False | no (India-native) |
@@ -93,8 +93,10 @@ separate discoverer — see [architecture](./architecture.md#the-rss--enrichment
 Covers Greenhouse (`gh`), Lever (`lv`), Ashby (`as`), SmartRecruiters (`sr`), Workable (`wk`),
 Breezy (`bz`) — the 6 global — plus the 4 India-native ATS Keka (`ke`), Zoho Recruit (`zr`),
 greytHR (`gt`), Zappyhire (`zp`), Oracle Recruiting Cloud (`oc`, whose slug is the tenant
-host; see [its own section](#oracle-recruiting-cloud-oc)) and iCIMS (`ic`; see
-[its own section](#icims-ic)). Boards come from the SQLite registry
+host; see [its own section](#oracle-recruiting-cloud-oc)), iCIMS (`ic`; see
+[its own section](#icims-ic)) and Oracle Taleo Enterprise (`tl`, whose slug is
+`zone/section`; see [its own section](#oracle-taleo-enterprise-tl)). Boards come from the
+SQLite registry
 (`get_due_boards("ats", limit=ATS_MAX_BOARDS_PER_RUN)`); the `code:slug` board id selects the
 fetcher. Fetch is a `ThreadPoolExecutor(ATS_FETCH_WORKERS=32)`, one board per thread, wrapped in
 `in_current_context` so raw pool threads keep the `run_id`; results are written back to the
@@ -107,7 +109,7 @@ registry in **one batched transaction**.
   format for every row — falling back to DD/MM only if the board is entirely ambiguous. Guessing
   per-row mis-dates by up to ~11 months whenever both parts are ≤12, and a fresh job read as
   stale is dropped by the freshness gate — the same failure mode as the Ashby `publishedAt` bug.
-- **Selective durable details:** Greenhouse, SmartRecruiters, Workable, Oracle and iCIMS list rows are cheap.
+- **Selective durable details:** Greenhouse, SmartRecruiters, Workable, Oracle, iCIMS and Taleo list rows are cheap.
   Only India/fresh candidates create idempotent SQLite `detail_work` units; their descriptions are
   fetched in a bounded drain and converted to `RawJob` independently. Lever and Ashby already
   carry duties in their list payload. See
@@ -116,7 +118,7 @@ registry in **one batched transaction**.
   Breezy): sends `If-None-Match`. A 304 is accepted only when the registry already has a complete
   snapshot produced by the same validator scope and classification version; it preserves that
   snapshot and advances cadence. Otherwise the stale validator is cleared and a full response is
-  required. Workable/Keka/Zoho/greytHR/Zappyhire/Oracle/iCIMS have no ETag support (always
+  required. Workable/Keka/Zoho/greytHR/Zappyhire/Oracle/iCIMS/Taleo have no ETag support (always
   full fetch). For Oracle this was tested, not assumed: no `ETag` or `Last-Modified` is sent, and
   `If-None-Match` / `If-Modified-Since` get a full `200` on the listing and the detail.
 - **No board-local N+1 loop:** SmartRecruiters details are durable per-listing work, not the first
@@ -185,6 +187,81 @@ comes from the India row count (30 rows: every 3 hours; 2 rows: every 12 hours).
 `{slug}.icims.com` hosts. `ic` is not in the default monthly sweep; pass `--platform ic`.
 
 **Check it live:** `python tests/manual_tests/live_source_check.py ic --details 10`
+
+#### Oracle Taleo Enterprise (`tl`)
+
+`fetch_taleo` in [`sources/ats.py`](../src/sources/ats.py) reads the JSON search API behind a
+Taleo career section: `POST https://{zone}.taleo.net/careersection/rest/jobboard/searchjobs`.
+The slug is `zone/section` (`hyatt/1`, `worleyparsons/ext`) and the board id is
+`tl:{zone}/{section}`. A zone publishes several career sections, and the section name is the
+customer's own (`1`, `2`, `ext`, `ex` were all seen), so it cannot be derived from the zone.
+Measured 2026-10-03 on six live zones.
+
+- **Plain HTTP works, and the `tz` header is required.** Without it the search answers
+  `500 An Error Occurred in TEE`. The date column is rendered in the timezone that this header
+  names: the same row reads `Oct 2, 2026` with `GMT+00:00` and `Oct 3, 2026` with `GMT+05:30`.
+  The fetcher sends `GMT+00:00`, so the date it reads is the UTC calendar date.
+- **The `portal` code** that the API needs is only in the HTML page of the section. It is read
+  once per process (`_taleo_site`). A section whose page has no `portal` code is not a public
+  job search: that is a `configuration` failure (a wrong catalog row), not a dead zone.
+- **India is a facet value with a per-zone id** (`ATS_TL_LOCATION`). Every answer lists the
+  LOCATION facet, 20 values per level, and the id of "India" is read from it (exact name, so
+  "Indiana" never matches). A zone where India is not among its 20 largest countries has no
+  such value. It is then read unscoped and the location contract filters the rows, so the
+  facet can cost requests but never jobs. The answer is kept for the life of the process, so
+  every page of one walk uses the same scope.
+- **The row is a bare array of the columns the customer configured.** Taleo names two of
+  them: `linkedColumn` is the title and `locationsColumns` are the locations. The date is
+  found by its shape (`Oct 2, 2026`), never by its position. Two of six zones show no date
+  and one shows no location.
+- **Location codes** are `Country-Region-City`, and the country is written three ways:
+  `IN-MH-Pune`, `IND-MM-Mumbai`, `United States-Florida-Miami`. They go into
+  `structured_places` with the country, so the location contract decides and not a text match.
+- **The date** is the list column when the zone shows one (day precision, the 48-hour day
+  policy). When the list has no date, the row carries `date_from_detail` and the job page
+  gives it: the page fills its fields from one positional list, and the posting date is the
+  earliest date in it that is not in the future (the other one is the unposting date).
+- **The description** is on the job page only (`jobdetail.ftl?job={number}`): the rich-text
+  items of the same list, which Taleo marks with `!*!`.
+- **`totalCount` is not the row count.** Worley states 155 and shows 142 rows: pages of 25,
+  25, 24, 25, 25, 18 and 0. A page past the last one replays the last one. So the walk ends
+  on the page arithmetic (`page number x pageSize >= totalCount`) and on nothing else, and an
+  answer without `pageSize` and `totalCount` is a `schema` failure. One page per dispatcher
+  unit (`OFFSET_PAGED`; the offset is the number of pages already read). Hyatt: 17 units for
+  408 India rows.
+- **A zone keeps the row list of a page for about five minutes, and the key ignores the page
+  size.** The search honours `pageSize` in the body. After any client asks page two with
+  `pageSize: 100`, some of the zone's servers answer a plain request of page two with that
+  list: rows 101-200, not rows 26-50. A walk at the default size then has rows 26-50 in no
+  page. Such an answer still states `pageSize: 25` and holds more rows than that. So the
+  fetcher never sends `pageSize`; a page with more rows than the size it states is asked
+  again (4 requests at most); a page that stays that way fails as `transient`, and the scan
+  queue asks again after 60, 120 and 240 seconds. Its rows are archived but not counted.
+  A list kept at a smaller size cannot be told from a normal short page; no client was seen
+  to send one.
+- **No 304.** `Cache-Control: no-store`, no `ETag`; a conditional POST gets a full `200`.
+- **The company** is the section page's title when it names one. Most say "Job Search"; the
+  fetcher then returns no name and the adapter uses the catalog's `company_name`.
+
+**Known limits.** On a zone with no date column, every India row buys one job-page request
+the first time it is seen (Worley: 142). The poll tier of such a board has no freshness
+signal; it comes from the India row count.
+
+**Discovery: [`tools/taleo_discover.py`](../tools/taleo_discover.py).** Neither half of the
+slug can be guessed, so `ats_prober` does not fit. The tool harvests `zone/section` pairs
+from the Wayback CDX index of `taleo.net`, keeps a section only if its page states a `portal`
+code and the jobs API answers with rows, keeps one board per zone (the public section with
+the most postings), and reads `india_count` from the zone's own facet. Dry run by default.
+`tbe.taleo.net` (Taleo Business Edition) is a different product and is not matched.
+
+A sample of 40 of the about 1,090 index pages (2026-10-03, dry run): 423 pairs in 91 zones.
+375 pairs were unreadable (of 25 such zones checked by hand, 22 have no DNS record any
+more, 2 timed out, and 1 answers "Career Section Unavailable": customers are leaving the
+product), 34 had no `portal` code, 3 were empty and 11 were public sections with rows.
+That is 6 boards, and 2 of them list India postings (Hyatt 412, Worley 153). India supply
+is small, as on iCIMS; the full index has not been walked.
+
+**Check it live:** `python tests/manual_tests/live_source_check.py tl --details 10`
 
 #### Oracle Recruiting Cloud (`oc`)
 
@@ -418,7 +495,11 @@ that was built from one tenant.
    a vendor can generate a value where the customer hides the real one (iCIMS does).
 5. **Paging.** Never return only the first page. If one page is large, or a board can have
    thousands of rows, read one page per unit: add the code to `OFFSET_PAGED` and accept
-   `start_offset`, `max_pages_override` and `known_total`.
+   `start_offset`, `max_pages_override` and `known_total`. Measure what ends the walk: a
+   total can count rows the vendor does not show, and a page past the end can replay the
+   last page (Taleo does both). Never send a page size the vendor's own site does not
+   send, and check that a page holds no more rows than the size it states: a vendor can
+   keep the answer of one client and give it to the next (Taleo does).
 6. **The maps.** `FETCHERS`, `ATS_NAME` and `ATS_SOURCE`, all three. Then the source domain in
    `freshness.POLICIES` (an unregistered source is never deliverable), `_ATS_TOKENS` in
    `pipeline/quality.py`, `_ATS` in `reporting/source_coverage.py`, and `ATS_CODE_KEY` in

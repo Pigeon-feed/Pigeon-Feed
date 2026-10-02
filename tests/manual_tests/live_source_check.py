@@ -13,7 +13,7 @@ It runs the same three steps the feed runs for a board:
   1. the fetcher (the whole board, every page);
   2. the location and freshness contracts on every row;
   3. for a platform with a detail step, the detail request for a few rows. On a platform whose
-     date is only on the job page (iCIMS), the date of a row is known only after this step, so
+     date is only on the job page (iCIMS, some Taleo zones), the date of a row is known only after this step, so
      the verdict for such a board is about the rows that were checked. Raise `--details`.
 
 USAGE (run from the feed/ directory)
@@ -52,6 +52,10 @@ SAMPLES = {
            "careers-shure",            # 7 India rows; the job page date is GENERATED -> NO-DATE
            "careers-quest",            # codes behind a super-region: APJ-IN-TG-Hyderabad
            "careers-teksystems"],      # only US-IN-Indianapolis: EMPTY under the India scope
+    "tl": ["hyatt/1",                  # 17 pages under the India facet; the list has a date
+           "worleyparsons/ext",        # no date column: the date is on the job page
+           "cu/2",                     # no India facet value: read unscoped -> NO-INDIA
+           "schneider/1"],             # no location column and no date column
 }
 
 

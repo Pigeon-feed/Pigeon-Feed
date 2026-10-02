@@ -767,3 +767,50 @@ checking that it is stable.
 
 **Status:** implemented and tested; not deployed; no iCIMS board is in the catalog yet. See
 [sources and adapters](sources-and-adapters.md#icims-ic).
+
+## 2026-10-03 — Taleo is the fetcher `tl`, and its board is a zone AND a career section
+
+**Context.** PR #36 built Taleo with the zone as the slug (`cu`). It found the career section
+by trying `2, 1, 3, 4, 5, 6` and took the first one with a `portal` code. It sent the minimal
+body `{"pageNo": N}` with the header `tz: GMT+05:30`, read the whole board with an 8-page cap,
+and had no description step.
+
+**Measured (2026-10-03, six live zones).**
+1. The section name is the customer's own: `1`, `2`, `ext` and `ex` were all seen. A sweep of
+   digits does not find `worleyparsons/ext`, and a zone can have two public sections. So the
+   board id is `tl:{zone}/{section}`, found by a discovery tool, not guessed.
+2. The `tz` header decides the rendered date. The same row reads `Oct 2, 2026` with
+   `GMT+00:00` and `Oct 3, 2026` with `GMT+05:30`. The PR parsed the `GMT+05:30` text as a UTC
+   date, so a job posted after 18:30 UTC was dated one day in the future.
+3. The full search body works when all three filter lists are present. With it, India is a
+   LOCATION facet value with a per-zone id (Hyatt: 409 India rows of 3,387). The PR read the
+   board unscoped: 8 pages are 200 rows.
+4. `totalCount` is larger than the number of rows (155 stated, 142 shown), so the PR's stop
+   rule "rows seen >= total" is never true; its walk ended on the page cap or an empty page.
+5. Two of six zones have no date column and one has no location column. The job page has the
+   date and the description.
+6. A zone keeps the row list of a page for about five minutes and the key ignores the page
+   size. A page asked by another client with `pageSize: 100` is then given to a plain request
+   of the same page number: other rows, and the rows that belong there are in no page.
+   Found because a probe of ours with `pageSize: 100` made the next scan count 216 rows for a
+   board of 142.
+7. No endpoint answers a conditional request with `304`.
+
+**Decided.** Taleo is the ATS fetcher `tl`, one page per dispatcher unit, scoped by the zone's
+own India facet id, dates in UTC, description (and the date, where the list has none) from the
+job page under the `date_from_detail` rule above. The walk ends on the page arithmetic alone.
+The fetcher never sends `pageSize`, and a page with more rows than the size it states is asked
+again and then fails as `transient`; it is never counted.
+
+**Also fixed while porting (shared code).** `board_scans._finalize` took the outcome of the
+LAST page as the outcome of the board. A walk that ends on an empty page was recorded as
+`empty` although earlier pages held rows. This is Taleo's normal case, and on `main` it was
+already true for a Lever board whose row count is a multiple of its page size. The board is
+now `empty` only when no page of the generation held a row.
+
+**Superseded — do not revive:** the zone alone as the slug and the digit sweep for the
+section; `tz: GMT+05:30`; the body `{"pageNo": N}` with an unscoped read and a page cap;
+ending the walk on the row count or on a short or empty page; sending `pageSize`.
+
+**Status:** implemented and tested; not deployed; no Taleo board is in the catalog yet. See
+[sources and adapters](sources-and-adapters.md#oracle-taleo-enterprise-tl).

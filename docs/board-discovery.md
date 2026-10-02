@@ -57,6 +57,7 @@ against a known-real *and* a known-fake slug before shipping.
 | [`company_candidates.py`](../tools/company_candidates.py) | Wikidata / Tranco / SEC / CC web-graph → candidate names |
 | [`ats_prober.py`](../tools/ats_prober.py) | Validates candidates against the live ATS API, upserts survivors, and retires dead boards. iCIMS (`ic`) is supported but not in the default sweep: pass `--platform ic`. |
 | [`bigquery_import.py`](../tools/bigquery_import.py) | HTTP Archive → **Workday** (see the caveat below) |
+| [`taleo_discover.py`](../tools/taleo_discover.py) | Internet Archive CDX → **Oracle Taleo Enterprise** `zone/section` pairs, each validated against its own section page and jobs API; one board per zone. Run by hand; not a `refresh_boards.py` stage, because neither half of the slug can be guessed. See [sources and adapters](./sources-and-adapters.md#oracle-taleo-enterprise-tl). |
 | [`oracle_discover.py`](../tools/oracle_discover.py) | Internet Archive CDX → **Oracle Recruiting Cloud** hosts, each validated against its own API. Run by hand; not a `refresh_boards.py` stage, because an Oracle board is a host and not a slug. See [sources and adapters](./sources-and-adapters.md#oracle-recruiting-cloud-oc). |
 
 Monthly refresh:
@@ -217,7 +218,7 @@ consumes a poll slot and yields nothing.
 | Personio | (global) | `{slug}.jobs.personio.de` — verified 307 for a fake tenant; large in DE/EU |
 | Teamtailor | — | `{slug}.teamtailor.com` — fake *and* real both return an HTML shell; **needs a real predicate** |
 | BambooHR | — | `{slug}.bamboohr.com/careers/list` 302s to `www` for real *and* fake — **endpoint wrong, needs research** |
-| Freshteam, HROne, Jobvite, iCIMS, Taleo, Cornerstone, Avature, Phenom, Eightfold, JazzHR | — | not investigated |
+| Freshteam, HROne, Jobvite, Cornerstone, Avature, Phenom, Eightfold, JazzHR | — | not investigated |
 
 **India coverage is a platform gap, not a discovery gap.** Of 30 Indian startups checked, only 4
 were reachable (3 on Keka, 1 on SmartRecruiters); 25 were on no platform we support. By contrast

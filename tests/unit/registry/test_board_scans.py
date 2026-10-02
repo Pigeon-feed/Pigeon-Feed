@@ -58,6 +58,31 @@ def test_continuation_survives_connection_restart_and_finalizes_once(registry):
     assert str(board["snapshot_fingerprint"]).startswith("sum-v1:")
 
 
+def _walk(pages, now=100):
+    """Complete one generation whose pages hold `pages` rows each; the last one is terminal."""
+    board = _insert_ats()
+    board_scans.start("ats", board, provider="ats:sr", now=now)
+    for index, rows in enumerate(pages):
+        work = board_scans.claim("ats", 1, owner="one", now=now + index)[0]
+        last = index == len(pages) - 1
+        assert board_scans.complete(
+            work["work_id"], owner="one",
+            result={"outcome": "changed" if rows else "empty", "page_rows": rows,
+                    "india_count": rows, "total": 155, "snapshot_members": []},
+            next_continuation=None if last else {"offset": index + 1}, now=now + index)
+    return rdb.connect().execute(
+        "SELECT fetch_outcome,india_count FROM ats_boards WHERE id='sr:acme'").fetchone()
+
+
+def test_an_empty_last_page_does_not_make_the_board_empty(registry):
+    """Taleo states a total of 155 for 142 rows, so the last page of the walk has none."""
+    assert tuple(_walk([25, 18, 0])) == ("changed", 43)
+
+
+def test_a_generation_that_saw_no_row_is_an_empty_board(registry):
+    assert tuple(_walk([0])) == ("empty", 0)
+
+
 def test_failed_page_retries_without_advancing_generation(registry):
     board = _insert_ats()
     scan_id = board_scans.start("ats", board, provider="ats:sr", now=100)

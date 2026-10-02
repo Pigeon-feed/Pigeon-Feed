@@ -3,7 +3,7 @@ ATS source — the per-board fetch layer for the ATS adapter (adapters/ats.py).
 
 Pulls jobs DIRECTLY from public ATS job-board JSON APIs (Greenhouse / Lever / Ashby /
 SmartRecruiters / Workable / Breezy / Keka / Zoho / greytHR / Zappyhire / Oracle Recruiting
-Cloud / iCIMS). Every posting has a stable ATS id, so dedup is free (job _id = md5(url)).
+Cloud / iCIMS / Taleo). Every posting has a stable ATS id, so dedup is free (job _id = md5(url)).
 
 Board DISCOVERY is no longer done here (Common Crawl + OSS-repo enumeration retired):
 boards are seeded externally by BigQuery into the Mongo catalog (`ats_boards`) and served
@@ -151,6 +151,39 @@ def _get_text_with_etag(url, timeout=20, etag=None):
             "response_too_large" if "response_too_large" in str(error) else "schema"), None
     except Exception:
         return None, etag, "failed", "transient", None
+
+
+def _post_json_typed(url, payload, *, headers=None, timeout=20):
+    """POST a JSON body. Returns (data, outcome, failure_kind, retry_after_at), with the same
+    failure classes as `_get_text_with_etag`, for a vendor whose listing is a POST."""
+    try:
+        from src.dispatch.request_gate import before_request
+        before_request()
+        sent = {"User-Agent": UA, "Content-Type": "application/json"}
+        sent.update(headers or {})
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
+                                     headers=sent, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout, context=_CTX) as r:
+            if r.status != 200:
+                return None, "failed", "transient", None
+            body = _read_bounded(r).decode("utf-8", "replace")
+            try:
+                return json.loads(body), "changed", None, None
+            except Exception:
+                return None, "failed", "schema", None
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            return None, "failed", "rate_limited", _retry_after(e.headers.get("Retry-After"))
+        if e.code in (404, 410):
+            return None, "failed", "absent", None
+        if e.code in (401, 403, 407):
+            return None, "failed", "policy", None
+        return None, "failed", "transient", None
+    except ValueError as error:
+        return None, "failed", (
+            "response_too_large" if "response_too_large" in str(error) else "schema"), None
+    except Exception:
+        return None, "failed", "transient", None
 
 
 def _stream_json_array_with_etag(url, array_key, *, timeout=20, etag=None,
@@ -759,6 +792,8 @@ def fetch_ats_detail(spec):
                 "role_evidence_source": "breezy_public_job_page"}, "complete"
     if provider == "icims":
         return _icims_detail(spec)
+    if provider == "taleo":
+        return _taleo_detail(spec)
     if provider == "oracle":
         # A different resource from the listing. The site number is not needed here either.
         data = _get_json(f"https://{slug}{_ORACLE_DETAIL_API}?onlyData=true&expand=all"
@@ -1565,21 +1600,329 @@ def _icims_detail(spec):
     return update, "complete"
 
 
+_TALEO_PORTAL = re.compile(r'portal["\'=: ]+(\d{6,})')
+_TALEO_TITLE = re.compile(r"<title>\s*(.*?)\s*</title>", re.S | re.I)
+_TALEO_DATE = re.compile(r"^([A-Z][a-z]{2} \d{1,2}, \d{4})\b")
+_TALEO_FIELDS = re.compile(
+    r"api\.fillList\('requisitionDescriptionInterface', 'descRequisition', \[(.*?)\]\);", re.S)
+_TALEO_FIELD = re.compile(r"'((?:[^'\\]|\\.)*)'")
+# Taleo renders the date column in the timezone the CLIENT names in this header, and answers
+# `500 An Error Occurred in TEE` without it. UTC makes the rendered date the UTC calendar date.
+_TALEO_HEADERS = {"tz": "GMT+00:00"}
+_TALEO_PAGE_TRIES = 4             # requests for one page before it fails as `transient`
+_TALEO_GENERIC_TITLES = frozenset({"job search", "career section", "careers", "search jobs",
+                                   "job board", "jobs"})
+_taleo_sites = {}                 # slug -> {"portal": str, "company": str, "facet": {name: id}}
+_taleo_lock = threading.Lock()
+
+
+def _taleo_body(page, facet_id=None):
+    """The search body. The filter lists must all be present: Taleo rejects a body that names
+    a sort or a filter without them."""
+    return {"multilineEnabled": False,
+            "sortingSelection": {"sortBySelectionParam": "3", "ascendingSortingOrder": "false"},
+            "fieldData": {"fields": {"KEYWORD": "", "LOCATION": ""}, "valid": True},
+            "filterSelectionParam": {"searchFilterSelections": [
+                {"id": "POSTING_DATE", "selectedValues": []},
+                {"id": "LOCATION", "selectedValues": [str(facet_id)] if facet_id else []},
+                {"id": "JOB_FIELD", "selectedValues": []}]},
+            "pageNo": int(page)}
+
+
+def _taleo_date(value):
+    """`Oct 2, 2026` (also the head of `Oct 2, 2026, 4:49:33 PM`) -> a UTC date, or None."""
+    match = _TALEO_DATE.match(str(value or "").strip())
+    if not match:
+        return None
+    try:
+        return datetime.strptime(match.group(1), "%b %d, %Y").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _taleo_places(raw):
+    """Structured places from Taleo location codes.
+
+    The code is `Country-Region-City`, and the country is written three ways by different
+    zones: `IN-MH-Pune`, `IND-MM-Mumbai` and `United States-Florida-Miami`. A value that is not
+    a code (`Aurora`, `Multiple Locations`) is passed on as plain text.
+    """
+    places = []
+    for value in raw:
+        value = str(value or "").strip()
+        segments = [part.strip() for part in value.split("-") if part.strip()]
+        if len(segments) >= 2:
+            country = "IN" if segments[0].upper() == "IND" else segments[0]
+            places.append({"name": "-".join(segments[2:]) or segments[-1], "country": country})
+        elif value:
+            places.append({"name": value})
+    return places
+
+
+def _taleo_site(slug):
+    """({"portal", "company", "facet"}, failure_kind) for one career section, cached per
+    process. The jobs API needs a `portal` code that is only in the section's HTML page."""
+    with _taleo_lock:
+        if slug in _taleo_sites:
+            return _taleo_sites[slug], None
+    zone, _, section = str(slug or "").partition("/")
+    if not zone or not section:
+        return None, "configuration"            # a Taleo board is `zone/section`
+    page = _get_text(f"https://{zone}.taleo.net/careersection/{section}/jobsearch.ftl?lang=en",
+                     timeout=25)
+    if page is None:
+        return None, "transient"
+    portal = _TALEO_PORTAL.search(page)
+    if not portal:
+        # The zone answered and this section is not a public job search (an empty shell of
+        # about 1.5 KB, or a login page). The catalog row is wrong, not the network.
+        return None, "configuration"
+    title = _TALEO_TITLE.search(page)
+    name = _strip_tags(title.group(1)) if title else ""
+    site = {"portal": portal.group(1), "facet": {},
+            "company": "" if name.lower() in _TALEO_GENERIC_TITLES else name}
+    with _taleo_lock:
+        _taleo_sites[slug] = site
+    return site, None
+
+
+def _taleo_facet_id(data, name):
+    """The id of the LOCATION facet value called `name`, or None. Country level first."""
+    for facet in (data.get("facetResults") or []) if isinstance(data, dict) else []:
+        if not isinstance(facet, dict) or facet.get("id") != "LOCATION":
+            continue
+        values = [v for v in facet.get("facetValueResults") or [] if isinstance(v, dict)
+                  and str(v.get("text") or "").strip().lower() == name.lower() and v.get("id")]
+        values.sort(key=lambda v: v.get("level") or 99)
+        return str(values[0]["id"]) if values else None
+    return None
+
+
+def fetch_taleo(slug, etag=None, *, start_offset=0, max_pages_override=None,
+                known_total=None):
+    """Oracle Taleo Enterprise career section. `slug` is `zone/section` (`hyatt/1`,
+    `worleyparsons/ext`): a zone publishes several career sections and the section name is the
+    customer's own, so it cannot be derived from the zone. The offset of this paged fetcher is
+    the number of pages already read.
+
+    Measured 2026-10-03 on six live zones:
+
+    * PLAIN HTTP WORKS, AND THE `tz` HEADER IS REQUIRED. Without it the search answers
+      `500 An Error Occurred in TEE`. The date column is rendered in that timezone: the same
+      row reads `Oct 2, 2026` with `GMT+00:00` and `Oct 3, 2026` with `GMT+05:30`.
+    * NO CONDITIONAL REQUESTS. `Cache-Control: no-store`, no ETag; a conditional POST gets 200.
+    * THE ROW IS A BARE ARRAY OF THE COLUMNS THE CUSTOMER CONFIGURED. Taleo names two of them
+      (`linkedColumn` is the title, `locationsColumns` the locations). The date is found by
+      its shape, never by its position. Two of six zones show no date and one shows no
+      location: such a row carries `date_from_detail`, and the job page has the date.
+    * INDIA IS A FACET VALUE WITH A PER-ZONE ID. Every response lists the location facet, 20
+      values per level. The id of "India" is read from it. A zone where India is not among the
+      20 largest countries has no such value: it is then read unscoped and filtered by the
+      location contract, so the facet can cost requests but never jobs. The answer (an id, or
+      "no such value") is kept for the life of the process, so every page of one walk uses the
+      same scope.
+    * `totalCount` IS NOT THE ROW COUNT. A page of 25 holds 0 to 25 rows (142 rows for a
+      total of 155: pages of 25, 25, 24, 25, 25, 18 and 0). A page past the last one replays
+      the last one. So the walk ends on the page arithmetic alone, never on the rows of a
+      page, and an answer that states no total or no page size is a broken read.
+    * A ZONE KEEPS THE ROW LIST OF A PAGE FOR ABOUT FIVE MINUTES, AND THE KEY IGNORES THE PAGE
+      SIZE. The search honours a `pageSize` in the body. After any client asks page two with
+      `pageSize: 100`, some of the zone's servers answer a plain request of page two with that
+      list (rows 101-200, not rows 26-50). Rows 26-50 are then in no page of a walk at the
+      default size. Such an answer states `pageSize: 25` and holds more rows than that. So
+      this fetcher never sends `pageSize`, a page with more rows than the size it states is
+      asked again, and a page that stays that way fails as `transient`: the scan queue asks
+      again after the kept list has expired. A list kept at a SMALLER size cannot be told
+      from a normal short page; no client was seen to send one.
+    """
+    from src.config import Config
+    site, failure = _taleo_site(slug)
+    if site is None:
+        return AtsFetchResult("", [], None, "failed", failure)
+    zone, _, section = str(slug).partition("/")
+    url = (f"https://{zone}.taleo.net/careersection/rest/jobboard/searchjobs"
+           f"?lang=en&portal={site['portal']}")
+    scope = (getattr(Config, "ATS_TL_LOCATION", "India") or "").strip()
+    max_pages = max(1, (max_pages_override if max_pages_override is not None else
+                        getattr(Config, "ATS_MAX_PAGES_PER_BOARD", 30)))
+    done = max(0, int(start_offset or 0))
+
+    def page_of(number, facet_id):
+        """({"rows", "total", "size", "raw"}, outcome, failure_kind, retry_after_at)."""
+        for _attempt in range(_TALEO_PAGE_TRIES):
+            data, outcome, kind, retry_at = _post_json_typed(
+                url, _taleo_body(number, facet_id), headers=_TALEO_HEADERS, timeout=30)
+            if outcome != "changed":
+                return None, outcome, kind, retry_at
+            paging = data.get("pagingData") if isinstance(data, dict) else None
+            if not (isinstance(paging, dict) and isinstance(data.get("requisitionList"), list)
+                    and all(type(paging.get(key)) is int and paging[key] >= minimum
+                            for key, minimum in (("pageSize", 1), ("totalCount", 0)))):
+                return None, "failed", "schema", None
+            rows = [(r, _taleo_row(r, zone, section, bool(facet_id)))
+                    for r in data["requisitionList"] if isinstance(r, dict)]
+            # Before any decision about the answer: every row a zone sent is archived, also
+            # the rows of the facet lookup and of an answer that is not used as a page.
+            _archive_rows("tl", slug, site["company"] or zone, [
+                (r, {"title": job["title"], "location": job["location"]}) for r, job in rows])
+            if len(data["requisitionList"]) <= paging["pageSize"]:
+                return ({"rows": [job for _r, job in rows], "total": paging["totalCount"],
+                         "size": paging["pageSize"], "raw": data}, "changed", None, None)
+            # More rows than the stated size: the list another client's page size left
+            # behind. Another of the zone's servers may hold the page that was asked.
+        return None, "failed", "transient", None
+
+    facet_id, first = None, None
+    if scope:
+        known = site["facet"].get(scope.lower())
+        if known is None:
+            # One unscoped request names the facet values. If the zone has no value for the
+            # scope, this response is also page one of the unscoped walk.
+            page, outcome, kind, retry_at = page_of(1, None)
+            if outcome != "changed":
+                return AtsFetchResult(site["company"], [], None, outcome, kind, retry_at)
+            known = _taleo_facet_id(page["raw"], scope) or ""
+            with _taleo_lock:
+                site["facet"][scope.lower()] = known
+            if not known and done == 0:
+                first = page
+        facet_id = known or None
+
+    content, seen_ids, total = [], set(), known_total
+    pages_read, terminal, partial, partial_failure = 0, False, False, None
+    for number in range(done + 1, done + 1 + max_pages):
+        if first is not None and number == 1:
+            page, outcome, kind, retry_at = first, "changed", None, None
+        else:
+            page, outcome, kind, retry_at = page_of(number, facet_id)
+        if outcome != "changed":
+            if not pages_read:
+                return AtsFetchResult(site["company"], [], None, outcome, kind, retry_at)
+            partial, partial_failure = True, kind or "schema"
+            break
+        pages_read += 1
+        total = page["total"]
+        fresh = [job for job in page["rows"] if str(job["id"] or "") not in seen_ids]
+        seen_ids.update(str(job["id"] or "") for job in fresh)
+        content.extend(fresh)
+        # `totalCount` is not the number of rows (see above), so only the page arithmetic
+        # ends the walk. An empty page does not: the page after it can hold rows.
+        if number * page["size"] >= total:
+            terminal = True
+            break
+    if not terminal and not partial and max_pages_override is None:
+        logger.warning("taleo section hit the page cap — postings beyond it were not fetched",
+                       extra={"service": "AtsSource", "operation": "fetch_taleo",
+                              "event_category": "source", "status": "truncated",
+                              "board_slug": str(slug)[:80], "fetched": len(content),
+                              "available": total, "max_pages": max_pages})
+        partial, partial_failure = True, "capacity"
+    return AtsFetchResult(
+        site["company"], content, None, "partial" if partial else "changed", partial_failure,
+        metadata={"page_count": pages_read, "visited_rows": len(content),
+                  "reported_total": int(total or 0),
+                  "next_offset": None if terminal else done + pages_read,
+                  "terminal": terminal})
+
+
+def _taleo_row(row, zone, section, scoped):
+    """One requisition -> a job dict. Columns are read by the names Taleo gives, the date by
+    its shape, and nothing by position."""
+    columns = row.get("column") if isinstance(row.get("column"), list) else []
+    linked = row.get("linkedColumn")
+    linked = linked if isinstance(linked, int) and 0 <= linked < len(columns) else 0
+    title = _strip_tags(str(columns[linked] or "")) if columns else ""
+    location_columns = [i for i in (row.get("locationsColumns") or [])
+                        if isinstance(i, int) and 0 <= i < len(columns)]
+    locations = []
+    for index in location_columns:
+        value = columns[index]
+        try:    # a JSON-encoded list inside the column: '["IN-MH-Pune"]'
+            value = json.loads(value) if isinstance(value, str) and value.startswith("[") else value
+        except Exception:
+            pass
+        locations.extend(_strip_tags(str(v)) for v in (value if isinstance(value, list)
+                                                       else [value]) if v)
+    published, stated = None, None
+    for index, value in enumerate(columns):
+        if index == linked or index in location_columns:
+            continue
+        published = _taleo_date(value)
+        if published:
+            stated = str(value).strip()
+            break
+    job_id = row.get("jobId")
+    number = row.get("contestNo") or job_id
+    return {"id": job_id, "title": title, "location": "; ".join(locations),
+            "structured_places": _taleo_places(locations),
+            # The row came back under the zone's own India facet.
+            "india_context": bool(scoped),
+            "url": _uniq_url(None, number, lambda i: (
+                f"https://{zone}.taleo.net/careersection/{section}/jobdetail.ftl"
+                f"?job={urllib.parse.quote(str(i), safe='')}&lang=en")),
+            "job_type": None, "published": published, "source_posted_value": stated,
+            "publication_precision": "day",
+            "publication_provenance": "taleo.list_posting_date",
+            "_detail_spec": {"provider": "taleo", "slug": f"{zone}/{section}", "id": number,
+                             "date_from_detail": published is None}}
+
+
+def _taleo_detail(spec):
+    """(update, status) for one Taleo job page.
+
+    The page fills its fields from one positional list whose layout is the customer's. Two
+    kinds of value are recognised by their own shape: rich text (the description parts, which
+    Taleo marks with `!*!`) and dates. A posting date and an unposting date can both be
+    there; the posting date is the earlier one.
+    """
+    zone, _, section = str(spec.get("slug") or "").partition("/")
+    page = _get_text(f"https://{zone}.taleo.net/careersection/{section}/jobdetail.ftl"
+                     f"?job={urllib.parse.quote(str(spec.get('id')), safe='')}&lang=en",
+                     timeout=30)
+    if page is None:
+        return None, "retry"
+    block = _TALEO_FIELDS.search(page)
+    if not block:
+        return None, "permanent"        # the page answered and it describes no requisition
+    raw = _TALEO_FIELD.findall(block.group(1))
+    values = [urllib.parse.unquote(value) for value in raw]
+    parts = []
+    for value in values:
+        if value.startswith("!*!") and _strip_tags(value[3:]) and value[3:] not in parts:
+            parts.append(value[3:])
+    text = "\n".join(parts)
+    _archive_rows("tl", spec.get("slug"), zone, [(
+        {"id": spec.get("id"), "fields": values}, {"description": text})], kind="detail")
+    experience = extract_experience_from_jd(text)
+    update = {"experience": experience, "experience_raw": experience,
+              "experience_source": "jd_numeric" if experience else None,
+              "role_evidence_raw": text, "role_evidence_source": "taleo_description"}
+    if spec.get("date_from_detail"):
+        # A date in the future is an unposting or a start date, never the posting date.
+        latest = datetime.now(timezone.utc) + timedelta(days=1)
+        dated = sorted((_taleo_date(value), value) for value in values
+                       if _taleo_date(value) and _taleo_date(value) <= latest)
+        update.update(published=dated[0][0] if dated else None,
+                      source_posted_value=dated[0][1] if dated else None,
+                      publication_provenance="taleo.job_page_posting_date")
+    return update, "complete"
+
+
 FETCHERS = {"gh": fetch_greenhouse, "lv": fetch_lever, "as": fetch_ashby, "sr": fetch_smartrecruiters,
             "wk": fetch_workable, "bz": fetch_breezy, "ke": fetch_keka, "zr": fetch_zoho, "gt": fetch_greythr,
-            "zp": fetch_zappyhire, "oc": fetch_oracle, "ic": fetch_icims}
+            "zp": fetch_zappyhire, "oc": fetch_oracle, "ic": fetch_icims, "tl": fetch_taleo}
 ATS_NAME = {"gh": "greenhouse", "lv": "lever", "as": "ashby", "sr": "smartrecruiters", "wk": "workable",
             "bz": "breezy", "ke": "keka", "zr": "zoho", "gt": "greythr", "zp": "zappyhire",
-            "oc": "oracle", "ic": "icims"}
+            "oc": "oracle", "ic": "icims", "tl": "taleo"}
 ATS_SOURCE = {"gh": "greenhouse.io", "lv": "lever.co", "as": "ashbyhq.com", "sr": "smartrecruiters.com",
               "wk": "workable.com", "bz": "breezy.hr", "ke": "keka.com", "zr": "zohorecruit.com",
               "gt": "greythr.com", "zp": "zappyhire.com", "oc": "oraclecloud.com",
-              "ic": "icims.com"}
+              "ic": "icims.com", "tl": "taleo.net"}
 # Platforms whose listing is read one durable page per dispatcher unit (registry/board_scans.py).
 # Each fetcher takes `start_offset`, `max_pages_override` and `known_total`, and reports
 # `next_offset` and `reported_total` in its metadata. The offset is whatever the vendor pages
-# by: a row offset for SmartRecruiters and Oracle, a page number for iCIMS.
-OFFSET_PAGED = frozenset({"sr", "oc", "ic"})
+# by: a row offset for SmartRecruiters and Oracle, a page number for iCIMS and Taleo.
+OFFSET_PAGED = frozenset({"sr", "oc", "ic", "tl"})
 
 
 # ------------------------- helpers -------------------------
