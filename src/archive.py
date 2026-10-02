@@ -8,8 +8,10 @@ them back: analysis happens on a laptop, e.g. with DuckDB:
 
 Flow (every step fail-open, guardrail 2 -- the archive can never cost the pipeline a job):
 
-  1. `record_raw_jobs` / `record_board_rows` turn each listing into one JSON line and append it
-     to a small in-memory buffer (ARCHIVE_FLUSH_BYTES).
+  1. `record_raw_jobs` / `record_board_rows` first hash a few stable fields of each listing and
+     skip it if a bounded in-process map (ARCHIVE_RECENT_KEYS) says that exact content was
+     already archived -- no JSON, no SQLite. Only the rest become JSON lines in a small
+     in-memory buffer (ARCHIVE_FLUSH_BYTES).
   2. `flush` drops listings whose content was already archived (listing memory `archive_seen`,
      re-snapshot at most every ARCHIVE_DEDUP_DAYS), writes the rest as ONE gzip member appended
      to `<ARCHIVE_DIR>/pending/<date>/<hour>/<source>.jsonl.gz`, and only then remembers them.
@@ -46,15 +48,6 @@ from pathlib import Path
 from src.config import Config, logger
 
 RECORD_VERSION = 1
-
-# Fields that describe HOW the feed found a listing, not the listing. They change between searches
-# (LinkedIn finds one job through several queries), so they must not make a listing look changed.
-_VOLATILE = frozenset({
-    "retrieval_target_id", "retrieval_query", "retrieval_query_kind",
-    "retrieval_vocabulary_version", "retrieval_role_id", "source_tag",
-    # Workday's list clock is relative ("Posted 2 Days Ago") and changes every day.
-    "posted",
-})
 
 _buffer_lock = threading.Lock()
 _write_lock = threading.Lock()          # one writer at a time; the uploader takes it too
@@ -95,45 +88,93 @@ def _compact(value, limit):
     return value
 
 
-def _fingerprint(payload) -> bytes:
-    stable = {k: v for k, v in payload.items() if k not in _VOLATILE}
-    encoded = json.dumps(stable, sort_keys=True, default=_json_default,
-                         separators=(",", ":")).encode("utf-8")
-    return hashlib.blake2b(encoded, digest_size=16).digest()
+# The fingerprint that decides "already archived" reads only these fields, in this order, and
+# never serializes the row. Measured cause (2026-10-01): serializing EVERY fetched row -- including
+# the thousands of foreign rows each Ashby/Lever board re-streams on every poll -- before the
+# already-archived check was the archive's CPU cost. Fields that only say HOW the listing was found
+# (search query, source tag, Workday's relative "Posted 2 Days Ago") are deliberately absent.
+_RAW_FP_FIELDS = ("title", "company", "location", "raw_location", "url", "published",
+                  "source_posted_value", "job_type", "work_mode", "experience",
+                  "role_evidence_raw", "extra", "source_listing_id")
+_ROW_FP_FIELDS = ("id", "title", "company", "location", "url", "published", "job_type",
+                  "work_mode", "updated_at", "description", "descriptionPlain",
+                  "descriptionHtml", "content", "external_path")
 
 
-def _append(key, source, stage, decision, payload, now):
+def _cheap_fingerprint(get, fields) -> bytes:
+    digest = hashlib.blake2b(digest_size=16)
+    for name in fields:
+        value = get(name)
+        if value is None or value == "" or value == [] or value == {}:
+            continue
+        digest.update(name.encode("ascii"))
+        digest.update(b"\x1f")
+        digest.update(str(value).encode("utf-8", "replace"))
+        digest.update(b"\x1e")
+    return digest.digest()
+
+
+# Bounded in-process memory of what was archived: {hash(key): first 8 fingerprint bytes}. An
+# unchanged row costs one small hash and one dict lookup -- no JSON and no SQLite read. The durable
+# `archive_seen` table stays the authority (after a restart, or for rows this map has evicted).
+_recent: dict = {}
+
+
+def _recent_key(key) -> int:
+    return hash(key)
+
+
+def _recent_hit(key, fp) -> bool:
+    token = _recent_key(key)
+    with _buffer_lock:
+        value = _recent.get(token)
+        if value is None or value != fp[:8]:
+            return False
+        del _recent[token]              # move to the young end: plain dicts keep insert order
+        _recent[token] = value
+        return True
+
+
+def _recent_put(pairs) -> None:
+    limit = max(0, int(getattr(Config, "ARCHIVE_RECENT_KEYS", 150_000)))
+    with _buffer_lock:
+        for key, fp in pairs:
+            token = _recent_key(key)
+            _recent.pop(token, None)
+            _recent[token] = fp[:8]
+        excess = len(_recent) - limit
+        if excess > 0:
+            for token in list(_recent.keys())[:excess]:
+                del _recent[token]
+
+
+def _url_key(url) -> str:
+    return "url:" + hashlib.sha256(str(url or "").encode("utf-8")).hexdigest()
+
+
+def _append(key, fp, source, stage, decision, payload, now):
     global _buffer_bytes
     limit = int(getattr(Config, "ARCHIVE_MAX_TEXT_CHARS", 20000))
     payload = _compact(payload, limit)
-    if not key:
-        key = "url:" + hashlib.sha256(str(payload.get("url") or payload).encode("utf-8")) \
-            .hexdigest()
     line = json.dumps({
         "v": RECORD_VERSION, "observed_at": now.isoformat(), "stage": stage,
         "decision": decision, "source": source or "unknown", "listing_key": key,
         "job": payload,
     }, default=_json_default, separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n"
     with _buffer_lock:
-        _buffer.append((str(key), _fingerprint(payload), source or "unknown", line))
+        _buffer.append((str(key), fp, source or "unknown", line))
         _buffer_bytes += len(line)
         full = _buffer_bytes >= int(getattr(Config, "ARCHIVE_FLUSH_BYTES", 1024 * 1024))
     if full:
         flush(now=now)
 
 
-def _fail_open(stage, exc):
-    global _error_logged
+def _count(stage, outcome, n=1):
     try:
         from src import metrics
-        metrics.archive_rows.labels(stage, "error").inc()
+        metrics.archive_rows.labels(stage, outcome).inc(n)
     except Exception:
         pass
-    if not _error_logged:           # one stack trace per process; the metric counts the rest
-        _error_logged = True
-        logger.exception("Listing archive failed (fail-open; pipeline unaffected)", extra={
-            "event": "archive_failed", "service": "Archive", "stage": stage,
-            "error_type": type(exc).__name__})
 
 
 _cpu = threading.local()           # CPU of flushes nested inside a record call, per thread
@@ -154,22 +195,40 @@ def _record_cpu(started, nested_before):
     _count_cpu("record", time.thread_time() - started - nested)
 
 
+def _fail_open(stage, exc):
+    global _error_logged
+    _count(stage, "error")
+    if not _error_logged:           # one stack trace per process; the metric counts the rest
+        _error_logged = True
+        logger.exception("Listing archive failed (fail-open; pipeline unaffected)", extra={
+            "event": "archive_failed", "service": "Archive", "stage": stage,
+            "error_type": type(exc).__name__})
+
+
 def record_raw_jobs(entries, *, now=None):
     """Archive listings as the pipeline saw them. `entries`: [(RawJob, listing_key, decision)]."""
     if not enabled():
         return
     now = now or datetime.now(timezone.utc)
-    started, nested_before = time.thread_time(), getattr(_cpu, "flush", 0.0)
+    cpu_started, nested_before = time.thread_time(), getattr(_cpu, "flush", 0.0)
+    hits = 0
     try:
         for raw, key, decision in entries:
+            key = str(key) if key else _url_key(getattr(raw, "url", ""))
+            fp = _cheap_fingerprint(lambda name: getattr(raw, name, None), _RAW_FP_FIELDS)
+            if _recent_hit(key, fp):
+                hits += 1
+                continue
             payload = dataclasses.asdict(raw) if dataclasses.is_dataclass(raw) else dict(
                 vars(raw))
             payload = {k: v for k, v in payload.items() if not str(k).startswith("_")}
-            _append(key, getattr(raw, "source", None), "ingest", decision, payload, now)
+            _append(key, fp, getattr(raw, "source", None), "ingest", decision, payload, now)
     except Exception as exc:
         _fail_open("ingest", exc)
     finally:
-        _record_cpu(started, nested_before)
+        if hits:
+            _count("ingest", "recent_hit", hits)
+        _record_cpu(cpu_started, nested_before)
 
 
 def record_board_rows(rows, *, stage, source, decision, now=None):
@@ -180,15 +239,24 @@ def record_board_rows(rows, *, stage, source, decision, now=None):
     if not enabled():
         return
     now = now or datetime.now(timezone.utc)
-    started, nested_before = time.thread_time(), getattr(_cpu, "flush", 0.0)
+    cpu_started, nested_before = time.thread_time(), getattr(_cpu, "flush", 0.0)
+    hits = 0
     try:
         for key, row in rows:
-            payload = {k: v for k, v in dict(row).items() if not str(k).startswith("_")}
-            _append(key, source, stage, decision, payload, now)
+            row = dict(row)
+            key = str(key) if key else _url_key(row.get("url"))
+            fp = _cheap_fingerprint(row.get, _ROW_FP_FIELDS)
+            if _recent_hit(key, fp):
+                hits += 1
+                continue
+            payload = {k: v for k, v in row.items() if not str(k).startswith("_")}
+            _append(key, fp, source, stage, decision, payload, now)
     except Exception as exc:
         _fail_open(stage, exc)
     finally:
-        _record_cpu(started, nested_before)
+        if hits:
+            _count(stage, "recent_hit", hits)
+        _record_cpu(cpu_started, nested_before)
 
 
 # ---------------------------------------------------------------------------------- spool
@@ -212,9 +280,8 @@ def flush(*, now=None):
         batch, _buffer, _buffer_bytes = _buffer, [], 0
     if not batch:
         return 0
-    started = time.thread_time()
+    cpu_started = time.thread_time()
     try:
-        from src import metrics
         with _write_lock:
             current = datetime.now(timezone.utc)
             store = _listings()
@@ -233,15 +300,17 @@ def flush(*, now=None):
                 with open(folder / f"{_safe(source)}.jsonl.gz", "ab") as handle:
                     handle.write(gzip.compress(b"".join(lines), compresslevel=6))
             store.archive_remember([(k, latest[k][0]) for k in changed], now=now)
+        # Only after the durable write: the recent map may now skip these rows cheaply.
+        _recent_put((k, v[0]) for k, v in latest.items())
         written = sum(len(v) for v in by_source.values())
-        metrics.archive_rows.labels("all", "written").inc(written)
-        metrics.archive_rows.labels("all", "unchanged").inc(len(latest) - written)
+        _count("all", "written", written)
+        _count("all", "unchanged", len(latest) - written)
         return written
     except Exception as exc:
         _fail_open("flush", exc)
         return 0
     finally:
-        spent = time.thread_time() - started
+        spent = time.thread_time() - cpu_started
         _cpu.flush = getattr(_cpu, "flush", 0.0) + spent
         _count_cpu("flush", spent)
 

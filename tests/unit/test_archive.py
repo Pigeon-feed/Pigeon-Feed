@@ -20,6 +20,7 @@ def spool(tmp_path, monkeypatch, mock_db):
     monkeypatch.setattr(archive, "_buffer", [])
     monkeypatch.setattr(archive, "_buffer_bytes", 0)
     monkeypatch.setattr(archive, "_error_logged", False)
+    monkeypatch.setattr(archive, "_recent", {})
     return tmp_path / "archive" / "pending"
 
 
@@ -226,7 +227,47 @@ def test_backup_is_skipped_in_development(spool, mocker, monkeypatch):
 
 
 
-# ------------------------------------------------------------------ measurement (2026-10-01)
+# ------------------------------------------------------------------ cheap repeat path (2026-10-01)
+def test_an_unchanged_row_is_skipped_before_any_json_is_built(spool, mocker):
+    """The measured CPU cost: every fetched row was serialized on every poll before the dedup
+    check. A repeat must now cost one hash and one dict lookup."""
+    row = {"title": "t", "url": "u", "description": "x" * 5000}
+    archive.record_board_rows([("k1", row)], stage="ats_board", source="lever.co",
+                              decision="non_india", now=NOW)
+    assert archive.flush() == 1
+    append = mocker.patch("src.archive._append")
+    for _ in range(50):
+        archive.record_board_rows([("k1", {**row, "_detail_spec": {}})], stage="ats_board",
+                                  source="lever.co", decision="non_india", now=NOW)
+    append.assert_not_called()
+
+
+def test_after_a_restart_the_durable_table_still_prevents_a_duplicate(spool, monkeypatch):
+    archive.record_raw_jobs([(_raw(), "k1", "stale")], now=NOW)
+    assert archive.flush() == 1
+    monkeypatch.setattr(archive, "_recent", {})          # a new process
+    archive.record_raw_jobs([(_raw(), "k1", "stale")], now=NOW)
+    assert archive.flush() == 0
+    assert len(_records(spool)[1]) == 1
+
+
+def test_a_real_content_change_is_still_archived(spool):
+    archive.record_board_rows([("k1", {"title": "t", "url": "u", "location": "Pune"})],
+                              stage="ats_board", source="x", decision="stale", now=NOW)
+    archive.flush()
+    archive.record_board_rows([("k1", {"title": "t", "url": "u", "location": "Mumbai"})],
+                              stage="ats_board", source="x", decision="stale", now=NOW)
+    assert archive.flush() == 1
+
+
+def test_the_recent_map_is_bounded(spool, monkeypatch):
+    monkeypatch.setattr(Config, "ARCHIVE_RECENT_KEYS", 10)
+    archive.record_board_rows([(f"k{i}", {"title": f"t{i}"}) for i in range(40)],
+                              stage="ats_board", source="x", decision="stale", now=NOW)
+    archive.flush()
+    assert len(archive._recent) == 10
+
+
 def test_archive_cpu_is_counted(spool):
     from src import metrics
     counter = metrics.archive_cpu_seconds.labels("record")

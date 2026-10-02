@@ -715,6 +715,9 @@ class Config:
     # An archived listing is written again only when its content changes or this many days
     # pass, so an open listing is re-snapshotted at most this often, not on every poll.
     ARCHIVE_DEDUP_DAYS = 14
+    # In-process map of recently archived listings (~100 bytes each), so an unchanged row costs
+    # one hash and one lookup instead of JSON + SQLite. The SQLite table stays the authority.
+    ARCHIVE_RECENT_KEYS = 150_000
     # Long free-text fields (descriptions) are cut to this many characters.
     ARCHIVE_MAX_TEXT_CHARS = 20000
     # In-memory buffer size that triggers a write to the local spool file.
