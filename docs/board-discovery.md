@@ -213,7 +213,7 @@ consumes a poll slot and yields nothing.
 | **PeopleStrong** | Livspace | India enterprise |
 | **Skillate** | Livspace | India |
 | **Recruitee** | Livspace | `{slug}.recruitee.com` — verified clean 200/404 on `/api/offers/` |
-| **SAP SuccessFactors** | Wipro | `career{n}.successfactors.eu` |
+| **SAP SuccessFactors** | Wipro, EY, HCLTech | Measured 2026-10-03, deferred: two different products on customer domains. See [platform candidates](./platform-candidates.md). |
 | Personio | (global) | `{slug}.jobs.personio.de` — verified 307 for a fake tenant; large in DE/EU |
 | Teamtailor | — | `{slug}.teamtailor.com` — fake *and* real both return an HTML shell; **needs a real predicate** |
 | BambooHR | — | `{slug}.bamboohr.com/careers/list` 302s to `www` for real *and* fake — **endpoint wrong, needs research** |
