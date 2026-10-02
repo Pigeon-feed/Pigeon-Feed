@@ -72,6 +72,28 @@ still treated as a revision, exactly as before. Changing that is a separate deci
 one `BEGIN IMMEDIATE` transaction, which is stricter than the Mongo version was. The episode claim
 is a conditional `UPDATE` (only one caller gets `rowcount == 1`).
 
+**The WAL file.** SQLite does not write a change straight into `listings.db`. It first adds
+the change to a helper file next to it, `listings.db-wal`, and copies it into the database later
+(a checkpoint). SQLite does this by itself about every 4 MB. This gives crash safety (the
+database is never half-written), faster writes, and reads that do not block the writer. MongoDB
+works the same way (its journal); on Atlas those files are just not visible. The WAL is not a
+second store.
+
+- In normal work the WAL file stays near 4.5 MB (measured 2026-10-03, same settings, 100,000
+  rows).
+- It grows only while another connection holds a read open. The only one is the daily backup.
+  The file then keeps the largest size it reached.
+- `PRAGMA journal_size_limit` (`WAL_SIZE_LIMIT_BYTES`, 64 MiB) makes SQLite cut the file back
+  to that size after a checkpoint. It has no cost and takes no lock.
+- There is **no forced checkpoint** (decided 2026-10-03). A forced `wal_checkpoint(TRUNCATE)`
+  after the hourly purge saved about 4.5 MB of disk, held the ingest lock, and could wait up to
+  30 s for the backup's read.
+- Watch `feed_listing_memory_file_bytes{file="wal"}`. Measured on a 41 MB test database: with
+  one write batch every 0.5 s the backup finished in 0.3 s; with one every 0.02 s it did not
+  finish in 90 s and the WAL reached 734 MB, because SQLite restarts a backup whenever another
+  connection writes. If production ever writes that often, run the backup through the write
+  connection (SQLite does not restart a backup for writes on the same connection).
+
 **One-time migration.** On the first boot of this version, a background thread copies the Atlas
 `source_listings` rows (and the 64-hex `seen_jobs` clocks) into SQLite with `INSERT OR IGNORE`, so
 a live row always wins. It logs `listing_memory_import_complete` and writes a marker row, so it

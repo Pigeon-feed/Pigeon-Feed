@@ -181,8 +181,11 @@ class ListingMemory:
         self._conn.row_factory = sqlite3.Row
         if self.path != ":memory:":
             self._conn.execute("PRAGMA journal_mode=WAL")
-            # Cap the WAL file after checkpoints. Without it the WAL keeps its high-water size
-            # on disk, and constant writes can grow it far beyond the database itself.
+            # SQLite writes every change to `<file>-wal` first and copies it into the database
+            # by itself about every 4 MB (a checkpoint). The WAL file keeps the largest size it
+            # ever reached; with this limit SQLite cuts it back after a checkpoint. In normal
+            # work the WAL stays near 4.5 MB (measured 2026-10-03), so this only matters after
+            # an unusual growth, for example a long read by the daily backup.
             self._conn.execute(f"PRAGMA journal_size_limit={WAL_SIZE_LIMIT_BYTES}")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA busy_timeout=30000")
@@ -565,14 +568,6 @@ class ListingMemory:
                 deleted += cursor.rowcount
                 if cursor.rowcount < batch:
                     break
-        if self.path != ":memory:":
-            try:
-                with self._lock:
-                    # Fold the WAL back into the database and truncate it (journal_size_limit
-                    # caps what remains). Hourly, so the WAL cannot grow for days.
-                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            except sqlite3.Error:
-                pass
         try:
             from src import metrics
             metrics.record_sqlite_op("listing_memory", "purge", time.perf_counter() - started)

@@ -337,16 +337,23 @@ def test_store_operations_are_timed():
     assert counter._value.get() == before + 1
 
 
-# ------------------------------------------------------------------ WAL cap (2026-10-02)
-def test_the_wal_is_capped_and_truncated_by_the_hourly_purge(tmp_path):
-    from src.database.listing_memory import WAL_SIZE_LIMIT_BYTES
-    path = tmp_path / "listings.db"
-    store = ListingMemory(path)
-    assert store._conn.execute("PRAGMA journal_size_limit").fetchone()[0] == WAL_SIZE_LIMIT_BYTES
-    store.classify_listing_stubs([_stub(f"k{n}", fresh=False) for n in range(500)], now=NOW)
+# ------------------------------------------------------------------ WAL size limit
+def test_the_wal_file_is_cut_back_to_the_size_limit_after_a_checkpoint(tmp_path, monkeypatch):
+    """The WAL file keeps the largest size it ever reached. With journal_size_limit SQLite cuts
+    it back after one of its own checkpoints. Nothing forces a checkpoint: the purge does not
+    (it would hold the ingest lock, and wait for the daily backup's read for up to 30 s)."""
+    limit = 32 * 1024
+    monkeypatch.setattr("src.database.listing_memory.WAL_SIZE_LIMIT_BYTES", limit)
+    store = ListingMemory(tmp_path / "listings.db")
+    assert store._conn.execute("PRAGMA journal_size_limit").fetchone()[0] == limit
+    store.classify_listing_stubs([_stub(f"k{n}", fresh=False) for n in range(2000)], now=NOW)
     wal = tmp_path / "listings.db-wal"
-    assert wal.stat().st_size > 0                       # the writes are in the WAL
+    grown = wal.stat().st_size
+    assert grown > limit                                 # the writes are in the WAL
     store.purge_expired(now=NOW)
-    assert wal.stat().st_size == 0                      # folded into the database and truncated
-    assert store.count() == 500                         # nothing lost
+    assert wal.stat().st_size == grown                   # the purge leaves the WAL alone
+    store._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")      # what SQLite does by itself
+    store.classify_listing_stubs([_stub("one-more", fresh=False)], now=NOW)
+    assert wal.stat().st_size <= limit                   # cut back on the next write
+    assert store.count() == 2001                         # nothing lost
     store._conn.close()
