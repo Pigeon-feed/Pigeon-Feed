@@ -103,7 +103,7 @@ def _sample():
 
 
 def _spool_bytes():
-    root = Path(getattr(Config, "ARCHIVE_DIR", "data/archive")) / "pending"
+    root = Path(getattr(Config, "ARCHIVE_DIR", "data/archive"))       # every spool under it
     try:
         return sum(p.stat().st_size for p in root.rglob("*.jsonl.gz"))
     except Exception:

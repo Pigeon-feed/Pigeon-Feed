@@ -200,21 +200,45 @@ brings no rows; those rows were archived when the board last changed.
    checked against the SQLite table `archive_hashes` in one query. Rows that are already stored
    stop here: nothing is serialized and nothing is written for them.
 2. New rows are serialized once and appended, as one gzip member, to
-   `/app/data/archive/pending/<date>/<hour>/<source>.jsonl.gz`. **Only then** are their hashes
+   `/app/data/archive/pending-v2/<date>/<hour>/<source>.jsonl.gz`, where `<hour>` is the first
+   hour of the current file window (see "File windows" below). **Only then** are their hashes
    remembered. So a failed write is retried, not skipped for 14 days. Appended gzip members
    form one valid gzip file. A crash can cut only the last member short.
 3. Nothing waits in memory between calls, so a process crash loses no archived row. The one
    exception: rows whose disk write failed wait in a retry buffer of at most
    `ARCHIVE_RETRY_MAX_MB` (8), and the next archive call or the next upload run writes them.
-4. The `archive_upload` maintenance task (every 5 minutes) uploads every file of a **finished**
-   hour to `archive/v2/dt=<date>/hour=<hour>/<source>.jsonl.gz`, then deletes the local file.
-   The current hour is decided under the same lock the writer uses, so an uploaded file never
-   gains rows later. Object names are deterministic, so a repeated upload overwrites the same
-   object with the same bytes.
+4. The `archive_upload` maintenance task checks every 5 minutes and uploads every file of a
+   **finished** window to `archive/v2/dt=<date>/hour=<hour>/<source>.jsonl.gz`, then deletes
+   the local file. The current window is decided under the same lock the writer uses, so an
+   uploaded file never gains rows later. Object names are deterministic, so a repeated upload
+   overwrites the same object with the same bytes.
 5. If uploads keep failing, files stay on disk and are retried. After
    `ARCHIVE_UPLOAD_ALERT_HOURS` (6) of failures the admins get an alert, and again every 6
    hours. Only above `ARCHIVE_MAX_LOCAL_MB` (2048) are the oldest finished files deleted
    (`archive_spool_dropped` is logged), so the archive can never fill the disk.
+
+### File windows: three files per source per day
+
+Decided by the founder on 2026-10-03. A UTC day is cut into windows of `ARCHIVE_FILE_HOURS`
+(8): 00:00-08:00, 08:00-16:00 and 16:00-24:00 UTC (05:30, 13:30 and 21:30 IST). Each source
+has **one file per window**. The file is uploaded within 5 minutes after its window ends.
+
+| | Hourly files (before) | 8-hour files (now) |
+|---|---|---|
+| Files per source per day | 24 | 3 |
+| Uploads per month (about 15 sources) | about 10,000 | about 1,400 |
+| Longest time a row waits on the server's disk | 1 hour | 8 hours |
+
+- Fewer, larger files compress better and are easier to read later. The OCI Always Free tier
+  allows 50,000 API requests per month.
+- The cost: if the server's disk were lost, up to 8 hours of archive rows would be lost with
+  it (before: up to 1 hour). A restart or a crash loses nothing, because the rows are on disk.
+- In the object name, `hour=` is the **first hour of the window** (`00`, `08` or `16`).
+- `ARCHIVE_FILE_HOURS` may be 1, 2, 3, 4, 6, 8, 12 or 24. Another value is treated as 8. `12`
+  gives two files per day.
+- A file larger than 8 MiB is uploaded from disk, not read into memory (the server has 1 GB).
+- At the version 2 deploy, the old hourly spool (`pending/`) still holds version 1 files. They
+  are uploaded once under `archive/v1/` and the folder is removed.
 
 **Failure handling (guardrail 2, fail-open).** An archive error never costs the pipeline a job
 and never raises into a fetcher.
@@ -243,11 +267,13 @@ Metrics: `feed_archive_rows_total{stage,outcome}` (`written`, `duplicate`, `erro
 **Upload details (OCI SDK docs and SDK 2.174 source).**
 - Instance Principals, the same as the Vault load. One client per process: the signer refreshes
   its own token. After a 401 or 403 the client is rebuilt on the next call.
-- Files up to 64 MiB (every archive file) go up as bytes with `content_md5`. The service rejects
-  a corrupted body. `PutObject` uses the SDK's `DEFAULT_RETRY_STRATEGY` (8 attempts, exponential
-  backoff) when no strategy is given. A bytes body is safe to resend.
-- Larger files (the listing-memory backup) use `UploadManager`, which switches to multipart above
-  128 MiB, one part at a time (no parallel parts on one OCPU).
+- Files up to 8 MiB go up as bytes with `content_md5`. The service rejects a corrupted body.
+  `PutObject` uses the SDK's `DEFAULT_RETRY_STRATEGY` (8 attempts, exponential backoff) when no
+  strategy is given. A bytes body is safe to resend.
+- Larger files (a busy source's 8-hour file, the listing-memory backup) use `UploadManager`,
+  which reads the file from disk instead of holding it in memory; the SDK rewinds the file for
+  a retry. Above 128 MiB it switches to multipart, one part at a time (no parallel parts on one
+  OCPU).
 
 **Listing-memory backup.** Switch `LISTING_BACKUP_ENABLED` (default ON; skipped in development
 mode). Once a day it copies
@@ -289,7 +315,8 @@ SELECT fetched_at, board, item->>'title' AS title
 FROM read_json('archive/v2/**/lever.co.jsonl.gz', hive_partitioning = true);
 ```
 
-`hive_partitioning` turns `dt=` and `hour=` in the path into columns. Files under `archive/v1/`
+`hive_partitioning` turns `dt=` and `hour=` in the path into columns (`hour` is the first hour
+of an 8-hour window; the exact fetch time is in each record's `fetched_at`). Files under `archive/v1/`
 (2026-09-30 to the version 2 deploy) have the old record: `decision`, `listing_key` and a
 normalized `job` instead of `item`.
 

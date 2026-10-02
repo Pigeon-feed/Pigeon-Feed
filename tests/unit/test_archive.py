@@ -1,9 +1,11 @@
-"""Listing archive (ARCHIVE_ENABLED): the one hash rule, the spool, upload, caps, fail-open.
+"""Listing archive (ARCHIVE_ENABLED): the one hash rule, the spool, file windows, upload, caps,
+fail-open.
 
 The per-source hooks (that every fetched row reaches the archive BEFORE any filter) are tested
 next to each source, in tests/unit/sources/ and tests/unit/discovery/.
 """
 import gzip
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -285,29 +287,30 @@ def _storage(mocker, fail=False):
     return storage
 
 
-def test_only_finished_hours_are_uploaded_then_deleted(spool, mocker):
+def test_only_finished_windows_are_uploaded_then_deleted(spool, mocker):
+    """NOW is 06:00, inside the 00-08 window; the 16-24 window of the day before is finished."""
     storage = _storage(mocker)
-    old = _spool_file(spool, "2026-09-30", "04")
-    current = _spool_file(spool, "2026-09-30", "06")
+    old = _spool_file(spool, "2026-09-29", "16")
+    current = _spool_file(spool, "2026-09-30", "00")
     assert archive.upload_closed_files(now=NOW + timedelta(minutes=5)) is True
     assert [u[0] for u in storage.uploaded] == [
-        "archive/v2/dt=2026-09-30/hour=04/lever.co.jsonl.gz"]
+        "archive/v2/dt=2026-09-29/hour=16/lever.co.jsonl.gz"]
     assert storage.uploaded[0][2]["content_type"] == "application/gzip"
     assert storage.uploaded[0][2]["metadata"]["record-version"] == 2
     assert not old.exists() and current.exists()
-    assert not (spool.root / "2026-09-30" / "04").exists()        # empty folders removed
+    assert not (spool.root / "2026-09-29").exists()               # empty folders removed
 
 
 def test_a_failed_upload_keeps_the_file_and_reports_failure(spool, mocker):
     _storage(mocker, fail=True)
-    old = _spool_file(spool, "2026-09-30", "04")
+    old = _spool_file(spool, "2026-09-29", "16")
     assert archive.upload_closed_files(now=NOW) is False
     assert old.exists()
 
 
 def test_without_a_bucket_files_wait_on_disk(spool, mocker):
     mocker.patch("src.object_storage.configured", return_value=False)
-    old = _spool_file(spool, "2026-09-30", "04")
+    old = _spool_file(spool, "2026-09-29", "16")
     assert archive.upload_closed_files(now=NOW) is True
     assert old.exists()
 
@@ -315,9 +318,9 @@ def test_without_a_bucket_files_wait_on_disk(spool, mocker):
 def test_the_local_cap_deletes_the_oldest_finished_files_first(spool, mocker, monkeypatch):
     mocker.patch("src.object_storage.configured", return_value=False)
     monkeypatch.setattr(Config, "ARCHIVE_MAX_LOCAL_MB", 1)
-    oldest = _spool_file(spool, "2026-09-30", "01", size=700_000)
-    middle = _spool_file(spool, "2026-09-30", "02", size=700_000)
-    current = _spool_file(spool, "2026-09-30", "06", size=700_000)
+    oldest = _spool_file(spool, "2026-09-29", "08", size=700_000)
+    middle = _spool_file(spool, "2026-09-29", "16", size=700_000)
+    current = _spool_file(spool, "2026-09-30", "00", size=700_000)
     assert archive.upload_closed_files(now=NOW) is False          # reported, not silent
     assert not oldest.exists() and middle.exists() and current.exists()
 
@@ -327,7 +330,7 @@ def test_admins_are_alerted_when_uploads_fail_for_hours(spool, mocker):
     it hours before that, once per ARCHIVE_UPLOAD_ALERT_HOURS, and not on a single failure."""
     alert = mocker.patch("src.notifier.admin_alerts.try_admin_alert")
     storage = _storage(mocker, fail=True)
-    _spool_file(spool, "2026-09-30", "04")
+    _spool_file(spool, "2026-09-29", "16")
     hours = Config.ARCHIVE_UPLOAD_ALERT_HOURS
     archive.upload_closed_files(now=NOW)
     archive.upload_closed_files(now=NOW + timedelta(hours=hours - 1))
@@ -344,6 +347,63 @@ def test_admins_are_alerted_when_uploads_fail_for_hours(spool, mocker):
     storage.fail = False
     assert archive.upload_closed_files(now=NOW + timedelta(hours=3 * hours)) is True
     assert archive._upload_failing_since is None                  # recovered: the clock resets
+
+
+
+# ------------------------------------------------------------------ file windows (three a day)
+def _at(hour, minute=0):
+    return datetime(2026, 9, 30, hour, minute, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize("clock,folder", [
+    ((0, 0), "00"), ((7, 59), "00"), ((8, 0), "08"), ((15, 59), "08"), ((16, 0), "16"),
+    ((23, 59), "16")])
+def test_a_source_has_one_file_per_eight_hour_window(spool, monkeypatch, clock, folder):
+    monkeypatch.setattr(archive, "_utcnow", lambda: _at(*clock))
+    _record([(JOB, FIELDS)])
+    assert [path.relative_to(spool.root).as_posix() for path in spool.files()] == [
+        f"2026-09-30/{folder}/lever.co.jsonl.gz"]
+
+
+def test_a_file_is_uploaded_only_after_its_window_has_ended(spool, mocker, monkeypatch):
+    storage = _storage(mocker)
+    clock = [_at(1)]
+    monkeypatch.setattr(archive, "_utcnow", lambda: clock[0])
+    _record([(JOB, FIELDS)])
+    clock[0] = _at(7, 55)
+    _record([({**JOB, "id": "2"}, {**FIELDS, "title": "Data Engineer"})])
+    assert archive.upload_closed_files() is True and storage.uploaded == []
+    clock[0] = _at(8, 1)
+    _record([({**JOB, "id": "3"}, {**FIELDS, "title": "Designer"})])   # the next window's file
+    assert archive.upload_closed_files() is True
+    assert [upload[0] for upload in storage.uploaded] == [
+        "archive/v2/dt=2026-09-30/hour=00/lever.co.jsonl.gz"]
+    sent = [json.loads(line)["item"]["id"] for line in storage.uploaded[0][1].splitlines()]
+    assert sent == ["1", "2"]                                    # the whole window in one file
+    assert [row["item"]["id"] for row in spool.rows()] == ["3"]  # still open, still on disk
+
+
+@pytest.mark.parametrize("hours,folders", [
+    (12, ["00", "12"]), (24, ["00", "00"]), (1, ["07", "13"]),
+    (5, ["00", "08"])])                       # 5 does not cut a day evenly: treated as 8
+def test_the_window_length_is_a_config_value(monkeypatch, hours, folders):
+    monkeypatch.setattr(Config, "ARCHIVE_FILE_HOURS", hours, raising=False)
+    assert [archive._window(_at(7, 30))[1], archive._window(_at(13, 30))[1]] == folders
+
+
+def test_files_left_by_archive_version_1_go_up_once_under_their_own_prefix(spool, mocker):
+    """At the deploy the old hourly spool still holds files with version 1 records. They must
+    not land under archive/v2, and the old folder must not stay on the disk for ever."""
+    storage = _storage(mocker)
+    old_root = spool.root.parent / "pending"
+    folder = old_root / "2026-09-30" / "05"
+    folder.mkdir(parents=True)
+    (folder / "lever.co.jsonl.gz").write_bytes(gzip.compress(b'{"v":1}\n'))
+    assert archive.upload_closed_files(now=NOW) is True
+    assert [(upload[0], upload[2]["metadata"]["record-version"])
+            for upload in storage.uploaded] == [
+        ("archive/v1/dt=2026-09-30/hour=05/lever.co.jsonl.gz", 1)]
+    assert not old_root.exists()
 
 
 def test_backup_uploads_a_gzip_copy_of_the_listing_memory(spool, mocker, mock_db,

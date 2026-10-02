@@ -179,7 +179,7 @@ def archive_spool(tmp_path, monkeypatch, mock_db):
     for name, value in (("_retry", []), ("_retry_bytes", 0), ("_error_logged", False),
                         ("_upload_failing_since", None), ("_upload_alerted_at", None)):
         monkeypatch.setattr(archive, name, value)
-    return _ArchiveSpool(tmp_path / "archive" / "pending")
+    return _ArchiveSpool(tmp_path / "archive" / "pending-v2")
 
 
 def set_listing_rows(db, _key=None, **values):

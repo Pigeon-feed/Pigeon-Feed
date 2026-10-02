@@ -12,12 +12,14 @@ lost response overwrites its own object, and multipart uploads need both.)
 Choices, from the OCI SDK and Object Storage docs:
   * One client for the process. The instance-principal signer refreshes its own security token,
     so it is built once and reused; a failed build is retried on the next call.
-  * Small files (everything the archive writes) go up as bytes with `content_md5`. Bytes make the
-    SDK's default retry (DEFAULT_RETRY_STRATEGY: 8 attempts, exponential backoff, applied to
-    PutObject when no strategy is given) safe to repeat, and the MD5 makes the service reject a
-    corrupted body instead of storing it.
-  * Files above MULTIPART_THRESHOLD_BYTES (the SQLite backup) use UploadManager, which switches
-    to multipart and uploads one part at a time (one OCPU: no parallel parts).
+  * Small files go up as bytes with `content_md5`. Bytes make the SDK's default retry
+    (DEFAULT_RETRY_STRATEGY: 8 attempts, exponential backoff, applied to PutObject when no
+    strategy is given) safe to repeat, and the MD5 makes the service reject a corrupted body
+    instead of storing it.
+  * Files above MULTIPART_THRESHOLD_BYTES (a busy source's 8-hour archive file, the SQLite
+    backup) use UploadManager, which reads the file from disk instead of holding it in memory
+    (the server has 1 GB of RAM). The SDK rewinds the file for a retry. Above 128 MiB it
+    switches to multipart and uploads one part at a time (one OCPU: no parallel parts).
   * Object names are deterministic, so a retried upload overwrites the same object -- an
     upload is idempotent and a crash between "uploaded" and "deleted locally" is harmless.
 
@@ -32,7 +34,7 @@ import threading
 
 from src.config import Config, logger
 
-MULTIPART_THRESHOLD_BYTES = 64 * 1024 * 1024
+MULTIPART_THRESHOLD_BYTES = 8 * 1024 * 1024       # the largest file read whole into memory
 _TIMEOUT = (10.0, 120.0)            # (connect, read) seconds
 
 _lock = threading.Lock()

@@ -38,19 +38,28 @@ Flow (every step fail-open, guardrail 2 -- the archive can never cost the pipeli
   1. `Batch.add` hashes the fields; every 50 rows, and when the batch closes, the hashes are
      checked against the SQLite `archive_hashes` table in one query.
   2. Rows not stored before are serialized ONCE and appended, as one gzip member, to
-     `<ARCHIVE_DIR>/pending/<date>/<hour>/<source>.jsonl.gz`. Only after the write succeeds are
-     their hashes remembered. Nothing waits in memory between calls, so a process crash cannot
+     `<ARCHIVE_DIR>/pending-v2/<date>/<hour>/<source>.jsonl.gz`, where <hour> is the first hour
+     of the current file window (see below). Only after the write succeeds are their hashes
+     remembered. Nothing waits in memory between calls, so a process crash cannot
      lose archived rows. If the write fails, the rows wait in a small retry buffer.
      If the hash table cannot be read, the rows are written anyway: a duplicate is better than
      a lost row.
-  3. `upload_closed_files` (maintenance, every 5 minutes) uploads every file of a finished hour
-     to `<ARCHIVE_PREFIX>/dt=<date>/hour=<hour>/<source>.jsonl.gz` and deletes it locally. If
-     uploads fail for hours an admin alert is sent; only above ARCHIVE_MAX_LOCAL_MB are the
-     oldest finished files deleted, so the archive can never fill the disk.
+  3. `upload_closed_files` (maintenance, every 5 minutes) uploads every file of a finished
+     window to `<ARCHIVE_PREFIX>/dt=<date>/hour=<hour>/<source>.jsonl.gz` and deletes it
+     locally. If uploads fail for hours an admin alert is sent; only above ARCHIVE_MAX_LOCAL_MB
+     are the oldest finished files deleted, so the archive can never fill the disk.
+
+File windows: a UTC day is cut into equal windows of ARCHIVE_FILE_HOURS (8: 00-08, 08-16,
+16-24), and each source has ONE file per window -- three uploads per source per day instead of
+24. Fewer, larger files compress better, are easier to read later, and use fewer of the free
+tier's API requests. The cost is that rows wait on the server's disk for up to one window.
 
 Concatenated gzip members are one valid gzip file, so a cut-short write damages at most the
-last member. The file for an hour is only written while that hour is current, and the hour is
+last member. A window's file is only written while that window is current, and the window is
 decided under the lock the uploader takes, so an uploaded file never gains rows afterwards.
+
+Files left by archive version 1 (hourly, in `pending/`) are uploaded once under `archive/v1`,
+so the two record formats never share a file or a prefix.
 
 Record (version 2), one JSON line:
     {"v": 2, "fetched_at": ISO-8601, "source": board domain, "board": board id or null,
@@ -200,7 +209,7 @@ def batch(source, *, board=None, company=None, kind="list", now=None):
     """Open a batch for the rows of one response. A no-op object when the archive is off."""
     if not enabled():
         return _NO_BATCH
-    return Batch(source, board, company, kind, now or datetime.now(timezone.utc))
+    return Batch(source, board, company, kind, now or _utcnow())
 
 
 def record(source, rows, *, fields=None, board=None, company=None, kind="list", now=None):
@@ -306,8 +315,29 @@ def _remember(hashes, now):
 
 
 # ---------------------------------------------------------------------------------- spool
+_WINDOW_HOURS = (1, 2, 3, 4, 6, 8, 12, 24)      # values that cut a day into equal windows
+_V1_PREFIX = "archive/v1"
+
+
+def _utcnow():
+    return datetime.now(timezone.utc)
+
+
 def _pending_root() -> Path:
+    return Path(getattr(Config, "ARCHIVE_DIR", "data/archive")) / "pending-v2"
+
+
+def _v1_root() -> Path:
+    """Spool of archive version 1. Nothing writes here any more; it is emptied by one upload."""
     return Path(getattr(Config, "ARCHIVE_DIR", "data/archive")) / "pending"
+
+
+def _window(now):
+    """The file window `now` (UTC) falls in, as the folder names (date, first hour)."""
+    hours = getattr(Config, "ARCHIVE_FILE_HOURS", 8)
+    if hours not in _WINDOW_HOURS:
+        hours = 8
+    return now.strftime("%Y-%m-%d"), f"{now.hour - now.hour % hours:02d}"
 
 
 def _safe(name) -> str:
@@ -315,11 +345,11 @@ def _safe(name) -> str:
 
 
 def _write(source, lines):
-    """Append one gzip member to the current hour's file for this source. Raises on failure."""
+    """Append one gzip member to the current window's file for this source. Raises on failure."""
     packed = gzip.compress(b"".join(lines), compresslevel=6)
     with _write_lock:
-        current = datetime.now(timezone.utc)
-        folder = _pending_root() / current.strftime("%Y-%m-%d") / current.strftime("%H")
+        day, hour = _window(_utcnow())
+        folder = _pending_root() / day / hour
         folder.mkdir(parents=True, exist_ok=True)
         with open(folder / f"{_safe(source)}.jsonl.gz", "ab") as handle:
             handle.write(packed)
@@ -363,26 +393,36 @@ def flush(*, now=None):
                 _retry[:0] = rest
                 _retry_bytes += sum(item[3] for item in rest)
             break
-        _remember(hashes, now or datetime.now(timezone.utc))
+        _remember(hashes, now or _utcnow())
         _count("write", "written", len(lines))
         written += len(lines)
     return written
 
 
-def _closed_files(now):
-    """Spool files of finished hours, oldest first, as (path, date, hour)."""
-    root = _pending_root()
+def _closed_files(root, current):
+    """Spool files of finished windows under `root`, oldest first, as (path, date, hour).
+
+    `current` is the (date, hour) window still being written; None means every file is finished.
+    """
     if not root.exists():
         return []
-    current = (now.strftime("%Y-%m-%d"), now.strftime("%H"))
     found = []
     for day in sorted(p for p in root.iterdir() if p.is_dir()):
         for hour in sorted(p for p in day.iterdir() if p.is_dir()):
-            if (day.name, hour.name) >= current:
+            if current is not None and (day.name, hour.name) >= current:
                 continue
             for path in sorted(hour.glob("*.jsonl.gz")):
                 found.append((path, day.name, hour.name))
     return found
+
+
+def _finished(now):
+    """Every spool file ready for upload, oldest first: (path, date, hour, prefix, version)."""
+    prefix = str(getattr(Config, "ARCHIVE_PREFIX", "archive/v2")).strip("/")
+    return ([(path, day, hour, _V1_PREFIX, 1)
+             for path, day, hour in _closed_files(_v1_root(), None)]
+            + [(path, day, hour, prefix, RECORD_VERSION)
+               for path, day, hour in _closed_files(_pending_root(), _window(now))])
 
 
 def _remove_empty_dirs(root):
@@ -425,7 +465,7 @@ def _note_upload_health(failed, now, waiting_bytes):
 
 
 def upload_closed_files(*, now=None, max_files=100):
-    """Upload finished hours, then enforce the local size cap. Maintenance entry point.
+    """Upload finished windows, then enforce the local size cap. Maintenance entry point.
 
     Returns False only when something failed, so the maintenance lane records it; files that
     failed stay on disk and are retried on the next run.
@@ -433,18 +473,17 @@ def upload_closed_files(*, now=None, max_files=100):
     from src import metrics, object_storage
     flush()
     with _write_lock:
-        now = now or datetime.now(timezone.utc)   # decided under the writer's lock (see module doc)
-        closed = _closed_files(now)
+        now = now or _utcnow()            # decided under the writer's lock (see module doc)
+        closed = _finished(now)
     ok = True
     uploaded = 0
     if closed and object_storage.configured():
-        prefix = str(getattr(Config, "ARCHIVE_PREFIX", "archive/v2")).strip("/")
-        for path, day, hour in closed[:max_files]:
+        for path, day, hour, prefix, version in closed[:max_files]:
             name = f"{prefix}/dt={day}/hour={hour}/{path.name}"
             try:
                 object_storage.upload_file(
                     path, name, content_type="application/gzip",
-                    metadata={"record-version": RECORD_VERSION, "format": "jsonl+gzip"})
+                    metadata={"record-version": version, "format": "jsonl+gzip"})
             except Exception as exc:
                 ok = False
                 metrics.archive_files.labels("failed").inc()
@@ -456,13 +495,13 @@ def upload_closed_files(*, now=None, max_files=100):
             path.unlink(missing_ok=True)
             uploaded += 1
             metrics.archive_files.labels("uploaded").inc()
-    # Size cap on what is left (finished hours only; the current hour is still being written).
-    remaining = _closed_files(now)
-    total = sum(p.stat().st_size for p, _, _ in remaining if p.exists())
+    # Size cap on what is left (finished windows only; the current one is still being written).
+    remaining = [entry[0] for entry in _finished(now)]
+    total = sum(p.stat().st_size for p in remaining if p.exists())
     _note_upload_health(not ok, now, total)
     cap = int(float(getattr(Config, "ARCHIVE_MAX_LOCAL_MB", 2048)) * 1024 * 1024)
     dropped = 0
-    for path, _, _ in remaining:
+    for path in remaining:
         if total <= cap:
             break
         size = path.stat().st_size
@@ -476,11 +515,14 @@ def upload_closed_files(*, now=None, max_files=100):
             "event": "archive_spool_dropped", "service": "Archive", "files": dropped,
             "cap_mb": getattr(Config, "ARCHIVE_MAX_LOCAL_MB", 2048)})
     try:
-        root = _pending_root()
-        if root.exists():
-            _remove_empty_dirs(root)
-            metrics.archive_local_bytes.set(
-                sum(p.stat().st_size for p in root.rglob("*.jsonl.gz")))
+        waiting = 0
+        for root in (_v1_root(), _pending_root()):
+            if root.exists():
+                _remove_empty_dirs(root)
+                waiting += sum(p.stat().st_size for p in root.rglob("*.jsonl.gz"))
+        if _v1_root().exists() and not any(_v1_root().iterdir()):
+            _v1_root().rmdir()              # the version 1 spool is gone for good
+        metrics.archive_local_bytes.set(waiting)
     except Exception:
         pass
     if uploaded:
@@ -495,7 +537,7 @@ def backup_listing_memory(*, now=None):
     from src.database.db import Database
     if os.getenv("DEVELOPMENT_MODE") == "1":
         return True          # development never talks to Object Storage; nothing to back up
-    now = now or datetime.now(timezone.utc)
+    now = now or _utcnow()
     store = Database().listings
     folder = Path(getattr(Config, "ARCHIVE_DIR", "data/archive")) / "backup"
     folder.mkdir(parents=True, exist_ok=True)

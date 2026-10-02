@@ -684,6 +684,13 @@ Workday listings waiting for a detail page, rows with blank fields, and the RSS 
    could not be kept accurate. Ids and URLs are not in the hash.
 4. Rows whose disk write failed wait in a bounded retry buffer; an admin alert fires after 6
    hours of failed uploads; the spool cap is 2 GB (was 512 MB).
+5. **File windows (founder, 2026-10-03):** one file per source per 8 hours instead of per hour
+   (`ARCHIVE_FILE_HOURS`). About 1,400 uploads per month instead of about 10,000, and larger
+   files. Rows wait on the server's disk for up to 8 hours. Files above 8 MiB are uploaded
+   from disk, not from memory. Leftover version 1 spool files go up once under `archive/v1/`.
+6. **WAL (founder, 2026-10-03):** keep `journal_size_limit` (64 MiB), no forced checkpoint. The
+   WAL stays near 4.5 MB in normal work; a forced hourly checkpoint held the ingest lock and
+   could wait up to 30 s for the daily backup's read.
 
 **Measured:** hashing costs 61 microseconds per row (about 61 s of CPU per million rows per day).
 The content-only hash merges about 1% of list rows (same company, title and location, different

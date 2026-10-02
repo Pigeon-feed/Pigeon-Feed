@@ -716,6 +716,10 @@ class Config:
     # remembered this long. While it is remembered the same content is not stored again; after
     # that it is stored again the next time it is fetched. Nothing else is tracked.
     ARCHIVE_DEDUP_DAYS = 14
+    # One file per source per window of this many hours (UTC, from 00:00). 8 = three files per
+    # source per day. Must cut a day into equal parts (1, 2, 3, 4, 6, 8, 12 or 24); another
+    # value is treated as 8. Rows wait on the server's disk for up to one window before upload.
+    ARCHIVE_FILE_HOURS = 8
     # Rows whose spool write failed (full disk, I/O error) wait in memory up to this size.
     ARCHIVE_RETRY_MAX_MB = 8
     # After this many hours of failed uploads the admins are alerted, long before the cap below.
