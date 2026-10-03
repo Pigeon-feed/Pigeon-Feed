@@ -127,10 +127,17 @@ def test_an_india_row_with_no_list_date_buys_one_detail_request(registry, monkey
         "SELECT india_count, fetch_outcome FROM ats_boards").fetchone()) == (4, "changed")
 
 
+def _posted_today():
+    """iCIMS writes a US date as 04:00 UTC. Before 04:00 UTC "today at 04:00" is still in
+    the future and is rightly refused, so the most recent date that has already begun is
+    used: today after 04:00 UTC, yesterday before it."""
+    return (datetime.now(timezone.utc) - timedelta(hours=4)).strftime("%Y-%m-%dT04:00:00.000Z")
+
+
 def test_the_request_is_not_bought_again_on_the_next_visit(registry, monkeypatch):
     from src.registry import detail_work
 
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%dT04:00:00.000Z")
+    today = _posted_today()
     calls = _serve(monkeypatch, [_listing([_card("1", "APJ-IN-TG-Hyderabad")])],
                    {"1": _job_page(today)})
     _run_scan(registry)
@@ -150,7 +157,7 @@ def test_the_job_page_date_decides_freshness(registry, monkeypatch):
     from src.pipeline.location_contract import parse_location
     from src.registry import detail_work
 
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%dT04:00:00.000Z")
+    today = _posted_today()
     old = (datetime.now(timezone.utc) - timedelta(days=40)).strftime("%Y-%m-%dT04:00:00.000Z")
     _serve(monkeypatch, [_listing([_card("1", "APJ-IN-TG-Hyderabad"),
                                    _card("2", "APJ-IN-TG-Hyderabad")])],
