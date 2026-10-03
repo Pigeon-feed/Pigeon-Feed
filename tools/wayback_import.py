@@ -76,6 +76,9 @@ PLATFORMS = {
     "zr": {"mode": "domain", "domain": "zohorecruit.com"},
     "gt": {"mode": "domain", "domain": "greythr.com"},
     "ic": {"mode": "domain", "domain": "icims.com"},     # 1,691 CDX pages on 2026-10-03
+    # Trakstar Hire was RecruiterBox; `{slug}.recruiterbox.com` still redirects to the same
+    # slug. 21 CDX pages under the new name and 40 under the old one on 2026-10-03.
+    "tk": {"mode": "domain", "domain": "hire.trakstar.com", "also": ["recruiterbox.com"]},
 }
 
 # shared with tools/cc_duckdb_import.py -- route segments and infra subdomains are not tenants
@@ -90,6 +93,11 @@ _INFRA = {
 }
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9._-]{1,62}$")
 _BAD_SUFFIX = (".xml", ".json", ".txt", ".ico", ".png", ".jpg", ".css", ".js", ".gif", ".svg")
+
+
+def _domains(cfg):
+    """The domain of a `domain`-mode platform, then any former domain of the same vendor."""
+    return [cfg["domain"]] + list(cfg.get("also") or [])
 
 
 def clean(slug):
@@ -149,7 +157,8 @@ def extract(code, text, query_mode=False):
     if cfg["mode"] == "path":
         pats = [re.compile(rf"^https?://{re.escape(h)}/([^/?#\s]+)", re.I) for h in cfg["hosts"]]
     else:
-        pats = [re.compile(rf"^https?://([a-z0-9][a-z0-9-]{{1,62}})\.{re.escape(cfg['domain'])}", re.I)]
+        pats = [re.compile(rf"^https?://([a-z0-9][a-z0-9-]{{1,62}})\.{re.escape(domain)}", re.I)
+                for domain in _domains(cfg)]
     for line in text.splitlines():
         line = line.strip()
         if not line:
@@ -193,7 +202,7 @@ class Store:
 
 def harvest(code, store, max_pages=0, delay=1.0, verbose=True):
     cfg = PLATFORMS[code]
-    targets = cfg["hosts"] if cfg["mode"] == "path" else [cfg["domain"]]
+    targets = cfg["hosts"] if cfg["mode"] == "path" else _domains(cfg)
     if code in QUERY_SLUG:
         targets = targets + [QUERY_SLUG[code][0]]
     for target in targets:
@@ -240,7 +249,7 @@ def main():
         grand = 0
         for c in codes:
             cfg = PLATFORMS[c]
-            for t in (cfg["hosts"] if cfg["mode"] == "path" else [cfg["domain"]]):
+            for t in (cfg["hosts"] if cfg["mode"] == "path" else _domains(cfg)):
                 n = num_pages(t, cfg["mode"])
                 grand += n
                 print(f"  {c:<4} {t:<32} {n:>5} pages  (~{n*3000:,} archived urls)")

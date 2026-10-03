@@ -56,6 +56,10 @@ SAMPLES = {
            "worleyparsons/ext",        # no date column: the date is on the job page
            "cu/2",                     # no India facet value: read unscoped -> NO-INDIA
            "schneider/1"],             # no location column and no date column
+    "tk": ["whatfix101",               # India rows; country NAME in the feed
+           "exotel",                   # 5 of 31 rows have no country: the city text decides
+           "adidevtechnologies",       # 133 rows in one feed (the page shows 100): NO-INDIA
+           "browserstack"],            # an account left open since 2014: NO-FRESH
 }
 
 

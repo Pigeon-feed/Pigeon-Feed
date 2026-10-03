@@ -3,7 +3,7 @@ ATS source — the per-board fetch layer for the ATS adapter (adapters/ats.py).
 
 Pulls jobs DIRECTLY from public ATS job-board JSON APIs (Greenhouse / Lever / Ashby /
 SmartRecruiters / Workable / Breezy / Keka / Zoho / greytHR / Zappyhire / Oracle Recruiting
-Cloud / iCIMS / Taleo). Every posting has a stable ATS id, so dedup is free (job _id = md5(url)).
+Cloud / iCIMS / Taleo / Trakstar Hire). Every posting has a stable ATS id, so dedup is free (job _id = md5(url)).
 
 Board DISCOVERY is no longer done here (Common Crawl + OSS-repo enumeration retired):
 boards are seeded externally by BigQuery into the Mongo catalog (`ats_boards`) and served
@@ -22,6 +22,7 @@ import threading
 import urllib.parse
 import urllib.request
 import urllib.error
+import xml.etree.ElementTree as ElementTree
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -153,24 +154,25 @@ def _get_text_with_etag(url, timeout=20, etag=None):
         return None, etag, "failed", "transient", None
 
 
-def _post_json_typed(url, payload, *, headers=None, timeout=20):
-    """POST a JSON body. Returns (data, outcome, failure_kind, retry_after_at), with the same
-    failure classes as `_get_text_with_etag`, for a vendor whose listing is a POST."""
+def _send_typed(url, *, data=None, headers=None, timeout=20):
+    """One request through the dispatcher's gate. Returns (text, outcome, failure_kind,
+    retry_after_at), with the failure classes of `_get_text_with_etag`. A body over the
+    response limit or over the unit's decoded-byte budget is `capacity`: our own limit, not
+    a broken vendor answer."""
     try:
-        from src.dispatch.request_gate import before_request
+        from src.dispatch.request_gate import DecodedBudgetExceeded, before_request
         before_request()
-        sent = {"User-Agent": UA, "Content-Type": "application/json"}
+        sent = {"User-Agent": UA}
         sent.update(headers or {})
-        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
-                                     headers=sent, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout, context=_CTX) as r:
-            if r.status != 200:
-                return None, "failed", "transient", None
-            body = _read_bounded(r).decode("utf-8", "replace")
-            try:
-                return json.loads(body), "changed", None, None
-            except Exception:
-                return None, "failed", "schema", None
+        req = urllib.request.Request(url, data=data, headers=sent,
+                                     method="GET" if data is None else "POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=_CTX) as r:
+                if r.status != 200:
+                    return None, "failed", "transient", None
+                return _read_bounded(r).decode("utf-8", "replace"), "changed", None, None
+        except DecodedBudgetExceeded:
+            return None, "failed", "capacity", None
     except urllib.error.HTTPError as e:
         if e.code == 429:
             return None, "failed", "rate_limited", _retry_after(e.headers.get("Retry-After"))
@@ -181,9 +183,30 @@ def _post_json_typed(url, payload, *, headers=None, timeout=20):
         return None, "failed", "transient", None
     except ValueError as error:
         return None, "failed", (
-            "response_too_large" if "response_too_large" in str(error) else "schema"), None
+            "capacity" if "response_too_large" in str(error) else "schema"), None
     except Exception:
         return None, "failed", "transient", None
+
+
+def _get_text_typed(url, *, headers=None, timeout=20):
+    """GET a text body (XML, HTML, or JSON that needs its own decoding). Returns (text,
+    outcome, failure_kind, retry_after_at); see `_send_typed`."""
+    return _send_typed(url, headers=headers, timeout=timeout)
+
+
+def _post_json_typed(url, payload, *, headers=None, timeout=20):
+    """POST a JSON body. Returns (data, outcome, failure_kind, retry_after_at), with the same
+    failure classes as `_get_text_with_etag`, for a vendor whose listing is a POST."""
+    sent = {"Content-Type": "application/json"}
+    sent.update(headers or {})
+    text, outcome, kind, retry_at = _send_typed(
+        url, data=json.dumps(payload).encode("utf-8"), headers=sent, timeout=timeout)
+    if outcome != "changed":
+        return None, outcome, kind, retry_at
+    try:
+        return json.loads(text), "changed", None, None
+    except Exception:
+        return None, "failed", "schema", None
 
 
 def _stream_json_array_with_etag(url, array_key, *, timeout=20, etag=None,
@@ -1908,16 +1931,106 @@ def _taleo_detail(spec):
     return update, "complete"
 
 
+_TRAKSTAR_NS = "{https://recruiterbox.com/rss/job/}"
+_TRAKSTAR_JOB_CODE = re.compile(r"/jobs/([A-Za-z0-9]+)")
+_TRAKSTAR_PUB_DATE = re.compile(r"(\d{1,2} [A-Z][a-z]{2} \d{4})")
+
+
+def fetch_trakstar(slug, etag=None):
+    """Trakstar Hire, formerly RecruiterBox. `slug` is the tenant label of
+    `{slug}.hire.trakstar.com` (`whatfix101`, `exotel`).
+
+    Measured 2026-10-03. The listing is the tenant's RSS feed, `/jobfeeds/{slug}`, which the
+    careers page links as "Jobs RSS Feed":
+
+    * IT IS THE WHOLE BOARD IN ONE REQUEST. Adidev's feed has 133 items and its page states
+      "133 Openings"; the careers page itself shows 100 even with `?limit=500`.
+    * IT HAS THE POSTING DATE. `pubDate` equals the job page's JSON-LD `datePosted` on every
+      job compared. It is always midnight `+0530`, also for a New York company, so the date
+      as written is an India calendar date; it is read as written (day precision).
+    * IT HAS THE PLACE AND THE DESCRIPTION. `job:locationCity`, `job:locationState` and
+      `job:locationCountry` (a country NAME, empty on 1 to 10 rows per tenant, where the city
+      text decides), and the full description HTML. No detail request is needed.
+    * NO CONDITIONAL REQUESTS. A `Last-Modified` header is sent, and `If-Modified-Since` with
+      that value gets a full `200`.
+    * A TENANT THAT DOES NOT EXIST answers `404` (`absent`). Accounts that stopped using
+      Trakstar still answer, with the openings they left open (2013 to 2016 dates): their
+      rows are archived and the freshness gate drops them.
+
+    PR #36 read the careers page (`?limit=100&p=N`) and found no date; the feed was not used.
+    """
+    text, outcome, kind, retry_at = _get_text_typed(
+        f"https://{slug}.hire.trakstar.com/jobfeeds/{slug}", timeout=30)
+    if outcome != "changed":
+        return AtsFetchResult("", [], None, outcome, kind, retry_at)
+    try:
+        root = ElementTree.fromstring(text.encode("utf-8"))
+    except ElementTree.ParseError:
+        return AtsFetchResult("", [], None, "failed", "schema")
+    channel = root.find("channel") if root.tag == "rss" else None
+    if channel is None:
+        return AtsFetchResult("", [], None, "failed", "schema")
+    company = re.sub(r"^\s*Jobs at\s+", "", channel.findtext("title") or "").strip()
+    items = [{child.tag.replace(_TRAKSTAR_NS, "job:"): (child.text or "").strip()
+              for child in item} for item in channel.findall("item")]
+    _archive_rows("tk", slug, company or slug, items, lambda i: {
+        "title": i.get("title"), "location": _trakstar_location(i),
+        "description": i.get("description")})
+    return AtsFetchResult(company, [_trakstar_job(item, slug) for item in items], None)
+
+
+def _trakstar_location(item):
+    return ", ".join(value for value in (item.get("job:locationCity"),
+                                         item.get("job:locationState"),
+                                         item.get("job:locationCountry")) if value)
+
+
+def _trakstar_date(value):
+    """`Thu, 01 Oct 2026 00:00:00 +0530` -> 2026-10-01 as a UTC day, or None."""
+    match = _TRAKSTAR_PUB_DATE.search(str(value or ""))
+    if not match:
+        return None
+    try:
+        return datetime.strptime(match.group(1), "%d %b %Y").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _trakstar_job(item, slug):
+    code = _TRAKSTAR_JOB_CODE.search(item.get("link") or item.get("guid") or "")
+    job_id = code.group(1) if code else None
+    city = item.get("job:locationCity") or ""
+    place = {key: value for key, value in (("city", city),
+                                           ("state", item.get("job:locationState")),
+                                           ("country", item.get("job:locationCountry")))
+             if value}
+    published = _trakstar_date(item.get("pubDate"))
+    return {"id": job_id, "title": item.get("title") or "",
+            "location": _trakstar_location(item),
+            "structured_places": [place] if place else [],
+            "work_mode": "remote" if city.strip().lower() == "remote" else None,
+            "url": _uniq_url(None, job_id,
+                             lambda i: f"https://{slug}.hire.trakstar.com/jobs/{i}/"),
+            "job_type": item.get("job:positionType") or None,
+            "published": published,
+            "source_posted_value": item.get("pubDate") if published else None,
+            "publication_precision": "day",
+            "publication_provenance": "trakstar.rss_pubDate",
+            "role_evidence_raw": item.get("description") or "",
+            "role_evidence_source": "trakstar_description"}
+
+
 FETCHERS = {"gh": fetch_greenhouse, "lv": fetch_lever, "as": fetch_ashby, "sr": fetch_smartrecruiters,
             "wk": fetch_workable, "bz": fetch_breezy, "ke": fetch_keka, "zr": fetch_zoho, "gt": fetch_greythr,
-            "zp": fetch_zappyhire, "oc": fetch_oracle, "ic": fetch_icims, "tl": fetch_taleo}
+            "zp": fetch_zappyhire, "oc": fetch_oracle, "ic": fetch_icims, "tl": fetch_taleo,
+            "tk": fetch_trakstar}
 ATS_NAME = {"gh": "greenhouse", "lv": "lever", "as": "ashby", "sr": "smartrecruiters", "wk": "workable",
             "bz": "breezy", "ke": "keka", "zr": "zoho", "gt": "greythr", "zp": "zappyhire",
-            "oc": "oracle", "ic": "icims", "tl": "taleo"}
+            "oc": "oracle", "ic": "icims", "tl": "taleo", "tk": "trakstar"}
 ATS_SOURCE = {"gh": "greenhouse.io", "lv": "lever.co", "as": "ashbyhq.com", "sr": "smartrecruiters.com",
               "wk": "workable.com", "bz": "breezy.hr", "ke": "keka.com", "zr": "zohorecruit.com",
               "gt": "greythr.com", "zp": "zappyhire.com", "oc": "oraclecloud.com",
-              "ic": "icims.com", "tl": "taleo.net"}
+              "ic": "icims.com", "tl": "taleo.net", "tk": "trakstar.com"}
 # Platforms whose listing is read one durable page per dispatcher unit (registry/board_scans.py).
 # Each fetcher takes `start_offset`, `max_pages_override` and `known_total`, and reports
 # `next_offset` and `reported_total` in its metadata. The offset is whatever the vendor pages

@@ -22,6 +22,7 @@ DESCRIPTION_CAPABILITIES = {
     "zoho": INLINE,
     "greythr": INLINE,
     "internshala": INLINE,
+    "trakstar": INLINE,
     "greenhouse": SELECTIVE_DETAIL,
     "smartrecruiters": SELECTIVE_DETAIL,
     "workable": SELECTIVE_DETAIL,

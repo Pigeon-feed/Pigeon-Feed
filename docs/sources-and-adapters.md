@@ -77,7 +77,7 @@ neighborhoods/tech-parks, and global-remote patterns.
 
 | Adapter | `name` | Transport | `source_scoped` | India gate |
 |---|---|---|---|---|
-| ATS (6 global + 4 India-native ATS + Oracle Recruiting Cloud + iCIMS + Taleo) | `ats` | urllib JSON APIs; curl_cffi for iCIMS | False | yes (job-level) |
+| ATS (6 global + 4 India-native ATS + Oracle Recruiting Cloud + iCIMS + Taleo + Trakstar) | `ats` | urllib JSON APIs; curl_cffi for iCIMS | False | yes (job-level) |
 | Workday | `workday` | curl_cffi JSON (`wday/cxs`) | False | yes (job-level) |
 | JobSpy (Indeed/LinkedIn/Naukri) | `jobspy` | native HTTP clients | False | retrieval-scoped |
 | LinkedIn | `jobspy` (same queue) | **our own guest-API client** | False | no (India-native) |
@@ -95,7 +95,8 @@ Breezy (`bz`) — the 6 global — plus the 4 India-native ATS Keka (`ke`), Zoho
 greytHR (`gt`), Zappyhire (`zp`), Oracle Recruiting Cloud (`oc`, whose slug is the tenant
 host; see [its own section](#oracle-recruiting-cloud-oc)), iCIMS (`ic`; see
 [its own section](#icims-ic)) and Oracle Taleo Enterprise (`tl`, whose slug is
-`zone/section`; see [its own section](#oracle-taleo-enterprise-tl)). Boards come from the
+`zone/section`; see [its own section](#oracle-taleo-enterprise-tl)) and Trakstar Hire (`tk`;
+see [its own section](#trakstar-hire-tk)). Boards come from the
 SQLite registry
 (`get_due_boards("ats", limit=ATS_MAX_BOARDS_PER_RUN)`); the `code:slug` board id selects the
 fetcher. Fetch is a `ThreadPoolExecutor(ATS_FETCH_WORKERS=32)`, one board per thread, wrapped in
@@ -118,7 +119,7 @@ registry in **one batched transaction**.
   Breezy): sends `If-None-Match`. A 304 is accepted only when the registry already has a complete
   snapshot produced by the same validator scope and classification version; it preserves that
   snapshot and advances cadence. Otherwise the stale validator is cleared and a full response is
-  required. Workable/Keka/Zoho/greytHR/Zappyhire/Oracle/iCIMS/Taleo have no ETag support (always
+  required. Workable/Keka/Zoho/greytHR/Zappyhire/Oracle/iCIMS/Taleo/Trakstar have no ETag support (always
   full fetch). For Oracle this was tested, not assumed: no `ETag` or `Last-Modified` is sent, and
   `If-None-Match` / `If-Modified-Since` get a full `200` on the listing and the detail.
 - **No board-local N+1 loop:** SmartRecruiters details are durable per-listing work, not the first
@@ -262,6 +263,45 @@ That is 6 boards, and 2 of them list India postings (Hyatt 412, Worley 153). Ind
 is small, as on iCIMS; the full index has not been walked.
 
 **Check it live:** `python tests/manual_tests/live_source_check.py tl --details 10`
+
+#### Trakstar Hire (`tk`)
+
+`fetch_trakstar` in [`sources/ats.py`](../src/sources/ats.py) reads the tenant's RSS feed,
+`https://{slug}.hire.trakstar.com/jobfeeds/{slug}`, which the careers page links as "Jobs RSS
+Feed". The slug is the tenant label (`whatfix101`, `exotel`); Trakstar Hire was RecruiterBox,
+and `{slug}.recruiterbox.com` redirects to the same slug. Measured 2026-10-03.
+
+- **The whole board in one request.** Adidev's feed has 133 items and its careers page states
+  "133 Openings", but the page itself shows 100 even with `?limit=500`. No paging.
+- **The posting date is in the feed.** `pubDate` equals the job page's JSON-LD `datePosted` on
+  every job compared (6 of 6 on Whatfix). It is always midnight `+0530`, also for a New York
+  company, so it is an India calendar date. It is read as written: converting it to UTC would
+  move every job one day back and cut its 48-hour window to as little as 5.5 hours. The cost is
+  the other edge: between 00:00 and 05:30 IST a job dated that day is still in the future in
+  UTC and reads `no_date` until 05:30 IST; the next visit after that reads it.
+- **The place and the description are in the feed.** `job:locationCity`, `job:locationState`
+  and `job:locationCountry` (a country name) become a structured place. The country is empty
+  on some rows (Exotel: 5 of 31, e.g. `Bengaluru/Gurugram`); there the city text decides. The
+  description HTML is complete, so Trakstar is an `inline` platform with no detail request.
+- **No 304.** A `Last-Modified` header is sent, but `If-Modified-Since` with that value gets a
+  full `200`.
+- **Failures.** A tenant that does not exist answers `404` (`absent`). An answer that is not an
+  RSS feed is `schema`. A feed over the unit's 4 MiB byte budget is `capacity`: of 3,318
+  tenants one feed is that large (4.8 MB, no India jobs); the next is 3.6 MB.
+
+**India supply** (all 3,564 tenant labels found in the Wayback index, 2026-10-03): 3,318 feeds
+answer, 1,799 have at least one opening (11,947 jobs, every one dated). 418 tenants list an
+India job, but most are accounts that stopped using Trakstar years ago and left openings from
+2013-2016 in the feed; the freshness gate drops those. 26 tenants have an India job dated in the
+last 90 days: 314 India jobs, 112 of them from the last 30 days (Exotel 25, LEAMS 12, Whatfix
+10, Lattice 10, MoEngage 8, BookMyShow 6, ...).
+
+**Discovery.** `tools/ats_prober.py` has the `tk` predicate (a feed with at least one item; an
+empty feed is rejected, like `wk` and `sr`), and `cc_duckdb_import.py`, `wayback_import.py`
+(both names of the vendor) and `mention_harvest.py` harvest the tenant labels. `tk` is not in the
+default monthly sweep; pass `--platform tk`.
+
+**Check it live:** `python tests/manual_tests/live_source_check.py tk`
 
 #### Oracle Recruiting Cloud (`oc`)
 

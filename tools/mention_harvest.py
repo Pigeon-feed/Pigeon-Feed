@@ -48,6 +48,9 @@ PATTERNS = {
     "gt": re.compile(r"([A-Za-z0-9][A-Za-z0-9-]{1,62})\.greythr\.com", re.I),
     "zp": re.compile(r"recruitcareers\.zappyhire\.com/([A-Za-z0-9][A-Za-z0-9._-]{1,62})", re.I),
     "ic": re.compile(r"([A-Za-z0-9][A-Za-z0-9-]{1,62})\.icims\.com", re.I),
+    # Trakstar Hire, and RecruiterBox, its former name (the old host redirects to the new).
+    "tk": re.compile(r"([A-Za-z0-9][A-Za-z0-9-]{1,62})\.(?:hire\.trakstar|recruiterbox)\.com",
+                     re.I),
 }
 # search terms per platform -- the host string people actually paste
 TERMS = {
@@ -56,7 +59,7 @@ TERMS = {
     "sr": ["jobs.smartrecruiters.com", "careers.smartrecruiters.com"],
     "wk": ["apply.workable.com"], "bz": ["breezy.hr"], "ke": ["keka.com"],
     "zr": ["zohorecruit.com"], "gt": ["greythr.com"], "zp": ["recruitcareers.zappyhire.com"],
-    "ic": ["icims.com"],
+    "ic": ["icims.com"], "tk": ["hire.trakstar.com", "recruiterbox.com"],
 }
 # route segments and platform infra that are never a tenant
 _INFRA = {

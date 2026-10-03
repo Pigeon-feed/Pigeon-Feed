@@ -9,8 +9,8 @@ page in [`docs/`](./docs/). Ground everything in the actual source — the `.pla
 ## What the feed is
 
 A **jobs-ingestion pipeline**. It fetches job postings from company ATS platforms (Greenhouse,
-Lever, Ashby, SmartRecruiters, Workable, Breezy, Oracle Recruiting Cloud, iCIMS, Taleo, plus India-native
-Keka/Zoho/greytHR/Zappyhire), **Workday**, and RSS/Google-Alerts feeds; keeps legitimate India-relevant jobs across domains; and hands
+Lever, Ashby, SmartRecruiters, Workable, Breezy, Oracle Recruiting Cloud, iCIMS, Taleo, Trakstar Hire,
+plus India-native Keka/Zoho/greytHR/Zappyhire), **Workday**, and RSS/Google-Alerts feeds; keeps legitimate India-relevant jobs across domains; and hands
 the survivors to the **bot**, which does per-user matching and Telegram delivery.
 
 **Goal:** be the reliable, fresh, multi-domain India supply side — maximize *recall* of real jobs into a

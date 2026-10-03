@@ -21,6 +21,7 @@ def test_every_scheduled_platform_has_one_explicit_description_capability():
         "zoho": INLINE,
         "greythr": INLINE,
         "internshala": INLINE,
+        "trakstar": INLINE,
         "greenhouse": SELECTIVE_DETAIL,
         "smartrecruiters": SELECTIVE_DETAIL,
         "workable": SELECTIVE_DETAIL,
@@ -32,7 +33,7 @@ def test_every_scheduled_platform_has_one_explicit_description_capability():
         "taleo": SELECTIVE_DETAIL,
         "zappyhire": TITLE_ONLY,
     }
-    assert len(DESCRIPTION_CAPABILITIES) == 21
+    assert len(DESCRIPTION_CAPABILITIES) == 22
 
 
 def test_unknown_sources_fail_closed_and_title_only_reason_is_bounded():

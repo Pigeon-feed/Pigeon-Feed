@@ -13,7 +13,7 @@ SCOPE -- exactly the slug-shaped platforms with working adapters. Nothing else i
 adding a platform here without a fetcher in src/sources/ats.py would fill the catalog with
 boards the feed cannot read.
     gh greenhouse | lv lever | as ashby | sr smartrecruiters | wk workable | bz breezy
-    ke keka | zr zoho | gt greythr | zp zappyhire | ic icims | wd workday
+    ke keka | zr zoho | gt greythr | zp zappyhire | ic icims | tk trakstar | wd workday
 Oracle Recruiting Cloud (`oc`) is not here: its board is a host that cannot be guessed from a
 company name. It has its own tool, tools/oracle_discover.py.
 
@@ -62,6 +62,8 @@ BOARD_URL = {
     "zp": "https://recruitcareers.zappyhire.com/{slug}",
     # The slug is the whole subdomain label, prefix included: `careers-quest`, `uscareers-msci`.
     "ic": "https://{slug}.icims.com/jobs/search",
+    # Trakstar Hire. The board is read from `/jobfeeds/{slug}`; this is the human page.
+    "tk": "https://{slug}.hire.trakstar.com/",
 }
 ATS_CODES = list(BOARD_URL) + ["wd"]
 
@@ -138,6 +140,15 @@ async def check(sess, code, slug):
         # rejects a real tenant with no opening today, the same trade-off as `wk` and `sr`.
         s, t = await _browser_text(f"https://{slug}.icims.com/jobs/search?ss=1&in_iframe=1")
         return s == 200 and "iCIMS_JobCardItem" in t, s
+    if code == "tk":
+        # A label that is not a tenant answers 404. A tenant with no opening answers an empty
+        # feed and is rejected, the same trade-off as `wk` and `sr`. An account that stopped
+        # using Trakstar years ago can still pass (its old openings stay in the feed); the
+        # freshness gate drops those rows, and the board settles on the dormant cadence.
+        s, t = await _text(sess, f"https://{slug}.hire.trakstar.com/jobfeeds/{slug}")
+        head = t.lstrip()[:400]
+        return (s == 200 and head.startswith("<?xml") and "<rss" in head
+                and "<item>" in t), s
     if code == "gh":
         s, _ = await _text(sess, f"https://boards-api.greenhouse.io/v1/boards/{slug}")
         return s == 200, s

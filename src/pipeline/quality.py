@@ -16,7 +16,7 @@ quality bar is the bot's source_bar. Pure, no network.
 _ATS_TOKENS = (
     "greenhouse", "lever.co", "ashby", "workable", "smartrecruiters", "keka",
     "zohorecruit", "greythr", "breezy", "freshteam", "oracle", "icims", "avature",
-    "workday", "myworkdayjobs", "zappyhire", "taleo",
+    "workday", "myworkdayjobs", "zappyhire", "taleo", "trakstar",
 )
 # Aggregators / job boards: real jobs, but NOT verified-from-company. Checked first so e.g.
 # an Indeed repost of a Lever job (source=indeed.com) isn't mislabelled verified.

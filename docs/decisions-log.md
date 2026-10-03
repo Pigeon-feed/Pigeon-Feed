@@ -814,3 +814,26 @@ ending the walk on the row count or on a short or empty page; sending `pageSize`
 
 **Status:** implemented and tested; not deployed; no Taleo board is in the catalog yet. See
 [sources and adapters](sources-and-adapters.md#oracle-taleo-enterprise-tl).
+
+## 2026-10-03 — Trakstar Hire is the fetcher `tk`; its date is in the RSS feed
+
+**Context.** PR #36 built Trakstar from the careers page (`?limit=100&p=N`) and recorded that
+the platform publishes no posting date anywhere, so every row would be stored and never
+delivered. Asked how to handle a dateless platform, the founder decided: look harder for a real
+date first; only if there is none, use the date the feed first sees a job.
+
+**Measured (2026-10-03).** The careers page links a "Jobs RSS Feed" (`/jobfeeds/{slug}`). On
+every tenant read it holds the whole board in one request (the page shows at most 100), a
+`pubDate` on every item (11,947 of 11,947), the city, state and country, and the full
+description. `pubDate` equals the job page's JSON-LD `datePosted`, which the PR also missed: the
+job page does have JSON-LD. The date is an India calendar date for every tenant. No 304.
+
+**Decided.** Trakstar is the inline ATS fetcher `tk`, read from the feed: one request per board,
+no detail request, the 48-hour day policy on the date as written. The first-seen date is not
+needed and was not built.
+
+**Superseded — do not revive:** reading the careers page with `limit` and `p`; "Trakstar has no
+date"; storing Trakstar rows as never deliverable.
+
+**Status:** implemented and tested; not deployed; no Trakstar board is in the catalog yet. See
+[sources and adapters](sources-and-adapters.md#trakstar-hire-tk).
