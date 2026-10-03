@@ -303,6 +303,9 @@ empty feed is rejected, like `wk` and `sr`), and `cc_duckdb_import.py`, `wayback
 (both names of the vendor) and `mention_harvest.py` harvest the tenant labels. `tk` is not in the
 default monthly sweep; pass `--platform tk`.
 
+Known limit: the `tk` check downloads the whole feed (up to 4.8 MB), so in a slow period a large feed can exceed the prober's 25 s limit and get status 0 (no verdict; the next run retries it).
+If that recurs, read only the first 16 KB of the feed: the first `<item>` starts near byte 500 in every feed measured (2026-10-03).
+
 **Check it live:** `python tests/manual_tests/live_source_check.py tk`
 
 #### HireBridge (`hb`)
