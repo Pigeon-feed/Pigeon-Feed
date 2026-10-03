@@ -176,7 +176,7 @@ def test_the_job_page_date_decides_freshness(registry, monkeypatch):
     assert "build billing systems" in fresh.role_evidence_raw
     assert fresh.publication_provenance == "icims.jsonld.datePosted"
     verdict = evaluate(fresh)
-    assert verdict.decision == "fresh" and verdict.freshness_policy == "ats-calendar-day-48h"
+    assert verdict.decision == "fresh" and verdict.freshness_policy == "calendar-day-48h"
     assert evaluate(stale).decision == "stale"       # stored nowhere; the pipeline drops it
     location = parse_location(fresh.location, structured_places=fresh.structured_places)
     assert location.india_eligibility == "eligible"

@@ -171,7 +171,7 @@ class TestTheGateReadsTheRow:
         facts = evaluate(SimpleNamespace(source="hirebridge.com", url=job["url"], **{
             key: job[key] for key in ("published", "source_posted_value",
                                       "publication_precision", "publication_provenance")}))
-        assert facts.decision == "fresh" and facts.freshness_policy == "ats-calendar-day-48h"
+        assert facts.decision == "fresh" and facts.freshness_policy == "calendar-day-48h"
 
 
 class TestHealthVerdict:

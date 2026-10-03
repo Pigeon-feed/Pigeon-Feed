@@ -173,7 +173,7 @@ def test_the_detail_unit_builds_a_complete_raw_job(registry, monkeypatch):
 
     freshness = evaluate(raw)
     assert freshness.decision == "fresh"
-    assert freshness.freshness_policy == "ats-calendar-day-48h"
+    assert freshness.freshness_policy == "calendar-day-48h"
     assert freshness.publication_provenance == "oracle.PostedDate"
     location = parse_location(raw.location, structured_places=raw.structured_places,
                               work_mode=raw.work_mode)

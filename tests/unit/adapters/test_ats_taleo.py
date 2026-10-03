@@ -188,6 +188,6 @@ def test_the_detail_unit_builds_a_complete_raw_job(registry, monkeypatch):
     assert raw.experience and raw.experience_source == "jd_numeric"
     assert raw.publication_provenance == "taleo.job_page_posting_date"
     verdict = evaluate(raw)
-    assert verdict.decision == "fresh" and verdict.freshness_policy == "ats-calendar-day-48h"
+    assert verdict.decision == "fresh" and verdict.freshness_policy == "calendar-day-48h"
     assert parse_location(raw.location, structured_places=raw.structured_places,
                           india_context=raw.india_context).india_eligibility == "eligible"

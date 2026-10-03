@@ -103,7 +103,8 @@ class WellfoundAdapter:
             identity_required=True, canonical_apply_url=url,
             source_posted_value=(str(row.get("source_posted_value"))
                                  if row.get("source_posted_value") is not None else None),
-            publication_precision="exact", publication_provenance="wellfound.liveStartAt",
+            publication_precision=row.get("publication_precision") or "unknown",
+            publication_provenance="wellfound.liveStartAt",
             retrieval_target_id=target.get("id"), retrieval_query=target.get("slug"),
             retrieval_query_kind=target.get("query_kind"),
             retrieval_vocabulary_version=target.get("vocabulary_version"),

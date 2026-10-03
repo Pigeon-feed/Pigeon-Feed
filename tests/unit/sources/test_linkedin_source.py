@@ -143,6 +143,22 @@ class TestTheCardCarriesWhatJobspyLost:
         assert any(r["published"].hour or r["published"].minute for r in hourly), \
             "an hours-ago card must not collapse to midnight"
 
+    def test_relative_hour_precision_survives_the_search_row(self, li):
+        row = self._first(li)
+        assert row["posted_text"] == row["source_posted_value"]
+        assert row["publication_precision"] == "hour"
+        assert row["publication_provenance"] == "linkedin.relative_text"
+
+    def test_date_attribute_fallback_is_day_precision(self, li):
+        from bs4 import BeautifulSoup
+        html = ('<div class="base-search-card" data-entity-urn="urn:li:jobPosting:123">'
+                '<a class="base-card__full-link" href="https://linkedin.com/jobs/view/123"></a>'
+                '<h3 class="base-search-card__title">Engineer</h3>'
+                '<time datetime="2026-09-05">unrecognized posting label</time></div>')
+        row = li._card_row(BeautifulSoup(html, "html.parser").div, "India")
+        assert row["publication_precision"] == "day"
+        assert row["source_posted_value"] == "2026-09-05"
+
     def test_location_is_city_level(self, li):
         """LinkedIn states the city itself -- 91.7% "City, State, India" measured over 60 fresh
         jobs. None of Indeed's query-city reconstruction is needed."""

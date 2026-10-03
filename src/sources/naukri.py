@@ -418,6 +418,9 @@ def _row(raw, location, now=None):
         # Naukri states the city itself, including "Hybrid - Kochi, Thiruvananthapuram".
         "location": ph.get("location") or "",
         "published": published,
+        "source_posted_value": raw.get("createdDate"),
+        "publication_precision": "exact" if published is not None else "unknown",
+        "publication_provenance": "naukri.createdDate",
         "posted_text": posted_text,
         "source_refreshed_at": source_refreshed_at,
         "source_activity_version": _activity_version(raw),

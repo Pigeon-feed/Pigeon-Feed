@@ -55,6 +55,7 @@ def _remember(job):
     with _lock:
         _raw[key] = {
             "published": _dt(job.get("datePublished")),
+            "source_posted_value": job.get("datePublished"),
             "on_indeed": _dt(job.get("dateOnIndeed")),
             # `long` and `short` were identical on every sampled job; prefer long and fall back.
             "location": fmt.get("long") or fmt.get("short") or "",

@@ -31,6 +31,7 @@ from html import unescape
 from src.config import logger
 from src.database.db import Database
 from src.pipeline.experience import extract_experience_from_jd, smartrecruiters_exp
+from src.pipeline.freshness import precision_from_source_value
 from src.sources.description_capabilities import title_only_reason
 from src.sources.http_limits import ResponseTooLarge, ensure_bounded, read_curl_bounded
 
@@ -444,7 +445,7 @@ def fetch_greenhouse(slug, etag=None):
                      "url": j.get("absolute_url", ""), "job_type": None,
                      "published": _epoch_or_iso(j.get("first_published")),
                      "source_posted_value": j.get("first_published"),
-                     "publication_precision": "exact",
+                     "publication_precision": precision_from_source_value(j.get("first_published")),
                      "publication_provenance": "greenhouse.first_published",
                      "_detail_spec": {"provider": "greenhouse", "slug": slug,
                                       "id": j.get("id")}})
@@ -548,7 +549,7 @@ def _lever_job(j):
             "job_type": (j.get("categories") or {}).get("commitment"),
             "published": _epoch_or_iso(j.get("createdAt")),
             "source_posted_value": j.get("createdAt"),
-            "publication_precision": "exact", "publication_provenance": "lever.createdAt",
+            "publication_precision": precision_from_source_value(j.get("createdAt")), "publication_provenance": "lever.createdAt",
             "role_evidence_raw": desc, "role_evidence_source": "lever_description"}
 
 def fetch_ashby(slug, etag=None, retain=None):
@@ -595,7 +596,7 @@ def _ashby_job(j):
             "job_type": j.get("employmentType"),
             "published": _epoch_or_iso(j.get("publishedAt") or j.get("publishedDate")),
             "source_posted_value": j.get("publishedAt") or j.get("publishedDate"),
-            "publication_precision": "exact",
+            "publication_precision": precision_from_source_value(j.get("publishedAt") or j.get("publishedDate")),
             "publication_provenance": "ashby.publishedAt",
             "role_evidence_raw": desc,
             "role_evidence_source": "ashby_description"}
@@ -692,7 +693,7 @@ def fetch_smartrecruiters(slug, etag=None, *, start_offset=0, max_pages_override
                      "job_type": (j.get("typeOfEmployment") or {}).get("label"),
                      "published": _epoch_or_iso(j.get("releasedDate")),
                      "source_posted_value": j.get("releasedDate"),
-                     "publication_precision": "exact",
+                     "publication_precision": precision_from_source_value(j.get("releasedDate")),
                      "publication_provenance": "smartrecruiters.releasedDate",
                      "experience_level": exp_level,
                      "_detail_spec": {"provider": "smartrecruiters", "slug": slug,
@@ -880,7 +881,7 @@ def fetch_breezy(slug, etag=None):
                      "job_type": jt.get("name") if isinstance(jt, dict) else jt,
                      "published": _epoch_or_iso(j.get("published_date")),
                      "source_posted_value": j.get("published_date"),
-                     "publication_precision": "exact",
+                     "publication_precision": precision_from_source_value(j.get("published_date")),
                      "publication_provenance": "breezy.published_date",
                      "_detail_spec": {"provider": "breezy", "slug": slug,
                                       "id": j.get("_id") or j.get("id")}})
@@ -922,7 +923,7 @@ def fetch_keka(slug, etag=None):
                                       lambda i: f"https://{slug}.keka.com/careers/jobdetails/{i}"),
                      "job_type": j.get("jobType"), "published": _epoch_or_iso(j.get("publishedOn")),
                      "source_posted_value": j.get("publishedOn"),
-                     "publication_precision": "exact", "publication_provenance": "keka.publishedOn",
+                     "publication_precision": precision_from_source_value(j.get("publishedOn")), "publication_provenance": "keka.publishedOn",
                      "role_evidence_raw": j.get("description") or "",
                      "role_evidence_source": "keka_description"})
     return _slug_to_name(slug), jobs, None
@@ -1032,7 +1033,7 @@ def fetch_greythr(slug, etag=None):
              "job_type": j.get("job_type"),
              "published": _epoch_or_iso(j.get("published_on_career_page")),
              "source_posted_value": j.get("published_on_career_page"),
-             "publication_precision": "exact",
+             "publication_precision": precision_from_source_value(j.get("published_on_career_page")),
              "publication_provenance": "greythr.published_on_career_page",
              "india_context": True,
              "role_evidence_raw": j.get("description") or "",
@@ -1134,7 +1135,7 @@ def fetch_zappyhire(slug, etag=None, *, now=None):
                                           lambda i: f"https://recruitcareers.zappyhire.com/{slug}?job={i}"),
                          "job_type": src.get("job_type"), "published": pub,
                          "source_posted_value": raw_sort,
-                         "publication_precision": "exact",
+                         "publication_precision": precision_from_source_value(raw_sort),
                          "publication_provenance": "zappyhire.sort_timestamp",
                          "role_evidence_source": "zappyhire_title_only",
                          "role_evidence_unavailable_reason": title_only_reason("zappyhire")})

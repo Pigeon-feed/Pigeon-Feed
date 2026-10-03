@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 
 from src.config import Config
 from src.pipeline.experience import extract_experience_from_jd
+from src.pipeline.freshness import precision_from_source_value
 from src.sources.jobspy import BLOCKED, BROKEN, EMPTY, OK, PROXY_ERROR
 
 
@@ -40,6 +41,16 @@ def _dt(ms):
         return datetime.fromtimestamp(value, tz=timezone.utc)
     except (TypeError, ValueError, OverflowError, OSError):
         return None
+
+
+def publication_precision(value):
+    """Indeed normalizes most datePublished values to midnight ET or UTC."""
+    published = value if isinstance(value, datetime) else _dt(value)
+    if published is None:
+        return "unknown"
+    if published.minute == published.second == published.microsecond == 0 and published.hour in (0, 4, 5):
+        return "day"
+    return precision_from_source_value(value)
 
 
 def _text(value):
@@ -148,6 +159,8 @@ def _row(raw, location):
         "source_tag": f"jobspy:indeed:{location}",
         "india_context": True,
         "source_posted_value": raw.get("datePublished"),
+        "publication_precision": publication_precision(raw.get("datePublished")),
+        "publication_provenance": "indeed.datePublished",
     }
 
 

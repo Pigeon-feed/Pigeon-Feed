@@ -34,6 +34,7 @@ from datetime import datetime, timedelta, timezone
 
 from src.config import Config, logger
 from src.pipeline.ghost import parse_relative_date
+from src.pipeline.freshness import precision_from_source_value
 from src.sources.http_limits import ensure_bounded, ResponseTooLarge
 from src.sources.query_vocabulary import (
     CUTSHORT_ROLE_PROBES, INTERNSHALA_INTERNSHIP_PROBES, INTERNSHALA_JOB_PROBES,
@@ -140,8 +141,9 @@ def _unstop_row(j, opp):
     # `approved_date` is when the listing went LIVE. `updated_at` is a last-MODIFIED stamp that
     # any employer edit bumps: measured over 300 rows it ran >24h ahead of approved_date on 28%
     # of them (worst drift 144 days), which would launder a stale posting straight through the
-    # 24h freshness gate. Prefer the true go-live date; fall back only when it is absent.
-    published = j.get("approved_date") or j.get("updated_at") or j.get("posting_date")
+    # 24h freshness gate. A modification is never proof of a new posting.
+    published = j.get("approved_date") or j.get("posting_date")
+    posted_field = "approved_date" if j.get("approved_date") else "posting_date"
     evidence_raw = (j.get("details") or jd.get("description") or "")
     return {"id": j.get("id") or j.get("opportunity_id"), "title": j.get("title", ""),
             "company": (j.get("organisation") or {}).get("name", ""),
@@ -151,6 +153,10 @@ def _unstop_row(j, opp):
             "experience_source": ("derived_context" if exp == "Entry-level" else
                                   "structured_numeric" if exp else None),
             "published": published, "extra": _unstop_workfunction(j),
+            "source_posted_value": published,
+            "publication_precision": precision_from_source_value(published),
+            "publication_provenance": f"unstop.{posted_field}",
+            "source_refreshed_at": _pub(j.get("updated_at")),
             "role_evidence_raw": str(evidence_raw)[:8000],
             "role_evidence_source": "unstop_listing_details",
             "src": "unstop", "india_context": True,
@@ -460,7 +466,8 @@ def _cutshort_row(j):
             "experience_source": ("structured_numeric"
                                   if _cutshort_exp(j.get("expRange")) else None),
             "published": created, "source_created_at": created,
-            "source_refreshed_at": refreshed, "source_posted_value": refreshed_raw,
+            "source_refreshed_at": refreshed,
+            "source_posted_value": str(native_id) if native_id is not None else None,
             "job_type": None,
             "role_evidence_raw": duties, "role_evidence_source": "cutshort_listing_json",
             "extra": "", "src": "cutshort",

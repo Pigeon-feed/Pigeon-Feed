@@ -72,7 +72,7 @@ class JobSchema(BaseModel):
     source: str = Field(..., description="The domain of the job, e.g., 'naukri.com'")
 
     published_time: Optional[datetime] = Field(
-        None, description="Real posted date (None if the source doesn't expose one)"
+        None, description="Approved source freshness clock (None without reliable evidence)"
     )
     first_published_at: Optional[datetime] = None
     source_activity_at: Optional[datetime] = None
