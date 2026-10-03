@@ -339,6 +339,16 @@ def _reads_as_a_duration(m, sent):
     return bool(_DURATION_CTX_RE.search(sent))
 
 
+# "15 years of education" counts SCHOOL years (10+2+3), not work. It is a standard line in
+# Indian BPO postings. Measured 2026-10-03 on 30 live postings of one Oracle board: 2 state it,
+# and both were read as "15+ years" -- one of them an Assistant Manager role whose real
+# requirement, two sentences later, is 6 years. The tell is the word right after the unit, so
+# "5+ years of experience in education technology" is unaffected.
+_EDUCATION_AFTER_RE = re.compile(
+    r"\s*(?:of\s+)?(?:(?:formal|full[\s-]?time|regular)\s+)?(?:education|schooling)\b"
+    r"(?!\s+experience)", re.I)
+
+
 def _match_value(m):
     """(min_years, rendered) for one shape match, or None if it is out of bounds.
 
@@ -426,6 +436,8 @@ def extract_experience_from_jd(jd_text):
     for m, self_qualified in picked:
         v = _match_value(m)
         if not v:
+            continue
+        if _EDUCATION_AFTER_RE.match(text, m.end()):
             continue
         sent = _sentence_around(text, m.start(), m.end())
         if _is_company_boilerplate(sent):

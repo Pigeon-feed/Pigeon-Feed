@@ -290,6 +290,9 @@ and `DISPATCHER_ENABLED=0` rollback.
 | `ATS_ENUM_CAP` / `WORKDAY_ENUM_CAP` | `2500` / `1500` | Slugs enumerated per host from Common Crawl during registry refresh. |
 | `ATS_MAX_PAGES_PER_BOARD` | `30` | Several ATS APIs cap a response, so without an offset loop a big board is silently truncated. |
 | `ATS_SR_COUNTRY` | `"in"` | SmartRecruiters server-side India scope: pages ~670 instead of ~5,700 on a big board. |
+| `ATS_TL_LOCATION` | `"India"` | Taleo server-side scope: the NAME of a value in the zone's LOCATION facet. Its per-zone id is looked up; a zone with no such value is read whole and filtered by the location contract. `""` reads the whole section. |
+| `ATS_IC_LOCATION` | `"India"` | iCIMS server-side scope: a country NAME for `searchLocation`. A country filter, measured 2026-10-03 (no Indianapolis rows). `""` reads the whole board. |
+| `ATS_OC_LOCATION` | `"India"` | Oracle Recruiting Cloud server-side scope: a country NAME for the finder's `location`. Returned exactly the India rows on every tenant that has them (2026-10-02). `""` reads the whole board and lets the location contract filter it. |
 | `ATS_DETAIL_UNITS_PER_TICK` | `80` | Maximum durable ATS detail debts drained per adapter tick; it limits requests, never matched jobs. |
 | `WORKDAY_DETAIL_UNITS_PER_TICK` | `80` | Maximum durable Workday detail debts drained per adapter tick. |
 | `ATS_SR_MAX_DETAIL_FETCHES` | `0` | Legacy compatibility only; SmartRecruiters now uses the shared ATS detail ledger. |

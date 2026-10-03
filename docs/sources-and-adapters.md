@@ -77,7 +77,7 @@ neighborhoods/tech-parks, and global-remote patterns.
 
 | Adapter | `name` | Transport | `source_scoped` | India gate |
 |---|---|---|---|---|
-| ATS (6 global + 4 India-native ATS) | `ats` | urllib JSON APIs | False | yes (job-level) |
+| ATS (6 global + 4 India-native ATS + Oracle Recruiting Cloud + iCIMS + Taleo + Trakstar + HireBridge) | `ats` | urllib JSON APIs; curl_cffi for iCIMS | False | yes (job-level) |
 | Workday | `workday` | curl_cffi JSON (`wday/cxs`) | False | yes (job-level) |
 | JobSpy (Indeed/LinkedIn/Naukri) | `jobspy` | native HTTP clients | False | retrieval-scoped |
 | LinkedIn | `jobspy` (same queue) | **our own guest-API client** | False | no (India-native) |
@@ -92,7 +92,13 @@ separate discoverer — see [architecture](./architecture.md#the-rss--enrichment
 
 Covers Greenhouse (`gh`), Lever (`lv`), Ashby (`as`), SmartRecruiters (`sr`), Workable (`wk`),
 Breezy (`bz`) — the 6 global — plus the 4 India-native ATS Keka (`ke`), Zoho Recruit (`zr`),
-greytHR (`gt`), Zappyhire (`zp`). Boards come from the SQLite registry
+greytHR (`gt`), Zappyhire (`zp`), Oracle Recruiting Cloud (`oc`, whose slug is the tenant
+host; see [its own section](#oracle-recruiting-cloud-oc)), iCIMS (`ic`; see
+[its own section](#icims-ic)) and Oracle Taleo Enterprise (`tl`, whose slug is
+`zone/section`; see [its own section](#oracle-taleo-enterprise-tl)), Trakstar Hire (`tk`;
+see [its own section](#trakstar-hire-tk)) and HireBridge (`hb`, whose slug is the numeric
+company id; see [its own section](#hirebridge-hb)). Boards come from the
+SQLite registry
 (`get_due_boards("ats", limit=ATS_MAX_BOARDS_PER_RUN)`); the `code:slug` board id selects the
 fetcher. Fetch is a `ThreadPoolExecutor(ATS_FETCH_WORKERS=32)`, one board per thread, wrapped in
 `in_current_context` so raw pool threads keep the `run_id`; results are written back to the
@@ -105,7 +111,7 @@ registry in **one batched transaction**.
   format for every row — falling back to DD/MM only if the board is entirely ambiguous. Guessing
   per-row mis-dates by up to ~11 months whenever both parts are ≤12, and a fresh job read as
   stale is dropped by the freshness gate — the same failure mode as the Ashby `publishedAt` bug.
-- **Selective durable details:** Greenhouse, SmartRecruiters, and Workable list rows are cheap.
+- **Selective durable details:** Greenhouse, SmartRecruiters, Workable, Oracle, iCIMS and Taleo list rows are cheap.
   Only India/fresh candidates create idempotent SQLite `detail_work` units; their descriptions are
   fetched in a bounded drain and converted to `RawJob` independently. Lever and Ashby already
   carry duties in their list payload. See
@@ -114,7 +120,10 @@ registry in **one batched transaction**.
   Breezy): sends `If-None-Match`. A 304 is accepted only when the registry already has a complete
   snapshot produced by the same validator scope and classification version; it preserves that
   snapshot and advances cadence. Otherwise the stale validator is cleared and a full response is
-  required. Workable/Keka/Zoho/greytHR/Zappyhire have no ETag support (always full fetch).
+  required. Workable/Keka/Zoho/greytHR/Zappyhire/Oracle/iCIMS/Taleo/Trakstar/HireBridge have no ETag
+support (always
+  full fetch). For Oracle this was tested, not assumed: no `ETag` or `Last-Modified` is sent, and
+  `If-None-Match` / `If-Modified-Since` get a full `200` on the listing and the detail.
 - **No board-local N+1 loop:** SmartRecruiters details are durable per-listing work, not the first
   N rows of each board. One failure retries only that posting and cannot block its siblings.
 - **Per-board pagination (`ATS_MAX_PAGES_PER_BOARD=30`).** A fetcher must never return only the
@@ -131,6 +140,290 @@ registry in **one batched transaction**.
   one, `$setOnInsert` no-ops the rest, and the whole company collapses to a single job. Fetchers
   return `""` when no per-job id exists; the adapter skips falsy URLs, so the cost is one
   posting instead of one board.
+
+#### iCIMS (`ic`)
+
+`fetch_icims` in [`sources/ats.py`](../src/sources/ats.py) reads the HTML career site
+`https://{slug}.icims.com/jobs/search`. The slug is the whole subdomain label
+(`careers-quest`, `uscareers-msci`). Measured 2026-10-03 on 15 live tenants.
+
+- **A browser TLS handshake is required.** `urllib` gets `405 Human Verification` with any
+  User-Agent. `curl_cffi` as chrome120, 124, 131, 136, safari17 or firefox133 gets `200`; as
+  chrome110 or edge101 it gets `405`. `_get_text_as_browser` is the helper for this: it keeps
+  the request gate, the bounded read and the typed failure of the other HTTP helpers.
+- **`searchLocation=India` is a country filter** (`ATS_IC_LOCATION`). It returned exactly the
+  India rows on the three tenants that have them (Shure 7 of 7, Walter P Moore 30 of 30,
+  Quest 2 of 2) and zero rows on a tenant whose only "IN" is `US-IN-Indianapolis`.
+  `searchKeyword=India` is a text search and returns the Indianapolis rows; never use it.
+- **The card is configured by the tenant's theme.** The same field is in a header column on
+  one tenant and in a definition list on the next, so fields are read by their label, in both
+  shapes. The location label is "Location" or "Job Locations" on most tenants, split into
+  "Location : City" / "Location : State/Province" on one, and missing on two ("Metro Area",
+  "Address"). Under the country scope a row with no readable location is therefore still an
+  India row by the vendor's own filter (`india_context`); the job page's address replaces
+  that context. A theme can cost a location text, never a whole board.
+- **Location codes are read by position.** `APJ-IN-TG-Hyderabad` and `IN-KA-Bengaluru` are
+  India; `US-IN-Indianapolis` is Indiana. A two-part code is ambiguous (`IN-Bangalore` on one
+  tenant, `IN-Fort Wayne` on another). It is read as a country, which can only cost one detail
+  request: the job page's `addressCountry` is the location truth before a job is stored.
+- **The date is on the job page, not in the list.** The job page (with `in_iframe=1`) has a
+  JSON-LD `JobPosting` with `datePosted`, the description and the address. `datePosted` is a
+  calendar date (`2026-10-01T04:00:00.000Z`), so the policy is the 48-hour day policy. An
+  India row with no list date buys ONE detail request (`date_from_detail`); a card label such
+  as "3 weeks ago" is a `stale_hint` that saves it. See the rule in the
+  [decisions log](./decisions-log.md).
+- **`datePosted` can be generated.** A tenant that hides its posted date gets
+  `datePosted = time of the request minus two years`. Two requests four seconds apart
+  returned values four seconds apart. `_icims_posted` rejects it, so those jobs have no date
+  and are never delivered (Shure: all 7 India jobs).
+- **Paged, never capped.** 20 or 50 cards per page, by tenant; the pager states the page
+  count. One page per dispatcher unit (`OFFSET_PAGED`; the offset is the page number).
+- **No 304.** No `ETag`, no `Last-Modified`, `Cache-Control: no-store`.
+- **The company** is the name the site states (`<title>… Job Listings at Walter P Moore`).
+
+**Known limits.** India supply is small: in a sample of 120 live tenants, 2 had India jobs.
+The poll tier of an iCIMS board has no freshness signal, because the list has no date; it
+comes from the India row count (30 rows: every 3 hours; 2 rows: every 12 hours).
+
+**Discovery.** `tools/ats_prober.py` has the `ic` predicate (a rendered job card, through
+`curl_cffi`), and `cc_duckdb_import.py`, `wayback_import.py` and `mention_harvest.py` harvest
+`{slug}.icims.com` hosts. `ic` is not in the default monthly sweep; pass `--platform ic`.
+
+**Check it live:** `python tests/manual_tests/live_source_check.py ic --details 10`
+
+#### Oracle Taleo Enterprise (`tl`)
+
+`fetch_taleo` in [`sources/ats.py`](../src/sources/ats.py) reads the JSON search API behind a
+Taleo career section: `POST https://{zone}.taleo.net/careersection/rest/jobboard/searchjobs`.
+The slug is `zone/section` (`hyatt/1`, `worleyparsons/ext`) and the board id is
+`tl:{zone}/{section}`. A zone publishes several career sections, and the section name is the
+customer's own (`1`, `2`, `ext`, `ex` were all seen), so it cannot be derived from the zone.
+Measured 2026-10-03 on six live zones.
+
+- **Plain HTTP works, and the `tz` header is required.** Without it the search answers
+  `500 An Error Occurred in TEE`. The date column is rendered in the timezone that this header
+  names: the same row reads `Oct 2, 2026` with `GMT+00:00` and `Oct 3, 2026` with `GMT+05:30`.
+  The fetcher sends `GMT+00:00`, so the date it reads is the UTC calendar date.
+- **The `portal` code** that the API needs is only in the HTML page of the section. It is read
+  once per process (`_taleo_site`). A section whose page has no `portal` code is not a public
+  job search: that is a `configuration` failure (a wrong catalog row), not a dead zone.
+- **India is a facet value with a per-zone id** (`ATS_TL_LOCATION`). Every answer lists the
+  LOCATION facet, 20 values per level, and the id of "India" is read from it (exact name, so
+  "Indiana" never matches). A zone where India is not among its 20 largest countries has no
+  such value. It is then read unscoped and the location contract filters the rows, so the
+  facet can cost requests but never jobs. The answer is kept for the life of the process, so
+  every page of one walk uses the same scope.
+- **The row is a bare array of the columns the customer configured.** Taleo names two of
+  them: `linkedColumn` is the title and `locationsColumns` are the locations. The date is
+  found by its shape (`Oct 2, 2026`), never by its position. Two of six zones show no date
+  and one shows no location.
+- **Location codes** are `Country-Region-City`, and the country is written three ways:
+  `IN-MH-Pune`, `IND-MM-Mumbai`, `United States-Florida-Miami`. They go into
+  `structured_places` with the country, so the location contract decides and not a text match.
+- **The date** is the list column when the zone shows one (day precision, the 48-hour day
+  policy). When the list has no date, the row carries `date_from_detail` and the job page
+  gives it: the page fills its fields from one positional list, and the posting date is the
+  earliest date in it that is not in the future (the other one is the unposting date).
+- **The description** is on the job page only (`jobdetail.ftl?job={number}`): the rich-text
+  items of the same list, which Taleo marks with `!*!`.
+- **`totalCount` is not the row count.** Worley states 155 and shows 142 rows: pages of 25,
+  25, 24, 25, 25, 18 and 0. A page past the last one replays the last one. So the walk ends
+  on the page arithmetic (`page number x pageSize >= totalCount`) and on nothing else, and an
+  answer without `pageSize` and `totalCount` is a `schema` failure. One page per dispatcher
+  unit (`OFFSET_PAGED`; the offset is the number of pages already read). Hyatt: 17 units for
+  408 India rows.
+- **A zone keeps the row list of a page for about five minutes, and the key ignores the page
+  size.** The search honours `pageSize` in the body. After any client asks page two with
+  `pageSize: 100`, some of the zone's servers answer a plain request of page two with that
+  list: rows 101-200, not rows 26-50. A walk at the default size then has rows 26-50 in no
+  page. Such an answer still states `pageSize: 25` and holds more rows than that. So the
+  fetcher never sends `pageSize`; a page with more rows than the size it states is asked
+  again (4 requests at most); a page that stays that way fails as `transient`, and the scan
+  queue asks again after 60, 120 and 240 seconds. Its rows are archived but not counted.
+  A list kept at a smaller size cannot be told from a normal short page; no client was seen
+  to send one.
+- **No 304.** `Cache-Control: no-store`, no `ETag`; a conditional POST gets a full `200`.
+- **The company** is the section page's title when it names one. Most say "Job Search"; the
+  fetcher then returns no name and the adapter uses the catalog's `company_name`.
+
+**Known limits.** On a zone with no date column, every India row buys one job-page request
+the first time it is seen (Worley: 142). The poll tier of such a board has no freshness
+signal; it comes from the India row count.
+
+**Discovery: [`tools/taleo_discover.py`](../tools/taleo_discover.py).** Neither half of the
+slug can be guessed, so `ats_prober` does not fit. The tool harvests `zone/section` pairs
+from the Wayback CDX index of `taleo.net`, keeps a section only if its page states a `portal`
+code and the jobs API answers with rows, keeps one board per zone (the public section with
+the most postings), and reads `india_count` from the zone's own facet. Dry run by default.
+`tbe.taleo.net` (Taleo Business Edition) is a different product and is not matched.
+
+A sample of 40 of the about 1,090 index pages (2026-10-03, dry run): 423 pairs in 91 zones.
+375 pairs were unreadable (of 25 such zones checked by hand, 22 have no DNS record any
+more, 2 timed out, and 1 answers "Career Section Unavailable": customers are leaving the
+product), 34 had no `portal` code, 3 were empty and 11 were public sections with rows.
+That is 6 boards, and 2 of them list India postings (Hyatt 412, Worley 153). India supply
+is small, as on iCIMS; the full index has not been walked.
+
+**Check it live:** `python tests/manual_tests/live_source_check.py tl --details 10`
+
+#### Trakstar Hire (`tk`)
+
+`fetch_trakstar` in [`sources/ats.py`](../src/sources/ats.py) reads the tenant's RSS feed,
+`https://{slug}.hire.trakstar.com/jobfeeds/{slug}`, which the careers page links as "Jobs RSS
+Feed". The slug is the tenant label (`whatfix101`, `exotel`); Trakstar Hire was RecruiterBox,
+and `{slug}.recruiterbox.com` redirects to the same slug. Measured 2026-10-03.
+
+- **The whole board in one request.** Adidev's feed has 133 items and its careers page states
+  "133 Openings", but the page itself shows 100 even with `?limit=500`. No paging.
+- **The posting date is in the feed.** `pubDate` equals the job page's JSON-LD `datePosted` on
+  every job compared (6 of 6 on Whatfix). It is always midnight `+0530`, also for a New York
+  company, so it is an India calendar date. It is read as written: converting it to UTC would
+  move every job one day back and cut its 48-hour window to as little as 5.5 hours. The cost is
+  the other edge: between 00:00 and 05:30 IST a job dated that day is still in the future in
+  UTC and reads `no_date` until 05:30 IST; the next visit after that reads it.
+- **The place and the description are in the feed.** `job:locationCity`, `job:locationState`
+  and `job:locationCountry` (a country name) become a structured place. The country is empty
+  on some rows (Exotel: 5 of 31, e.g. `Bengaluru/Gurugram`); there the city text decides. The
+  description HTML is complete, so Trakstar is an `inline` platform with no detail request.
+- **No 304.** A `Last-Modified` header is sent, but `If-Modified-Since` with that value gets a
+  full `200`.
+- **Failures.** A tenant that does not exist answers `404` (`absent`). An answer that is not an
+  RSS feed is `schema`. A feed over the unit's 4 MiB byte budget is `capacity`: of 3,318
+  tenants one feed is that large (4.8 MB, no India jobs); the next is 3.6 MB.
+
+**India supply** (all 3,564 tenant labels found in the Wayback index, 2026-10-03): 3,318 feeds
+answer, 1,799 have at least one opening (11,947 jobs, every one dated). 418 tenants list an
+India job, but most are accounts that stopped using Trakstar years ago and left openings from
+2013-2016 in the feed; the freshness gate drops those. 26 tenants have an India job dated in the
+last 90 days: 314 India jobs, 112 of them from the last 30 days (Exotel 25, LEAMS 12, Whatfix
+10, Lattice 10, MoEngage 8, BookMyShow 6, ...).
+
+**Discovery.** `tools/ats_prober.py` has the `tk` predicate (a feed with at least one item; an
+empty feed is rejected, like `wk` and `sr`), and `cc_duckdb_import.py`, `wayback_import.py`
+(both names of the vendor) and `mention_harvest.py` harvest the tenant labels. `tk` is not in the
+default monthly sweep; pass `--platform tk`.
+
+**Check it live:** `python tests/manual_tests/live_source_check.py tk`
+
+#### HireBridge (`hb`)
+
+`fetch_hirebridge` in [`sources/ats.py`](../src/sources/ats.py) reads the JSON API behind
+HireBridge's newer career centre:
+`https://hbapi.hirebridge.com/careercenter/v2/GetJobListings?cid={cid}&language=en&startrow=1&endrow=5000`.
+The slug is the numeric company id (`cid`). The API was found in the Wayback index; it is not
+linked from the HTML list page `v3/jobs/list.aspx`. Measured 2026-10-03.
+
+- **The posting date is in the API.** `publicdate` (`8/17/2026`, month first) is the day the
+  job went public. It is never earlier than `createdate` (the requisition); `modifydate` moves
+  with every edit and is not used. Day precision, the 48-hour day policy.
+- **The place and the description are in the API.** `jobloccountry` is a code, written `us`
+  or `US`; it is upper-cased. An India place can be only a code with no city
+  (`IND- MH- Pune`); the code and the country go into the structured place. A `location`
+  object carries `isremote`; `additionalLocations` are places too. The description and the
+  skills HTML make the role evidence, so HireBridge is an `inline` platform.
+- **Plain HTTP works.** The browser-TLS rule of the HTML pages (`chrome124` gets a block page
+  there) does not apply to this host. No 429 was seen at one request every 2 seconds.
+- **The answer is JSON encoded twice**: a JSON string whose text is the JSON list. With a
+  browser `Accept` header the same string comes inside an XML `<string>` element. Both are read.
+- **One request reads the board.** `startrow`/`endrow` pages cover the same rows, but their
+  order differs from one full request (Veracode: 50 rows, the same set, a different order
+  from row 22), so pages are not used. The answer is about 17 KB per job with descriptions; a
+  board too large for the unit's 4 MiB budget fails as `capacity`, and a board at the 5,000-row
+  cap is a visible `partial`.
+- **An unknown `cid` answers `"[]"`**, exactly like a company with no opening. The fetcher
+  cannot tell them apart, so discovery must prove at least one row. A `cid` that is not a
+  number is a `configuration` failure and is never sent.
+- **No 304.** `Cache-Control: no-cache`; a conditional request gets a full `200`.
+
+**India supply** (all 407 company ids in the Wayback index, read on 2026-10-03): 406 answer,
+and 188 companies have at least one opening (10,751 jobs). 12 companies list India jobs (96,
+every one dated). 9 of them have an India job dated in the last 90 days: 75 India jobs, 38 of
+them from the last 30 days (Numerator 26, Greenway Health 3, Sovos Compliance 3, PRGX 2, ...).
+The dates behave like real posting dates: they are spread over many days, and older
+requisitions keep older dates (Kibo: a job open since September 2025 still says 9/4/2025). A
+date can be in the future: 1 of Numerator's 90 jobs says Oct 5 on Oct 3 (a scheduled date). It
+reads `no_date` until that day and is fresh from then on.
+
+**Known limit.** 12 of the 188 boards answer more than the unit's 4 MiB, up to 12 MB for 26
+jobs; they fail as `capacity`. None of them lists an India job. `nodesc=1` makes some of them
+small (12 MB to 0.2 MB) but not all (4.7 MB stays 4.7 MB), and it removes the description, so it
+is not used. A second, smaller request in the same unit cannot help: the unit's budget counts
+the bytes of the first one.
+
+**Discovery.** `tools/ats_prober.py` has the `hb` predicate (at least one row from the API).
+`wayback_import.py` reads company ids from the query strings of the whole `hirebridge.com`
+domain, and `mention_harvest.py` from pasted links. Common Crawl's index is keyed by host and
+path, so `cc_duckdb_import.py` cannot find these ids. `hb` is not in the default monthly sweep;
+pass `--platform hb`.
+
+**Check it live:** `python tests/manual_tests/live_source_check.py hb`
+
+#### Oracle Recruiting Cloud (`oc`)
+
+`fetch_oracle` in [`sources/ats.py`](../src/sources/ats.py) reads the public
+`hcmRestApi/.../recruitingCEJobRequisitions` JSON API. No auth, no POST, no browser. The board id
+is `oc:{host}` and the slug is the tenant **host** (`jpmc.fa.oraclecloud.com`), because Oracle
+has no vendor host with a tenant path.
+
+Everything below was measured on 2026-10-02 on three live tenants (Oracle, JPMorgan Chase, EXL).
+
+- **One host is one board.** The listing ignores `siteNumber`: no site, a retired site and a
+  site that does not exist return the same rows and the same total. A career site controls
+  branding only. This is why Oracle is an ATS fetcher and not a registry kind of its own (see
+  the [decisions log](./decisions-log.md)).
+- **`location=India` is the server-side scope** (`ATS_OC_LOCATION`). It returned exactly the
+  India rows on all three tenants (18, 324 and 2,234), and a full unscoped walk of two tenants
+  found no India row that the scope missed. A name the tenant does not know is ignored and the
+  whole board comes back, so the scope can cost requests but never jobs. The location contract
+  still runs on every row. Ten more tenants from the discovery tool (2026-10-03): one all-India
+  board matched exactly (155 of 155), seven returned zero rows, and two ignored the name and
+  returned their whole US board (40 and 8 rows).
+  - Do **not** resolve `selectedLocationsFacet` from the facet list. That list holds only the
+    most common locations (18 entries on Oracle's own tenant, none of them India), so the
+    lookup fails exactly where India is small.
+  - Do **not** use `keyword=India`. It is a full-text search and returns foreign postings.
+- **Paged, never capped.** 200 rows per request is the API's maximum (`limit=500` returns
+  200). A page is about 350 KB, so the board is read one page per dispatcher unit through
+  [`registry/board_scans.py`](../src/registry/board_scans.py), like SmartRecruiters
+  (`OFFSET_PAGED`). EXL had 2,234 India rows: 12 units. `TotalJobsCount` can differ from the
+  rows by one and is `0` on a page past the end, so a short or empty page also ends the walk.
+- **No 304.** See the ETag bullet above. A fast-tier board is read fully every 3 hours.
+- **The listing has a date and no description.** `PostedDate` is a calendar date
+  (`2026-10-02`), so the freshness policy is the 48-hour day policy. The description fields are
+  empty in every list row. Each India-eligible, fresh row therefore becomes a `detail_work`
+  unit, and `fetch_ats_detail` reads `recruitingCEJobRequisitionDetails` for the description,
+  the secondary locations, the workplace type and the job schedule. The boilerplate fields
+  `CorporateDescriptionStr` / `OrganizationDescriptionStr` are left out: they are the same
+  "about the company" text on every requisition.
+- **Country codes, not text.** Every row carries `PrimaryLocationCountry` and each secondary
+  location carries `CountryCode`. They go into `structured_places`, so `Indianapolis, IN,
+  United States` is foreign and a US requisition with a Bengaluru secondary location is kept.
+- **The job URL names no site.** `https://{host}/hcmUI/CandidateExperience/en/job/{id}` is
+  redirected by Oracle to the tenant's active career site, so the link stays right when a
+  tenant replaces its site.
+- **The company name comes from the catalog.** A host is not a company name, so the fetcher
+  returns none and the adapter uses the board's `company_name`.
+- **`expand=requisitionList...` is required.** Without it the answer is a valid `200` with no
+  row list. A board with no openings still sends the list, empty. A missing list is therefore
+  recorded as a `schema` failure and never as an empty board.
+
+**Discovery: [`tools/oracle_discover.py`](../tools/oracle_discover.py).** A pod code
+(`eeho`, `jpmc`) cannot be derived from a company name, so `ats_prober.py` does not fit. The
+tool harvests hosts from the Wayback CDX index, asks each host for its career sites
+(`recruitingCESites`), and keeps a host that has an `ORA_ACTIVE` site, a row list that parses
+and a non-zero total. Oracle's own dev and test pods are filtered by hostname. `has_india` is
+measured with the same `location=India` scope, and is trusted only when the returned rows
+really are in India. The catalog document is `oc:{host}` in `ats_boards`. `company_name` is
+the active site's name with the words around it removed ("JPMC Candidate Experience page" →
+"JPMC"); it is written only on insert, so a name corrected by hand survives a re-run.
+
+**Known limit: experience.** Many requisitions state no number of years, so the description
+parser returns nothing for them (8 of 30 on JPMorgan Chase, 12 of 30 on EXL). Oracle's own
+tenant states a career level (`Career Level - IC4`) instead. Nothing is invented for those rows.
+
+**Check it live:** `python tests/manual_tests/live_source_check.py oc` runs the fetcher, the
+location and freshness contracts and a few detail requests against three real tenants, with no
+Mongo and no writes.
 
 ### Workday ([`adapters/workday.py`](../src/adapters/workday.py) + [`sources/workday.py`](../src/sources/workday.py))
 
@@ -259,6 +552,65 @@ relative-date, else `None`.
   skills in `RawJob.extra`; the query or slug that found a job is provenance, not a role label.
 
 > **Full detail: [niche-adapter.md](./niche-adapter.md).**
+
+---
+
+## Adding an ATS platform
+
+A new company-board platform is almost never a new adapter. If ONE string addresses one board,
+it is a fetcher in [`sources/ats.py`](../src/sources/ats.py), and it gets the dispatcher lane,
+the leases, the paged scans, the detail queue and the registry for free. The string does not
+have to be a path segment: Oracle's is a whole host. A registry kind of its own (the Workday
+shape) costs changes in about 15 files, including the dispatcher, so it needs a measured
+reason, not a tidy-looking identity.
+
+Measure first, on at least three live tenants. Every item below was a real bug on a platform
+that was built from one tenant.
+
+1. **The fetcher.** `fetch_x(slug, etag=None)` returns `AtsFetchResult(company, jobs, etag,
+   outcome, failure_kind, ...)`. Use `_get_text_with_etag` / `_get_json` / `_get_text` for
+   HTTP, or `_get_text_as_browser` for a vendor that refuses a plain client by its TLS
+   handshake (test several curl_cffi profiles before calling a host blocked). They pass the
+   dispatcher's request gate and the 8 MiB response limit, and the first and the last keep the
+   failure kind (`rate_limited`, `policy`, `absent`, `schema`).
+   A failed first page is `outcome="failed"`. A board with no openings is a success with no
+   rows. Never let a broken read look like an empty board.
+2. **Archive first.** Call `_archive_rows(code, slug, company, rows, fields)` where the
+   response is parsed, before any filter (guardrail 8).
+3. **Each job row** carries `id`, `title`, `location`, `structured_places` (with country codes
+   when the vendor sends them), `work_mode`, `url` (through `_uniq_url`), `published` (real
+   datetime or `None`, never `now()`), `source_posted_value`, `publication_precision`
+   (`exact` or `day`) and `publication_provenance`.
+4. **The description.** Either the list row carries it (`role_evidence_raw` +
+   `role_evidence_source`), or the row carries a `_detail_spec` and `fetch_ats_detail` gets a
+   branch for the provider. Declare the platform in
+   [`description_capabilities.py`](../src/sources/description_capabilities.py).
+   If the list has no date and the detail has one, set `date_from_detail` in the spec: an
+   India row then buys one detail request without a list date. Read the date critically:
+   a vendor can generate a value where the customer hides the real one (iCIMS does).
+5. **Paging.** Never return only the first page. If one page is large, or a board can have
+   thousands of rows, read one page per unit: add the code to `OFFSET_PAGED` and accept
+   `start_offset`, `max_pages_override` and `known_total`. Measure what ends the walk: a
+   total can count rows the vendor does not show, and a page past the end can replay the
+   last page (Taleo does both). Never send a page size the vendor's own site does not
+   send, and check that a page holds no more rows than the size it states: a vendor can
+   keep the answer of one client and give it to the next (Taleo does).
+6. **The maps.** `FETCHERS`, `ATS_NAME` and `ATS_SOURCE`, all three. Then the source domain in
+   `freshness.POLICIES` (an unregistered source is never deliverable), `_ATS_TOKENS` in
+   `pipeline/quality.py`, `_ATS` in `reporting/source_coverage.py`, and `ATS_CODE_KEY` in
+   `grafana/_dashboard_lib.py` (then run `grafana/build_dashboards.py`).
+7. **Conditional requests.** Test `If-None-Match` and `If-Modified-Since` on a live board. Use
+   the ETag path only when the vendor really answers `304`.
+8. **Discovery.** A fail-closed predicate in `tools/ats_prober.py`, pinned against known-real
+   and known-fake slugs, or a tool of its own when a slug cannot be guessed. A phantom board
+   uses a poll slot forever.
+9. **Tests and a live check.** Unit tests for the URL, paging to the end, empty versus broken,
+   the date and the archive; an adapter test through `board_scans` and `DetailAdapter`; and
+   sample boards in `tests/manual_tests/live_source_check.py`.
+
+A new ATS platform needs no switch of its own. It is enabled by `ATS_INGESTER_ENABLED` and by
+having boards in the catalog, and it delivers when `ATS_DELIVER` is on. Seeding the catalog is
+the moment it goes live.
 
 ---
 

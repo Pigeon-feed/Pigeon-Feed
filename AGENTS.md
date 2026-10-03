@@ -9,8 +9,8 @@ page in [`docs/`](./docs/). Ground everything in the actual source — the `.pla
 ## What the feed is
 
 A **jobs-ingestion pipeline**. It fetches job postings from company ATS platforms (Greenhouse,
-Lever, Ashby, SmartRecruiters, Workable, Breezy, plus India-native Keka/Zoho/greytHR/Zappyhire),
-**Workday**, and RSS/Google-Alerts feeds; keeps legitimate India-relevant jobs across domains; and hands
+Lever, Ashby, SmartRecruiters, Workable, Breezy, Oracle Recruiting Cloud, iCIMS, Taleo, Trakstar Hire, HireBridge,
+plus India-native Keka/Zoho/greytHR/Zappyhire), **Workday**, and RSS/Google-Alerts feeds; keeps legitimate India-relevant jobs across domains; and hands
 the survivors to the **bot**, which does per-user matching and Telegram delivery.
 
 **Goal:** be the reliable, fresh, multi-domain India supply side — maximize *recall* of real jobs into a
@@ -96,7 +96,7 @@ These are load-bearing invariants. Violating one is a real incident, not a style
 | Page | What it covers |
 |---|---|
 | [architecture.md](./docs/architecture.md) | The 4-stage flow, scheduler, per-source isolation + circuit breaker, `run_context`/`run_id`, the RSS/enrichment path, two-service placement. |
-| [sources-and-adapters.md](./docs/sources-and-adapters.md) | The fetch-only `SourceAdapter` contract, `RawJob`, per-platform handling (ATS/Workday/JobSpy/Naukri/Niche/Wellfound), ETag/304, N+1 avoidance, the India gate, why tiered structured ingestion (not a browser/VLM agent). |
+| [sources-and-adapters.md](./docs/sources-and-adapters.md) | The fetch-only `SourceAdapter` contract, `RawJob`, per-platform handling (ATS/Workday/JobSpy/Naukri/Niche/Wellfound), ETag/304, N+1 avoidance, the India gate, **the checklist for adding an ATS platform**, why tiered structured ingestion (not a browser/VLM agent). |
 | [pipeline-and-filtering.md](./docs/pipeline-and-filtering.md) | The single-writer gauntlet (normalize→scam→dedup→embed→write), the historical category audit, and the gap-aware ledger. |
 | [multi-domain-source-expansion-plan.md](./docs/multi-domain-source-expansion-plan.md) | Accepted phased widening of ATS, Workday, niche, and JobSpy before matcher calibration. |
 | [job-centric-matcher-feed-contract-2026-09-09.md](./docs/job-centric-matcher-feed-contract-2026-09-09.md) | Feed-owned role-neutral evidence contract, four-adapter smoke, and coordinated Voyage cutover boundary. |
@@ -111,6 +111,7 @@ These are load-bearing invariants. Violating one is a real incident, not a style
 | [linkedin-adapter.md](./docs/linkedin-adapter.md) | **Built, not yet enabled.** LinkedIn no longer uses python-jobspy — the library loses the posting date on ~98% of fresh jobs, skips whole ranges of results while paging, and hides refusals. Holds the field comparison, the verdict table, why experience is BOUGHT with a second request, the measured coverage (62% → 85% against an independent sample), the queue-lag model behind the freshness promise, and the defects only a real phone could surface. |
 | [sources-and-adapters.md](./docs/sources-and-adapters.md) — Naukri section | **Built, not yet enabled.** Naukri no longer needs a headed browser, xvfb, or a second server. Its `406 recaptcha required` was never a captcha: the API gates on ONE header that turns out to be `base64(RSA("v0|<ms>|121_srp"))` against a key shipped in the page bundle. Holds why the search row needs no second request (exact `createdDate`, inline experience and JD, 100 rows/request), how the department taxonomy buys coverage the keyword matrix cannot, why it needs one location instead of twelve, and the per-IP volume limit that 406 actually signals. |
 | [source-hardening-checklist.md](./docs/source-hardening-checklist.md) | **Read before hardening any new source.** The reusable checklist distilled from Indeed: harvest once and score offline, read the raw payload rather than the library's model (python-jobspy discarded the timestamp AND the city Indeed sent), tell a block from a dead proxy from a quiet day, measure coverage by saturation rather than volume, audit what a drop rate is actually dropping, and the recurring traps each of which cost a live bug. |
+| [platform-candidates.md](./docs/platform-candidates.md) | **Measured, not built.** Platforms that were probed on live sites and are not in the feed yet, with the numbers: SAP SuccessFactors (two different products; deferred 2026-10-03). Read before building one. |
 | [board-discovery.md](./docs/board-discovery.md) | The two offline tools (BigQuery/HTTP-Archive + Common Crawl/DuckDB), no geo/rank hard-filter, retired approaches, the HTTP-Archive homepage-crawl ceiling. |
 | [delivery.md](./docs/delivery.md) | The single paced pusher, the feed↔bot contract + payload, freshness gate, instant-not-digest, the split anti-spam responsibility. |
 | [observability.md](./docs/observability.md) | Canonical wide events, metrics + the cardinality law, the `/metrics` pull server (Pushgateway rejected), host-native Grafana Alloy setup, split alerting. |

@@ -562,6 +562,16 @@ class Config:
     # SmartRecruiters server-side India scope: "in" pages ~670 instead of ~5,700 on a big
     # board. "" fetches unscoped and lets is_india() filter it (complete, far more requests).
     ATS_SR_COUNTRY = "in"
+    # Oracle Recruiting Cloud server-side scope: a COUNTRY NAME for the finder's `location`.
+    # It returned exactly the India rows on every tenant measured (2026-10-02). "" fetches the
+    # whole board and lets the location contract filter it (same jobs, far more requests).
+    ATS_OC_LOCATION = "India"
+    # iCIMS server-side scope: a COUNTRY NAME for `searchLocation`. Measured 2026-10-03: it is a
+    # country filter (no Indianapolis rows). "" reads the whole board.
+    ATS_IC_LOCATION = "India"
+    # Taleo server-side scope: the NAME of a location facet value. Its id is per zone and is
+    # read from the zone's own facet list. "" reads the whole section.
+    ATS_TL_LOCATION = "India"
     # Legacy compatibility only. SmartRecruiters details are now durable work units governed by
     # ATS_DETAIL_UNITS_PER_TICK and no longer truncate after the first N postings on a board.
     ATS_SR_MAX_DETAIL_FETCHES = 0

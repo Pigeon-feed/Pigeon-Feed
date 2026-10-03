@@ -13,7 +13,8 @@ REQUIRED_ADAPTER_FAMILIES = ("ats", "workday", "niche", "jobspy")
 _ATS = {
     "greenhouse.io", "lever.co", "ashbyhq.com", "smartrecruiters.com",
     "workable.com", "breezy.hr", "keka.com", "zoho.com", "greythr.com",
-    "zappyhire.com",
+    "zappyhire.com", "oraclecloud.com", "icims.com", "taleo.net", "trakstar.com",
+    "hirebridge.com",
 }
 _NICHE = {"unstop.com", "cutshort.io", "internshala.com"}
 _JOBSPY = {"indeed.com", "linkedin.com", "naukri.com", "glassdoor.com", "google.com"}

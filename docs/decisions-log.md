@@ -700,3 +700,161 @@ saving (3 ms against 115 ms per page) is kept.
 **Why:** the corpus is the product; a filter or a "smart" change tracker at fetch time can only
 lose data. **Status:** implemented and tested; not deployed. See
 [listing memory and archive](listing-memory-and-archive.md).
+
+## 2026-10-03 — Oracle Recruiting Cloud is an ATS fetcher (`oc`), not a registry kind
+
+**Context.** PR #36 (2026-09-03) built Oracle as its own registry kind, like Workday: its own
+table, adapter and `ORACLE_ENABLED` / `ORACLE_DELIVER` switches. Its reason was that a board is
+a (host, site number) pair. The PR predates the dispatcher, so the code could not run on `main`.
+
+**Measured (2026-10-02, live: Oracle, JPMorgan Chase, EXL).**
+1. The listing ignores the site number. No site, a retired site and a site that does not exist
+   return the same rows. A board is one host, so one string addresses it.
+2. The PR resolved a per-tenant location id from the facet list. That list holds only the most
+   common locations: on Oracle's own tenant it has 18 entries and India is not one of them. The
+   PR then read the board unscoped with a 3-page cap (600 of 2,229 rows). `location=India` in
+   the finder gives the same totals as the facet id on every tenant, with no lookup.
+3. The 3-page cap cut EXL's 2,234 India rows to 600.
+4. The listing has a calendar date and no description; the detail has the description.
+5. No endpoint answers a conditional request with `304`.
+
+**Decided (founder).** Oracle is the ATS fetcher `oc` with board id `oc:{host}`. It reuses the
+ATS lane, the leases, the paged board scans, the detail queue and the archive hook. A registry
+kind of its own would have changed about 15 files, including the dispatcher, for an identity
+that the measurement shows is not real. There is no separate Oracle switch and no extra delivery
+gate: like every ATS platform it runs when `ATS_INGESTER_ENABLED` is on and its boards are in
+the catalog, and it delivers when `ATS_DELIVER` is on.
+
+**Also fixed while porting.** The experience parser read "a minimum of 15 years of education"
+(school years, a standard line in Indian BPO postings) as 15 years of experience: 2 of 30 live
+EXL postings.
+
+**Superseded — do not revive:** the `oracle_boards` table and `OracleAdapter`; the per-tenant
+facet lookup; a fixed page budget per board; the tech-only title gate in the Oracle adapter.
+
+**Status:** implemented and tested; not deployed; no Oracle board is in the catalog yet. See
+[sources and adapters](sources-and-adapters.md#oracle-recruiting-cloud-oc).
+
+## 2026-10-03 — A list row with no date may buy one detail request; iCIMS is the fetcher `ic`
+
+**Context.** The ATS adapter bought a detail request only for an India row that the list
+already proved fresh. iCIMS (and classic SuccessFactors) have no date in the list; the date is
+on the job page. Under the old rule such a platform could never store a job. PR #36 worked
+around it by fetching every job page inside the fetcher, up to a fixed budget per visit.
+
+**Decided (founder, 2026-10-03).** An India row with no list date may buy ONE detail request
+to learn its date. This is the rule Workday already uses. In the adapter it is the
+`date_from_detail` flag of a row's `_detail_spec`:
+
+- only an India-eligible row with a native id and no list date qualifies;
+- the request is bought once: detail work is keyed by the listing, and a finished unit is not
+  queued again on later visits;
+- a `stale_hint` from the list (a "3 weeks ago" label) saves the request;
+- the debt gets a 48-hour deadline, the widest window a fresh row could still have, so a
+  failing request is not retried for ever;
+- the pipeline then decides from the job page's date: fresh is stored and delivered, stale and
+  dateless are dropped. Rows with a list date behave exactly as before.
+
+**Measured for iCIMS (2026-10-03, 15 live tenants).** Plain `urllib` is refused by the TLS
+handshake. `searchLocation=India` is a real country filter. Card fields move with the tenant's
+theme, and 3 of 12 tenants use a location label that a fixed label list does not find. One of
+three India tenants has a `datePosted` that iCIMS generates (request time minus two years). In
+a sample of 120 live tenants, 2 had India jobs.
+
+**Superseded — do not revive:** fetching job pages inside the list fetcher with a per-visit
+budget; the tech-only title gate inside `fetch_icims`; treating `datePosted` as a date without
+checking that it is stable.
+
+**Status:** implemented and tested; not deployed; no iCIMS board is in the catalog yet. See
+[sources and adapters](sources-and-adapters.md#icims-ic).
+
+## 2026-10-03 — Taleo is the fetcher `tl`, and its board is a zone AND a career section
+
+**Context.** PR #36 built Taleo with the zone as the slug (`cu`). It found the career section
+by trying `2, 1, 3, 4, 5, 6` and took the first one with a `portal` code. It sent the minimal
+body `{"pageNo": N}` with the header `tz: GMT+05:30`, read the whole board with an 8-page cap,
+and had no description step.
+
+**Measured (2026-10-03, six live zones).**
+1. The section name is the customer's own: `1`, `2`, `ext` and `ex` were all seen. A sweep of
+   digits does not find `worleyparsons/ext`, and a zone can have two public sections. So the
+   board id is `tl:{zone}/{section}`, found by a discovery tool, not guessed.
+2. The `tz` header decides the rendered date. The same row reads `Oct 2, 2026` with
+   `GMT+00:00` and `Oct 3, 2026` with `GMT+05:30`. The PR parsed the `GMT+05:30` text as a UTC
+   date, so a job posted after 18:30 UTC was dated one day in the future.
+3. The full search body works when all three filter lists are present. With it, India is a
+   LOCATION facet value with a per-zone id (Hyatt: 409 India rows of 3,387). The PR read the
+   board unscoped: 8 pages are 200 rows.
+4. `totalCount` is larger than the number of rows (155 stated, 142 shown), so the PR's stop
+   rule "rows seen >= total" is never true; its walk ended on the page cap or an empty page.
+5. Two of six zones have no date column and one has no location column. The job page has the
+   date and the description.
+6. A zone keeps the row list of a page for about five minutes and the key ignores the page
+   size. A page asked by another client with `pageSize: 100` is then given to a plain request
+   of the same page number: other rows, and the rows that belong there are in no page.
+   Found because a probe of ours with `pageSize: 100` made the next scan count 216 rows for a
+   board of 142.
+7. No endpoint answers a conditional request with `304`.
+
+**Decided.** Taleo is the ATS fetcher `tl`, one page per dispatcher unit, scoped by the zone's
+own India facet id, dates in UTC, description (and the date, where the list has none) from the
+job page under the `date_from_detail` rule above. The walk ends on the page arithmetic alone.
+The fetcher never sends `pageSize`, and a page with more rows than the size it states is asked
+again and then fails as `transient`; it is never counted.
+
+**Also fixed while porting (shared code).** `board_scans._finalize` took the outcome of the
+LAST page as the outcome of the board. A walk that ends on an empty page was recorded as
+`empty` although earlier pages held rows. This is Taleo's normal case, and on `main` it was
+already true for a Lever board whose row count is a multiple of its page size. The board is
+now `empty` only when no page of the generation held a row.
+
+**Superseded — do not revive:** the zone alone as the slug and the digit sweep for the
+section; `tz: GMT+05:30`; the body `{"pageNo": N}` with an unscoped read and a page cap;
+ending the walk on the row count or on a short or empty page; sending `pageSize`.
+
+**Status:** implemented and tested; not deployed; no Taleo board is in the catalog yet. See
+[sources and adapters](sources-and-adapters.md#oracle-taleo-enterprise-tl).
+
+## 2026-10-03 — Trakstar Hire is the fetcher `tk`; its date is in the RSS feed
+
+**Context.** PR #36 built Trakstar from the careers page (`?limit=100&p=N`) and recorded that
+the platform publishes no posting date anywhere, so every row would be stored and never
+delivered. Asked how to handle a dateless platform, the founder decided: look harder for a real
+date first; only if there is none, use the date the feed first sees a job.
+
+**Measured (2026-10-03).** The careers page links a "Jobs RSS Feed" (`/jobfeeds/{slug}`). On
+every tenant read it holds the whole board in one request (the page shows at most 100), a
+`pubDate` on every item (11,947 of 11,947), the city, state and country, and the full
+description. `pubDate` equals the job page's JSON-LD `datePosted`, which the PR also missed: the
+job page does have JSON-LD. The date is an India calendar date for every tenant. No 304.
+
+**Decided.** Trakstar is the inline ATS fetcher `tk`, read from the feed: one request per board,
+no detail request, the 48-hour day policy on the date as written. The first-seen date is not
+needed and was not built.
+
+**Superseded — do not revive:** reading the careers page with `limit` and `p`; "Trakstar has no
+date"; storing Trakstar rows as never deliverable.
+
+**Status:** implemented and tested; not deployed; no Trakstar board is in the catalog yet. See
+[sources and adapters](sources-and-adapters.md#trakstar-hire-tk).
+
+## 2026-10-03 — HireBridge is the fetcher `hb`; its date is in a JSON API
+
+**Context.** PR #36 built HireBridge from the HTML list page (`v3/jobs/list.aspx`, through
+curl_cffi as `chrome120`) and recorded that it publishes no posting date on the list or the job
+page. Under the founder's rule for dateless platforms (look harder first; a first-seen date only
+if there is none), the Wayback index of `hirebridge.com` was searched for other addresses.
+
+**Measured (2026-10-03).** The newer career centre reads `hbapi.hirebridge.com/careercenter/v2/
+GetJobListings?cid=N`. Plain HTTP works. Every row has `createdate`, `publicdate` and
+`modifydate`, a country code, a remote flag and the description. `publicdate` is never earlier
+than `createdate`. An unknown company id answers an empty list. No 304.
+
+**Decided.** HireBridge is the inline ATS fetcher `hb`, read from the API in one request per
+board, dated by `publicdate` under the 48-hour day policy. No first-seen date was needed.
+
+**Superseded — do not revive:** reading `v3/jobs/list.aspx` and the location group headers;
+the curl_cffi profile rule for this platform; "HireBridge has no date".
+
+**Status:** implemented and tested; not deployed; no HireBridge board is in the catalog yet.
+See [sources and adapters](sources-and-adapters.md#hirebridge-hb).

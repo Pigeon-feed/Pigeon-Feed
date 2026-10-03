@@ -62,6 +62,9 @@ CDX = "http://web.archive.org/cdx/search/cdx"
 # see, so it is the highest-value thing left in Wayback.
 QUERY_SLUG = {
     "gh": ("boards.greenhouse.io/embed*", re.compile(r"[?&]for=([A-Za-z0-9._-]{2,63})", re.I)),
+    # HireBridge: the board is a numeric company id in the query string (`?cid=7648`), on
+    # several hosts of the vendor's domain (`recruit.`, `www.`). 38 CDX pages on 2026-10-03.
+    "hb": ("hirebridge.com", re.compile(r"[?&]cid=(\d{2,7})(?!\d)", re.I)),
 }
 
 PLATFORMS = {
@@ -75,6 +78,12 @@ PLATFORMS = {
     "ke": {"mode": "domain", "domain": "keka.com"},
     "zr": {"mode": "domain", "domain": "zohorecruit.com"},
     "gt": {"mode": "domain", "domain": "greythr.com"},
+    "ic": {"mode": "domain", "domain": "icims.com"},     # 1,691 CDX pages on 2026-10-03
+    # Trakstar Hire was RecruiterBox; `{slug}.recruiterbox.com` still redirects to the same
+    # slug. 21 CDX pages under the new name and 40 under the old one on 2026-10-03.
+    "tk": {"mode": "domain", "domain": "hire.trakstar.com", "also": ["recruiterbox.com"]},
+    # Only the query string names a HireBridge board, so the domain is read in query mode.
+    "hb": {"mode": "domain", "domain": "hirebridge.com", "query_only": True},
 }
 
 # shared with tools/cc_duckdb_import.py -- route segments and infra subdomains are not tenants
@@ -89,6 +98,11 @@ _INFRA = {
 }
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9._-]{1,62}$")
 _BAD_SUFFIX = (".xml", ".json", ".txt", ".ico", ".png", ".jpg", ".css", ".js", ".gif", ".svg")
+
+
+def _domains(cfg):
+    """The domain of a `domain`-mode platform, then any former domain of the same vendor."""
+    return [cfg["domain"]] + list(cfg.get("also") or [])
 
 
 def clean(slug):
@@ -148,7 +162,8 @@ def extract(code, text, query_mode=False):
     if cfg["mode"] == "path":
         pats = [re.compile(rf"^https?://{re.escape(h)}/([^/?#\s]+)", re.I) for h in cfg["hosts"]]
     else:
-        pats = [re.compile(rf"^https?://([a-z0-9][a-z0-9-]{{1,62}})\.{re.escape(cfg['domain'])}", re.I)]
+        pats = [re.compile(rf"^https?://([a-z0-9][a-z0-9-]{{1,62}})\.{re.escape(domain)}", re.I)
+                for domain in _domains(cfg)]
     for line in text.splitlines():
         line = line.strip()
         if not line:
@@ -192,9 +207,9 @@ class Store:
 
 def harvest(code, store, max_pages=0, delay=1.0, verbose=True):
     cfg = PLATFORMS[code]
-    targets = cfg["hosts"] if cfg["mode"] == "path" else [cfg["domain"]]
+    targets = cfg["hosts"] if cfg["mode"] == "path" else _domains(cfg)
     if code in QUERY_SLUG:
-        targets = targets + [QUERY_SLUG[code][0]]
+        targets = ([] if cfg.get("query_only") else targets) + [QUERY_SLUG[code][0]]
     for target in targets:
         total = num_pages(target, cfg["mode"])
         done = store.done(target)
@@ -239,7 +254,7 @@ def main():
         grand = 0
         for c in codes:
             cfg = PLATFORMS[c]
-            for t in (cfg["hosts"] if cfg["mode"] == "path" else [cfg["domain"]]):
+            for t in (cfg["hosts"] if cfg["mode"] == "path" else _domains(cfg)):
                 n = num_pages(t, cfg["mode"])
                 grand += n
                 print(f"  {c:<4} {t:<32} {n:>5} pages  (~{n*3000:,} archived urls)")

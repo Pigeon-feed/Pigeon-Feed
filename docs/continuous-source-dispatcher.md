@@ -13,7 +13,7 @@ requests. The entry point is [`ContinuousDispatcher`](../src/dispatch/continuous
 The dispatcher admits one durable unit at a time:
 
 - one small ATS board visit from [`registry/boards.py`](../src/registry/boards.py), or one durable
-  Workday/Lever/SmartRecruiters listing page from
+  Workday/Lever/SmartRecruiters/Oracle/iCIMS/Taleo listing page from
   [`registry/board_scans.py`](../src/registry/board_scans.py);
 - one aggregator page/cursor continuation from [`registry/scans.py`](../src/registry/scans.py);
 - one mandatory listing detail from [`registry/detail_work.py`](../src/registry/detail_work.py).

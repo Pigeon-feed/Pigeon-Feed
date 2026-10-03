@@ -265,6 +265,11 @@ def _finalize(scan_id, *, now=None):
     india_count = int(terminal["india_count"] or 0)
     total = int(terminal["total_reported"] or terminal["rows_seen"] or 0)
     outcome = final_result.get("outcome") or ("empty" if not total else "changed")
+    if outcome == "empty" and int(terminal["rows_seen"] or 0):
+        # `terminal_result` is the LAST page. A walk can end on an empty page (Lever with a
+        # multiple of its page size, Taleo whose total counts rows it does not show); the
+        # board is empty only when no page of the generation held a row.
+        outcome = "changed"
     board_result = {
         "board": board, "ok": True, "outcome": outcome,
         "india_count": india_count, "total": total,

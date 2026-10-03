@@ -22,12 +22,17 @@ DESCRIPTION_CAPABILITIES = {
     "zoho": INLINE,
     "greythr": INLINE,
     "internshala": INLINE,
+    "trakstar": INLINE,
+    "hirebridge": INLINE,
     "greenhouse": SELECTIVE_DETAIL,
     "smartrecruiters": SELECTIVE_DETAIL,
     "workable": SELECTIVE_DETAIL,
     "workday": SELECTIVE_DETAIL,
     "linkedin": SELECTIVE_DETAIL,
     "breezy": SELECTIVE_DETAIL,
+    "oracle": SELECTIVE_DETAIL,
+    "icims": SELECTIVE_DETAIL,
+    "taleo": SELECTIVE_DETAIL,
     "zappyhire": TITLE_ONLY,
 }
 

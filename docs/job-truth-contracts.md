@@ -27,9 +27,10 @@ gates. The delivery worker requires `india_eligibility=eligible` for v1 rows.
 [`freshness.evaluate()`](../src/pipeline/freshness.py) selects one approved source clock and stores
 the resulting boundary once. Exact-time sources use 24 hours. LinkedIn's relative-hour values
 use a conservative 23-hour boundary from the parsed estimate to account for rounding. Verified
-calendar dates use 48 hours from the start of their UTC day. Zoho, Workable, and Workday always
-have day precision; Indeed's rounded 00:00/04:00/05:00 UTC publication stamps are also dates,
-while its other publication stamps can be exact. An entirely ambiguous Zoho date order remains
+calendar dates use 48 hours from the start of their UTC day. Zoho, Workable, Workday, Oracle,
+iCIMS, Taleo, Trakstar, and HireBridge always have day precision; Indeed's rounded
+00:00/04:00/05:00 UTC publication stamps are also dates, while its other publication stamps
+can be exact. An entirely ambiguous Zoho date order remains
 unresolved. Greenhouse uses `first_published`, greytHR uses only
 `published_on_career_page`, Internshala uses its URL epoch, and Naukri's `createdDate` is explicitly
 source activity rather than an invented original publication time. Unstop uses `approved_date`
