@@ -85,7 +85,7 @@ early rejection hint; the final stored publication time is the detail response's
 
 The complete scheduled-platform contract lives in
 [`sources/description_capabilities.py`](../src/sources/description_capabilities.py): every one of
-the 22 platforms is explicitly `inline`, `selective_detail`, or `title_only`. An unknown platform
+the 23 platforms is explicitly `inline`, `selective_detail`, or `title_only`. An unknown platform
 has no permissive default. Zappyhire is the one declared title-only source and persists the bounded
 reason `source_has_no_description_endpoint`.
 

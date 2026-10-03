@@ -55,7 +55,7 @@ against a known-real *and* a known-fake slug before shipping.
 | [`wayback_import.py`](../tools/wayback_import.py) | Internet Archive CDX → candidate slugs |
 | [`mention_harvest.py`](../tools/mention_harvest.py) | Hacker News "Who is hiring?" → candidate slugs |
 | [`company_candidates.py`](../tools/company_candidates.py) | Wikidata / Tranco / SEC / CC web-graph → candidate names |
-| [`ats_prober.py`](../tools/ats_prober.py) | Validates candidates against the live ATS API, upserts survivors, and retires dead boards. iCIMS (`ic`) and Trakstar Hire (`tk`) are supported but not in the default sweep: pass `--platform ic` or `--platform tk`. |
+| [`ats_prober.py`](../tools/ats_prober.py) | Validates candidates against the live ATS API, upserts survivors, and retires dead boards. iCIMS (`ic`), Trakstar Hire (`tk`) and HireBridge (`hb`) are supported but not in the default sweep: pass `--platform ic`, `tk` or `hb`. |
 | [`bigquery_import.py`](../tools/bigquery_import.py) | HTTP Archive → **Workday** (see the caveat below) |
 | [`taleo_discover.py`](../tools/taleo_discover.py) | Internet Archive CDX → **Oracle Taleo Enterprise** `zone/section` pairs, each validated against its own section page and jobs API; one board per zone. Run by hand; not a `refresh_boards.py` stage, because neither half of the slug can be guessed. See [sources and adapters](./sources-and-adapters.md#oracle-taleo-enterprise-tl). |
 | [`oracle_discover.py`](../tools/oracle_discover.py) | Internet Archive CDX → **Oracle Recruiting Cloud** hosts, each validated against its own API. Run by hand; not a `refresh_boards.py` stage, because an Oracle board is a host and not a slug. See [sources and adapters](./sources-and-adapters.md#oracle-recruiting-cloud-oc). |

@@ -60,6 +60,10 @@ SAMPLES = {
            "exotel",                   # 5 of 31 rows have no country: the city text decides
            "adidevtechnologies",       # 133 rows in one feed (the page shows 100): NO-INDIA
            "browserstack"],            # an account left open since 2014: NO-FRESH
+    "hb": ["7844",                     # Numerator: the most India rows; a date can be ahead
+           "7648",                     # Kibo Commerce: Pune rows coded `IND- MH- Pune`
+           "6481",                     # Veracode: US, GB and DE rows, country code `us` or `US`
+           "6871"],                    # Bronco Energy: US only -> NO-INDIA
 }
 
 

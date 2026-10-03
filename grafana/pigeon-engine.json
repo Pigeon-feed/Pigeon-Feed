@@ -1086,7 +1086,7 @@
       "spec": {
         "id": 5,
         "title": "Failing units by vendor",
-        "description": "Per-vendor breakdown of the panel to the left, and the whole reason the vendor label exists. A spike confined to one vendor is that vendor rate-limiting or changing its API; a spike across all of them is usually the host's network. Boards use short codes, listing targets use domains: gh=greenhouse \u00b7 lv=lever \u00b7 as=ashby \u00b7 sr=smartrecruiters \u00b7 wk=workable \u00b7 bz=breezy \u00b7 ke=keka \u00b7 zr=zoho \u00b7 gt=greythr \u00b7 zp=zappyhire \u00b7 oc=oracle \u00b7 ic=icims \u00b7 tl=taleo \u00b7 tk=trakstar",
+        "description": "Per-vendor breakdown of the panel to the left, and the whole reason the vendor label exists. A spike confined to one vendor is that vendor rate-limiting or changing its API; a spike across all of them is usually the host's network. Boards use short codes, listing targets use domains: gh=greenhouse \u00b7 lv=lever \u00b7 as=ashby \u00b7 sr=smartrecruiters \u00b7 wk=workable \u00b7 bz=breezy \u00b7 ke=keka \u00b7 zr=zoho \u00b7 gt=greythr \u00b7 zp=zappyhire \u00b7 oc=oracle \u00b7 ic=icims \u00b7 tl=taleo \u00b7 tk=trakstar \u00b7 hb=hirebridge",
         "links": [],
         "data": {
           "kind": "QueryGroup",
@@ -1412,7 +1412,7 @@
       "spec": {
         "id": 8,
         "title": "Active units by vendor",
-        "description": "Queue size per vendor. Note this counts is_active, which is NOT the same as being polled often - a board can be active and still sit on the dormant tier. Read it together with Polling units by tier. gh=greenhouse \u00b7 lv=lever \u00b7 as=ashby \u00b7 sr=smartrecruiters \u00b7 wk=workable \u00b7 bz=breezy \u00b7 ke=keka \u00b7 zr=zoho \u00b7 gt=greythr \u00b7 zp=zappyhire \u00b7 oc=oracle \u00b7 ic=icims \u00b7 tl=taleo \u00b7 tk=trakstar",
+        "description": "Queue size per vendor. Note this counts is_active, which is NOT the same as being polled often - a board can be active and still sit on the dormant tier. Read it together with Polling units by tier. gh=greenhouse \u00b7 lv=lever \u00b7 as=ashby \u00b7 sr=smartrecruiters \u00b7 wk=workable \u00b7 bz=breezy \u00b7 ke=keka \u00b7 zr=zoho \u00b7 gt=greythr \u00b7 zp=zappyhire \u00b7 oc=oracle \u00b7 ic=icims \u00b7 tl=taleo \u00b7 tk=trakstar \u00b7 hb=hirebridge",
         "links": [],
         "data": {
           "kind": "QueryGroup",
@@ -1756,7 +1756,7 @@
       "spec": {
         "id": 9,
         "title": "India yield per platform",
-        "description": "BOARD kinds only - a listing target has no job census, so niche/jobspy never appear here and that is correct, not missing data. India jobs as a SHARE of all jobs each vendor's boards advertise. The old panel plotted the two raw counts on one axis - 450,000 total against a few thousand India - which pinned the India line to zero and made the panel unreadable. A ratio has one magnitude. gh=greenhouse \u00b7 lv=lever \u00b7 as=ashby \u00b7 sr=smartrecruiters \u00b7 wk=workable \u00b7 bz=breezy \u00b7 ke=keka \u00b7 zr=zoho \u00b7 gt=greythr \u00b7 zp=zappyhire \u00b7 oc=oracle \u00b7 ic=icims \u00b7 tl=taleo \u00b7 tk=trakstar",
+        "description": "BOARD kinds only - a listing target has no job census, so niche/jobspy never appear here and that is correct, not missing data. India jobs as a SHARE of all jobs each vendor's boards advertise. The old panel plotted the two raw counts on one axis - 450,000 total against a few thousand India - which pinned the India line to zero and made the panel unreadable. A ratio has one magnitude. gh=greenhouse \u00b7 lv=lever \u00b7 as=ashby \u00b7 sr=smartrecruiters \u00b7 wk=workable \u00b7 bz=breezy \u00b7 ke=keka \u00b7 zr=zoho \u00b7 gt=greythr \u00b7 zp=zappyhire \u00b7 oc=oracle \u00b7 ic=icims \u00b7 tl=taleo \u00b7 tk=trakstar \u00b7 hb=hirebridge",
         "links": [],
         "data": {
           "kind": "QueryGroup",

@@ -837,3 +837,24 @@ date"; storing Trakstar rows as never deliverable.
 
 **Status:** implemented and tested; not deployed; no Trakstar board is in the catalog yet. See
 [sources and adapters](sources-and-adapters.md#trakstar-hire-tk).
+
+## 2026-10-03 — HireBridge is the fetcher `hb`; its date is in a JSON API
+
+**Context.** PR #36 built HireBridge from the HTML list page (`v3/jobs/list.aspx`, through
+curl_cffi as `chrome120`) and recorded that it publishes no posting date on the list or the job
+page. Under the founder's rule for dateless platforms (look harder first; a first-seen date only
+if there is none), the Wayback index of `hirebridge.com` was searched for other addresses.
+
+**Measured (2026-10-03).** The newer career centre reads `hbapi.hirebridge.com/careercenter/v2/
+GetJobListings?cid=N`. Plain HTTP works. Every row has `createdate`, `publicdate` and
+`modifydate`, a country code, a remote flag and the description. `publicdate` is never earlier
+than `createdate`. An unknown company id answers an empty list. No 304.
+
+**Decided.** HireBridge is the inline ATS fetcher `hb`, read from the API in one request per
+board, dated by `publicdate` under the 48-hour day policy. No first-seen date was needed.
+
+**Superseded — do not revive:** reading `v3/jobs/list.aspx` and the location group headers;
+the curl_cffi profile rule for this platform; "HireBridge has no date".
+
+**Status:** implemented and tested; not deployed; no HireBridge board is in the catalog yet.
+See [sources and adapters](sources-and-adapters.md#hirebridge-hb).

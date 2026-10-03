@@ -56,7 +56,7 @@ POLICIES = {
     "greythr.com": _EXACT_24, "zappyhire.com": _EXACT_24,
     "workable.com": _DAY_48, "zohorecruit.com": _DAY_48, "myworkdayjobs.com": _DAY_48,
     "oraclecloud.com": _DAY_48, "icims.com": _DAY_48, "taleo.net": _DAY_48,
-    "trakstar.com": _DAY_48,
+    "trakstar.com": _DAY_48, "hirebridge.com": _DAY_48,
     "internshala.com": _EXACT_24, "unstop.com": _EXACT_24, "cutshort.io": _EXACT_24,
     "linkedin.com": _EXACT_24, "indeed.com": _EXACT_24, "wellfound.com": _EXACT_24,
     "naukri.com": _NAUKRI,

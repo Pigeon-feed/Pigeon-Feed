@@ -9,7 +9,7 @@ class TestIsAtsSource:
         "greenhouse.io", "boards.greenhouse.io", "lever.co", "ashbyhq.com",
         "workable.com", "smartrecruiters.com", "keka.com", "zohorecruit.com",
         "greythr.com", "breezy.hr", "myworkdayjobs.com", "oracle.com", "zappyhire.com",
-        "oraclecloud.com", "icims.com", "taleo.net", "trakstar.com",
+        "oraclecloud.com", "icims.com", "taleo.net", "trakstar.com", "hirebridge.com",
     ])
     def test_ats_domains(self, source):
         assert is_ats_source(source) is True

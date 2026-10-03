@@ -77,7 +77,7 @@ neighborhoods/tech-parks, and global-remote patterns.
 
 | Adapter | `name` | Transport | `source_scoped` | India gate |
 |---|---|---|---|---|
-| ATS (6 global + 4 India-native ATS + Oracle Recruiting Cloud + iCIMS + Taleo + Trakstar) | `ats` | urllib JSON APIs; curl_cffi for iCIMS | False | yes (job-level) |
+| ATS (6 global + 4 India-native ATS + Oracle Recruiting Cloud + iCIMS + Taleo + Trakstar + HireBridge) | `ats` | urllib JSON APIs; curl_cffi for iCIMS | False | yes (job-level) |
 | Workday | `workday` | curl_cffi JSON (`wday/cxs`) | False | yes (job-level) |
 | JobSpy (Indeed/LinkedIn/Naukri) | `jobspy` | native HTTP clients | False | retrieval-scoped |
 | LinkedIn | `jobspy` (same queue) | **our own guest-API client** | False | no (India-native) |
@@ -95,8 +95,9 @@ Breezy (`bz`) — the 6 global — plus the 4 India-native ATS Keka (`ke`), Zoho
 greytHR (`gt`), Zappyhire (`zp`), Oracle Recruiting Cloud (`oc`, whose slug is the tenant
 host; see [its own section](#oracle-recruiting-cloud-oc)), iCIMS (`ic`; see
 [its own section](#icims-ic)) and Oracle Taleo Enterprise (`tl`, whose slug is
-`zone/section`; see [its own section](#oracle-taleo-enterprise-tl)) and Trakstar Hire (`tk`;
-see [its own section](#trakstar-hire-tk)). Boards come from the
+`zone/section`; see [its own section](#oracle-taleo-enterprise-tl)), Trakstar Hire (`tk`;
+see [its own section](#trakstar-hire-tk)) and HireBridge (`hb`, whose slug is the numeric
+company id; see [its own section](#hirebridge-hb)). Boards come from the
 SQLite registry
 (`get_due_boards("ats", limit=ATS_MAX_BOARDS_PER_RUN)`); the `code:slug` board id selects the
 fetcher. Fetch is a `ThreadPoolExecutor(ATS_FETCH_WORKERS=32)`, one board per thread, wrapped in
@@ -119,7 +120,8 @@ registry in **one batched transaction**.
   Breezy): sends `If-None-Match`. A 304 is accepted only when the registry already has a complete
   snapshot produced by the same validator scope and classification version; it preserves that
   snapshot and advances cadence. Otherwise the stale validator is cleared and a full response is
-  required. Workable/Keka/Zoho/greytHR/Zappyhire/Oracle/iCIMS/Taleo/Trakstar have no ETag support (always
+  required. Workable/Keka/Zoho/greytHR/Zappyhire/Oracle/iCIMS/Taleo/Trakstar/HireBridge have no ETag
+support (always
   full fetch). For Oracle this was tested, not assumed: no `ETag` or `Last-Modified` is sent, and
   `If-None-Match` / `If-Modified-Since` get a full `200` on the listing and the detail.
 - **No board-local N+1 loop:** SmartRecruiters details are durable per-listing work, not the first
@@ -302,6 +304,59 @@ empty feed is rejected, like `wk` and `sr`), and `cc_duckdb_import.py`, `wayback
 default monthly sweep; pass `--platform tk`.
 
 **Check it live:** `python tests/manual_tests/live_source_check.py tk`
+
+#### HireBridge (`hb`)
+
+`fetch_hirebridge` in [`sources/ats.py`](../src/sources/ats.py) reads the JSON API behind
+HireBridge's newer career centre:
+`https://hbapi.hirebridge.com/careercenter/v2/GetJobListings?cid={cid}&language=en&startrow=1&endrow=5000`.
+The slug is the numeric company id (`cid`). The API was found in the Wayback index; it is not
+linked from the HTML list page `v3/jobs/list.aspx`. Measured 2026-10-03.
+
+- **The posting date is in the API.** `publicdate` (`8/17/2026`, month first) is the day the
+  job went public. It is never earlier than `createdate` (the requisition); `modifydate` moves
+  with every edit and is not used. Day precision, the 48-hour day policy.
+- **The place and the description are in the API.** `jobloccountry` is a code, written `us`
+  or `US`; it is upper-cased. An India place can be only a code with no city
+  (`IND- MH- Pune`); the code and the country go into the structured place. A `location`
+  object carries `isremote`; `additionalLocations` are places too. The description and the
+  skills HTML make the role evidence, so HireBridge is an `inline` platform.
+- **Plain HTTP works.** The browser-TLS rule of the HTML pages (`chrome124` gets a block page
+  there) does not apply to this host. No 429 was seen at one request every 2 seconds.
+- **The answer is JSON encoded twice**: a JSON string whose text is the JSON list. With a
+  browser `Accept` header the same string comes inside an XML `<string>` element. Both are read.
+- **One request reads the board.** `startrow`/`endrow` pages cover the same rows, but their
+  order differs from one full request (Veracode: 50 rows, the same set, a different order
+  from row 22), so pages are not used. The answer is about 17 KB per job with descriptions; a
+  board too large for the unit's 4 MiB budget fails as `capacity`, and a board at the 5,000-row
+  cap is a visible `partial`.
+- **An unknown `cid` answers `"[]"`**, exactly like a company with no opening. The fetcher
+  cannot tell them apart, so discovery must prove at least one row. A `cid` that is not a
+  number is a `configuration` failure and is never sent.
+- **No 304.** `Cache-Control: no-cache`; a conditional request gets a full `200`.
+
+**India supply** (all 407 company ids in the Wayback index, read on 2026-10-03): 406 answer,
+and 188 companies have at least one opening (10,751 jobs). 12 companies list India jobs (96,
+every one dated). 9 of them have an India job dated in the last 90 days: 75 India jobs, 38 of
+them from the last 30 days (Numerator 26, Greenway Health 3, Sovos Compliance 3, PRGX 2, ...).
+The dates behave like real posting dates: they are spread over many days, and older
+requisitions keep older dates (Kibo: a job open since September 2025 still says 9/4/2025). A
+date can be in the future: 1 of Numerator's 90 jobs says Oct 5 on Oct 3 (a scheduled date). It
+reads `no_date` until that day and is fresh from then on.
+
+**Known limit.** 12 of the 188 boards answer more than the unit's 4 MiB, up to 12 MB for 26
+jobs; they fail as `capacity`. None of them lists an India job. `nodesc=1` makes some of them
+small (12 MB to 0.2 MB) but not all (4.7 MB stays 4.7 MB), and it removes the description, so it
+is not used. A second, smaller request in the same unit cannot help: the unit's budget counts
+the bytes of the first one.
+
+**Discovery.** `tools/ats_prober.py` has the `hb` predicate (at least one row from the API).
+`wayback_import.py` reads company ids from the query strings of the whole `hirebridge.com`
+domain, and `mention_harvest.py` from pasted links. Common Crawl's index is keyed by host and
+path, so `cc_duckdb_import.py` cannot find these ids. `hb` is not in the default monthly sweep;
+pass `--platform hb`.
+
+**Check it live:** `python tests/manual_tests/live_source_check.py hb`
 
 #### Oracle Recruiting Cloud (`oc`)
 

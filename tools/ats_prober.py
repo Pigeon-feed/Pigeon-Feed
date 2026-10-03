@@ -13,7 +13,8 @@ SCOPE -- exactly the slug-shaped platforms with working adapters. Nothing else i
 adding a platform here without a fetcher in src/sources/ats.py would fill the catalog with
 boards the feed cannot read.
     gh greenhouse | lv lever | as ashby | sr smartrecruiters | wk workable | bz breezy
-    ke keka | zr zoho | gt greythr | zp zappyhire | ic icims | tk trakstar | wd workday
+    ke keka | zr zoho | gt greythr | zp zappyhire | ic icims | tk trakstar | hb hirebridge
+    wd workday
 Oracle Recruiting Cloud (`oc`) is not here: its board is a host that cannot be guessed from a
 company name. It has its own tool, tools/oracle_discover.py.
 
@@ -64,6 +65,8 @@ BOARD_URL = {
     "ic": "https://{slug}.icims.com/jobs/search",
     # Trakstar Hire. The board is read from `/jobfeeds/{slug}`; this is the human page.
     "tk": "https://{slug}.hire.trakstar.com/",
+    # HireBridge: the slug is the numeric company id. The board is read from the JSON API.
+    "hb": "https://recruit.hirebridge.com/v3/jobs/list.aspx?cid={slug}",
 }
 ATS_CODES = list(BOARD_URL) + ["wd"]
 
@@ -96,6 +99,24 @@ def _load_repo_env():
 WD_NUMBERS = ["wd1", "wd3", "wd5", "wd2", "wd103", "wd101"]
 WD_SITES = ["External", "Careers", "External_Careers", "careers", "external",
             "ExternalCareers", "Professional", "Search", "jobs", "External_Career_Site"]
+
+
+def _hirebridge_rows(text):
+    """The row list of a HireBridge listing answer, or None. The list is JSON encoded as a
+    JSON string, and with some Accept headers it comes inside an XML `<string>` element
+    (the same reading as `_hirebridge_rows` in src/sources/ats.py)."""
+    import html
+    import json
+    wrapped = re.search(r"<string[^>]*>(.*)</string>", text or "", re.S)
+    if wrapped:
+        text = html.unescape(wrapped.group(1))
+    try:
+        data = json.loads(text)
+        if isinstance(data, str):
+            data = json.loads(data)
+    except (TypeError, ValueError):
+        return None
+    return data if isinstance(data, list) else None
 
 
 # --------------------------- per-platform predicates ---------------------------
@@ -149,6 +170,17 @@ async def check(sess, code, slug):
         head = t.lstrip()[:400]
         return (s == 200 and head.startswith("<?xml") and "<rss" in head
                 and "<item>" in t), s
+    if code == "hb":
+        # An unknown company id answers 200 with an empty list, exactly like a company with
+        # no opening (measured 2026-10-03), so only a row proves a board. Ids are numbers.
+        if not str(slug).isdigit():
+            return False, 0
+        s, t = await _text(sess, "https://hbapi.hirebridge.com/careercenter/v2/GetJobListings"
+                                 f"?cid={slug}&language=en&nodesc=1&startrow=1&endrow=1")
+        if s != 200:
+            return False, s
+        rows = _hirebridge_rows(t)
+        return bool(rows) and isinstance(rows[0], dict) and bool(rows[0].get("joblistid")), s
     if code == "gh":
         s, _ = await _text(sess, f"https://boards-api.greenhouse.io/v1/boards/{slug}")
         return s == 200, s

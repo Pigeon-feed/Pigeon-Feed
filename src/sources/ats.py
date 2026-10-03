@@ -3,7 +3,7 @@ ATS source — the per-board fetch layer for the ATS adapter (adapters/ats.py).
 
 Pulls jobs DIRECTLY from public ATS job-board JSON APIs (Greenhouse / Lever / Ashby /
 SmartRecruiters / Workable / Breezy / Keka / Zoho / greytHR / Zappyhire / Oracle Recruiting
-Cloud / iCIMS / Taleo / Trakstar Hire). Every posting has a stable ATS id, so dedup is free (job _id = md5(url)).
+Cloud / iCIMS / Taleo / Trakstar Hire / HireBridge). Every posting has a stable ATS id, so dedup is free (job _id = md5(url)).
 
 Board DISCOVERY is no longer done here (Common Crawl + OSS-repo enumeration retired):
 boards are seeded externally by BigQuery into the Mongo catalog (`ats_boards`) and served
@@ -2020,17 +2020,136 @@ def _trakstar_job(item, slug):
             "role_evidence_source": "trakstar_description"}
 
 
+_HIREBRIDGE_API = "https://hbapi.hirebridge.com/careercenter/v2/GetJobListings"
+_HIREBRIDGE_MAX_ROWS = 5000
+_HIREBRIDGE_DATE = re.compile(r"^\s*(\d{1,2})/(\d{1,2})/(\d{4})\s*$")
+_HIREBRIDGE_WRAPPED = re.compile(r"<string[^>]*>(.*)</string>", re.S)
+
+
+def fetch_hirebridge(slug, etag=None):
+    """HireBridge career centre. `slug` is the numeric company id (`cid`).
+
+    Measured 2026-10-03. The listing is the JSON API behind the newer career centre,
+    `hbapi.hirebridge.com/careercenter/v2/GetJobListings` (found in the Wayback index; the
+    HTML list page `v3/jobs/list.aspx` that PR #36 read has no date):
+
+    * IT HAS THE POSTING DATE. `publicdate` (m/d/yyyy), the day the job went public. It is
+      never earlier than `createdate`; `modifydate` moves with edits and is not used.
+    * IT HAS THE PLACE AND THE DESCRIPTION: `jobloccountry` (a code, written `us` or `US`),
+      a `location` object with `isremote`, and the description HTML. No detail request.
+    * PLAIN HTTP WORKS. The browser-TLS rule of the HTML pages (`chrome124` is refused there)
+      does not apply to this host.
+    * THE ANSWER IS JSON ENCODED TWICE: a JSON string that holds the JSON list. With a
+      browser `Accept` header the same string comes inside an XML `<string>` element.
+    * ONE REQUEST READS THE BOARD. Pages (`startrow`/`endrow`) cover the same rows, but their
+      order differs from one full request, so the board is read whole. The answer is about
+      17 KB per job; a board too large for the unit's byte budget fails as `capacity`.
+    * AN UNKNOWN `cid` ANSWERS `"[]"`, exactly like a company with no openings. Discovery
+      must therefore prove a board with at least one row.
+    * NO CONDITIONAL REQUESTS (`Cache-Control: no-cache`; a conditional request gets 200).
+    """
+    cid = str(slug or "").strip()
+    if not cid.isdigit():
+        return AtsFetchResult("", [], None, "failed", "configuration")
+    text, outcome, kind, retry_at = _get_text_typed(
+        f"{_HIREBRIDGE_API}?cid={cid}&language=en&startrow=1&endrow={_HIREBRIDGE_MAX_ROWS}",
+        timeout=40)
+    if outcome != "changed":
+        return AtsFetchResult("", [], None, outcome, kind, retry_at)
+    rows = _hirebridge_rows(text)
+    if rows is None:
+        return AtsFetchResult("", [], None, "failed", "schema")
+    rows = [row for row in rows if isinstance(row, dict)]
+    company = str((rows[0] if rows else {}).get("companyname") or "").strip()
+    _archive_rows("hb", cid, company or cid, rows, lambda r: {
+        "title": r.get("jobtitle"), "location": r.get("joblocname"),
+        "description": r.get("description")})
+    jobs = [_hirebridge_job(row, cid) for row in rows]
+    if len(rows) >= _HIREBRIDGE_MAX_ROWS:
+        logger.warning("hirebridge board hit the row cap — postings beyond it were not fetched",
+                       extra={"service": "AtsSource", "operation": "fetch_hirebridge",
+                              "event_category": "source", "status": "truncated",
+                              "board_slug": cid, "fetched": len(rows),
+                              "max_rows": _HIREBRIDGE_MAX_ROWS})
+        return AtsFetchResult(company, jobs, None, "partial", "capacity")
+    return AtsFetchResult(company, jobs, None)
+
+
+def _hirebridge_rows(text):
+    """The JSON list of one answer, or None. See `fetch_hirebridge` for the two encodings."""
+    wrapped = _HIREBRIDGE_WRAPPED.search(text or "")
+    if wrapped:
+        text = unescape(wrapped.group(1))
+    try:
+        data = json.loads(text)
+        if isinstance(data, str):
+            data = json.loads(data)
+    except (TypeError, ValueError):
+        return None
+    return data if isinstance(data, list) else None
+
+
+def _hirebridge_date(value):
+    match = _HIREBRIDGE_DATE.match(str(value or ""))
+    if not match:
+        return None
+    month, day, year = (int(part) for part in match.groups())
+    try:
+        return datetime(year, month, day, tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _hirebridge_place(location, fallback_name=""):
+    if not isinstance(location, dict):
+        return None
+    place = {"name": str(location.get("name") or fallback_name or "").strip(),
+             "city": str(location.get("city") or "").strip(),
+             "state": str(location.get("statename") or location.get("state") or "").strip(),
+             "country": str(location.get("country") or "").strip().upper()}
+    place = {key: value for key, value in place.items() if value}
+    return place or None
+
+
+def _hirebridge_job(row, cid):
+    job_id = row.get("joblistid")
+    location = row.get("location") if isinstance(row.get("location"), dict) else {}
+    places = [_hirebridge_place(dict(location, country=location.get("country") or
+                                     row.get("jobloccountry")), row.get("joblocname"))]
+    extra = row.get("additionalLocations")
+    places += [_hirebridge_place(item) for item in (extra if isinstance(extra, list) else [])]
+    published = _hirebridge_date(row.get("publicdate"))
+    description = "\n".join(str(row.get(key) or "") for key in ("description", "skills")
+                            if str(row.get(key) or "").strip())
+    return {"id": job_id, "title": str(row.get("jobtitle") or "").strip(),
+            "location": str(row.get("joblocname") or row.get("locations") or "").strip(),
+            "structured_places": [place for place in places if place],
+            "work_mode": "remote" if location.get("isremote") is True else None,
+            "url": _uniq_url(row.get("url"), job_id, lambda i: (
+                f"https://recruit.hirebridge.com/v3/careercenter/v2/details.aspx"
+                f"?jid={urllib.parse.quote(i, safe='')}&cid={cid}")),
+            "job_type": row.get("jobtypename") or None,
+            "published": published,
+            "source_posted_value": row.get("publicdate") if published else None,
+            "publication_precision": "day",
+            "publication_provenance": "hirebridge.publicdate",
+            "role_evidence_raw": description,
+            "role_evidence_source": "hirebridge_description"}
+
+
 FETCHERS = {"gh": fetch_greenhouse, "lv": fetch_lever, "as": fetch_ashby, "sr": fetch_smartrecruiters,
             "wk": fetch_workable, "bz": fetch_breezy, "ke": fetch_keka, "zr": fetch_zoho, "gt": fetch_greythr,
             "zp": fetch_zappyhire, "oc": fetch_oracle, "ic": fetch_icims, "tl": fetch_taleo,
-            "tk": fetch_trakstar}
+            "tk": fetch_trakstar, "hb": fetch_hirebridge}
 ATS_NAME = {"gh": "greenhouse", "lv": "lever", "as": "ashby", "sr": "smartrecruiters", "wk": "workable",
             "bz": "breezy", "ke": "keka", "zr": "zoho", "gt": "greythr", "zp": "zappyhire",
-            "oc": "oracle", "ic": "icims", "tl": "taleo", "tk": "trakstar"}
+            "oc": "oracle", "ic": "icims", "tl": "taleo", "tk": "trakstar",
+            "hb": "hirebridge"}
 ATS_SOURCE = {"gh": "greenhouse.io", "lv": "lever.co", "as": "ashbyhq.com", "sr": "smartrecruiters.com",
               "wk": "workable.com", "bz": "breezy.hr", "ke": "keka.com", "zr": "zohorecruit.com",
               "gt": "greythr.com", "zp": "zappyhire.com", "oc": "oraclecloud.com",
-              "ic": "icims.com", "tl": "taleo.net", "tk": "trakstar.com"}
+              "ic": "icims.com", "tl": "taleo.net", "tk": "trakstar.com",
+              "hb": "hirebridge.com"}
 # Platforms whose listing is read one durable page per dispatcher unit (registry/board_scans.py).
 # Each fetcher takes `start_offset`, `max_pages_override` and `known_total`, and reports
 # `next_offset` and `reported_total` in its metadata. The offset is whatever the vendor pages
