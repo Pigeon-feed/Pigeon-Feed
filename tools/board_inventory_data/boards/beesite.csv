@@ -1,0 +1,3 @@
+board_id,platform,platform_code,production_supported,canonical_url,catalog_key,candidate_ref,company_name,first_seen,last_seen,validation_status,last_validated_at,total_jobs,india_jobs,fresh_india_jobs,requests_per_visit,bytes_per_visit,variant,confidence,promoted_at,metadata_json
+web:beesite:26ad452efc83fcf739d165de,beesite,,False,https://apply.lufthansagroup.careers/,,,Lufthansa,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:beesite:7092c92bbedfcc59e4bd039e,beesite,,False,https://jobs.mercedes-benz.com/,,,Mercedes-Benz,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}

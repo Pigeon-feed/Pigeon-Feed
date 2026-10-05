@@ -1,0 +1,2 @@
+board_id,platform,platform_code,production_supported,canonical_url,catalog_key,candidate_ref,company_name,first_seen,last_seen,validation_status,last_validated_at,total_jobs,india_jobs,fresh_india_jobs,requests_per_visit,bytes_per_visit,variant,confidence,promoted_at,metadata_json
+web:sagehr:1007abd8e31f0131e1029082,sagehr,,False,https://talent.sage.hr/general/vacancies,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}

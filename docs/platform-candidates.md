@@ -15,10 +15,16 @@ A platform that is built is documented in
 
 ## SAP SuccessFactors — deferred (measured 2026-10-03)
 
-**Status:** not built. PR #36 had a fetcher (`sf`); it was not ported. SuccessFactors gets its
-own branch. **Decided (founder, 2026-10-03):** when it is built, an India row may buy one
-job-page request to learn its date, the rule Workday already uses. **Open:** how to read very
-large boards (full walk, or newest-first with a stop).
+**Status:** production adapter not built. PR #36 had a fetcher (`sf`); it was not ported.
+SuccessFactors gets its own branch. The offline inventory and validator are built: on 2026-10-05
+they held 1,284 candidate hosts and positively identified 464 live boards plus 35 valid empty
+boards. Another 277 were transport/no-verdict results, 28 were blocked, and 480 failed the
+body-level SuccessFactors predicate. Of the live boards, 69 exposed a trustworthy exact India
+count, totalling 1,428 jobs; absence of an exact count is not recorded as zero.
+
+**Decided (founder, 2026-10-03):** when the adapter is built, an India row may buy one job-page
+request to learn its date, the rule Workday already uses. **Open:** how to read very large boards
+(full walk, or newest-first with a stop).
 
 **Why it is worth building.** India supply measured on single sites: Wipro 4,339 jobs,
 EY 2,227, TE Connectivity 187, ZF 46, Volvo Group 33, Atos 33. HCLTech has 14,272 jobs in total.
@@ -66,9 +72,11 @@ that a fetcher can use.
 - One Bayer row reads `Manila, National Capital, IN`: the employer's own country code is wrong.
 - `jobs.sap.com` redirects the API to a locale path (`/en/services/recruiting/v1/jobs/`).
 
-**Discovery.** There is no vendor host to enumerate. The 16 sites above came from probing 56
-guessed hosts (`jobs.{company}.com`, `careers.{company}.com`). A predicate must accept either
-generation and must not accept a page with no rows.
+**Discovery.** There is no vendor host to enumerate. The original 16 sites came from probing 56
+guessed hosts (`jobs.{company}.com`, `careers.{company}.com`). The local board inventory now
+combines independent public host evidence and uses `tools/successfactors_validate.py` to accept
+either generation without mistaking a generic page, a blocked response, or a failed request for
+an empty board. This discovery/validation work remains offline and does not enable production.
 
 **Size of a full read.** EY: 2,227 India rows at 25 per page is 90 pages of about 210 KB.
 Wipro: 4,339 India rows at 10 per page is 434 pages of about 12 KB.

@@ -1,0 +1,10 @@
+board_id,platform,platform_code,production_supported,canonical_url,catalog_key,candidate_ref,company_name,first_seen,last_seen,validation_status,last_validated_at,total_jobs,india_jobs,fresh_india_jobs,requests_per_visit,bytes_per_visit,variant,confidence,promoted_at,metadata_json
+web:internal_ats:119ba5e20b6f5ad7a62e06fd,internal_ats,,False,https://talent.alibaba.com/,,,Alibaba,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:internal_ats:210aa026c904447fa20feb9f,internal_ats,,False,https://www.amazon.jobs/,,,Amazon,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:internal_ats:2157b92d5df3fa1f7043801b,internal_ats,,False,https://www.linkedin.com/,,,LinkedIn,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:internal_ats:268d65b84b94663aa736a79b,internal_ats,,False,https://www.metacareers.com/,,,Meta,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:internal_ats:3ae7c875520af09fccee117c,internal_ats,,False,https://zhaopin.jd.com/,,,JD.com,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:internal_ats:4db82305a4ebdb2e64aa2bde,internal_ats,,False,https://apply.deshaw.com/,,,DE Shaw,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:internal_ats:764fead2b6f88d6b2daa1347,internal_ats,,False,https://career.infosys.com/,,,Infosys,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:internal_ats:ab13db8665b951fa5b967b04,internal_ats,,False,https://jobs.apple.com/,,,Apple,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:internal_ats:b82570848f07d966aaf34dc2,internal_ats,,False,https://careers.tiktok.com/,,,TikTok,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}

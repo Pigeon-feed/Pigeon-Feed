@@ -1,0 +1,2 @@
+board_id,platform,platform_code,production_supported,canonical_url,catalog_key,candidate_ref,company_name,first_seen,last_seen,validation_status,last_validated_at,total_jobs,india_jobs,fresh_india_jobs,requests_per_visit,bytes_per_visit,variant,confidence,promoted_at,metadata_json
+web:teamwork_online:1dfebefc57bc08645010ffa2,teamwork_online,,False,https://www.nhl.com/,,,NHL,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}

@@ -1,0 +1,4 @@
+board_id,platform,platform_code,production_supported,canonical_url,catalog_key,candidate_ref,company_name,first_seen,last_seen,validation_status,last_validated_at,total_jobs,india_jobs,fresh_india_jobs,requests_per_visit,bytes_per_visit,variant,confidence,promoted_at,metadata_json
+web:kenexa_brassring:3c21dfe6c86d683b6140ac32,kenexa_brassring,,False,https://sjobs.brassring.com/,,,Lockheed Martin,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:kenexa_brassring:6c43c15aab8afeb49c2ca3e8,kenexa_brassring,,False,https://jobs.baesystems.com/,,,BAE Systems,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:kenexa_brassring:a791a8ff97c749060cddff43,kenexa_brassring,,False,https://jobs.ubs.com/,,,UBS,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}

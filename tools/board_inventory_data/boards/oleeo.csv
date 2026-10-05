@@ -1,0 +1,3 @@
+board_id,platform,platform_code,production_supported,canonical_url,catalog_key,candidate_ref,company_name,first_seen,last_seen,validation_status,last_validated_at,total_jobs,india_jobs,fresh_india_jobs,requests_per_visit,bytes_per_visit,variant,confidence,promoted_at,metadata_json
+web:oleeo:5ca03273d853adfe3361fabb,oleeo,,False,https://lek.tal.net/,,,L.E.K. Consulting,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:oleeo:ac5030e22766596eec57324b,oleeo,,False,https://evercore.tal.net/,,,Evercore,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
