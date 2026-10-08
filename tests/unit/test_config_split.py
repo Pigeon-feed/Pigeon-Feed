@@ -136,3 +136,40 @@ class TestSecretsAndDeploymentStayInTheEnvironment:
     def test_dev_variants_exist_for_every_credential(self):
         for prod, dev in re.findall(r'_secret\(\s*"([A-Z0-9_]+)"\s*,\s*"([A-Z0-9_]+)"', _SRC):
             assert dev.endswith("_DEV"), f"{prod} dev variant should be *_DEV, got {dev}"
+
+
+def test_the_bot_address_is_used_without_a_trailing_slash(monkeypatch):
+    """The feed appends "/api/v1/job-alerts". A stored trailing slash made that "//api/..." and
+    the bot answered 405 to every push (2026-10-08)."""
+    from src import config
+    from src.delivery import bot_client
+
+    assert config._base_url("https://bot.example/") == "https://bot.example"
+    assert config._base_url(" https://bot.example// ") == "https://bot.example"
+    assert config._base_url("https://bot.example") == "https://bot.example"
+    assert config._base_url("") is None and config._base_url(None) is None
+
+    posted = []
+
+    class Response:
+        status_code = 200
+        text = "{}"
+
+        def json(self):
+            return {"intake_protocol": 2, "accepted_ids": ["1"]}
+
+    def post(url, **_kwargs):
+        posted.append(url)
+        return Response()
+
+    # `bot_client.Config`, not `config.Config`: other tests in this file reload `src.config`,
+    # and the client keeps the class it imported.
+    monkeypatch.setattr(bot_client.Config, "BOT_SERVICE_URL",
+                        config._base_url("https://bot.example/"))
+    monkeypatch.setattr(bot_client.Config, "WORKER_API_KEY", "k", raising=False)
+    monkeypatch.setattr("curl_cffi.requests.post", post)
+    client = bot_client.BotClient()
+    assert client.post_job_alerts([{"id": "1"}])[0] is True
+    assert client.post_job_alert({"id": "1"}) is True
+    assert posted == ["https://bot.example/api/v1/job-alerts",
+                      "https://bot.example/api/v1/job-alert"]

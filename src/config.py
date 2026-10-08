@@ -104,6 +104,16 @@ def _secret(prod_name, dev_name):
     return os.getenv(dev_name) if _DEV else os.getenv(prod_name)
 
 
+def _base_url(value):
+    """A service address without a trailing slash (or None).
+
+    Every caller appends "/api/v1/...". With "https://bot.example/" stored, the path began with
+    "//" and the bot answered 405 to every push: no job was delivered (2026-10-08, when the bot
+    moved to a new address).
+    """
+    return (value or "").strip().rstrip("/") or None
+
+
 def _int_env(name, default):
     """int(os.getenv(...)) crashes on a SET-BUT-EMPTY var, which a blank line in Vault
     produces. Treat empty or unparseable as the default."""
@@ -143,7 +153,7 @@ class Config:
     TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
     # The bot service this worker delivers to. Must match the bot's own WORKER_API_KEY.
-    BOT_SERVICE_URL = _secret("BOT_SERVICE_URL", "BOT_SERVICE_URL_DEV")
+    BOT_SERVICE_URL = _base_url(_secret("BOT_SERVICE_URL", "BOT_SERVICE_URL_DEV"))
     WORKER_API_KEY = _secret("WORKER_API_KEY", "WORKER_API_KEY_DEV")
 
     QDRANT_URL = os.getenv("QDRANT_URL", "https://YOUR-CLUSTER.cloud.qdrant.io")
