@@ -37,6 +37,15 @@ minute boundary is not yet due; that read-only boot publication does not move th
 All overdue work is serviced one at a time through the shared `maintenance_lane` APScheduler entry
 every 30 seconds. The scheduler tick is only a pump: losing it does not lose the durable due state.
 
+**Which task runs next.** One tick runs one task, and a tick that falls inside a running task is
+skipped. The task is picked by priority (the lowest number first), then by due time. One rule
+comes before that: a task that has been due for 10 minutes (`_STARVED_AFTER_SECONDS`) goes first,
+the one that has waited longest first. Without that rule a slow, frequent, high-priority task can
+take every tick. It happened in production from 2026-10-08: `registry_snapshot` (priority 0, due
+every 60 seconds, 40 to 50 seconds per run) ran every minute, and the archive upload, the
+listing-memory purge and the daily backup stopped. Whether it happened depended only on the
+second at which the process started.
+
 ## Exact provider/work-lane snapshot
 
 [`src/registry/snapshot.py`](../src/registry/snapshot.py) performs one serialized, grouped SQLite

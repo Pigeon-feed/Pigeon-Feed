@@ -893,3 +893,28 @@ See [pending-work-and-risks](pending-work-and-risks.md#1-the-maintenance-lane-ca
 `docs/next-steps.md` and `docs/known-issues.md` as places to record open work.
 
 **Status:** documentation only. No behaviour change.
+
+## 2026-10-09 — A maintenance task that is 10 minutes late goes first
+
+**Context.** The maintenance lane runs one task per 30-second tick, picked by priority, and skips
+a tick while a task runs. `registry_snapshot` has priority 0, is due every 60 seconds, and takes
+40 to 50 seconds on the production server. After the restart of 2026-10-08 18:08 UTC the next
+free tick found it due again every time.
+
+**Measured.** In the 15 hours after that restart the snapshot ran 57 times per hour (30 before)
+and all other tasks together about 5 times per hour (38 before). The archive upload ran twice
+instead of 180 times; the hourly listing-memory purge and the daily listing-memory backup did not
+run. Replayed with the real schedule code and a fake clock: a start 5 seconds after the
+snapshot's boundary gives 1,440 snapshot runs per day and 0 runs of every other task; a start at
+20 seconds is fine; with a 45-second snapshot, 30 of the 60 possible start seconds starve the
+lane. The restart of 2026-10-09 10:06 UTC did not cure it.
+
+**Decided.** `claim()` in `src/registry/maintenance.py` takes a task that has been due for
+10 minutes first, the one that has waited longest first. While nothing is that late, the order is
+unchanged. In the replay nothing starts more than 16 minutes late.
+
+**Not decided here.** The snapshot still takes 45 of every 60 seconds. Making it cheaper or less
+frequent is a separate decision
+([pending-work-and-risks](pending-work-and-risks.md#c-make-the-registry-snapshot-cheaper-or-less-frequent)).
+
+**Status:** implemented and tested; deployed only with the founder's go-ahead.
