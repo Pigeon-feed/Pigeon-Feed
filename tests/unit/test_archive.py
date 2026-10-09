@@ -426,6 +426,7 @@ def test_maintenance_tasks_follow_the_switches(monkeypatch):
     monkeypatch.setattr(Config, "LISTING_BACKUP_ENABLED", False, raising=False)
     names = {t["task_name"] for t in task_definitions()}
     assert "listing_memory_purge" in names                       # always: bounds the disk
+    assert "registry_work_purge" in names                        # always: bounds dispatcher history
     assert not names & {"archive_upload", "listing_memory_backup"}
     monkeypatch.setattr(Config, "ARCHIVE_ENABLED", True)
     monkeypatch.setattr(Config, "LISTING_BACKUP_ENABLED", True)

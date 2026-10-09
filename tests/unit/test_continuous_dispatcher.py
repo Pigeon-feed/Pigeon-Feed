@@ -289,6 +289,44 @@ def test_phone_allocation_tracks_phone_health_and_protects_naukri():
     assert none == type(none)(0, 0, 0, 0, 0, 0.0)
 
 
+def test_phone_outage_alerts_after_thirty_minutes_and_once_on_recovery(monkeypatch):
+    dispatch = _dispatcher()
+    sent = []
+
+    class Alerts:
+        def send_phone_pool_outage_alert(self, minutes, states):
+            sent.append(("down", minutes, len(states)))
+            return True
+
+        def send_phone_pool_recovered_alert(self, label):
+            sent.append(("up", label))
+            return True
+
+    monkeypatch.setattr("src.dispatch.continuous.try_admin_alert",
+                        lambda callback: callback(Alerts()))
+    down = [{"proxy": "proxy_1", "state": "open", "confirmed_healthy": False},
+            {"proxy": "proxy_2", "state": "half_open", "confirmed_healthy": False}]
+    dispatch._observe_phone_outage(down, now=100)
+    dispatch._observe_phone_outage(down, now=1899)
+    assert sent == []
+    dispatch._observe_phone_outage(down, now=1900)
+    dispatch._observe_phone_outage(down, now=2500)
+    assert sent == [("down", 30, 2)]
+    dispatch._observe_phone_outage(
+        [{"proxy": "proxy_2", "state": "closed", "confirmed_healthy": True}], now=2501)
+    assert sent == [("down", 30, 2), ("up", "proxy_2")]
+
+
+def test_phone_circuit_state_is_published_as_a_bounded_one_hot_metric():
+    ContinuousDispatcher._publish_phone_budgets([], phone_states=[
+        {"proxy": "proxy_1", "state": "half_open"},
+    ], now=100)
+    name = "feed_phone_health_state"
+    assert REGISTRY.get_sample_value(name, {"phone": "proxy_1", "state": "closed"}) == 0
+    assert REGISTRY.get_sample_value(name, {"phone": "proxy_1", "state": "open"}) == 0
+    assert REGISTRY.get_sample_value(name, {"phone": "proxy_1", "state": "half_open"}) == 1
+
+
 # ------------------------------------------------------------------ release soak: ATS lane
 def test_ashby_board_reserves_a_bounded_share_not_the_whole_budget():
     """Soak: every Ashby unit reserved all 32 MiB, so it could start only when no other unit

@@ -54,6 +54,23 @@ class TestPriorityNotRoundRobin:
         assert one.choose(now=201) == ("proxy_1", P1)
         assert health.get("device", "proxy_1")["state"] == "half_open"
 
+    def test_only_the_selected_phone_gets_a_recovery_probe(self, pool):
+        from src.registry import health
+        for label in ("proxy_1", "proxy_2"):
+            health.record("device", label, state="open", now=100, cooldown_until=200,
+                          consecutive_failures=3, reason_code="transport")
+        assert pool.choose(now=201)[0] == "proxy_1"
+        assert health.get("device", "proxy_1")["state"] == "half_open"
+        assert health.get("device", "proxy_2")["state"] == "open"
+
+    def test_an_abandoned_phone_probe_is_retried_after_two_minutes(self, pool):
+        from src.registry import health
+        health.record("device", "proxy_1", state="open", now=100, cooldown_until=100,
+                      consecutive_failures=3, reason_code="transport")
+        assert pool.choose(now=101)[0] == "proxy_1"
+        assert pool.choose(now=220)[0] == "proxy_2"
+        assert pool.choose(now=221)[0] == "proxy_1"
+
     def test_returns_to_the_first_once_its_cooldown_expires(self, pool):
         pool.report("proxy_1", BLOCKED, now=NOW)
         later = NOW + Config.PROXY_BLOCKED_COOLDOWN_S + 1
@@ -106,6 +123,43 @@ class TestHealth:
     def test_reporting_an_unknown_proxy_is_harmless(self, pool):
         pool.report("proxy_9", BLOCKED, now=NOW)      # must not raise
         assert pool.choose(now=NOW)[0] == "proxy_1"
+
+    def test_failed_recovery_grows_rest_to_ten_then_fifteen_minutes_across_restart(self, pool):
+        from src.registry import health
+        base = Config.PROXY_ERROR_COOLDOWN_S
+        for _ in range(Config.PROXY_MAX_FAILURES):
+            pool.report("proxy_1", ERROR, now=100)
+        first = health.get("device", "proxy_1")
+        assert first["cooldown_until"] == 100 + base
+
+        restarted = ProxyPool([P1, P2])
+        assert restarted.choose(now=101 + base)[0] == "proxy_1"
+        restarted.report("proxy_1", ERROR, now=101 + base)
+        second = health.get("device", "proxy_1")
+        assert second["cooldown_until"] == 101 + base + 2 * base
+
+        restarted_again = ProxyPool([P1, P2])
+        assert restarted_again.choose(now=102 + 3 * base)[0] == "proxy_1"
+        restarted_again.report("proxy_1", ERROR, now=102 + 3 * base)
+        third = health.get("device", "proxy_1")
+        assert third["cooldown_until"] == 102 + 3 * base + 3 * base
+
+    def test_success_resets_the_growing_recovery_rest(self, pool):
+        from src.registry import health
+        health.record("device", "proxy_1", state="half_open", now=100,
+                      consecutive_failures=5, cooldown_until=100)
+        pool.report("proxy_1", OK, now=101)
+        assert health.get("device", "proxy_1")["consecutive_failures"] == 0
+
+    def test_a_route_probe_transport_error_ends_the_probe_and_benches_the_device(self, pool):
+        from src.registry import health
+        health.record("phone_route", "proxy_1:naukri", state="open", now=100,
+                      cooldown_until=100, consecutive_failures=1, reason_code="policy")
+        assert pool.choose(now=101, site="naukri")[0] == "proxy_1"
+        assert health.get("phone_route", "proxy_1:naukri")["state"] == "half_open"
+        pool.report("proxy_1", ERROR, now=102, site="naukri")
+        assert health.get("phone_route", "proxy_1:naukri")["state"] == "closed"
+        assert health.get("device", "proxy_1")["state"] == "open"
 
 
 class TestObservability:
@@ -317,6 +371,17 @@ class TestABlockIsPerBoardNotPerPhone:
         pool.report("proxy_1", BLOCKED, site="naukri")
         assert "proxy_1" not in pool.healthy_labels(site="naukri")
         assert "proxy_1" in pool.healthy_labels(site="linkedin")
+
+    def test_a_board_block_finishes_a_device_recovery_probe_as_reachable(self):
+        from src.registry import health
+        pool = self._pool()
+        health.record("device", "proxy_1", state="open", now=100, cooldown_until=100,
+                      consecutive_failures=3, reason_code="transport")
+        assert pool.choose(now=101, site="naukri")[0] == "proxy_1"
+        pool.report("proxy_1", BLOCKED, now=102, site="naukri")
+        assert health.get("device", "proxy_1")["state"] == "closed"
+        assert health.get("phone_route", "proxy_1:naukri")["state"] == "open"
+        assert "proxy_1" in pool.healthy_labels(now=103, site="linkedin")
 
     def test_choose_skips_the_phone_only_for_the_blocked_board(self):
         pool = self._pool()

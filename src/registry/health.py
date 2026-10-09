@@ -94,13 +94,85 @@ def claim_half_open(scope_type: str, scope_id: str, *, now=None, lease_seconds=1
         return cur.rowcount == 1
 
 
+def recovery_available(scope_type: str, scope_id: str, *, now=None) -> bool:
+    """Read-only check: can this scope serve normally or own a recovery probe now?"""
+    row = get(scope_type, scope_id)
+    if not row or row["state"] == "closed":
+        return True
+    now = int(now if now is not None else _now())
+    lease_ready = int(row.get("half_open_lease_until") or 0) <= now
+    if row["state"] == "open":
+        return int(row.get("cooldown_until") or 0) <= now and lease_ready
+    return row["state"] == "half_open" and lease_ready
+
+
+def claim_recovery_bundle(scopes, *, now=None, lease_seconds=120) -> bool:
+    """Atomically reserve recovery probes for one selected request.
+
+    Closed/missing scopes need no reservation.  Every open or abandoned-half-open scope in the
+    bundle must be ready, otherwise none is changed.  Proxy selection uses this only *after*
+    choosing one phone, so inspecting a pool can no longer strand every phone in half-open.
+    """
+    now = int(now if now is not None else _now())
+    lease_until = now + max(1, int(lease_seconds))
+    normalized = []
+    seen = set()
+    for scope_type, scope_id in scopes or ():
+        scope = (str(scope_type), str(scope_id))
+        _validate(*scope)
+        if scope not in seen:
+            seen.add(scope)
+            normalized.append(scope)
+    with rdb._lock:
+        conn = rdb.connect()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            to_claim = []
+            for scope_type, scope_id in normalized:
+                row = conn.execute(
+                    f"SELECT * FROM {TABLE} WHERE scope_type=? AND scope_id=?",
+                    (scope_type, scope_id),
+                ).fetchone()
+                if row is None or row["state"] == "closed":
+                    continue
+                if row["state"] not in {"open", "half_open"}:
+                    conn.rollback()
+                    return False
+                if (row["state"] == "open" and
+                        int(row["cooldown_until"] or 0) > now):
+                    conn.rollback()
+                    return False
+                if int(row["half_open_lease_until"] or 0) > now:
+                    conn.rollback()
+                    return False
+                to_claim.append((scope_type, scope_id))
+            for scope_type, scope_id in to_claim:
+                changed = conn.execute(
+                    f"""UPDATE {TABLE}
+                        SET state='half_open',half_open_lease_until=?,updated_at=?
+                        WHERE scope_type=? AND scope_id=?
+                          AND state IN ('open','half_open')
+                          AND (state='half_open' OR COALESCE(cooldown_until,0)<=?)
+                          AND COALESCE(half_open_lease_until,0)<=?""",
+                    (lease_until, now, scope_type, scope_id, now, now),
+                ).rowcount
+                if changed != 1:
+                    conn.rollback()
+                    return False
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            raise
+
+
 def is_open(scope_type: str, scope_id: str, *, now=None) -> bool:
     row = get(scope_type, scope_id)
     if not row or row["state"] == "closed":
         return False
     now = int(now if now is not None else _now())
-    if row["state"] == "open" and int(row.get("cooldown_until") or 0) <= now:
-        return not claim_half_open(scope_type, scope_id, now=now)
+    if recovery_available(scope_type, scope_id, now=now):
+        return not claim_recovery_bundle([(scope_type, scope_id)], now=now)
     return True
 
 

@@ -111,6 +111,29 @@ class BotApiClient:
         )
         return self.send_admin_alert(message)
 
+    def send_phone_pool_outage_alert(self, minutes: int, proxies=None) -> bool:
+        """Every configured phone has lacked a confirmed healthy circuit for a sustained time."""
+        states = "".join(
+            f"\n  {row.get('proxy')}: {row.get('state', 'unknown')}"
+            for row in (proxies or [])
+        )
+        message = (
+            "<b>🔴 ALL PHONE PROXIES UNAVAILABLE 🔴</b>\n\n"
+            f"No configured phone has been confirmed healthy for <b>{int(minutes)} minutes</b>."
+            f"\n<b>State:</b><code>{states or ' none configured'}</code>\n\n"
+            "LinkedIn and Naukri cannot run until one phone answers a recovery request. "
+            "Check the phone connections and Proxidize."
+        )
+        return self.send_admin_alert(message)
+
+    def send_phone_pool_recovered_alert(self, proxy: str) -> bool:
+        message = (
+            "<b>🟢 PHONE PROXY RECOVERED</b>\n\n"
+            f"<code>{proxy}</code> answered successfully. LinkedIn and Naukri phone work can "
+            "run again."
+        )
+        return self.send_admin_alert(message)
+
     def send_scraper_broken_alert(self, site: str, reason: str) -> bool:
         """The scraper failed in a way that is NOT a refusal — a schema change, a bad site name,
         or the library breaking against a site redesign. Rotating an IP will not fix this."""

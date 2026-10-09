@@ -23,9 +23,9 @@ here follows from that:
     fire, and a mobile IP cannot be rotated on demand -- it needs airplane mode on a phone
     somebody is using.
 
-Health lives in memory. The scheduler is one long-lived process, so ticks share it; a restart
-starts everyone healthy, which is the right default (a restart is also the cheapest way to clear
-a stuck state).
+Counters and latency live in memory; circuit state and its recovery-probe lease live in SQLite.
+A restart therefore cannot erase a real cooldown, and an abandoned probe becomes claimable
+again after its two-minute lease.
 
 Indeed never asks for a proxy -- it works from a plain IP -- so phone capacity is spent only on
 LinkedIn and Naukri, the boards that actually need it (and Wellfound when WELLFOUND_ROUTE=phone).
@@ -189,12 +189,12 @@ class ProxyPool:
         unknown = float(_cfg("PROXY_UNKNOWN_LATENCY_S", 1.0))
         with self._lock:
             from src.registry import health
-            usable = [p for p in self._proxies
-                      if p.label != exclude and p.healthy(now, site)
-                      and not health.is_open("device", p.label, now=now)
-                      and not (site and health.is_open(
-                          "phone_route", f"{p.label}:{site}", now=now))]
-            if not usable:
+            candidates = [p for p in self._proxies
+                          if p.label != exclude and p.healthy(now, site)
+                          and health.recovery_available("device", p.label, now=now)
+                          and (not site or health.recovery_available(
+                              "phone_route", f"{p.label}:{site}", now=now))]
+            if not candidates:
                 return None, None
             gap = float(_cfg("JOBSPY_PROXY_PACE_SECONDS", 1.6))
 
@@ -216,15 +216,37 @@ class ProxyPool:
                 #    throughput would have sat idle.
                 return (ready, lat, p.last_used)
 
-            best = min(usable, key=score)
-            return best.label, best.url
+            # Inspecting the candidates above is read-only. Reserve recovery probes only for
+            # the phone actually selected; the old path claimed one probe for every phone it
+            # inspected and then used only one, stranding the rest in half-open.
+            for best in sorted(candidates, key=score):
+                scopes = [("device", best.label)]
+                if site:
+                    scopes.append(("phone_route", f"{best.label}:{site}"))
+                if health.claim_recovery_bundle(scopes, now=now):
+                    return best.label, best.url
+            return None, None
 
     def stats(self, now=None):
         """Per-proxy health, for logging and the admin alert. No URLs -- they hold credentials."""
         now = now if now is not None else time.time()
         with self._lock:
-            return [{"proxy": p.label, "healthy": p.healthy(now), "failures": p.failures,
-                     "cooldown_s": max(0, int(p.cooldown_until - now)),
+            from src.registry import health
+            rows = []
+            for p in self._proxies:
+                durable = health.get("device", p.label) or {"state": "closed"}
+                durable_cooldown = float(durable.get("cooldown_until") or 0)
+                available = (p.healthy(now) and
+                             health.recovery_available("device", p.label, now=now))
+                rows.append({"proxy": p.label, "healthy": available,
+                     "state": str(durable.get("state") or "closed"),
+                     "confirmed_healthy": p.healthy(now) and durable.get("state") == "closed",
+                     "failures": max(p.failures,
+                                     int(durable.get("consecutive_failures") or 0)),
+                     # The durable cooldown survives a process restart while the in-memory
+                     # clock starts at zero; observability must show the authoritative one.
+                     "cooldown_s": max(0, int(max(p.cooldown_until,
+                                                   durable_cooldown) - now)),
                      "requests": p.requests, "blocks": p.blocks, "errors": p.errors,
                      # What `choose` actually reads. A big gap here explains a slow sweep far
                      # faster than reading tick timings.
@@ -234,8 +256,8 @@ class ProxyPool:
                      "site_cooldown_s": p.site_cooldowns(now),
                      # Requests spent per board this rolling hour. Read this next to
                      # PROXY_SITE_HOURLY_CAP to see how close a phone is to being rested.
-                     "site_rate_1h": {s: p.site_rate(s, now) for s in p.site_hits}}
-                    for p in self._proxies]
+                     "site_rate_1h": {s: p.site_rate(s, now) for s in p.site_hits}})
+            return rows
 
     def healthy_labels(self, now=None, site=None):
         """Labels of every phone that could serve a request right now.
@@ -250,26 +272,17 @@ class ProxyPool:
         now = now if now is not None else time.time()
         with self._lock:
             from src.registry import health
-
-            def cooling(scope_type, scope_id):
-                # Capacity inspection must not claim a half-open probe. `choose()` owns that
-                # state transition; doing it here could reserve the only probe and then make
-                # the immediately following choose see it as unavailable.
-                row = health.get(scope_type, scope_id)
-                return bool(row and row.get("state") == "open" and
-                            float(row.get("cooldown_until") or 0) > now)
-
             return [p.label for p in self._proxies
                     if p.healthy(now, site)
-                    and not cooling("device", p.label)
-                    and not (site and cooling("phone_route", f"{p.label}:{site}"))]
+                    and health.recovery_available("device", p.label, now=now)
+                    and (not site or health.recovery_available(
+                        "phone_route", f"{p.label}:{site}", now=now))]
 
     def all_benched(self, now=None):
         """True when every configured proxy is cooling down. The caller degrades to the
         boards that need no proxy rather than failing the run."""
         now = now if now is not None else time.time()
-        with self._lock:
-            return bool(self._proxies) and not any(p.healthy(now) for p in self._proxies)
+        return bool(self._proxies) and not self.healthy_labels(now=now)
 
     # ------------------------------------------------------------------ writes
 
@@ -303,6 +316,14 @@ class ProxyPool:
             p = next((x for x in self._proxies if x.label == label), None)
             if p is None:
                 return
+            from src.registry import health
+            durable = health.get("device", p.label) or {}
+            route_id = f"{p.label}:{site}" if site else None
+            route_durable = (health.get("phone_route", route_id) or {}
+                             if route_id else {})
+            device_recovering = durable.get("state") == "half_open"
+            route_recovering = route_durable.get("state") == "half_open"
+            recovering = device_recovering or route_recovering
             p.requests += 1
             # Counted for every outcome. A refused request still cost the IP its budget, which is
             # the whole point of a VOLUME limit.
@@ -310,7 +331,7 @@ class ProxyPool:
             if outcome == OK:
                 p.note_latency(latency_ms)
                 p.failures = 0
-                from src.registry import health
+                p.cooldown_until = 0.0
                 health.close("device", p.label, now=now)
                 if site:
                     health.close("phone_route", f"{p.label}:{site}", now=now)
@@ -327,11 +348,15 @@ class ProxyPool:
                     # A per-board refusal is not evidence the phone is failing, so it must not
                     # accumulate toward the device-wide error bench -- otherwise three Naukri
                     # blocks would take the phone away from LinkedIn by the back door.
-                    p.failures -= 1
+                    p.failures = 0
+                    p.cooldown_until = 0.0
                     logger.warning("Proxy benched for one site", extra={
                         "event": "proxy_site_benched", "service": "ProxyPool",
                         "proxy": p.label, "site": site, "cooldown_s": int(cooldown)})
-                    from src.registry import health
+                    # The board refused this IP, but receiving that response proves the phone
+                    # itself is reachable. End a device recovery probe successfully while the
+                    # refused phone+board route starts its own cooldown.
+                    health.close("device", p.label, now=now)
                     health.record(
                         "phone_route", f"{p.label}:{site}", state="open", now=now,
                         cooldown_until=now + cooldown, consecutive_failures=1,
@@ -340,15 +365,28 @@ class ProxyPool:
                     return
             else:
                 p.errors += 1
-                if p.failures < int(_cfg("PROXY_MAX_FAILURES", 3)):
+                maximum = int(_cfg("PROXY_MAX_FAILURES", 3))
+                # A failed half-open request is itself the recovery verdict. It must re-open
+                # immediately even after a restart, when the in-memory failure count is one.
+                if not recovering and p.failures < maximum:
                     return                     # transient; let it try again
-                cooldown = float(_cfg("PROXY_ERROR_COOLDOWN_S", 300))
+                prior_failures = int(durable.get("consecutive_failures") or 0)
+                failures = (max(maximum, prior_failures) + 1 if device_recovering
+                            else max(maximum, p.failures, prior_failures + 1))
+                p.failures = failures
+                base = float(_cfg("PROXY_ERROR_COOLDOWN_S", 300))
+                # First bench 5 minutes, then 10 and 15. A success resets the durable streak.
+                cooldown = base * min(3, max(1, failures - maximum + 1))
+                if route_id and route_durable.get("state") == "half_open":
+                    # A transport failure says the device was unreachable, not that this board
+                    # rejected its IP. End the route probe; the device-wide cooldown below is
+                    # the retry boundary. A later board refusal will open the route again.
+                    health.close("phone_route", route_id, now=now)
             p.cooldown_until = now + cooldown
-            from src.registry import health
             health.record(
                 "device", p.label, state="open", now=now,
                 cooldown_until=now + cooldown, consecutive_failures=p.failures,
-                reason_code="transport",
+                reason_code="policy" if outcome == BLOCKED else "transport",
             )
             logger.warning("Proxy benched", extra={
                 "event": "proxy_benched", "service": "ProxyPool", "proxy": p.label,

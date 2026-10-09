@@ -321,6 +321,8 @@ class TestAlerting:
              patch.object(Config, "PROXY_BLOCK_ALERT_RUNS_PER_SITE", {}, create=True), \
              patch.object(Config, "PROXY_BLOCKED_COOLDOWN_S", 0, create=True), \
              patch("src.registry.health.is_open", return_value=False), \
+             patch("src.registry.health.recovery_available", return_value=True), \
+             patch("src.registry.health.claim_recovery_bundle", return_value=True), \
              patch("src.adapters.jobspy.try_admin_alert", side_effect=lambda f: sent.append(f)):
             for run in range(1, threshold + 3):
                 _run([_target("linkedin")], blocked, max_targets=0, proxied_per_tick=1)

@@ -381,6 +381,11 @@ phone_latency_ewma = Gauge(
     "feed_phone_latency_ewma_seconds", "Per-phone request latency average (EWMA) used for pacing",
     ["phone"],
 )
+phone_health_state = Gauge(
+    "feed_phone_health_state",
+    "Durable phone circuit state as a one-hot gauge",
+    ["phone", "state"],  # phone is configured/bounded; state is closed|open|half_open
+)
 
 # --- Registry gauges --------------------------------------------------------
 # The board catalog lives in Mongo, but every polling VERDICT (has_india, poll_tier,
