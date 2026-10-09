@@ -10,6 +10,14 @@ from src.registry import db as rdb
 
 _OUTCOMES = {"success", "transient_failure", "permanent_failure"}
 
+# A task that has been due for this long goes first, oldest first. Priority alone let the
+# 60-second `registry_snapshot` (priority 0, 40-50 s per run on the production server) take
+# every tick: the lane runs one task per 30-second tick and skips a tick while a task runs, so
+# after the 2026-10-08 restart the next free tick always found the snapshot due again. In 15
+# hours the archive upload ran twice and the daily listing-memory backup not at all. Whether
+# that happens depended only on the second at which the process started.
+_STARVED_AFTER_SECONDS = 600
+
 
 def reconcile(definitions, *, now=None):
     """Adopt the bounded task manifest without resetting healthy due-times on boot."""
@@ -96,10 +104,16 @@ def claim(owner, *, now=None, lease_seconds=900, task_name=None):
             if task_name is not None:
                 named = " AND task_name=?"
                 args.append(str(task_name))
+            starved = now - _STARVED_AFTER_SECONDS
+            args += [starved, starved]
             row = conn.execute(
                 "SELECT * FROM maintenance_tasks WHERE enabled=1 AND next_due_at<=? "
                 "AND COALESCE(retry_not_before,0)<=? AND COALESCE(lease_until,0)<=?"
-                + named + " ORDER BY priority,next_due_at,task_name LIMIT 1",
+                + named +
+                # Starved tasks first, the one that has waited longest first; then priority.
+                " ORDER BY CASE WHEN next_due_at<=? THEN 0 ELSE 1 END,"
+                "CASE WHEN next_due_at<=? THEN next_due_at ELSE priority END,"
+                "priority,next_due_at,task_name LIMIT 1",
                 tuple(args),
             ).fetchone()
             if row is None:
