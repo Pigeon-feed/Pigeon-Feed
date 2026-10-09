@@ -19,7 +19,8 @@ topic page in [`docs/`](./docs). Read it first, whether you are a person or an a
 | run it locally | [docs/dev-runbook.md](./docs/dev-runbook.md) |
 | change an env var | [docs/configuration.md](./docs/configuration.md) |
 | deploy | [docs/ci-cd-and-deploy.md](./docs/ci-cd-and-deploy.md) (pipeline + operator runbook) |
-| know what is currently broken | [docs/known-issues.md](./docs/known-issues.md) |
+| know what is not finished, and the risks | [docs/pending-work-and-risks.md](./docs/pending-work-and-risks.md) |
+| know the server and its limits | [docs/infrastructure-limits.md](./docs/infrastructure-limits.md) |
 
 ## Running it
 

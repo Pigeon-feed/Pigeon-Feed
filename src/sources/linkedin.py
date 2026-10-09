@@ -176,7 +176,7 @@ def _paced(http, pace):
 
     Sleeping a flat `pace` after every call gets that wrong the moment the link is slow, and in
     production every LinkedIn request goes through a mobile phone. Measured on one
-    (docs/jobspy-adapter-design.md 6.11): 1.8-19.1 s, median 3.9 s. A flat sleep makes that 5.4 s
+    (docs/archive/jobspy-adapter-design.md 6.11): 1.8-19.1 s, median 3.9 s. A flat sleep makes that 5.4 s
     per request when the link had already spaced them by 3.9 s -- 28% of the tick spent waiting
     for a limit that was already satisfied. Against the wall-clock guard that is the difference
     between a 2.9 h sweep and a 2.1 h one, which is the difference between missing and meeting

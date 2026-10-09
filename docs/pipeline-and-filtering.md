@@ -75,8 +75,8 @@ It returns and logs a canonical `pipeline_ingest_complete` event including `fetc
 > Everything in this section records the old technology-only classifier, its production audit,
 > and why it was removed. Do not use these category rules for ingestion, matching, query design,
 > or evaluation. The accepted replacement is described in
-> [multi-domain source expansion](multi-domain-source-expansion-plan.md) and the bot's
-> [personalization implementation plan](https://github.com/Pigeon-feed/pigeon-bot-service/blob/main/docs/personalization-implementation-plan.md).
+> [multi-domain source expansion](archive/multi-domain-source-expansion-plan.md) and the bot's
+> [personalization implementation plan](https://github.com/Pigeon-feed/pigeon-bot-service/blob/main/docs/archive/personalization-implementation-plan.md).
 
 [`src/pipeline/categorize.py`](../src/pipeline/categorize.py). `classify_category(title, extra,
 source_scoped)` is **fail-safe toward keeping tech**, in strict order:
@@ -251,7 +251,7 @@ display value (structured sources carry raw fields; only RSS jobs are LLM-cleane
   the nine onboarding options and therefore score the same 0.4 default for every user. The
   biggest blocks are 'India' (1,289), Ahmedabad (~1,000 with its Gujarat cluster), Kerala (473),
   the Chandigarh/Mohali tricity (365) and Coimbatore (263) — all bot-side onboarding decisions,
-  not feed bugs. See [known-issues](./known-issues.md).
+  not feed bugs. See [known-issues](./archive/known-issues.md).
 - `normalize_experience`: cleans free-form experience into a canonical band, falling back to a
   title-based guess.
 - `experience_band`: buckets into a **bounded** enum (entry/junior/mid/senior/unknown) — this is

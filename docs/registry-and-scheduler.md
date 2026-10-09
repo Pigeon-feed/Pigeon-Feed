@@ -6,7 +6,7 @@ plus a **Hybrid Priority Scheduler (HPS)**.
 
 This page describes the ATS/Workday board registry that exists today. The accepted multi-domain
 work extends the same principles to JobSpy/niche query targets without forcing all schedulers into
-one table. See [multi-domain-source-expansion-plan](multi-domain-source-expansion-plan.md).
+one table. See [multi-domain-source-expansion-plan](archive/multi-domain-source-expansion-plan.md).
 
 Files: [`src/registry/db.py`](../src/registry/db.py) (SQLite connection + schema),
 [`src/registry/boards.py`](../src/registry/boards.py) (operations: due reads, batched writes,

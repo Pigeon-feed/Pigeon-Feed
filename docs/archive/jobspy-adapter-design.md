@@ -1,16 +1,18 @@
 # JobSpy adapter — design
 
+> **Archived on 2026-10-09. History only.** This page does not describe the feed as it runs today. Current behaviour: [sources-and-adapters](../sources-and-adapters.md), [continuous-source-dispatcher](../continuous-source-dispatcher.md) and [coverage-backbones](../coverage-backbones.md). Unfinished work is tracked in [pending-work-and-risks](../pending-work-and-risks.md).
+
 > **Runtime update (2026-09-20):** the historical tick budgets, private executor, adaptive
 > throttle, and inline failover described later in this document are retired in production.
 > Indeed, LinkedIn, Naukri, and mandatory LinkedIn details now use the durable
-> [continuous source dispatcher](continuous-source-dispatcher.md). This file remains useful for
+> [continuous source dispatcher](../continuous-source-dispatcher.md). This file remains useful for
 > source measurements and parser rationale; the linked dispatcher document is authoritative for
 > scheduling and capacity.
 
 > **Coverage update (2026-09-20):** the old shared query-matrix discussion is superseded for
 > membership. Indeed now has a blank-query India backbone, LinkedIn has blank-keyword state/UT
 > shards, and Naukri traverses all native department roots. Narrow technology queries remain
-> delivery-disabled residual controls. See [coverage backbones](coverage-backbones.md).
+> delivery-disabled residual controls. See [coverage backbones](../coverage-backbones.md).
 
 > **Discovery update (2026-09-05, implemented locally; not promoted):** warm reconciliation and
 > source-specific probes now exist, along with a delivery-disabled broad-vs-residual comparator.
@@ -899,7 +901,7 @@ they have different block profiles, so one may simply prove better than the othe
 
 - [source-pacing-and-server-split](./source-pacing-and-server-split.md) — the tick + batch model
   every source uses, and the second-server plan the browser sources are destined for.
-- [niche-adapter](./niche-adapter.md) — the queue and seen-cache this design reuses, and the
+- [niche-adapter](../niche-adapter.md) — the queue and seen-cache this design reuses, and the
   "empty is not unreachable" lesson that §3.2 is a second instance of.
-- [configuration](./configuration.md) — the environment/constant split; the pacing values here
+- [configuration](../configuration.md) — the environment/constant split; the pacing values here
   belong in constants, the proxy URLs in the environment.

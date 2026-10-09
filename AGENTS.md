@@ -19,7 +19,7 @@ shared corpus, and deliver the fresh ones instantly. Precision (who sees what) i
 ### Where it sits (two-service system)
 
 ```
-FEED (OCI, 1GB ARM box)                         BOT (Render)
+FEED (OCI, 1GB x86 box)                         BOT (Render)
   adapters → pipeline → jobs (Mongo) ──shared──► per-user matching, ordering, dedup
                           │                      Telegram delivery
                           └── delivery worker ──HTTP POST /api/v1/job-alert──►
@@ -27,9 +27,11 @@ FEED (OCI, 1GB ARM box)                         BOT (Render)
 
 - The feed and bot share the **MongoDB `jobs`** collection and communicate over **HTTP**
   (`POST {BOT_SERVICE_URL}/api/v1/job-alert`, bearer `WORKER_API_KEY`).
-- The feed runs on an **OCI 1 GB ARM** box (1 OCPU, 1 GB RAM, **2 GB swap**); the bot runs on **Render**.
+- The feed runs on an **OCI Always Free x86 micro** server (x86_64, 2 vCPUs with only 1/8 OCPU
+  guaranteed, 1 GB RAM, **2 GB swap**); the bot runs on **Render**. Every limit and its measured
+  usage is in [infrastructure-limits](./docs/infrastructure-limits.md).
 
-  The swap is what makes 1 GB workable, and it changes which failure to watch for. With swap the box does not usually OOM-kill; it slows down. On a single core that shows up as ticks taking longer and the scheduler falling behind, not as a crash — so **memory pressure here presents as a latency problem**, and the thing to read is tick duration and queue lag rather than any kill counter.
+  The swap is what makes 1 GB workable, and it changes which failure to watch for. With swap the box does not usually OOM-kill; it slows down. On a small shared core that shows up as ticks taking longer and the scheduler falling behind, not as a crash — so **memory pressure here presents as a latency problem**, and the thing to read is tick duration and queue lag rather than any kill counter.
 - Feed **delivers**; bot **matches and delivers per user** (per-user delivery exclusion is
   backed by the bot's `pushed` event ledger; no caps).
 
@@ -95,32 +97,33 @@ These are load-bearing invariants. Violating one is a real incident, not a style
 
 | Page | What it covers |
 |---|---|
+| [pending-work-and-risks.md](./docs/pending-work-and-risks.md) | **Everything that is not finished.** Risks to production, the to-do list, proposals that wait for a founder decision (dispatcher headroom, LinkedIn's per-phone limit, the registry snapshot), deferred work, and the stale lines found in the docs. Add to it when you find something you do not fix. |
+| [infrastructure-limits.md](./docs/infrastructure-limits.md) | Every free-tier limit the feed depends on (OCI server CPU, memory and disk, the bucket, MongoDB Atlas, Grafana), the usage measured on 2026-10-09, what the server really is (x86_64 micro), and the queries to measure again. **Read before adding boards or platforms.** |
 | [architecture.md](./docs/architecture.md) | The 4-stage flow, scheduler, per-source isolation + circuit breaker, `run_context`/`run_id`, the RSS/enrichment path, two-service placement. |
 | [sources-and-adapters.md](./docs/sources-and-adapters.md) | The fetch-only `SourceAdapter` contract, `RawJob`, per-platform handling (ATS/Workday/JobSpy/Naukri/Niche/Wellfound), ETag/304, N+1 avoidance, the India gate, **the checklist for adding an ATS platform**, why tiered structured ingestion (not a browser/VLM agent). |
 | [pipeline-and-filtering.md](./docs/pipeline-and-filtering.md) | The single-writer gauntlet (normalize→scam→dedup→embed→write), the historical category audit, and the gap-aware ledger. |
-| [multi-domain-source-expansion-plan.md](./docs/multi-domain-source-expansion-plan.md) | Accepted phased widening of ATS, Workday, niche, and JobSpy before matcher calibration. |
 | [job-centric-matcher-feed-contract-2026-09-09.md](./docs/job-centric-matcher-feed-contract-2026-09-09.md) | Feed-owned role-neutral evidence contract, four-adapter smoke, and coordinated Voyage cutover boundary. |
 | [registry-and-scheduler.md](./docs/registry-and-scheduler.md) | The two-store model (Mongo catalog vs local SQLite), the Hybrid Priority Scheduler, `next_poll_at`, failure backoff, dormant self-prune, bootstrap + fingerprint-gated reconcile. |
-| [next-steps.md](./docs/next-steps.md) | **Proposed, not implemented.** (1) Spend the ~2x headroom from the 2026-09-27 dispatcher redesign on checking productive sources more often (freshness is set by cadence, not capacity): current cadences, candidate changes, how to measure. (2) Measure LinkedIn's real per-phone request limit once per-board phone budgets are live. |
+| [continuous-source-dispatcher.md](./docs/continuous-source-dispatcher.md) | **The authority for scheduling.** The single dispatcher for all structured-source work: work units, admission contracts, per-board phone budgets, the WFQ selector, writer CPU duty, fetch-error backoff, and the rollback boundary. |
+| [bounded-discovery-and-details.md](./docs/bounded-discovery-and-details.md) | From a list page to durable `detail_work` to one detail request: per-source rules, response-memory limits, and role-evidence extraction. |
+| [job-truth-contracts.md](./docs/job-truth-contracts.md) | The location, freshness and identity contracts, and the order of the cheap gates. |
 | [niche-adapter.md](./docs/niche-adapter.md) | The Unstop/Cutshort/Internshala tier: durable scans, native taxonomy backbones, official Cutshort JSON with immutable creation clocks, and per-job evidence instead of source-wide role assertions. |
 | [coverage-backbones.md](./docs/coverage-backbones.md) | Provider-native broad retrieval for JobSpy and niche sources, delivery-disabled residual controls, last-known-good catalog adoption, and why retrieval roots are not matcher categories. |
 | [wellfound-and-zappyhire.md](./docs/wellfound-and-zappyhire.md) | Browserless Wellfound broad/residual scan generations and rollout states, plus ZappyHire's bounded 30-hour frontier scan and monotonic commit rules. |
 | [durable-maintenance-and-provider-observability.md](./docs/durable-maintenance-and-provider-observability.md) | Anchored restart-safe maintenance, exact provider/work-lane SQLite snapshots, bounded metrics, dashboard semantics, and alert queries. |
-| [source-pacing-and-server-split.md](./docs/source-pacing-and-server-split.md) | Historical sizing analysis behind bounded work units (the 30-min/800-board tick was the periodic CPU spike and the ATS queue ran ~8x oversubscribed); current scheduling is defined by the continuous dispatcher document. |
-| [jobspy-adapter-design.md](./docs/jobspy-adapter-design.md) | **Built, not yet enabled.** The plan for the LinkedIn/Indeed/Naukri tier: why it is the highest-value source (70-80% of Indian companies), the measured failure surface (Naukri answers a block with 0 rows and NO exception), the mobile-proxy constraints and priority/fallback rules, why the search matrix is nowhere near saturated, and the seam that lets a site move off python-jobspy later. |
-| [linkedin-adapter.md](./docs/linkedin-adapter.md) | **Built, not yet enabled.** LinkedIn no longer uses python-jobspy — the library loses the posting date on ~98% of fresh jobs, skips whole ranges of results while paging, and hides refusals. Holds the field comparison, the verdict table, why experience is BOUGHT with a second request, the measured coverage (62% → 85% against an independent sample), the queue-lag model behind the freshness promise, and the defects only a real phone could surface. |
-| [sources-and-adapters.md](./docs/sources-and-adapters.md) — Naukri section | **Built, not yet enabled.** Naukri no longer needs a headed browser, xvfb, or a second server. Its `406 recaptcha required` was never a captcha: the API gates on ONE header that turns out to be `base64(RSA("v0|<ms>|121_srp"))` against a key shipped in the page bundle. Holds why the search row needs no second request (exact `createdDate`, inline experience and JD, 100 rows/request), how the department taxonomy buys coverage the keyword matrix cannot, why it needs one location instead of twelve, and the per-IP volume limit that 406 actually signals. |
+| [sources-and-adapters.md](./docs/sources-and-adapters.md) — Naukri section | Naukri no longer needs a headed browser, xvfb, or a second server. Its `406 recaptcha required` was never a captcha: the API gates on ONE header that turns out to be `base64(RSA("v0|<ms>|121_srp"))` against a key shipped in the page bundle. Holds why the search row needs no second request (exact `createdDate`, inline experience and JD, 100 rows/request), how the department taxonomy buys coverage the keyword matrix cannot, why it needs one location instead of twelve, and the per-IP volume limit that 406 actually signals. |
 | [source-hardening-checklist.md](./docs/source-hardening-checklist.md) | **Read before hardening any new source.** The reusable checklist distilled from Indeed: harvest once and score offline, read the raw payload rather than the library's model (python-jobspy discarded the timestamp AND the city Indeed sent), tell a block from a dead proxy from a quiet day, measure coverage by saturation rather than volume, audit what a drop rate is actually dropping, and the recurring traps each of which cost a live bug. |
 | [platform-candidates.md](./docs/platform-candidates.md) | **Measured, not built.** Platforms that were probed on live sites and are not in the feed yet, with the numbers: SAP SuccessFactors (two different products; deferred 2026-10-03). Read before building one. |
 | [board-discovery.md](./docs/board-discovery.md) | The two offline tools (BigQuery/HTTP-Archive + Common Crawl/DuckDB), no geo/rank hard-filter, retired approaches, the HTTP-Archive homepage-crawl ceiling. |
 | [delivery.md](./docs/delivery.md) | The single paced pusher, the feed↔bot contract + payload, freshness gate, instant-not-digest, the split anti-spam responsibility. |
 | [observability.md](./docs/observability.md) | Canonical wide events, metrics + the cardinality law, the `/metrics` pull server (Pushgateway rejected), host-native Grafana Alloy setup, split alerting. |
-| [ci-cd-and-deploy.md](./docs/ci-cd-and-deploy.md) | The production-branch model, the test→build(arm64→GHCR)→deploy(SSH, health-gated) chain, OCI Vault self-hydration + the secrets-injection fix, the requirements.txt drift-guard. |
+| [ci-cd-and-deploy.md](./docs/ci-cd-and-deploy.md) | The production-branch model, the test→build(amd64→GHCR)→deploy(SSH, health-gated) chain, OCI Vault self-hydration + the secrets-injection fix, the requirements.txt drift-guard. |
 | [configuration.md](./docs/configuration.md) | Reference tables of every important env knob + default + meaning, grouped by area. |
 | [data-model.md](./docs/data-model.md) | Mongo collections (`jobs`/`source_health`/catalog/`registry_meta`) + the SQLite registry and listing-memory tables; the M0-strain premise correction. |
 | [listing-memory-and-archive.md](./docs/listing-memory-and-archive.md) | Why listing memory moved from Atlas to SQLite (M0 bills uncompressed data + index), the merged `seen_jobs` clock, the 849-listing detail-path bug fix, 2-day job expiry, and the Object Storage archive of every fetched row: the one hash rule, the per-source hook table, record version 2, failure handling, cost, IAM policy, operator steps, reading it with DuckDB. |
 | [dev-runbook.md](./docs/dev-runbook.md) | Running the pipeline locally end-to-end, env flags, registry bootstrap, dev (720h) vs prod (24h) freshness, watching fetch→process→push. |
 | [decisions-log.md](./docs/decisions-log.md) | Chronological decisions with Active/Superseded status — the superseded designs are marked so no one revives them. |
+| [archive/](./docs/archive/README.md) | **History only.** Older design documents kept for their measurements: the JobSpy tier design, the LinkedIn client record, the multi-domain expansion plan, the source-pacing analysis, and the old known-issues list. They do not describe the feed as it runs today. |
 
 ---
 

@@ -1,5 +1,7 @@
 # LinkedIn — our own client
 
+> **Archived on 2026-10-09. History only.** This page does not describe the feed as it runs today. Current behaviour: [sources-and-adapters](../sources-and-adapters.md) and [bounded-discovery-and-details](../bounded-discovery-and-details.md). Unfinished work is tracked in [pending-work-and-risks](../pending-work-and-risks.md).
+
 **Status: built 2026-08-06, not yet enabled in production** (`JOBSPY_ENABLED=0`). LinkedIn no
 longer goes through python-jobspy. Indeed still does, deliberately. This is the design and the
 measurements it rests on — re-deriving them costs a day.
@@ -617,5 +619,5 @@ must fail. That is the signal the jobspy path never had.
 ## Related
 
 - `docs/source-hardening-checklist.md` — the method this follows
-- `docs/jobspy-adapter-design.md` — the tier this sits in, and the Indeed measurements
-- `docs/source-pacing-and-server-split.md` — tick sizing
+- `docs/archive/jobspy-adapter-design.md` — the tier this sits in, and the Indeed measurements
+- `docs/archive/source-pacing-and-server-split.md` — tick sizing

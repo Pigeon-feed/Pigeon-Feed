@@ -1,7 +1,7 @@
 """JobSpy adapter — the LinkedIn / Indeed / Naukri tier, queue-backed.
 
 This is the highest-value source: LinkedIn and Naukri are the #1 job platforms in India and
-roughly 70-80% of companies post there. See docs/jobspy-adapter-design.md.
+roughly 70-80% of companies post there. See docs/archive/jobspy-adapter-design.md.
 
 A tick drains a bounded slice of the listing queue, exactly like the niche tier, with one
 difference that shapes everything: **the two halves of this source consume different

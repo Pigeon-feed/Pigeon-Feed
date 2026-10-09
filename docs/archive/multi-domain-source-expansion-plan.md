@@ -1,12 +1,14 @@
 # Multi-domain source expansion plan
 
+> **Archived on 2026-10-09. History only.** This page does not describe the feed as it runs today. The plan is built or overtaken. Current behaviour: [coverage-backbones](../coverage-backbones.md). Unfinished work is tracked in [pending-work-and-risks](../pending-work-and-risks.md).
+
 **Status:** Phase 2 plus discovery-comparator code-complete locally; repeated shadow evidence pending; not deployed  
 **Accepted:** 2026-09-05  
 **Scope:** widening ATS, Workday, niche, and JobSpy so matching calibration and testing use the
 same source mix the eventual product will serve
 
 This is the feed-side companion to
-[`bot/docs/personalization-implementation-plan.md`](https://github.com/Pigeon-feed/pigeon-bot-service/blob/main/docs/personalization-implementation-plan.md).
+[`bot/docs/personalization-implementation-plan.md`](https://github.com/Pigeon-feed/pigeon-bot-service/blob/main/docs/archive/personalization-implementation-plan.md).
 Query widening is Phase 2 of that plan and happens before final role calibration.
 
 Calibration confidence is counted by distinct normalized `(role, title)`, not raw job rows.

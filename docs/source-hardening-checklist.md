@@ -4,7 +4,7 @@ How to take a job source from "it returns rows" to "it can be trusted in product
 
 This is the method used on **Indeed** (2026-08-05), written down so LinkedIn, Naukri and every
 later source do not have to rediscover it. Every rule here cost a live bug to learn. The
-measurements behind each one are in `docs/jobspy-adapter-design.md` §3, §6.10–6.12.
+measurements behind each one are in `docs/archive/jobspy-adapter-design.md` §3, §6.10–6.12.
 
 A source is **not** done when it returns jobs. It is done when you can answer, with numbers:
 *are we getting everything, is each field right, and can we tell a failure from an empty day?*
@@ -496,6 +496,6 @@ Every one of these cost a live bug. They are not specific to Indeed.
 
 ## Related
 
-- `docs/jobspy-adapter-design.md` — every measurement behind these rules
+- `docs/archive/jobspy-adapter-design.md` — every measurement behind these rules
 - `docs/niche-adapter.md` — the queue architecture this reuses
-- `docs/source-pacing-and-server-split.md` — tick sizing and the server-2 split
+- `docs/archive/source-pacing-and-server-split.md` — tick sizing and the server-2 split
