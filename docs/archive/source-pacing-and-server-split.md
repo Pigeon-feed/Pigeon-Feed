@@ -1,8 +1,10 @@
 # Source pacing, and splitting the browser sources onto a second server
 
+> **Archived on 2026-10-09. History only.** This page does not describe the feed as it runs today. Current scheduling: [continuous-source-dispatcher](../continuous-source-dispatcher.md). The second server was not built. Unfinished work is tracked in [pending-work-and-risks](../pending-work-and-risks.md).
+
 > **Historical pacing record:** the tick/batch architecture in Part 1 was replaced on
 > 2026-09-20. The production-intended runtime is now the
-> [continuous source dispatcher](continuous-source-dispatcher.md): durable one-page/detail work,
+> [continuous source dispatcher](../continuous-source-dispatcher.md): durable one-page/detail work,
 > one shared request pool, fixed persisted route contracts, and one writer. The measurements below
 > explain why bursts were removed, but its tick tables and adaptive-capacity language are no longer
 > operational configuration. The server-split discussion remains background only.

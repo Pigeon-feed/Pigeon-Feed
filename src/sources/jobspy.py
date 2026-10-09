@@ -2,7 +2,7 @@
 
 This is the highest-value tier: LinkedIn and Naukri are the #1 job platforms in India and
 roughly 70-80% of companies post there, so coverage here matters more than anywhere else. See
-docs/jobspy-adapter-design.md for the measurements behind every decision below.
+docs/archive/jobspy-adapter-design.md for the measurements behind every decision below.
 
 Three things this module exists to hold:
 

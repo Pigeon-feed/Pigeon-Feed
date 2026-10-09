@@ -22,7 +22,7 @@ other code change — not by editing an env file. Two reasons:
 
 **The switches stay in the environment** because they are the mechanism for running different
 sources on different servers — see
-[source-pacing-and-server-split](./source-pacing-and-server-split.md).
+[source-pacing-and-server-split](./archive/source-pacing-and-server-split.md).
 
 **The single most important rule: every ingestion and delivery capability is gated OFF by
 default.** A fresh boot fetches nothing and delivers nothing until you flip the specific flags.
@@ -64,7 +64,7 @@ jobs as deliverable). **Both default OFF.** A source can run ingest-only (`*_ENA
 | ATS (Greenhouse/Lever/Ashby/SmartRecruiters/Workable/Breezy/…) | `ATS_INGESTER_ENABLED` | `ATS_DELIVER` | Registry-backed continuous listing/detail lanes. |
 | Workday | `WORKDAY_ENABLED` | `WORKDAY_DELIVER` | Registry-backed continuous listing/detail lanes. |
 | Niche (Unstop/Cutshort/Internshala) | `NICHE_ENABLED` | `NICHE_DELIVER` | Durable continuous scan lanes. See [niche-adapter](./niche-adapter.md). |
-| JobSpy (Indeed/LinkedIn/Naukri) | `JOBSPY_ENABLED` | `JOBSPY_DELIVER` | One switch, three sites. **LinkedIn and Naukri both use our own clients**, not the library — see [linkedin-adapter](./linkedin-adapter.md) and [sources-and-adapters](./sources-and-adapters.md). Only Indeed still calls jobspy. A proxy is required for LinkedIn/Naukri unless `JOBSPY_ALLOW_DIRECT=1`. |
+| JobSpy (Indeed/LinkedIn/Naukri) | `JOBSPY_ENABLED` | `JOBSPY_DELIVER` | One switch, three sites. **LinkedIn and Naukri both use our own clients**, not the library — see [linkedin-adapter](./archive/linkedin-adapter.md) and [sources-and-adapters](./sources-and-adapters.md). Only Indeed still calls jobspy. A proxy is required for LinkedIn/Naukri unless `JOBSPY_ALLOW_DIRECT=1`. |
 | Wellfound (browserless) | `WELLFOUND_ENABLED` | `WELLFOUND_DELIVER` | Durable `curl_cffi` broad/residual scans. `WELLFOUND_FETCH_ONLY=1` validates transport without Mongo writes. Server IP by default (`WELLFOUND_ROUTE=phone` moves it to the phones); off by default. |
 | RSS / Google-Alerts | `RSS_ENABLED` (default **`1`**) | n/a | The one source ON by default. |
 

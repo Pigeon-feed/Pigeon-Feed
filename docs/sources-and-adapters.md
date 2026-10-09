@@ -3,7 +3,7 @@
 > **Multi-domain plan (accepted, not implemented):** all four live adapter families must
 > contribute to the bot's calibration corpus. “No role filter” is not the same as complete
 > coverage, and naive role × location multiplication exceeds current proxy capacity. See
-> [multi-domain-source-expansion-plan](multi-domain-source-expansion-plan.md) for source-specific
+> [multi-domain-source-expansion-plan](archive/multi-domain-source-expansion-plan.md) for source-specific
 > widening, reconciliation, provenance, metrics, and exit gates.
 
 Every job enters the feed through an **adapter**. Adapters are **fetch-only**: they pull jobs
@@ -471,7 +471,7 @@ tiering, metrics, alerting — is unchanged.
 | Site | Transport | Why |
 |---|---|---|
 | Indeed | `jobspy` library + `indeed_raw.py` | jobspy's cursor paging is correct; the raw capture recovers the date and city it discards |
-| **LinkedIn** | **`sources/linkedin.py`, ours** | jobspy loses the posting date on ~98% of fresh jobs and skips whole ranges of results — see [linkedin-adapter](./linkedin-adapter.md) |
+| **LinkedIn** | **`sources/linkedin.py`, ours** | jobspy loses the posting date on ~98% of fresh jobs and skips whole ranges of results — see [linkedin-adapter](./archive/linkedin-adapter.md) |
 | **Naukri** | **`sources/naukri.py`, ours** | jobspy sends an `Nkparam` captured in 2024, so every request is refused `406`; minting that one header returns 100 complete rows per request — see the Naukri section below |
 
 `_pub` is pandas-aware (handles NaN, `Timestamp`, ISO, `date`) → real datetime or `None`.

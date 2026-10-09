@@ -95,7 +95,7 @@ SOURCES: List[SourceSpec] = [
                "WORKDAY_ENABLED", "WORKDAY_DELIVER"),
     # Queue-backed. `batch` is the NON-proxied budget; the adapter carries a second, smaller one
     # for LinkedIn/Naukri because those share a single mobile phone and are limited by that IP
-    # rather than by time. See docs/jobspy-adapter-design.md.
+    # rather than by time. See docs/archive/jobspy-adapter-design.md.
     SourceSpec("jobspy", lambda b: JobSpyAdapter(max_targets=b),
                _cfg("JOBSPY_TICK_MINUTES", 2.0), _cfg("JOBSPY_MAX_TARGETS_PER_TICK", 21), 60,
                "JOBSPY_ENABLED", "JOBSPY_DELIVER"),
