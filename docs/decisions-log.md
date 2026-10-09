@@ -35,7 +35,7 @@ Add embedding status/model version and field provenance to the shared job contra
 are retried/quarantined from personalized delivery; unknown employment type is not defaulted to
 full-time. **Status: Accepted 2026-09-05.**
 
-Full sequence: [multi-domain-source-expansion-plan](multi-domain-source-expansion-plan.md).
+Full sequence: [multi-domain-source-expansion-plan](archive/multi-domain-source-expansion-plan.md).
 
 ---
 
@@ -858,3 +858,38 @@ the curl_cffi profile rule for this platform; "HireBridge has no date".
 
 **Status:** implemented and tested; not deployed; no HireBridge board is in the catalog yet.
 See [sources and adapters](sources-and-adapters.md#hirebridge-hb).
+
+## 2026-10-09 — Infrastructure audit; one page for unfinished work; older docs archived
+
+**Context.** The bot was suspended on 2026-10-06 at a limit nobody was watching (Render, 5 GB of
+outbound bandwidth per month). The founder asked whether the feed has limits of the same kind
+before more boards and platforms are added, and for one place that lists everything unfinished.
+
+**Measured (2026-10-08 and 2026-10-09).** The server is x86_64 with 2 vCPUs and 1 GB of RAM
+(Oracle's Always Free AMD micro shape), not ARM as these docs said. Over 7 days 29.5% of the CPU
+time was steal and 24.3% was waiting for the disk. The disk is 84% used. MongoDB holds 368.8 MB
+of 512 MB. The full table and the queries are in [infrastructure-limits](infrastructure-limits.md).
+
+**Found while measuring.** Since the restart of 2026-10-08 18:08 UTC the maintenance lane was
+starved by `registry_snapshot`: it takes 40 to 50 seconds, is due every 60 seconds, and has the
+highest priority, so it took almost every tick. In 15 hours the archive upload ran twice and the
+daily listing-memory backup not at all. No archive row and no job was lost. The fix is PR #52.
+See [pending-work-and-risks](pending-work-and-risks.md#1-the-maintenance-lane-can-starve-after-a-restart).
+
+**Decided.**
+
+- [infrastructure-limits](infrastructure-limits.md) holds every limit and its measured usage.
+  Measure again before adding boards or platforms.
+- [pending-work-and-risks](pending-work-and-risks.md) is the only list of unfinished work:
+  risks, to-do, proposals, deferred work. `next-steps.md` was merged into it. `known-issues.md`
+  was archived after its open items were moved.
+- Design history moved to [archive/](archive/README.md): the JobSpy tier design, the LinkedIn
+  client record, the multi-domain expansion plan, the source-pacing analysis.
+- The server facts were corrected in `AGENTS.md`, [architecture](architecture.md) and
+  [ci-cd-and-deploy](ci-cd-and-deploy.md). The deploy doc now also states the real CI triggers,
+  the real health gate, and that a Vault change needs a restart.
+
+**Superseded — do not revive:** "OCI 1 GB ARM box"; "the deploy builds an arm64 image";
+`docs/next-steps.md` and `docs/known-issues.md` as places to record open work.
+
+**Status:** documentation only. No behaviour change.

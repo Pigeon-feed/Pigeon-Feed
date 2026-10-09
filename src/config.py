@@ -215,7 +215,7 @@ class Config:
     # 3. SOURCE SWITCHES                                            (environment)
     # *_ENABLED runs a source at all, *_DELIVER marks its jobs pushable. Both default OFF.
     # These stay in the environment because they are how a second server runs only the
-    # browser sources. See docs/source-pacing-and-server-split.md.
+    # browser sources. See docs/archive/source-pacing-and-server-split.md.
     # =========================================================================
     ATS_INGESTER_ENABLED = _flag("ATS_INGESTER_ENABLED")
     ATS_DELIVER = _flag("ATS_DELIVER")

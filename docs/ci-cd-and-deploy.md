@@ -2,14 +2,16 @@
 
 Files: [`.github/workflows/ci.yml`](../.github/workflows/ci.yml),
 [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml),
-[`Dockerfile`](../Dockerfile), [`compose.yaml`](../compose.yaml), [`DEPLOY.md`](../DEPLOY.md).
+[`Dockerfile`](../Dockerfile), [`compose.yaml`](../compose.yaml).
 
 ---
 
 ## The production-branch model
 
-- **CI runs on every branch.** `ci.yml` triggers on `push: branches: ["**"]` + `pull_request` +
-  `workflow_dispatch`. Development happens continuously; a red tree is caught anywhere.
+- **CI runs on `main` and on every pull request.** `ci.yml` triggers on `push: branches: [main]`
+  + `pull_request` + `workflow_dispatch`. A branch without a pull request is not tested until one
+  is opened, or the workflow is started by hand. `production` is not in CI on purpose: the deploy
+  workflow runs the same suite as its own `test` job.
 - **Deploy runs only on `production`.** `deploy.yml` triggers on `push: branches: ["production"]`
   (plus manual `workflow_dispatch` for a deliberate deploy/rollback of any ref).
 - **`main` never deploys.** You ship by **fast-forwarding `main` into `production`** — the deploy
@@ -43,17 +45,21 @@ missing. This guards against the class of bug where a dep (historically `fastemb
 ## CD (`deploy.yml`) — test → build → deploy
 
 1. **test** — identical to CI. Gates everything: a red tree never ships to OCI.
-2. **build-push** (`needs: test`) — QEMU + Buildx build a **`linux/arm64`** image (the OCI box is
-   Ampere/ARM) and push `:latest` + `:<sha>` to **GHCR** (`ghcr.io/pigeon-feed/pigeon-feed`),
-   with GitHub Actions layer cache.
+2. **build-push** (`needs: test`) — Buildx builds a **`linux/amd64`** image (the OCI server is
+   x86_64, see [infrastructure-limits](./infrastructure-limits.md#the-server)) and pushes
+   `:latest` + `:<sha>` to **GHCR** (`ghcr.io/pigeon-feed/pigeon-feed`), with GitHub Actions
+   layer cache. The QEMU step is kept only so a multi-arch build stays possible.
 3. **deploy** (`needs: build-push`) — SSH to the OCI box (`appleboy/ssh-action`), discover the
    exact named volume mounted at `/app/data` on the live `pigeon_feed` container, run SQLite
    `quick_check` plus required-table checks inside that container, export the resolved physical
    volume name, then `docker compose pull` and `docker compose up -d --remove-orphans`. A missing,
    anonymous, or corrupt registry blocks replacement. After recreation it runs the
-   **health gate**: poll `http://127.0.0.1:9109/metrics` up to 30× / 10s (~5 min) — the same
-   endpoint Alloy scrapes, because `docker inspect`'s `.State.Health.Status` reads empty on this
-   host. Failure dumps the last 80 log lines and exits 1.
+   **health gate**: it polls `http://127.0.0.1:9109/metrics` (the endpoint Alloy scrapes) up to
+   30 times, 10 seconds apart, until the `feed_config_flag` gauges appear. Those are published
+   only after startup has finished; a bare 200 can come from a process that then crashes. Then
+   the container must stay up for another 60 seconds with the same restart count. Failure dumps
+   the last log lines and exits 1. (`docker inspect`'s `.State.Health.Status` reads empty on this
+   host, so it is not used.)
 4. **config report** — on success the same step reads the `feed_config_flag` gauges back off
    that live endpoint and prints every switch with its value and its origin (`vault` / `env` /
    `default`). Passing the gate proves only that the process *answers*; this is what proves a
@@ -104,8 +110,10 @@ first-deploy failure. `DEVELOPMENT_MODE=0` forces the prod config path.
 
 `python:3.12.3-slim` base, non-root `appuser` (UID 10001). Installs pinned deps from
 `requirements.txt` (a cached layer; `pip install`, not uv), then `COPY . .`. Creates
-`/app/{temp_files,cache,data}` and chowns them (so a fresh named volume at `/app/data` inherits
-`appuser` ownership). `HF_HOME=/app/cache`, `METRICS_PORT=9109`. **Liveness = `/metrics`:**
+`/app/temp_files` and `/app/data` and chowns them (so a fresh named volume at `/app/data` inherits
+`appuser` ownership). `METRICS_PORT=9109`. `MALLOC_ARENA_MAX=2` limits glibc's memory arenas:
+without it the process reserved about 1 GB of address space on a 957 MB server and the machine
+paged all day (the measurements are in the `Dockerfile` comment). **Liveness = `/metrics`:**
 
 ```dockerfile
 HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
@@ -123,7 +131,8 @@ One service (`server`, `container_name: pigeon_feed`, `restart: always`), image 
 (`IMAGE_TAG` defaults to `latest`). Env passthrough: `OCI_SECRET_ID`, `DEVELOPMENT_MODE`,
 `METRICS_PORT`, `REGISTRY_DB_PATH` (default `/app/data/registry.db`). Ports:
 `127.0.0.1:9109:9109` — `/metrics` is exposed to the **host only** so host-native Alloy can
-scrape it (not public). Logging: `json-file`, `max-size 10m`, `max-file 3`.
+scrape it (not public). Logging: `json-file`, `max-size 50m`, `max-file 5` (about two days of
+logs on the server; older lines exist only in Loki).
 
 ### The SQLite registry volume is mandatory
 
@@ -164,8 +173,8 @@ push) is automatic.
 
 ## Operator runbook
 
-These steps used to live in the root `DEPLOY.md` (removed 2026-09-30; its "manual deploy" and
-linux/amd64 notes were out of date).
+These steps used to live in the root `DEPLOY.md` (removed 2026-09-30; its "manual deploy" notes
+were out of date).
 
 **One-time server setup.**
 - Docker + `docker compose` v2 installed; the SSH user is in the `docker` group.
@@ -178,9 +187,24 @@ linux/amd64 notes were out of date).
   comma-separated line.
 - The GHCR package must be readable by `GHCR_USER` (or public).
 
-**Switches.** Every source and delivery switch defaults OFF, so a deploy is inert until the Vault
-bundle sets them (`DELIVERY_ENABLED`, `*_ENABLED`, `*_DELIVER`, `ARCHIVE_ENABLED`). Restart after
-changing Vault. The deploy log prints the switches the live process resolved.
+**Switches.** The source and delivery switches default OFF, so a deploy fetches and delivers
+nothing until the Vault bundle sets them (`DELIVERY_ENABLED`, `*_ENABLED`, `*_DELIVER`). A few
+switches default ON in `src/config.py`: `ARCHIVE_ENABLED`, `LISTING_BACKUP_ENABLED`,
+`CAPACITY_ALERT_ENABLED`, `FRESH_MODE` and `RSS_ENABLED` (production sets `RSS_ENABLED` off in
+Vault). The deploy log prints the switches the live process resolved.
+
+**A Vault change needs a restart, and a re-run is not a restart.** The feed reads the Vault bundle
+only when the container starts (`load_oci_secrets()`). Re-running the deploy workflow on the same
+commit does **not** restart it: the image tag is the commit sha, so `docker compose up -d` sees the
+same image and leaves the container running. Two ways to restart:
+
+- Push a new commit to `production` (an empty commit is enough). The new sha is a new image tag,
+  so the container is recreated. No shell on the server is needed.
+- On the server: `docker compose restart server`.
+
+Found on 2026-10-08: the bot's address was changed in Vault, the workflow was re-run, and the feed
+kept pushing to the old address. `BOT_SERVICE_URL` may be stored with or without a trailing slash
+(`src/config.py` strips it).
 
 **Grafana Alloy (one-time on the host).** Merge `config.alloy` into `/etc/alloy/config.alloy`,
 make sure the `alloy` user can read `/var/run/docker.sock` and has the `LOKI_*` environment, then
@@ -206,8 +230,8 @@ requests, not duplicate pushes). See [listing memory and archive](listing-memory
 - **Production-branch pointer, not "deploy from main".** Fast-forwarding `main → production`
   makes the deployed commit an explicit, revertible pointer, and lets CI run everywhere while
   deploys stay gated to one branch.
-- **Build once, in CI; pull on the box.** Cross-compiling arm64 in Actions (with cache) keeps the
-  1 GB box from ever spending its RAM/CPU on a build. The box only pulls + recreates.
+- **Build once, in CI; pull on the box.** Building in Actions (with cache) keeps the 1 GB box from
+  ever spending its RAM/CPU on a build. The box only pulls + recreates.
 - **Health-gated deploy on `/metrics`.** The deploy only reports success when the container is
   `healthy` (the metrics endpoint responds), so a boot that fails secret-load or DB-connect fails
   the deploy loudly instead of silently running broken.

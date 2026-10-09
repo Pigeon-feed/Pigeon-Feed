@@ -1,5 +1,7 @@
 # Known Issues
 
+> **Archived on 2026-10-09. History only.** This page does not describe the feed as it runs today. Its open items were moved to [pending-work-and-risks](../pending-work-and-risks.md); most other entries are fixed or belong to the old matcher.
+
 ## Multi-domain calibration blockers — open (2026-09-05)
 
 Tracked implementation:
@@ -43,7 +45,7 @@ plus **1,356 job descriptions re-fetched from the live boards** to check the sto
 against what the posting actually says.
 
 Everything in the FEED is fixed and written up in
-[pipeline-and-filtering](./pipeline-and-filtering.md) — categorisation, the step-4 routing,
+[pipeline-and-filtering](../pipeline-and-filtering.md) — categorisation, the step-4 routing,
 experience grounding, and the India gate's city coverage. What is listed here is what those
 scripts found that the feed cannot fix on its own.
 
@@ -94,7 +96,7 @@ does **not** authorize a notification quota.
 or digest suppression. Replace the relative membership gate with calibrated role admission and
 applicability gates, then send every passing job. A relevant market burst is product value; an
 irrelevant burst is a matching defect. See the bot's
-[personalization implementation plan](https://github.com/Pigeon-feed/pigeon-bot-service/blob/main/docs/personalization-implementation-plan.md).
+[personalization implementation plan](https://github.com/Pigeon-feed/pigeon-bot-service/blob/main/docs/archive/personalization-implementation-plan.md).
 
 ### 3. The semantic signal barely discriminates — OPEN (bot)
 
@@ -303,7 +305,7 @@ the pipeline ingests and runs correctly. Fix these in a future iteration.
 - ~~Naukri holds 588 proxied targets that cannot succeed.~~ **FIXED 2026-08-08.** The `406` was
   never a captcha: the endpoint gates on one computable header. Naukri now runs on its own client
   inside this tier and returned 692 jobs on its first live run. See
-  [sources-and-adapters.md](./sources-and-adapters.md).
+  [sources-and-adapters.md](../sources-and-adapters.md).
 - **A rotated `nkparam` key would look exactly like throttling.** `406` means both "this IP has
   been asked too much" (the normal case, measured) and "your token is structurally wrong" (what
   happens if Naukri rotates the RSA key or changes the plaintext). The client maps it to BLOCKED,
@@ -376,12 +378,12 @@ the pipeline ingests and runs correctly. Fix these in a future iteration.
   it puts them "back to the queue" (implying `pending`). Behaviour is correct; the docstring lies.
   → Fix the docstring.
 - ~~**`DEPLOY.md` is stale.**~~ Resolved 2026-09-30: its still-valid operator steps moved into
-  [ci-cd-and-deploy](./ci-cd-and-deploy.md#operator-runbook) and the file was removed.
+  [ci-cd-and-deploy](../ci-cd-and-deploy.md#operator-runbook) and the file was removed.
 
 ## Dead references
 
 - **Legacy `low_signal` filter still in the delivery worker.** The pipeline no longer emits
-  `quality_tier=low_signal` (retired — see [decisions-log](./decisions-log.md)), but the delivery
+  `quality_tier=low_signal` (retired — see [decisions-log](../decisions-log.md)), but the delivery
   poll still carries `quality_tier != "low_signal"` (`src/delivery/worker.py`). Harmless (it's
   fail-open and never matches a current doc), just confusing. → Remove it.
   (Reviewed 2026-07-23: the previously-noted `ghost` value in the metrics `reason` label is no
@@ -407,4 +409,4 @@ the pipeline ingests and runs correctly. Fix these in a future iteration.
   delivery poll only pushes jobs whose `published_time` is within `MAX_DELIVER_AGE_HOURS` (24h) -
   a job with a null/missing posting date is stored but NEVER delivered (Mongo `$gte` skips nulls),
   and a board whose posting is older than 24h is stored but not pushed. See
-  [configuration](./configuration.md) and [delivery](./delivery.md).
+  [configuration](../configuration.md) and [delivery](../delivery.md).
