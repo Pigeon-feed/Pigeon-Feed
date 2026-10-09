@@ -29,8 +29,8 @@ Ordered by how soon they can hurt.
 
 ### 1. The maintenance lane can starve after a restart
 
-**Status: fixed in the code by [PR #52](https://github.com/Pigeon-feed/Pigeon-Feed/pull/52)
-(2026-10-09). Delete this item when the fix is deployed and
+**Status: fixed and merged to `main` by [PR #52](https://github.com/Pigeon-feed/Pigeon-Feed/pull/52)
+(2026-10-10), not yet verified in production. Delete this item when the fix is deployed and
 `max by (task) (feed_maintenance_overdue_age_seconds)` has stayed under 20 minutes for a day.**
 
 Since the feed restart on 2026-10-08 18:08 UTC, the low-priority maintenance tasks almost
@@ -72,14 +72,25 @@ remaining cost belongs to risk 2.
 **How to see it.** `max by (task) (feed_maintenance_overdue_age_seconds)` in Grafana. There is
 no alert on it yet (risk 9).
 
-### 2. The registry snapshot uses 40 to 50 of every 60 seconds
+### 2. Unbounded dispatcher history made the registry snapshot use 40 to 50 of every 60 seconds
 
-**Status: open (measured 2026-10-09). Needs a decision, see [Proposed C](#c-make-the-registry-snapshot-cheaper-or-less-frequent).**
+**Status: cleanup implemented and tested 2026-10-10; production drain and timing are not yet
+verified. Keep this item until the old rows have drained and snapshot duration is measured.**
 
 `registry_snapshot` refreshes the registry gauges for Grafana. It is scheduled every 60 seconds
-and one run takes 40 to 50 seconds (`feed_registry_snapshot_duration_seconds`). It is the cause
-of risk 1, and it is a large share of a CPU that is already throttled (risk 4). Which query
-inside it is slow was not measured.
+and one run takes 40 to 50 seconds (`feed_registry_snapshot_duration_seconds`). The five work
+tables created for the continuous dispatcher only grew: about 43,000 rows on 28 September became
+about 429,000 on 8 October. Four tables are per-sweep history that is no longer needed after the
+result is copied to its recurring search or board row. The fifth, `detail_work`, remains a small
+deduplication ledger and is deliberately retained.
+
+`registry_work_purge` now runs once a minute before the snapshot. Each pass deletes at most 500
+old terminal rows from each of the four sweep tables, only after two days and only when the parent
+sweep is terminal. Active-sweep rows are never touched; children go before parents; one short
+transaction drains the existing backlog gradually. Terminal-age indexes keep both draining and
+the steady-state no-op cheap. The snapshot also classifies dead scan pages as terminal instead of
+reporting them as waiting. Expected steady state is near the 28 September row count, when the
+snapshot took 2.7 seconds; production must prove that estimate.
 
 ### 3. MongoDB is at 72% of its 512 MB
 
@@ -147,16 +158,29 @@ bucket size. The four alert rules recommended in
 are not provisioned as far as the repo shows. Risk 1 ran for 15 hours and was found only because
 the limits were re-measured by hand.
 
-### 10. LinkedIn and Naukri did no work in the last 7 days
+### 10. LinkedIn and Naukri did no work because all phone recovery probes were stuck
 
-**Status: found 2026-10-09, not investigated.**
+**Status: cause reproduced; retry, visibility and alert fixes implemented and tested 2026-10-10.
+Not yet verified against the real phones in production.**
 
 `JOBSPY_ENABLED` is on in production. In 7 days the dispatcher ran 5,837 work units for Indeed
 and none for LinkedIn or Naukri (`feed_work_unit_duration_seconds_count` by `lane`). In 24 hours
 6,269 jobs were stored from indeed.com and none from LinkedIn or Naukri.
-`feed_phone_board_rate_per_hour` has no series. Both boards run only through a phone proxy
-(`JOBSPY_ALLOW_DIRECT` is off), so the first thing to check is the `PROXY_URL_*` entries in
-Vault and the phones themselves. If this is intended, write it down here and close the item.
+`feed_phone_board_rate_per_hour` has no series. All three configured phones were benched between
+28 and 29 September. After their cooldown, selection changed each durable circuit to
+`half_open` while inspecting candidates, but used only one phone; the two-minute lease expiry was
+ignored for a row already in `half_open`.
+The state is in SQLite, so six process restarts did not clear it. The dispatcher then logged
+`no_healthy_phone` for both boards without making another request.
+
+Selection is now read-only until it chooses one phone, then atomically reserves only that request's
+device and board-route probes. An abandoned probe can be reclaimed after its existing two-minute
+lease. Every result closes or reopens every probe it owns. A transport failure rests the phone for
+5, then 10, then at most 15 minutes; one success resets the streak. A board refusal proves the
+device is reachable, closes its device probe, and rests only that phone/board route. A bounded
+per-phone state metric is published, and the admin gets one alert after 30 minutes with no
+confirmed phone plus one recovery alert. The phones themselves have not been tested by this code
+yet; they may still fail when production retries them.
 
 ### 11. Phone-routed sources: known weak points
 
@@ -195,12 +219,12 @@ Clear work. Nobody decided against it.
 
 | # | Item | Detail | Last checked |
 |---|---|---|---|
-| 1 | Deploy the maintenance-lane fix and confirm it | [PR #52](https://github.com/Pigeon-feed/Pigeon-Feed/pull/52). Deploying needs the founder's go-ahead. After the deploy: `feed_maintenance_overdue_age_seconds` must stay under 20 minutes for every task, and a new `backups/listing-memory/` object must appear. Then delete risk 1. | 2026-10-09 |
+| 1 | Deploy and confirm the maintenance fixes | PR #52 is merged; the bounded registry-history purge is implemented with the phone fix. After deploy: overdue age stays under 20 minutes, a new listing-memory backup appears, the four history tables drain, and snapshot duration falls. Then delete risks 1 and 2. | 2026-10-10 |
 | 2 | Create alert rules | At least: a maintenance task overdue by more than 30 minutes; the last backup older than 36 hours; disk free under 10%; MongoDB over 80%. | 2026-10-09 |
 | 3 | Check the "not checked" list | Vault versions, GitHub minutes and storage, bucket size, what grows on the disk. See [infrastructure-limits](./infrastructure-limits.md#not-checked-yet). | 2026-10-09 |
 | 4 | Lifecycle rule for `backups/` in the bucket | Delete backups older than N days. Never touch `archive/`. | 2026-10-09 |
 | 5 | Confirm the old Atlas collections were dropped | Operator step 4 in [listing-memory-and-archive](./listing-memory-and-archive.md). Atlas fell from 524 MB to 369 MB, so it was probably done. Confirm in the Atlas console. | not checked |
-| 6 | Find out why LinkedIn and Naukri do no work | Risk 10. | 2026-10-09 |
+| 6 | Deploy and verify phone recovery | Risk 10. Confirm each configured phone leaves the old stuck state, LinkedIn and Naukri make requests, retry rests grow 5/10/15 minutes only on failures, and the new metric/30-minute alert are visible. | 2026-10-10 |
 | 7 | Fix the Grafana memory panel | It says "2 GB ARM box" and turns amber at 1.4 GB and red at 1.7 GB. The server has 0.93 GiB of RAM and is x86_64 (`grafana/build_dashboards.py`). | 2026-10-09 |
 | 8 | Add the switch table to the Grafana overview | Described in [configuration](./configuration.md#checking-what-is-actually-on) ("Add this to `build_overview()`"). `feed_config_flag` is on no dashboard. | 2026-10-09 |
 | 9 | Phone capacity check assumes two phones | `src/registry/catalogs.py` (`phone_cap = 2.0 * ...`). Make it count the configured phones. It is a start-up safety check, not a runtime limit. | 2026-10-09 |
@@ -311,13 +335,12 @@ Naukri's budget is not part of this. Its limit is cumulative volume per IP and i
 
 ### C. Make the registry snapshot cheaper or less frequent
 
-**Status:** proposed 2026-10-09. Follows from risks 1 and 2.
+**Status:** decided and implemented 2026-10-10. Production verification remains in risk 2.
 
-Options: (1) find the slow query inside `refresh_registry_gauges()` and fix it; this needs a
-profile on the server or on a copy of the production registry. (2) Run the snapshot every
-5 minutes instead of every 60 seconds (`task_definitions()` in `src/maintenance.py`). The cost
-of option 2: the registry panels and any alert on
-`feed_registry_snapshot_completed_timestamp_seconds` see 5-minute steps.
+The cause was not the intended live registry size but unbounded terminal history in four sweep
+tables. Keep the one-minute snapshot and retain finished sweep rows for two days, then delete them
+in bounded batches as described in risk 2. Do not purge `detail_work`: its terminal rows prevent a
+job detail from being fetched again.
 
 ### D. Lower the dispatcher pace to reduce CPU steal?
 

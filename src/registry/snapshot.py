@@ -186,12 +186,12 @@ def build(*, now=None):
     for row in conn.execute(
             "SELECT w.provider,CASE WHEN w.provider='wellfound' THEN 'scan_' || "
             "COALESCE(t.kind,'unknown') ELSE 'scan' END lane,"
-            "CASE WHEN w.state IN ('complete','permanent_failure') THEN 'terminal' "
+            "CASE WHEN w.state IN ('complete','permanent_failure','dead') THEN 'terminal' "
             "WHEN COALESCE(w.lease_until,0)>:now THEN 'leased' "
             "WHEN w.state='retry_wait' AND w.next_attempt_at>:now THEN 'retry_wait' "
             "WHEN w.next_attempt_at>:now THEN 'not_due' ELSE 'runnable' END state,COUNT(*) n,"
             "MIN(CASE WHEN w.next_attempt_at<=:now AND w.state NOT IN "
-            "('complete','permanent_failure') THEN w.next_attempt_at END) due_at "
+            "('complete','permanent_failure','dead') THEN w.next_attempt_at END) due_at "
             "FROM scan_work w JOIN scan_generations g ON g.generation_id=w.generation_id "
             "LEFT JOIN listing_targets t ON t.id=g.root_target_id GROUP BY 1,2,3", {"now": now}):
         add_queue(row["provider"], row["lane"], row["state"], row["n"], row["due_at"])

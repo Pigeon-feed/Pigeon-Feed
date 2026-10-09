@@ -90,7 +90,12 @@ bounded 5m → 20m → 1h → 6h → 12h → 20h retry ladder; 429 honors a late
 quarantined until a new catalog generation releases them.
 
 Fetch health never writes `is_active=0`. Membership belongs only to the provider catalog or an
-explicit admin decision. Provider health is stored separately in `health_scopes`. The latest
+explicit admin decision. Provider, device and phone-route health is stored separately in
+`health_scopes`. Open phone circuits become one-request `half_open` probes after their cooldown.
+The probe lease expires after two minutes, so a crash or a request that never reports a result
+cannot strand a phone forever; candidate inspection is read-only and only the selected phone is
+reserved. Transport failures rest a phone for 5, then 10, then at most 15 minutes, while a
+board refusal rests only that phone/board route. The latest
 observation per target is retained for a bounded five-minute evidence window, allowing the
 one-unit dispatcher to prove a provider-wide schema/policy/transient failure across distinct
 targets without letting one unlucky target open the breaker. A LinkedIn failure therefore cannot
@@ -240,6 +245,12 @@ claimed by the [continuous dispatcher](continuous-source-dispatcher.md). Failed 
 off independently and end in an explicit incomplete terminal state after the bounded attempt rail.
 The next recurring due time remains anchored to the root's intended cadence, not completion time,
 so slow work is visible as overdue rather than silently drifting its schedule.
+
+Completed/incomplete generations and their terminal page rows are restart/debug history, not the
+recurring schedule. `registry_work_purge` retains them for two days and then deletes at most 500
+rows per table per minute, children before parents. It never touches a row whose generation is
+still active. `detail_work` is different: its terminal rows are the durable duplicate barrier and
+are not part of this cleanup.
 
 ### Durable maintenance schedules
 

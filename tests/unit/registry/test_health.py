@@ -64,6 +64,24 @@ def test_abandoned_half_open_probe_can_be_reclaimed_after_lease():
     assert health.claim_half_open("provider", "lever", now=121, lease_seconds=10)
 
 
+def test_recovery_bundle_is_all_or_nothing():
+    health.record("device", "proxy_1", state="open", now=100, cooldown_until=100)
+    health.record("phone_route", "proxy_1:linkedin", state="open", now=100,
+                  cooldown_until=200)
+    assert not health.claim_recovery_bundle([
+        ("device", "proxy_1"), ("phone_route", "proxy_1:linkedin")
+    ], now=150)
+    assert health.get("device", "proxy_1")["state"] == "open"
+
+
+def test_is_open_reclaims_an_abandoned_half_open_probe():
+    health.record("device", "proxy_1", state="open", now=100, cooldown_until=100)
+    assert health.claim_half_open("device", "proxy_1", now=101, lease_seconds=10)
+    assert health.is_open("device", "proxy_1", now=110)
+    assert not health.is_open("device", "proxy_1", now=111)
+    assert health.get("device", "proxy_1")["half_open_lease_until"] == 231
+
+
 def test_persisted_token_bucket_enforces_gap_and_refills():
     allowed, wait = health.claim_rate_token(
         "phone_route", "proxy_1:linkedin", capacity=2, refill_per_second=0.5,

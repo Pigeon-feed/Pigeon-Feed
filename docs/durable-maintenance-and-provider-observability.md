@@ -8,7 +8,7 @@ recent success, or make one provider disappear behind a healthy parent adapter.
 
 [`src/registry/maintenance.py`](../src/registry/maintenance.py) stores one bounded row per task in
 `maintenance_tasks`. The manifest is assembled in [`src/maintenance.py`](../src/maintenance.py).
-Known tasks are the exact registry snapshot, local catalog reconciliation, weekly Cutshort and
+Known tasks are the bounded terminal-work purge, exact registry snapshot, local catalog reconciliation, weekly Cutshort and
 Wellfound remote-catalog refreshes, board reconciliation, stuck-job janitor, seen-cache prune, and
 capacity check (only when their owning feature is configured).
 
@@ -64,7 +64,8 @@ age is calculated from `next_poll_at`/`next_attempt_at`, so a never-polled targe
 Detail rows use the ledger's own `detail_work.TERMINAL` set for both the state and the oldest-due
 filter. A hand-copied list once missed `complete_with_experience`, `complete_checked_unstated` and
 `posting_gone`, so finished rows counted as runnable and their old retry time became the oldest
-due age. `feed_queue_oldest_due_age_seconds` is one gauge per lane; the soak monitor reports the
+due age. The scan-work classifier likewise includes `dead`; omitting it made expired scan pages
+look like an old live backlog. `feed_queue_oldest_due_age_seconds` is one gauge per lane; the soak monitor reports the
 largest lane value (the worst lane), never a sum across lanes.
 The full value set is built before metrics are changed. If the read fails, the previous complete
 snapshot stays exposed and `feed_registry_snapshot_completed_timestamp_seconds` ages. Successful
@@ -84,12 +85,23 @@ Primary metric families are:
 Labels are implementation-owned bounded enums. Board IDs, tenants, queries, URLs, jobs, cursors,
 generation IDs and exception messages remain forbidden as metric labels.
 
+The dispatcher work tables are not an event archive. Finished scan and board-scan generations are
+kept for two days for debugging, then `registry_work_purge` removes a bounded batch once per minute.
+It deletes terminal children only under a terminal parent, then parents with no children. The
+terminal-age indexes make the drained steady-state pass four cheap no-op deletes. `detail_work`
+remains intact because it prevents repeat detail fetches.
+
 ## Failure semantics
 
 A request returning zero jobs is `empty_success`: the provider was served. Due phone work with no
 healthy phone is `no_attempt`; it cannot refresh good-service time or create a healthy provider
 signal. Fetch and ingest failures remain attached to the provider/work lane even when a sibling in
 the same adapter succeeds.
+
+Phone circuit state is durable. `feed_phone_health_state{phone,state}` exposes the bounded
+`closed|open|half_open` enum as a one-hot gauge. Candidate reads do not reserve probes; one selected
+request owns a two-minute recovery lease. If no phone is confirmed healthy for 30 minutes the feed
+sends one admin alert, followed by one recovery alert after a successful phone response.
 
 The generated Pigeon Engine dashboard begins with a provider-first operational row. Legacy
 source-run and registry panels remain as compatibility views, but they are no longer the primary

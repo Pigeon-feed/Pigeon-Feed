@@ -624,7 +624,10 @@ class ContinuousDispatcher:
         if cached is not None and now - cached_at < refresh:
             return cached
         from src.sources.proxy_pool import get_pool
-        labels = list(get_pool().healthy_labels(now=now))
+        pool = get_pool()
+        labels = list(pool.healthy_labels(now=now))
+        phone_states = pool.stats(now=now)
+        self._observe_phone_outage(phone_states, now=now)
         phones = len(labels)
         snapshot = detail_work.flow_snapshot("linkedin", now=now)
         allocation = calculate_phone_allocation(
@@ -644,11 +647,35 @@ class ContinuousDispatcher:
                             ("linkedin_detail", allocation.linkedin_detail),
                             ("naukri", allocation.naukri)):
             metrics.phone_capacity_allocation.labels(kind).set(value)
-        self._publish_phone_budgets(labels, now=now)
+        self._publish_phone_budgets(labels, phone_states=phone_states, now=now)
         return allocation
 
+    def _observe_phone_outage(self, phone_states, *, now):
+        """Alert once after 30 minutes with no confirmed phone, and once on recovery."""
+        if not phone_states:
+            return
+        confirmed = [row for row in phone_states if row.get("confirmed_healthy")]
+        alerted = bool(getattr(self, "_phone_outage_alerted", False))
+        if confirmed:
+            self._phone_outage_started_at = None
+            if alerted:
+                self._phone_outage_alerted = False
+                label = str(confirmed[0].get("proxy") or "a phone")
+                try_admin_alert(lambda client: client.send_phone_pool_recovered_alert(label))
+            return
+        started = getattr(self, "_phone_outage_started_at", None)
+        if started is None:
+            self._phone_outage_started_at = float(now)
+            return
+        if not alerted and float(now) - float(started) >= 30 * 60:
+            # Once per episode, even if the best-effort notification endpoint is down.
+            self._phone_outage_alerted = True
+            minutes = max(30, int((float(now) - float(started)) // 60))
+            try_admin_alert(lambda client: client.send_phone_pool_outage_alert(
+                minutes, phone_states))
+
     @staticmethod
-    def _publish_phone_budgets(labels, *, now=None):
+    def _publish_phone_budgets(labels, *, phone_states=(), now=None):
         """Per-board budgets (all healthy phones together), and each phone's live rate."""
         try:
             controller = phone_rates.get_controller()
@@ -668,6 +695,14 @@ class ContinuousDispatcher:
                 latency = controller.latency_s(label)
                 if latency is not None:
                     metrics.phone_latency_ewma.labels(label).set(latency)
+            for row in phone_states:
+                label = str(row.get("proxy") or "")
+                current = str(row.get("state") or "closed")
+                if not label:
+                    continue
+                for state in ("closed", "open", "half_open"):
+                    metrics.phone_health_state.labels(label, state).set(
+                        1 if state == current else 0)
         except Exception:
             # Observability is best-effort; it must never refuse a phone start.
             logger.debug("phone budget metrics failed", exc_info=True)

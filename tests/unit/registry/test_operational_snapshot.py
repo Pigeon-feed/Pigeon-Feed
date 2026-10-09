@@ -139,3 +139,20 @@ def test_finished_detail_rows_are_terminal_and_do_not_age_the_queue(reg):
     assert data["queue"][("linkedin", "detail", "runnable")] == 1
     assert data["oldest_due"][("linkedin", "detail")] == 100
     assert open_key
+
+
+def test_dead_scan_work_is_terminal_and_does_not_age_the_queue(reg):
+    reg.execute(
+        "INSERT INTO scan_generations(generation_id,root_target_id,provider,scheduled_at,"
+        "deadline_at,state,created_at,updated_at) "
+        "VALUES('g1','t1','indeed',100,2000,'active',100,100)")
+    reg.execute(
+        "INSERT INTO scan_work(work_id,generation_id,provider,page_index,continuation,state,"
+        "next_attempt_at,created_at,updated_at) VALUES"
+        "('w-dead','g1','indeed',0,'{}','dead',700,100,700),"
+        "('w-open','g1','indeed',1,'{}','pending',900,900,900)")
+    reg.commit()
+    data = snapshot.build(now=1000)
+    assert data["queue"][("indeed", "scan", "terminal")] == 1
+    assert data["queue"][("indeed", "scan", "runnable")] == 1
+    assert data["oldest_due"][("indeed", "scan")] == 100

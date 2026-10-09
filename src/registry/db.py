@@ -305,6 +305,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_scan_active_root
   ON scan_generations(root_target_id) WHERE state='active';
 CREATE INDEX IF NOT EXISTS ix_scan_generation_provider
   ON scan_generations(provider,state,scheduled_at);
+CREATE INDEX IF NOT EXISTS ix_scan_generation_terminal_age
+  ON scan_generations(state,updated_at);
 
 CREATE TABLE IF NOT EXISTS scan_work (
   work_id TEXT PRIMARY KEY,
@@ -325,6 +327,8 @@ CREATE TABLE IF NOT EXISTS scan_work (
 );
 CREATE INDEX IF NOT EXISTS ix_scan_work_due
   ON scan_work(provider,state,next_attempt_at,created_at);
+CREATE INDEX IF NOT EXISTS ix_scan_work_terminal_age
+  ON scan_work(state,updated_at);
 """
 
 _BOARD_SCAN_DDL = """
@@ -352,6 +356,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_board_scan_active
   ON board_scan_generations(kind,board_id) WHERE state='active';
 CREATE INDEX IF NOT EXISTS ix_board_scan_state
   ON board_scan_generations(kind,state,deadline_at);
+CREATE INDEX IF NOT EXISTS ix_board_scan_terminal_age
+  ON board_scan_generations(state,updated_at);
 
 CREATE TABLE IF NOT EXISTS board_page_work (
   work_id TEXT PRIMARY KEY,
@@ -371,6 +377,8 @@ CREATE TABLE IF NOT EXISTS board_page_work (
 );
 CREATE INDEX IF NOT EXISTS ix_board_page_due
   ON board_page_work(state,next_attempt_at,created_at);
+CREATE INDEX IF NOT EXISTS ix_board_page_terminal_age
+  ON board_page_work(state,updated_at);
 """
 
 # One row per job URL we have already processed. Keyed on md5(url) -- the SAME hash the

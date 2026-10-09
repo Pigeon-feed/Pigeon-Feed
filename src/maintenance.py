@@ -135,6 +135,16 @@ def run_registry_snapshot():
     return True
 
 
+def run_registry_work_purge():
+    """Drain one small batch of obsolete dispatcher history from each work table."""
+    from src.registry import work_purge
+    deleted = work_purge.purge_finished_work()
+    logger.info("Registry work purge complete", extra={
+        "event": "registry_work_purge", "service": "Maintenance", **deleted,
+    })
+    return True
+
+
 def run_occupation_card_sync():
     from src.database.occupation_card_library import sync_pending_from_mongo
     return sync_pending_from_mongo(limit=64)
@@ -209,6 +219,12 @@ def run_capacity_check():
 def task_definitions():
     """The complete bounded manifest for this configured deployment."""
     tasks = [
+        # While the historical backlog drains this cheap bounded pass must run before the
+        # expensive snapshot.  Once drained it is four indexed no-op deletes and both tasks
+        # settle onto their one-minute cadence.
+        {"task_name": "registry_work_purge", "schedule_version": "v1",
+         "interval_seconds": 60, "priority": -1, "lease_seconds": 60,
+         "handler": run_registry_work_purge},
         {"task_name": "registry_snapshot", "schedule_version": "v2", "interval_seconds": 60,
          "priority": 0, "lease_seconds": 60, "handler": run_registry_snapshot},
         {"task_name": "job_janitor", "schedule_version": "v1", "interval_seconds": 86400,

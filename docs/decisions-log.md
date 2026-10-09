@@ -917,4 +917,28 @@ unchanged. In the replay nothing starts more than 16 minutes late.
 frequent is a separate decision
 ([pending-work-and-risks](pending-work-and-risks.md#c-make-the-registry-snapshot-cheaper-or-less-frequent)).
 
-**Status:** implemented and tested; deployed only with the founder's go-ahead.
+**Status:** implemented, tested and merged to `main`; production verification is still required.
+
+## 2026-10-10 — Bound terminal work history; make phone recovery lease-safe
+
+**Context.** The one-minute registry snapshot grew from 2.7 seconds over about 43,000 work rows
+on 28 September to 40–50 seconds over about 429,000 rows on 8 October. Four per-sweep tables kept
+terminal generations and pages forever even though the useful result had already been copied to
+the recurring root. Separately, all three mobile phones stopped serving LinkedIn and Naukri after
+being benched on 28–29 September. Candidate inspection claimed recovery probes for phones it did
+not select, and the code ignored the recovery lease after a missing result, leaving durable
+`half_open` state forever across restarts.
+
+**Decided.** Keep two days of terminal scan and board-scan history, then delete it in bounded
+500-row-per-table passes once a minute. Delete children only under a terminal generation and
+parents only after all children are gone. Never purge active-sweep rows or `detail_work`. Count
+`dead` scan pages as terminal in the operational snapshot.
+
+Phone candidate inspection is read-only. After choosing one phone, atomically reserve only its
+device and board-route recovery scopes. An abandoned probe is claimable after two minutes. Every
+reported outcome ends its probes: success closes them; a board refusal closes the reachable
+device and opens only that route; a transport failure opens the device. Repeated failed device
+probes rest for 5, 10, then at most 15 minutes, reset by success. Publish the bounded circuit state
+per phone, alert once after 30 minutes with no confirmed phone, and alert once on recovery.
+
+**Status:** implemented and tested; not yet verified against production SQLite or the real phones.
