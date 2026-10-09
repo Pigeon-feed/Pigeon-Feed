@@ -29,8 +29,9 @@ Ordered by how soon they can hurt.
 
 ### 1. The maintenance lane can starve after a restart
 
-**Status: happening in production now (checked 2026-10-09). Fix is in
-[PR #52](https://github.com/Pigeon-feed/Pigeon-Feed/pull/52), not merged.**
+**Status: fixed in the code by [PR #52](https://github.com/Pigeon-feed/Pigeon-Feed/pull/52)
+(2026-10-09). Delete this item when the fix is deployed and
+`max by (task) (feed_maintenance_overdue_age_seconds)` has stayed under 20 minutes for a day.**
 
 Since the feed restart on 2026-10-08 18:08 UTC, the low-priority maintenance tasks almost
 stopped. Measured 15 hours after the restart:
@@ -53,7 +54,9 @@ Replayed with the real schedule code (`src/registry/maintenance.py`) and a fake 
 5 seconds after the snapshot's boundary gives 1,440 snapshot runs per day and **0 runs of every
 other task**. A start at 20 seconds is fine. With a 45-second snapshot, 30 of the 60 possible
 start seconds starve the lane. So **every restart and every deploy has about an even chance of
-causing this**.
+causing this**. The restart of 2026-10-09 10:06 UTC (a docs-only deploy) did not cure it: in the
+first 13 minutes the snapshot ran 10 times and all other tasks together 5 times, and the purge
+and the backup still had not run.
 
 **What is not lost.** No archive row: the files wait on the `/app/data` volume, and the local
 limit is 2 GB. No job: readers already ignore expired listing-memory rows. What suffers: the
@@ -61,8 +64,10 @@ backup gets older, the listing memory is not purged, new occupation cards reach 
 once an hour instead of every 5 minutes, and the daily tasks (`job_janitor`, `capacity_check`,
 `listing_seen_prune`) will be late too.
 
-**Fix (PR #52).** A task that has been due for 10 minutes goes first, oldest first. In the same
-replay nothing starts more than 16 minutes late.
+**Fix (PR #52).** A task that has been due for 10 minutes goes first, oldest first
+(`_STARVED_AFTER_SECONDS` in `src/registry/maintenance.py`). In the same replay nothing starts
+more than 16 minutes late. In a bad start phase the 5-minute tasks run every 15 minutes; that
+remaining cost belongs to risk 2.
 
 **How to see it.** `max by (task) (feed_maintenance_overdue_age_seconds)` in Grafana. There is
 no alert on it yet (risk 9).
@@ -190,7 +195,7 @@ Clear work. Nobody decided against it.
 
 | # | Item | Detail | Last checked |
 |---|---|---|---|
-| 1 | Merge and deploy the maintenance-lane fix | [PR #52](https://github.com/Pigeon-feed/Pigeon-Feed/pull/52). Needs the founder's go-ahead. After the deploy, check `feed_maintenance_overdue_age_seconds`. | 2026-10-09 |
+| 1 | Deploy the maintenance-lane fix and confirm it | [PR #52](https://github.com/Pigeon-feed/Pigeon-Feed/pull/52). Deploying needs the founder's go-ahead. After the deploy: `feed_maintenance_overdue_age_seconds` must stay under 20 minutes for every task, and a new `backups/listing-memory/` object must appear. Then delete risk 1. | 2026-10-09 |
 | 2 | Create alert rules | At least: a maintenance task overdue by more than 30 minutes; the last backup older than 36 hours; disk free under 10%; MongoDB over 80%. | 2026-10-09 |
 | 3 | Check the "not checked" list | Vault versions, GitHub minutes and storage, bucket size, what grows on the disk. See [infrastructure-limits](./infrastructure-limits.md#not-checked-yet). | 2026-10-09 |
 | 4 | Lifecycle rule for `backups/` in the bucket | Delete backups older than N days. Never touch `archive/`. | 2026-10-09 |
