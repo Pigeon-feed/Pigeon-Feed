@@ -82,7 +82,7 @@ and the **two latencies that must never be conflated**:
 
 | Metric | Measures | Typical | Alert on it? |
 |---|---|---|---|
-| `feed_delivery_latency_seconds` | `published_time` → delivered: how **old** the posting was when a user got it | p50 ~5h, p95 ~21h, hard-capped at 24h by the freshness gate | **No.** Hours here are normal — it is dominated by board-polling lag, not by us. |
+| `feed_delivery_latency_seconds` | `published_time` → delivered: how **old** the posting was when a user got it | source-policy capped: 12h for LinkedIn/Indeed/Naukri, 24h for other exact clocks, 48h for approved calendar-day clocks | **No.** Hours here are normal — it is dominated by board-polling lag, not by us. |
 | `feed_pipeline_latency_seconds` | `first_seen` → delivered: the part **we control** | minutes | **Yes.** A p95 in hours means the delivery worker is starved or wedged. |
 
 Only the first one existed before, under a name ("delivery latency") that implied it measured our

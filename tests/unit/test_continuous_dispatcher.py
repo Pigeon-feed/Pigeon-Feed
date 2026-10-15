@@ -236,7 +236,31 @@ def test_detail_route_circuit_prevents_claiming_and_burning_queue_items(monkeypa
     assert claimed == [], "an open route must pause before an item attempt is consumed"
 
 
+def test_expired_linkedin_detail_closes_before_phone_selection(monkeypatch):
+    from src.pipeline.freshness import POLICY_VERSION
+    from src.registry import detail_work
+
+    boundary = datetime.now(timezone.utc) - timedelta(seconds=5)
+    detail_work.enqueue("linkedin", "li:expired", "fp", {
+        "deliverable_until": boundary.isoformat(),
+        "freshness_policy_version": POLICY_VERSION,
+        "job": {"url_hash": "hash", "url": "https://linkedin.com/jobs/view/1"},
+    })
+    monkeypatch.setattr(
+        "src.sources.proxy_pool.get_pool",
+        lambda: (_ for _ in ()).throw(AssertionError("phone selection must not run")),
+    )
+    seen = []
+    monkeypatch.setattr("src.registry.listings.mark_seen",
+                        lambda source, rows: seen.extend(rows))
+
+    assert _dispatcher()._claim_detail("linkedin") is None
+    assert detail_work.counts("linkedin") == {"freshness_expired": 1}
+    assert seen == [("hash", "https://linkedin.com/jobs/view/1")]
+
+
 def test_one_linkedin_refusal_opens_route_before_the_next_queued_item(monkeypatch):
+    from src.pipeline.freshness import POLICY_VERSION
     from src.registry import db as rdb, detail_work
     from src.sources.proxy_pool import ProxyPool
 
@@ -249,6 +273,7 @@ def test_one_linkedin_refusal_opens_route_before_the_next_queued_item(monkeypatc
     for index in range(3):
         detail_work.enqueue("linkedin", f"li:{index}", f"fp:{index}", {
             "deliverable_until": boundary,
+            "freshness_policy_version": POLICY_VERSION,
             "job": {"id": str(index), "url": f"https://linkedin/jobs/{index}",
                     "url_hash": f"h{index}"},
             "target": {"kind": "linkedin", "delivery_enabled": 1},

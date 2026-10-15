@@ -1,7 +1,9 @@
 from src.config import Config
 from src.registry import db as rdb
 from src.registry import detail_work
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+
+from src.pipeline.freshness import POLICY_VERSION
 
 
 def _db(tmp_path, monkeypatch):
@@ -60,11 +62,64 @@ def test_retry_does_not_schedule_past_delivery_boundary(tmp_path, monkeypatch):
     assert detail_work.counts("workday") == {"freshness_expired": 1}
 
 
+def test_deadline_projection_expires_known_work_but_preserves_unknown(
+        tmp_path, monkeypatch):
+    _db(tmp_path, monkeypatch)
+    boundary = datetime.fromtimestamp(150, tz=timezone.utc).isoformat()
+    known = detail_work.enqueue(
+        "workday", "wd:known", "known", {"deliverable_until": boundary}, now=100)
+    unknown = detail_work.enqueue(
+        "workday", "wd:unknown", "unknown", {"deliverable_until": "not-a-date"}, now=100)
+    expired = detail_work.expire_due("workday", now=151)
+    assert [row["work_key"] for row in expired] == [known]
+    assert detail_work.claim("workday", 5, now=151)[0]["work_key"] == unknown
+
+
+def test_deadline_sweep_expires_an_abandoned_lease(tmp_path, monkeypatch):
+    _db(tmp_path, monkeypatch)
+    boundary = datetime.fromtimestamp(110, tz=timezone.utc).isoformat()
+    key = detail_work.enqueue(
+        "workday", "wd:leased", "leased", {"deliverable_until": boundary}, now=100)
+    assert detail_work.claim("workday", 1, now=101, lease_seconds=10)
+
+    assert detail_work.expire_due("workday", now=105) == []
+    assert detail_work.expire_due("workday", now=112)[0]["work_key"] == key
+    assert detail_work.counts("workday") == {"freshness_expired": 1}
+
+
+def test_pre_v3_linkedin_deadline_is_clamped_during_projection(tmp_path, monkeypatch):
+    _db(tmp_path, monkeypatch)
+    old_boundary = datetime(2026, 10, 15, 12, tzinfo=timezone.utc)
+    key = detail_work.enqueue("linkedin", "li:old", "fp", {
+        "deliverable_until": old_boundary.isoformat(),
+        "job": {"published": (old_boundary - timedelta(hours=24)).isoformat()},
+    }, now=100)
+    row = rdb.connect().execute(
+        "SELECT deliverable_until_at FROM detail_work WHERE work_key=?", (key,)).fetchone()
+    assert row[0] == int((old_boundary - timedelta(hours=12)).timestamp())
+
+
+def test_current_linkedin_deadline_is_projected_without_recalculation(tmp_path, monkeypatch):
+    _db(tmp_path, monkeypatch)
+    boundary = datetime(2026, 10, 15, 12, tzinfo=timezone.utc)
+    key = detail_work.enqueue("linkedin", "li:new", "fp", {
+        "deliverable_until": boundary.isoformat(),
+        "freshness_policy_version": POLICY_VERSION,
+        "publication_precision": "hour",
+    }, now=100)
+    row = rdb.connect().execute(
+        "SELECT deliverable_until_at FROM detail_work WHERE work_key=?", (key,)).fetchone()
+    assert row[0] == int(boundary.timestamp())
+
+
 def test_route_failures_remain_recoverable_beyond_six_attempts(tmp_path, monkeypatch):
     _db(tmp_path, monkeypatch)
     boundary = datetime.fromtimestamp(20_000, tz=timezone.utc).isoformat()
     key = detail_work.enqueue(
-        "linkedin", "li:1", "fp", {"deliverable_until": boundary}, now=100)
+        "linkedin", "li:1", "fp", {
+            "deliverable_until": boundary,
+            "freshness_policy_version": POLICY_VERSION,
+        }, now=100)
     due = 101
     for attempt in range(8):
         assert detail_work.claim("linkedin", 1, now=due)
@@ -148,4 +203,4 @@ def test_legacy_ledger_gains_the_retry_cause_column(tmp_path, monkeypatch):
     key = detail_work.enqueue("ats", "gh:1", "fp", {"n": 1}, now=100)
     detail_work.retry(key, error="timeout", now=101)
     columns = {row[1] for row in rdb.connect().execute("PRAGMA table_info(detail_work)")}
-    assert "last_retry_error" in columns
+    assert {"last_retry_error", "deliverable_until_at"} <= columns

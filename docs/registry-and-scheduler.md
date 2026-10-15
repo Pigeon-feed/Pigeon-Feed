@@ -247,10 +247,11 @@ The next recurring due time remains anchored to the root's intended cadence, not
 so slow work is visible as overdue rather than silently drifting its schedule.
 
 Completed/incomplete generations and their terminal page rows are restart/debug history, not the
-recurring schedule. `registry_work_purge` retains them for two days and then deletes at most 500
-rows per table per minute, children before parents. It never touches a row whose generation is
-still active. `detail_work` is different: its terminal rows are the durable duplicate barrier and
-are not part of this cleanup.
+recurring schedule. `registry_work_purge` retains them for two days, then runs every six hours and
+deletes at most 20,000 rows in separately committed 500-row batches, children before parents. A
+five-second wall-time cap keeps each run short. It never touches a row whose generation is still
+active. `detail_work` is different: its terminal rows are the durable duplicate barrier and are
+not part of this cleanup.
 
 ### Durable maintenance schedules
 

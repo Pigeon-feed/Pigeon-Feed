@@ -30,7 +30,10 @@ import json
 import time
 import random
 import hashlib
+from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
+from urllib.parse import urljoin
 
 from src.config import Config, logger
 from src.pipeline.ghost import parse_relative_date
@@ -683,9 +686,120 @@ def _internshala_url(card):
     return url
 
 
-def _internshala_page(session, tree, slug, page):
-    """ONE Internshala listing page -> (cards, meta). Cards are un-parsed soup elements."""
+class _InternshalaLinkScanner(HTMLParser):
+    """Extract one canonical link per card without constructing a page DOM."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.urls = []
+        self.card_count = 0
+        self.malformed = False
+        self._depth = 0
+        self._title_url = None
+        self._view_url = None
+
+    @staticmethod
+    def _attrs(attrs):
+        return {str(key).lower(): value for key, value in attrs}
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        values = self._attrs(attrs)
+        classes = set((values.get("class") or "").split())
+        if "individual_internship" in classes:
+            if tag != "div" or self._depth:
+                self.malformed = True
+                return
+            self.card_count += 1
+            self._depth = 1
+            self._title_url = None
+            self._view_url = None
+            return
+        if not self._depth:
+            return
+        if tag == "div":
+            self._depth += 1
+        if tag == "a":
+            href = values.get("href") or ""
+            if "job-title-href" in classes and not self._title_url:
+                self._title_url = href
+            elif "view_detail_button" in classes and not self._view_url:
+                self._view_url = href
+
+    def handle_endtag(self, tag):
+        if self._depth and tag.lower() == "div":
+            self._depth -= 1
+            if self._depth == 0:
+                raw = self._title_url or self._view_url
+                self.urls.append(urljoin("https://internshala.com", raw) if raw else None)
+
+    def close(self):
+        super().close()
+        if self._depth:
+            self.malformed = True
+
+
+def _internshala_scan_urls(html):
+    try:
+        scanner = _InternshalaLinkScanner()
+        scanner.feed(html)
+        scanner.close()
+    except Exception:
+        return None
+    if (scanner.malformed or scanner.card_count != len(scanner.urls)
+            or any(not url for url in scanner.urls)):
+        return None
+    return list(scanner.urls)
+
+
+def _internshala_dom_cards(html):
     from bs4 import BeautifulSoup
+    return BeautifulSoup(html, "html.parser").select(".individual_internship")
+
+
+class _InternshalaPage:
+    """A raw page whose established BeautifulSoup parse is deferred until a card is needed."""
+
+    def __init__(self, html, urls):
+        self.html = html
+        self.urls = list(urls)
+        self._cards = None
+        self._by_url = None
+
+    def _load(self):
+        if self._cards is None:
+            self._cards = _internshala_dom_cards(self.html)
+            by_url = defaultdict(deque)
+            for card in self._cards:
+                by_url[_internshala_url(card)].append(card)
+            self._by_url = by_url
+
+    def card(self, index, url):
+        self._load()
+        if (index < len(self._cards) and len(self._cards) == len(self.urls)
+                and _internshala_url(self._cards[index]) == url):
+            return self._cards[index]
+        matches = self._by_url.get(url)
+        if matches:
+            return matches.popleft()
+        raise ValueError("Internshala card disappeared during full parse")
+
+
+class _InternshalaCardRef:
+    def __init__(self, page, index, url):
+        self.page = page
+        self.index = index
+        self.url = url
+        self._card = None
+
+    def element(self):
+        if self._card is None:
+            self._card = self.page.card(self.index, self.url)
+        return self._card
+
+
+def _internshala_page(session, tree, slug, page):
+    """ONE page -> lazy card references, with the established DOM parser as fail-safe."""
     stem = f"https://internshala.com/{tree}/"
     if slug:
         stem += f"{slug}/"
@@ -693,8 +807,16 @@ def _internshala_page(session, tree, slug, page):
     r = _get(session, url)
     if r is None:
         return [], {"ok": False, "exhausted": False, "full_slate": False}
+    urls = _internshala_scan_urls(r.text)
+    if urls is not None:
+        document = _InternshalaPage(r.text, urls)
+        cards = [_InternshalaCardRef(document, index, url)
+                 for index, url in enumerate(urls)]
+        return cards, {"ok": True, "exhausted": not cards, "full_slate": len(cards) >= 40}
+    # Any ambiguity in the lightweight structural scan returns to the proven parser. Keeping
+    # this path intact makes malformed markup a performance miss, never a data-loss event.
     try:
-        cards = BeautifulSoup(r.text, "html.parser").select(".individual_internship")
+        cards = _internshala_dom_cards(r.text)
     except Exception:
         return [], {"ok": False, "exhausted": False, "full_slate": False}
     # A short slate is the last page of this slug; a full one means there is another.
@@ -829,7 +951,8 @@ def fetch_target(session, target, filter_new):
         urls = [(j.get("publicUrl") or "") for j in items]
     elif source == "internshala":
         items, meta = _internshala_page(session, kind, slug, page)
-        urls = [_internshala_url(c) for c in items]
+        urls = [(c.url if isinstance(c, _InternshalaCardRef) else _internshala_url(c))
+                for c in items]
     else:
         raise ValueError(f"unknown listing source: {source!r}")
 
@@ -842,6 +965,8 @@ def fetch_target(session, target, filter_new):
             return _unstop_row(it, kind)
         if source == "cutshort":
             return _cutshort_row(it)
+        if isinstance(it, _InternshalaCardRef):
+            it = it.element()
         return _internshala_card(it, internship=(kind == "internships"))
 
     # Every item of the page goes to the listing archive, before the seen-cache. Parsed rows
@@ -858,7 +983,8 @@ def fetch_target(session, target, filter_new):
 
         def card(it):
             # An unparseable card is kept as its markup: nothing fetched is dropped.
-            return parsed_or_none(it) or {"html": str(it)[:20000]}
+            element = it.element() if isinstance(it, _InternshalaCardRef) else it
+            return parsed_or_none(it) or {"html": str(element)[:20000]}
 
         def archive_rows():
             for url, it in zip(urls, items):
@@ -871,7 +997,8 @@ def fetch_target(session, target, filter_new):
                     # Internshala: an HTML card. Reading its fields is the costly half (see
                     # _internshala_url), so the card is keyed by its link and parsed only when
                     # the archive has not stored it yet.
-                    yield (lambda it=it: card(it)), {"fallback": url or _txt(it)[:2000]}
+                    fallback = url if isinstance(it, _InternshalaCardRef) else url or _txt(it)[:2000]
+                    yield (lambda it=it: card(it)), {"fallback": fallback}
         archive.record(SRC_DOMAIN.get(source, source), archive_rows(),
                        board=f"{source}:{slug or kind}")
 

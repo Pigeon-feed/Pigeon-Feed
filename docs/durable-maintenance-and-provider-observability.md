@@ -33,7 +33,7 @@ registry migration and before the dispatcher starts. It never waits for a remote
 Remote Cutshort and Wellfound refreshes are durable weekly maintenance units; every catalog HTTP
 request uses the same direct-host, dispatcher-direct, global-start and decoded-byte gates as normal
 work. Prometheus is process-local, so a restart also republishes the exact snapshot when its durable
-minute boundary is not yet due; that read-only boot publication does not move the durable schedule.
+five-minute boundary is not yet due; that read-only boot publication does not move the durable schedule.
 All overdue work is serviced one at a time through the shared `maintenance_lane` APScheduler entry
 every 30 seconds. The scheduler tick is only a pump: losing it does not lose the durable due state.
 
@@ -49,7 +49,7 @@ second at which the process started.
 ## Exact provider/work-lane snapshot
 
 [`src/registry/snapshot.py`](../src/registry/snapshot.py) performs one serialized, grouped SQLite
-read approximately every 60 seconds. It covers:
+read approximately every five minutes. It covers:
 
 - each ATS vendor and Workday listing lane;
 - Indeed, LinkedIn and Naukri discovery;
@@ -86,9 +86,11 @@ Labels are implementation-owned bounded enums. Board IDs, tenants, queries, URLs
 generation IDs and exception messages remain forbidden as metric labels.
 
 The dispatcher work tables are not an event archive. Finished scan and board-scan generations are
-kept for two days for debugging, then `registry_work_purge` removes a bounded batch once per minute.
-It deletes terminal children only under a terminal parent, then parents with no children. The
-terminal-age indexes make the drained steady-state pass four cheap no-op deletes. `detail_work`
+kept for two days for debugging. Every six hours, `registry_work_purge` removes at most 20,000
+rows in separately committed batches of 500, stopping after five seconds even if the row cap was
+not reached. It deletes terminal children only under a terminal parent, then parents with no
+children. The terminal-age indexes make the drained steady-state pass four cheap no-op deletes;
+the completion log records counts, duration and whether a cap stopped the run. `detail_work`
 remains intact because it prevents repeat detail fetches.
 
 ## Failure semantics
@@ -113,8 +115,8 @@ These are slow cross-run conditions; app alerts continue to own immediate contex
 credential failures.
 
 ```promql
-# snapshot missing for more than two intended intervals
-time() - feed_registry_snapshot_completed_timestamp_seconds > 120
+# snapshot missing for more than two intended intervals plus scheduler tolerance
+time() - feed_registry_snapshot_completed_timestamp_seconds > 720
 
 # a route is enabled, has runnable debt, and lateness is increasing
 feed_provider_enabled == 1

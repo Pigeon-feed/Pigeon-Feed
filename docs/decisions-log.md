@@ -942,3 +942,30 @@ probes rest for 5, 10, then at most 15 minutes, reset by success. Publish the bo
 per phone, alert once after 30 minutes with no confirmed phone, and alert once on recovery.
 
 **Status:** implemented and tested; not yet verified against production SQLite or the real phones.
+
+## 2026-10-15 — Tighten high-traffic delivery and bound registry CPU work
+
+**Context.** The feed's promise is to surface useful jobs while they are still early. LinkedIn,
+Indeed and Naukri were retaining a 24-hour delivery window even though application traffic rises
+quickly. Separately, known Internshala pages still paid for a full HTML DOM, known-expired detail
+debts could reach route selection, terminal registry history had reached about 429,000 rows, and
+the exact operational snapshot still ran every minute.
+
+**Decided.** Use a 12-hour delivery window for LinkedIn, Indeed and Naukri. Preserve Naukri's
+source-activity basis, LinkedIn's one-hour uncertainty reduction, and the existing 48-hour
+calendar-day policy for ATS/platform sources. Persist one `deliverable_until`; clamp the temporary
+pre-v3 Mongo and LinkedIn-detail backlog while it drains.
+
+Scan Internshala card links from raw HTML first. Construct the established BeautifulSoup DOM once
+only when an archive-unseen or listing-unseen card needs fields; any ambiguous scan returns to the
+old full parser. Preserve archive-before-filter behavior.
+
+Keep two days of terminal registry history, then run cleanup every six hours in separately
+committed 500-row batches, stopping at 20,000 rows or five seconds. A disposable 400,000-row
+SQLite benchmark removed 20,000 rows in 3.72 seconds. Run the exact registry snapshot every five
+minutes and treat 12 minutes without a successful snapshot as stale. Project each detail debt's
+authoritative delivery deadline into an indexed SQLite integer and close known-expired work before
+proxy selection or rate admission; unknown deadlines remain eligible for evidence collection.
+
+**Status:** implemented and regression-tested on the feature branch; production verification is
+required after merge and deploy.

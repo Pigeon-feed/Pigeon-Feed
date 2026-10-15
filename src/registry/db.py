@@ -271,6 +271,7 @@ CREATE TABLE IF NOT EXISTS detail_work (
   last_retry_error TEXT,
   late_alerted_at INTEGER,
   completed_at INTEGER,
+  deliverable_until_at INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -496,6 +497,15 @@ def bootstrap_schema(conn=None):
         conn.execute("ALTER TABLE seen_listings ADD COLUMN attempts INTEGER DEFAULT 0")
     except sqlite3.OperationalError:
         pass  # column already exists
+    try:
+        conn.execute("ALTER TABLE detail_work ADD COLUMN deliverable_until_at INTEGER")
+    except sqlite3.OperationalError:
+        pass
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_detail_work_expiry "
+        "ON detail_work(provider,state,deliverable_until_at) "
+        "WHERE deliverable_until_at IS NOT NULL"
+    )
     for column, ddl in (
             ("vocabulary_version", "TEXT"),
             ("target_state", "TEXT NOT NULL DEFAULT 'established'"),

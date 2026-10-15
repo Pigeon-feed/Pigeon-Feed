@@ -472,10 +472,10 @@ def build_engine():
 
     A(stat(31, "Exact snapshot age", [q(
         "time() - feed_registry_snapshot_completed_timestamp_seconds", "age")],
-        desc="Must stay below two 60-second snapshot intervals. A failed refresh retains the "
-             "previous complete values and lets this age become visibly stale.",
+        desc="Five-minute exact snapshot; alert after 12 minutes without a success. A failed "
+             "refresh retains the previous complete values and lets this age become stale.",
         unit="s", decimals=0,
-        thr=thresholds((None, GREEN), (120, AMBER), (300, RED))))
+        thr=thresholds((None, GREEN), (360, AMBER), (720, RED))))
 
     A(timeseries(1, "Polling units by tier", [q(
         'sum by (kind, poll_tier) (feed_registry_boards{kind=~"$kind"})',

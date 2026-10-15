@@ -490,6 +490,20 @@ class ContinuousDispatcher:
                     expire_at=float(row.get("deadline_at") or 0) or None)
 
     def _claim_detail(self, provider):
+        # Deadline projection is local and indexed. Close stale debts before choosing a phone
+        # or constructing a route-admitted unit, so they consume no proxy or rate allowance.
+        try:
+            expired = detail_work.expire_due(provider, limit=256)
+            if provider == "linkedin":
+                for row in expired:
+                    DetailAdapter._settle_linkedin_seen(row.get("payload") or {})
+        except Exception:
+            logger.exception("Detail expiry sweep failed open", extra={
+                "event": "detail_expiry_failed", "service": "Dispatcher",
+                "provider": provider,
+            })
+        if not detail_work.has_ready(provider):
+            return None
         proxy_choice = None
         route = "phone" if provider == "linkedin" else "direct"
         if provider == "linkedin":

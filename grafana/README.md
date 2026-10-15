@@ -147,7 +147,7 @@ the existing process and delivery conditions remain:
 | Condition | Metric | Why this one |
 |---|---|---|
 | Feed is not being scraped | `up{job="feed"} == 0` for 5m | everything else goes flat for this reason |
-| Exact snapshot is stale | `time() - feed_registry_snapshot_completed_timestamp_seconds > 120` | failed refresh keeps the last complete values and ages visibly |
+| Exact snapshot is stale | `time() - feed_registry_snapshot_completed_timestamp_seconds > 720` | failed refresh keeps the last complete values and ages visibly |
 | A provider cannot serve due work | runnable queue plus provider-specific oldest-due SLA breach | count alone is not an outage; age plus inability to serve is |
 | Maintenance is starved | `feed_maintenance_overdue_age_seconds > 3600` | deploys no longer reset these clocks |
 | Phone work has no route | increase in `feed_work_units_total{outcome="no_attempt"}` | parent adapter liveness cannot hide it |

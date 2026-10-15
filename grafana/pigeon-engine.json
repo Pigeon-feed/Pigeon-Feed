@@ -551,7 +551,7 @@
       "spec": {
         "id": 31,
         "title": "Exact snapshot age",
-        "description": "Must stay below two 60-second snapshot intervals. A failed refresh retains the previous complete values and lets this age become visibly stale.",
+        "description": "Five-minute exact snapshot; alert after 12 minutes without a success. A failed refresh retains the previous complete values and lets this age become stale.",
         "links": [],
         "data": {
           "kind": "QueryGroup",
@@ -619,11 +619,11 @@
                       "color": "green"
                     },
                     {
-                      "value": 120,
+                      "value": 360,
                       "color": "orange"
                     },
                     {
-                      "value": 300,
+                      "value": 720,
                       "color": "red"
                     }
                   ]

@@ -98,9 +98,11 @@ partial snapshot as complete. This is a scheduling boundary, not a depth cap: a 
 board is 17 normal 250-row units, and a 534-row SmartRecruiters board is six 100-row-or-smaller
 units.
 
-`deliverable_until` travels with every detail debt. It is checked both immediately before HTTP and
-when a retry is scheduled. Work that cannot finish inside its delivery window becomes
-`freshness_expired` without buying another request.
+`deliverable_until` travels with every detail debt. An indexed integer projection lets the
+dispatcher expire known deadlines before proxy selection or rate admission; the authoritative ISO
+value remains in the payload and is also checked before HTTP and when a retry is scheduled. Work
+that cannot finish inside its delivery window becomes `freshness_expired` without buying another
+request. A missing/invalid boundary remains unknown and is not silently expired.
 
 ### LinkedIn
 
