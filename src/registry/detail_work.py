@@ -11,6 +11,7 @@ import json
 import time
 from datetime import datetime, timezone
 
+from src.pipeline.freshness import POLICY_VERSION, precision_from_source_value
 from src.registry import db as rdb
 
 
@@ -41,6 +42,14 @@ def _connection():
             conn.execute("ALTER TABLE detail_work ADD COLUMN completed_at INTEGER")
         if "last_retry_error" not in columns:
             conn.execute("ALTER TABLE detail_work ADD COLUMN last_retry_error TEXT")
+        if "deliverable_until_at" not in columns:
+            conn.execute("ALTER TABLE detail_work ADD COLUMN deliverable_until_at INTEGER")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS ix_detail_work_expiry "
+            "ON detail_work(provider,state,deliverable_until_at) "
+            "WHERE deliverable_until_at IS NOT NULL"
+        )
+        _backfill_deadline_projection(conn)
         conn.commit()
         _schema_connection = conn
     return conn
@@ -48,6 +57,56 @@ def _connection():
 
 def _now(value=None):
     return int(time.time() if value is None else value)
+
+
+def _parse_boundary(value):
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return int(parsed.timestamp())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _deadline_projection(provider, payload):
+    """Project the authoritative ISO boundary into an indexed SQLite integer.
+
+    The only calculation here is the rolling migration for pre-v3 LinkedIn debts. Their stored
+    boundary was produced by the superseded 24/48-hour policy, so it is shortened once while
+    the durable queue drains. New work carries the current policy version and is copied exactly.
+    """
+    boundary = _parse_boundary((payload or {}).get("deliverable_until"))
+    if boundary is None:
+        return None
+    if str(provider) != "linkedin" or payload.get("freshness_policy_version") == POLICY_VERSION:
+        return boundary
+    job = payload.get("job") or {}
+    precision = (payload.get("publication_precision") or
+                 precision_from_source_value(job.get("posted_text") or
+                                             job.get("source_posted_value") or
+                                             job.get("published")))
+    return boundary - (36 * 3600 if precision == "day" else 12 * 3600)
+
+
+def _backfill_deadline_projection(conn):
+    rows = conn.execute(
+        "SELECT work_key,provider,payload FROM detail_work "
+        "WHERE deliverable_until_at IS NULL AND state IN ('pending','retry_wait','leased')"
+    ).fetchall()
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"]) if row["payload"] else {}
+        except (TypeError, ValueError):
+            continue
+        deadline = _deadline_projection(row["provider"], payload)
+        if deadline is not None:
+            conn.execute(
+                "UPDATE detail_work SET deliverable_until_at=? WHERE work_key=?",
+                (deadline, row["work_key"]),
+            )
 
 
 def key_for(provider, source_listing_key, content_fingerprint):
@@ -60,20 +119,22 @@ def enqueue(provider, source_listing_key, content_fingerprint, payload, *, now=N
     timestamp = _now(now)
     work_key = key_for(provider, source_listing_key, content_fingerprint)
     encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True, default=str)
+    deadline = _deadline_projection(provider, payload)
     with rdb._lock:
         conn = _connection()
         existed = conn.execute(
             "SELECT 1 FROM detail_work WHERE work_key=?", (work_key,)).fetchone() is not None
         conn.execute(
             "INSERT INTO detail_work(work_key,provider,source_listing_key,content_fingerprint,"
-            "payload,state,attempts,next_attempt_at,created_at,updated_at) "
-            "VALUES(?,?,?,?,?,'pending',0,?,?,?) "
+            "payload,state,attempts,next_attempt_at,deliverable_until_at,created_at,updated_at) "
+            "VALUES(?,?,?,?,?,'pending',0,?,?,?,?) "
             "ON CONFLICT(work_key) DO UPDATE SET payload=excluded.payload, "
+            "deliverable_until_at=excluded.deliverable_until_at, "
             "updated_at=excluded.updated_at WHERE detail_work.state NOT IN "
             "('complete','complete_empty','permanent_failure','complete_with_experience',"
             "'complete_checked_unstated','posting_gone','freshness_expired')",
             (work_key, provider, source_listing_key, content_fingerprint, encoded,
-             timestamp, timestamp, timestamp),
+             timestamp, deadline, timestamp, timestamp),
         )
         conn.commit()
     return (work_key, not existed) if return_created else work_key
@@ -93,14 +154,16 @@ def claim(provider, limit, *, now=None, lease_seconds=120):
         fresh = list(conn.execute(
             "SELECT * FROM detail_work WHERE provider=? AND state IN ('pending','retry_wait') "
             "AND next_attempt_at<=? AND state='pending' AND created_at>? "
+            "AND (deliverable_until_at IS NULL OR deliverable_until_at>=?) "
             "ORDER BY created_at DESC LIMIT ?",
-            (provider, timestamp, timestamp - 1200, candidate_limit),
+            (provider, timestamp, timestamp - 1200, timestamp, candidate_limit),
         ).fetchall())
         debt = list(conn.execute(
             "SELECT * FROM detail_work WHERE provider=? AND state IN ('pending','retry_wait') "
             "AND next_attempt_at<=? AND NOT (state='pending' AND created_at>?) "
+            "AND (deliverable_until_at IS NULL OR deliverable_until_at>=?) "
             "ORDER BY CASE state WHEN 'pending' THEN 0 ELSE 1 END,created_at DESC LIMIT ?",
-            (provider, timestamp, timestamp - 1200, candidate_limit),
+            (provider, timestamp, timestamp - 1200, timestamp, candidate_limit),
         ).fetchall())
 
         # During route recovery, seven turns serve the freshest never-attempted debts and one
@@ -139,6 +202,61 @@ def claim(provider, limit, *, now=None, lease_seconds=120):
     late_set = set(late_keys if keys else [])
     return [{**dict(row), "payload": json.loads(row["payload"]),
              "late_alert_due": row["work_key"] in late_set} for row in rows]
+
+
+def expire_due(provider, *, now=None, limit=256):
+    """Close known-expired ready or abandoned work before selecting a network route."""
+    timestamp = _now(now)
+    limit = max(0, int(limit))
+    if not limit:
+        return []
+    with rdb._lock:
+        conn = _connection()
+        rows = list(conn.execute(
+            "SELECT work_key,payload,created_at FROM detail_work "
+            "WHERE provider=? AND (state IN ('pending','retry_wait') OR "
+            "(state='leased' AND lease_until<?)) "
+            "AND deliverable_until_at IS NOT NULL AND deliverable_until_at<? "
+            "ORDER BY deliverable_until_at,created_at LIMIT ?",
+            (provider, timestamp, timestamp, limit),
+        ).fetchall())
+        keys = [row["work_key"] for row in rows]
+        if keys:
+            marks = ",".join("?" for _ in keys)
+            conn.execute(
+                f"UPDATE detail_work SET state='freshness_expired',lease_until=NULL,"
+                f"last_error='deadline_elapsed_before_admission',completed_at=?,updated_at=? "
+                f"WHERE work_key IN ({marks}) AND (state IN ('pending','retry_wait') OR "
+                f"(state='leased' AND lease_until<?))",
+                (timestamp, timestamp, *keys, timestamp),
+            )
+        conn.commit()
+    if rows:
+        try:
+            from src import metrics
+            metrics.detail_work_transitions.labels(provider, "freshness_expired").inc(len(rows))
+            metrics.detail_expired_without_evidence.labels(provider).inc(len(rows))
+            for row in rows:
+                metrics.detail_completion_seconds.labels(
+                    provider, "freshness_expired").observe(
+                        max(0, timestamp - int(row["created_at"])))
+        except Exception:
+            pass
+    return [{**dict(row), "payload": json.loads(row["payload"])} for row in rows]
+
+
+def has_ready(provider, *, now=None):
+    """Read-only readiness check used before an expensive/limited route is selected."""
+    timestamp = _now(now)
+    with rdb._lock:
+        row = _connection().execute(
+            "SELECT 1 FROM detail_work WHERE provider=? "
+            "AND (deliverable_until_at IS NULL OR deliverable_until_at>=?) AND ("
+            "(state IN ('pending','retry_wait') AND next_attempt_at<=?) OR "
+            "(state='leased' AND lease_until<?)) LIMIT 1",
+            (provider, timestamp, timestamp, timestamp),
+        ).fetchone()
+    return row is not None
 
 
 def settle(work_key, state, *, error=None, now=None):
@@ -190,21 +308,11 @@ def retry(work_key, *, error=None, now=None, base_seconds=60, max_attempts=None)
     with rdb._lock:
         conn = _connection()
         row = conn.execute(
-            "SELECT attempts,payload,provider,created_at FROM detail_work WHERE work_key=?",
+            "SELECT attempts,deliverable_until_at,provider,created_at "
+            "FROM detail_work WHERE work_key=?",
             (work_key,)).fetchone()
         attempts = int(row["attempts"] if row else 0) + 1
-        payload = json.loads(row["payload"]) if row and row["payload"] else {}
-        boundary = payload.get("deliverable_until")
-        boundary_epoch = None
-        if boundary:
-            try:
-                value = str(boundary).replace("Z", "+00:00")
-                parsed = datetime.fromisoformat(value)
-                if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=timezone.utc)
-                boundary_epoch = int(parsed.timestamp())
-            except (TypeError, ValueError):
-                boundary_epoch = None
+        boundary_epoch = row["deliverable_until_at"] if row else None
         state = "retry_wait"
         due = timestamp + min(3600, int(base_seconds) * (2 ** min(attempts - 1, 6)))
         if boundary_epoch is not None and due >= boundary_epoch:

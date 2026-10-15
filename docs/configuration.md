@@ -334,9 +334,9 @@ See [listing memory and archive](listing-memory-and-archive.md).
 | `CAPACITY_CHECK_H` | `24` | Once a day is plenty. |
 
 Maintenance intervals are persisted in SQLite rather than counted from process start. The fixed
-`registry_snapshot` task is due every 60 seconds; local catalog reconciliation is due every six
-hours; remote Cutshort and Wellfound catalogs refresh weekly; janitor and listing-cache prune are
-due daily. `REGISTRY_RECONCILE_H` and
+`registry_snapshot` is due every five minutes and the bounded terminal-work purge every six hours;
+local catalog reconciliation is due every six hours; remote Cutshort and Wellfound catalogs
+refresh weekly; janitor and listing-cache prune are due daily. `REGISTRY_RECONCILE_H` and
 `CAPACITY_CHECK_H` supply the two configurable durable intervals above. One 30-second
 `maintenance_lane` only pumps due work and never owns the schedule, so a deploy cannot reset or
 repeat these clocks. See

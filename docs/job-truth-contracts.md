@@ -25,15 +25,17 @@ gates. The delivery worker requires `india_eligibility=eligible` for v1 rows.
 ## Publication freshness
 
 [`freshness.evaluate()`](../src/pipeline/freshness.py) selects one approved source clock and stores
-the resulting boundary once. Exact-time sources use 24 hours. LinkedIn's relative-hour values
-use a conservative 23-hour boundary from the parsed estimate to account for rounding. Verified
-calendar dates use 48 hours from the start of their UTC day. Zoho, Workable, Workday, Oracle,
+the resulting boundary once. LinkedIn, Indeed and Naukri use a 12-hour high-traffic window;
+LinkedIn's relative-hour values use a conservative 11-hour boundary from the parsed estimate to
+account for rounding. Other exact-time sources use 24 hours. Verified ATS/platform calendar dates
+use 48 hours from the start of their UTC day. Zoho, Workable, Workday, Oracle,
 iCIMS, Taleo, Trakstar, and HireBridge always have day precision; Indeed's rounded
 00:00/04:00/05:00 UTC publication stamps are also dates, while its other publication stamps
 can be exact. An entirely ambiguous Zoho date order remains
 unresolved. Greenhouse uses `first_published`, greytHR uses only
 `published_on_career_page`, Internshala uses its URL epoch, and Naukri's `createdDate` is explicitly
-source activity rather than an invented original publication time. Unstop uses `approved_date`
+source activity rather than an invented original publication time; the clock type is unchanged by
+the shorter delivery window. Unstop uses `approved_date`
 or `posting_date` for publication and keeps `updated_at` only as a separate refresh clock.
 Cutshort's native ID gives source entity creation, so its basis is `source_created`; the bot
 labels that clock **Listed** instead of **Posted**.
@@ -45,7 +47,9 @@ from live delivery, onboarding results, and durable matcher recovery; missing or
 precision displays a date without a clock.
 
 Every later stage consumes persisted `deliverable_until`; it does not independently recalculate a
-generic age. Missing, malformed, or materially future source time is non-deliverable.
+generic age. The durable detail ledger stores an indexed epoch projection of that same value so
+known-expired work can close before route selection. Missing, malformed, or materially future
+source time is non-deliverable.
 
 ## Identity and revisions
 

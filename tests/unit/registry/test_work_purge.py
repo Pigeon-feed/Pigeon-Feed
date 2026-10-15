@@ -61,10 +61,14 @@ def test_old_terminal_rows_go_but_recent_active_and_active_generation_history_st
     )
     reg.commit()
 
-    assert work_purge.purge_finished_work(now=now) == {
+    result = work_purge.purge_finished_work(now=now)
+    assert {key: result[key] for key in (
+        "scan_work", "board_page_work", "scan_generations", "board_scan_generations")
+    } == {
         "scan_work": 1, "board_page_work": 1,
         "scan_generations": 1, "board_scan_generations": 1,
     }
+    assert result["total"] == 4 and result["hit_limit"] is False
     assert [row[0] for row in reg.execute(
         "SELECT work_id FROM scan_work ORDER BY 1")] == [
         "w-active", "w-active-history", "w-recent",
@@ -86,7 +90,7 @@ def test_parent_waits_for_a_recent_child(tmp_path, monkeypatch):
     assert reg.execute("SELECT COUNT(*) FROM scan_generations").fetchone()[0] == 1
 
 
-def test_each_table_is_bounded_independently(tmp_path, monkeypatch):
+def test_run_stops_at_the_total_row_cap(tmp_path, monkeypatch):
     reg = _reg(tmp_path, monkeypatch)
     now = 1_800_000_000
     old = now - 3 * DAY
@@ -94,7 +98,8 @@ def test_each_table_is_bounded_independently(tmp_path, monkeypatch):
     for index in range(3):
         _scan_work(reg, f"w{index}", "g", "dead", old, page=index)
     reg.commit()
-    deleted = work_purge.purge_finished_work(now=now, batch_limit=2)
+    deleted = work_purge.purge_finished_work(now=now, batch_limit=2, row_limit=2)
     assert deleted["scan_work"] == 2
+    assert deleted["total"] == 2 and deleted["hit_limit"] is True
     assert deleted["scan_generations"] == 0
     assert reg.execute("SELECT COUNT(*) FROM scan_work").fetchone()[0] == 1

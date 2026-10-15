@@ -1,8 +1,9 @@
 """Source-time truth and one persisted delivery boundary.
 
 Downstream code must consume ``deliverable_until`` rather than reinterpreting a provider date.
-Exact and relative-hour sources get 24 hours; day-precision sources get 48 hours from the
-start of their public calendar date. Unknown or materially future timestamps fail closed.
+LinkedIn, Indeed and Naukri get the high-traffic 12-hour window; the other exact/hour sources
+get 24 hours and ATS-style day-precision sources get 48 hours from the start of their public
+calendar date. Unknown or materially future timestamps fail closed.
 """
 from __future__ import annotations
 
@@ -11,8 +12,9 @@ from datetime import date, datetime, time, timedelta, timezone
 import re
 from typing import Optional
 
-POLICY_VERSION = "job-freshness/v2"
+POLICY_VERSION = "job-freshness/v3"
 FUTURE_TOLERANCE = timedelta(minutes=5)
+HIGH_TRAFFIC_SOURCES = frozenset({"linkedin.com", "indeed.com", "naukri.com"})
 
 
 @dataclass(frozen=True)
@@ -46,8 +48,11 @@ class FreshnessFacts:
 
 _EXACT_24 = FreshnessPolicy("exact-24h", "exact", 24)
 _HOUR_24 = FreshnessPolicy("relative-hour-24h", "hour", 24)
+_EXACT_12 = FreshnessPolicy("high-traffic-exact-12h", "exact", 12)
+_HOUR_12 = FreshnessPolicy("high-traffic-relative-hour-12h", "hour", 12)
+_DAY_12 = FreshnessPolicy("high-traffic-calendar-day-12h", "day", 12)
 _DAY_48 = FreshnessPolicy("calendar-day-48h", "day", 48)
-_NAUKRI = FreshnessPolicy("naukri-activity-24h", "exact", 24, "source_activity")
+_NAUKRI = FreshnessPolicy("naukri-activity-12h", "exact", 12, "source_activity")
 _CUTSHORT = FreshnessPolicy("cutshort-created-24h", "exact", 24, "source_created")
 
 # Explicit registry: an unknown source cannot silently become deliverable merely because it
@@ -60,7 +65,7 @@ POLICIES = {
     "oraclecloud.com": _DAY_48, "icims.com": _DAY_48, "taleo.net": _DAY_48,
     "trakstar.com": _DAY_48, "hirebridge.com": _DAY_48,
     "internshala.com": _EXACT_24, "unstop.com": _EXACT_24, "cutshort.io": _CUTSHORT,
-    "linkedin.com": _EXACT_24, "indeed.com": _EXACT_24, "wellfound.com": _EXACT_24,
+    "linkedin.com": _EXACT_12, "indeed.com": _EXACT_12, "wellfound.com": _EXACT_24,
     "naukri.com": _NAUKRI,
 }
 
@@ -77,8 +82,45 @@ PRECISION_POLICIES = {
     if policy.precision == "exact" else {"day": policy}
     for source, policy in POLICIES.items()
 }
-PRECISION_POLICIES["linkedin.com"].update(hour=_HOUR_24, day=_DAY_48)
+PRECISION_POLICIES["indeed.com"]["day"] = _DAY_12
+PRECISION_POLICIES["linkedin.com"].update(hour=_HOUR_12, day=_DAY_12)
 PRECISION_POLICIES["unstop.com"]["hour"] = _HOUR_24
+
+
+def delivery_compatibility_branches(now, legacy_cutoff):
+    """Mongo freshness branches while the short-lived v2/legacy rows drain.
+
+    Version 3 rows use their persisted boundary exclusively. Older high-traffic rows were
+    written with a 24/48-hour boundary, so they are clamped here rather than retaining the
+    superseded window until Mongo's two-day job TTL removes them. This compatibility rule can
+    disappear after no pre-v3 jobs remain; it does not alter or rewrite stored source truth.
+    """
+    now = _utc(now) or datetime.now(timezone.utc)
+    legacy_cutoff = _utc(legacy_cutoff) or now - timedelta(hours=24)
+    high_traffic = sorted(HIGH_TRAFFIC_SOURCES)
+    old_version = {"$ne": POLICY_VERSION}
+    return [
+        {"freshness_policy_version": POLICY_VERSION,
+         "deliverable_until": {"$gte": now},
+         "published_time": {"$lte": now + FUTURE_TOLERANCE}},
+        {"freshness_policy_version": {"$exists": True, "$ne": POLICY_VERSION},
+         "source": {"$nin": high_traffic},
+         "deliverable_until": {"$gte": now},
+         "published_time": {"$lte": now + FUTURE_TOLERANCE}},
+        {"freshness_policy_version": old_version,
+         "source": {"$in": high_traffic},
+         "publication_precision": {"$ne": "hour"},
+         "published_time": {"$gte": now - timedelta(hours=12),
+                            "$lte": now + FUTURE_TOLERANCE}},
+        {"freshness_policy_version": old_version,
+         "source": "linkedin.com", "publication_precision": "hour",
+         "published_time": {"$gte": now - timedelta(hours=11),
+                            "$lte": now + FUTURE_TOLERANCE}},
+        {"freshness_policy_version": {"$exists": False},
+         "source": {"$nin": high_traffic},
+         "published_time": {"$gte": legacy_cutoff,
+                            "$lte": now + FUTURE_TOLERANCE}},
+    ]
 
 
 def validate_policies():

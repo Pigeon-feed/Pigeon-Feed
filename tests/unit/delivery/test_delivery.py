@@ -1,11 +1,12 @@
 """Delivery worker + bot client: polls fresh processed+undelivered jobs, posts once,
 marks delivered, gated by DELIVERY_ENABLED."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
 
 from src.delivery import worker, bot_client
 from src.delivery.worker import deliver_pending
 from src.delivery.bot_client import BotClient, job_payload
+from src.pipeline.freshness import POLICY_VERSION
 
 NOW = datetime(2026, 7, 1, tzinfo=timezone.utc)
 
@@ -123,9 +124,15 @@ def test_query_targets_fresh_processed_undelivered(mocker):
     assert filt["status"] == "processed"
     assert filt["delivered"] == {"$ne": True}
     freshness = filt["$and"][0]["$or"]
-    assert any("deliverable_until" in branch for branch in freshness)
+    current = next(branch for branch in freshness
+                   if branch.get("freshness_policy_version") == POLICY_VERSION)
+    assert current["deliverable_until"] == {"$gte": NOW}
+    high_traffic = next(branch for branch in freshness
+                        if branch.get("source", {}).get("$in"))
+    assert high_traffic["published_time"]["$gte"] == NOW - timedelta(hours=12)
     legacy = next(branch for branch in freshness
-                  if branch.get("freshness_policy_version") == {"$exists": False})
+                  if branch.get("freshness_policy_version") == {"$exists": False}
+                  and branch.get("source", {}).get("$nin"))
     assert "$gte" in legacy["published_time"]
     assert "embedding_status" not in filt
     assert "embedding_model" not in filt

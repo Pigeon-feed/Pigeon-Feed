@@ -270,6 +270,8 @@ class JobSpyAdapter:
                   row.get("source_activity_version"), row.get("url"))).encode("utf-8")
         ).hexdigest()
         payload = {"job": row, "deliverable_until": freshness.deliverable_until.isoformat(),
+                   "freshness_policy_version": freshness.freshness_policy_version,
+                   "publication_precision": freshness.publication_precision,
                    "target": {
                        "id": target.get("id"), "slug": target.get("slug"),
                        "kind": target.get("kind"),

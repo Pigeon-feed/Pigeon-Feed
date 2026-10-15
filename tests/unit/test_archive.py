@@ -434,6 +434,15 @@ def test_maintenance_tasks_follow_the_switches(monkeypatch):
     assert {"archive_upload", "listing_memory_backup"} <= names
 
 
+def test_registry_maintenance_uses_the_approved_cadences():
+    from src.maintenance import task_definitions
+    tasks = {task["task_name"]: task for task in task_definitions()}
+    assert (tasks["registry_snapshot"]["schedule_version"],
+            tasks["registry_snapshot"]["interval_seconds"]) == ("v3", 300)
+    assert (tasks["registry_work_purge"]["schedule_version"],
+            tasks["registry_work_purge"]["interval_seconds"]) == ("v2", 6 * 3600)
+
+
 def test_backup_is_skipped_in_development(spool, mocker, monkeypatch):
     monkeypatch.setenv("DEVELOPMENT_MODE", "1")
     upload = mocker.patch("src.object_storage.upload_file")

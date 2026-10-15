@@ -1,7 +1,12 @@
 from datetime import datetime, timezone, timedelta
 from types import SimpleNamespace
 
-from src.pipeline.freshness import evaluate, internshala_url_time, precision_from_source_value
+import mongomock
+
+from src.pipeline.freshness import (
+    POLICY_VERSION, delivery_compatibility_branches, evaluate, internshala_url_time,
+    precision_from_source_value,
+)
 
 NOW = datetime(2026, 9, 20, 12, tzinfo=timezone.utc)
 
@@ -48,14 +53,14 @@ def test_fixed_calendar_day_sources_do_not_accept_an_unverified_clock():
         assert exact.reason == "precision_mismatch"
 
 
-def test_one_source_can_have_exact_and_day_rows_without_losing_delivery():
+def test_high_traffic_exact_and_day_rows_share_the_12_hour_window():
     day = evaluate(_raw("indeed.com", datetime(2026, 9, 20, 5, tzinfo=timezone.utc),
                         publication_precision="day", source_posted_value="rounded 05:00"), now=NOW)
     exact = evaluate(_raw("indeed.com", NOW - timedelta(hours=2),
                           publication_precision="exact"), now=NOW)
     assert day.decision == exact.decision == "fresh"
-    assert day.deliverable_until == datetime(2026, 9, 22, tzinfo=timezone.utc)
-    assert exact.deliverable_until == NOW + timedelta(hours=22)
+    assert day.deliverable_until == datetime(2026, 9, 20, 12, tzinfo=timezone.utc)
+    assert exact.deliverable_until == NOW + timedelta(hours=10)
     assert day.source_posted_value == "rounded 05:00"
 
 
@@ -71,7 +76,7 @@ def test_relative_hour_has_a_conservative_boundary_and_native_clocks_reject_it()
     facts = evaluate(_raw("linkedin.com", NOW - timedelta(hours=4),
                           publication_precision="hour"), now=NOW)
     assert facts.decision == "fresh"
-    assert facts.deliverable_until == NOW + timedelta(hours=19)
+    assert facts.deliverable_until == NOW + timedelta(hours=7)
     assert evaluate(_raw("naukri.com", NOW, publication_precision="hour"), now=NOW).reason == "precision_mismatch"
 
 
@@ -105,6 +110,45 @@ def test_naukri_clock_is_labelled_activity_not_first_publication():
     assert facts.freshness_basis == "source_activity"
     assert facts.source_activity_at is not None
     assert facts.first_published_at is None
+    assert facts.freshness_policy == "naukri-activity-12h"
+    assert facts.deliverable_until == NOW + timedelta(hours=10)
+    assert facts.freshness_policy_version == POLICY_VERSION == "job-freshness/v3"
+
+
+def test_ats_calendar_day_policy_stays_48_hours():
+    facts = evaluate(_raw("myworkdayjobs.com", datetime(2026, 9, 19, tzinfo=timezone.utc),
+                          publication_precision="day"), now=NOW)
+    assert facts.freshness_policy == "calendar-day-48h"
+    assert facts.deliverable_until == datetime(2026, 9, 21, tzinfo=timezone.utc)
+
+
+def test_delivery_compatibility_clamps_only_old_high_traffic_rows():
+    jobs = mongomock.MongoClient().db.jobs
+    jobs.insert_many([
+        {"_id": "old-linkedin-exact-stale", "source": "linkedin.com",
+         "freshness_policy_version": "job-freshness/v2", "publication_precision": "exact",
+         "published_time": NOW - timedelta(hours=13),
+         "deliverable_until": NOW + timedelta(hours=11)},
+        {"_id": "old-linkedin-exact-fresh", "source": "linkedin.com",
+         "freshness_policy_version": "job-freshness/v2", "publication_precision": "exact",
+         "published_time": NOW - timedelta(hours=11),
+         "deliverable_until": NOW + timedelta(hours=13)},
+        {"_id": "old-linkedin-hour-stale", "source": "linkedin.com",
+         "freshness_policy_version": "job-freshness/v2", "publication_precision": "hour",
+         "published_time": NOW - timedelta(hours=11, minutes=30),
+         "deliverable_until": NOW + timedelta(hours=11, minutes=30)},
+        {"_id": "old-ats", "source": "myworkdayjobs.com",
+         "freshness_policy_version": "job-freshness/v2", "publication_precision": "day",
+         "published_time": NOW - timedelta(hours=30),
+         "deliverable_until": NOW + timedelta(hours=18)},
+        {"_id": "legacy-other", "source": "internshala.com",
+         "published_time": NOW - timedelta(hours=23)},
+    ])
+
+    query = {"$or": delivery_compatibility_branches(NOW, NOW - timedelta(hours=24))}
+    assert {row["_id"] for row in jobs.find(query)} == {
+        "old-linkedin-exact-fresh", "old-ats", "legacy-other",
+    }
 
 
 def test_internshala_uses_only_trailing_url_epoch():

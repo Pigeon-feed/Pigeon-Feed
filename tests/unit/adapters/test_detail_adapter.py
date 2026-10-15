@@ -57,6 +57,7 @@ def test_linkedin_detail_candidate_runs_free_truth_gates_first():
              "url": "https://linkedin.com/jobs/view/1", "url_hash": "h1",
              "location": "Bengaluru, Karnataka, India",
              "published": datetime.now(timezone.utc) - timedelta(days=2),
+             "publication_precision": "exact",
              "detail_pending": True, "india_context": True}
     out, candidates = [], []
     adapter._prepare_linkedin_detail(stale, target, out, candidates)

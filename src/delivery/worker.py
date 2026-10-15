@@ -14,6 +14,7 @@ from src.config import Config, logger, run_context
 from src.database.db import Database
 from src import metrics
 from src.delivery.bot_client import BotClient, job_payload
+from src.pipeline.freshness import delivery_compatibility_branches
 
 
 # How many candidates to read before interleaving. Reading exactly `max_deliver` would defeat
@@ -71,13 +72,7 @@ def deliver_pending(db=None, client=None, max_deliver: Optional[int] = None,
         "delivery_episode_state": {"$ne": "pending"},
         "quality_tier": {"$ne": "low_signal"},
         "$and": [
-            {"$or": [
-                {"freshness_policy_version": {"$exists": True},
-                 "deliverable_until": {"$gte": now},
-                 "published_time": {"$lte": now + timedelta(minutes=5)}},
-                {"freshness_policy_version": {"$exists": False},
-                 "published_time": {"$gte": cutoff}},
-            ]},
+            {"$or": delivery_compatibility_branches(now, cutoff)},
             {"$or": [
                 {"location_contract_version": {"$exists": False}},
                 {"location_contract_version": "job-location/v1",

@@ -148,6 +148,35 @@ class TestSeenCacheGate:
         assert meta["rows_seen"] == 5, "the page was still read..."
         assert meta["new_rows"] == 0, "...but nothing was new, so nothing was parsed"
 
+    def test_known_internshala_page_constructs_no_dom(self):
+        s = _Session([("internshala.com", _Resp(text=_cards(5)))])
+        with patch("src.sources.niche._internshala_dom_cards",
+                   side_effect=AssertionError("DOM constructed")):
+            rows, deferred, meta = niche.fetch_target(
+                s, _target("internshala", "jobs", "it-jobs"), none_new)
+        assert rows == [] and deferred == [] and meta["rows_seen"] == 5
+
+    def test_new_internshala_rows_construct_one_dom(self):
+        s = _Session([("internshala.com", _Resp(text=_cards(4)))])
+        with patch("src.sources.niche._internshala_dom_cards",
+                   wraps=niche._internshala_dom_cards) as dom:
+            rows, _deferred, _meta = niche.fetch_target(
+                s, _target("internshala", "jobs", "it-jobs"), all_new)
+        assert len(rows) == 4 and dom.call_count == 1
+
+    def test_ambiguous_raw_scan_falls_back_to_the_full_parser(self):
+        broken = '<div class="individual_internship"><div>missing close'
+        s = _Session([("internshala.com", _Resp(text=broken))])
+        with patch("src.sources.niche._internshala_dom_cards",
+                   wraps=niche._internshala_dom_cards) as dom:
+            niche.fetch_target(s, _target("internshala", "jobs", "it-jobs"), none_new)
+        assert dom.call_count == 1
+
+    def test_raw_scan_preserves_card_order_and_absolute_urls(self):
+        assert niche._internshala_scan_urls(_cards(3)) == [
+            f"https://internshala.com/job/detail/x-{index}" for index in range(3)
+        ]
+
     def test_only_new_listings_are_parsed(self):
         s = _Session([("internshala.com", _Resp(text=_cards(4)))])
         rows, _d, meta = niche.fetch_target(

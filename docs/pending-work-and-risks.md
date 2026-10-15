@@ -77,18 +77,19 @@ no alert on it yet (risk 9).
 **Status: cleanup implemented and tested 2026-10-10; production drain and timing are not yet
 verified. Keep this item until the old rows have drained and snapshot duration is measured.**
 
-`registry_snapshot` refreshes the registry gauges for Grafana. It is scheduled every 60 seconds
-and one run takes 40 to 50 seconds (`feed_registry_snapshot_duration_seconds`). The five work
+Before this change, `registry_snapshot` refreshed the registry gauges every 60 seconds and one
+run took 40 to 50 seconds (`feed_registry_snapshot_duration_seconds`). The five work
 tables created for the continuous dispatcher only grew: about 43,000 rows on 28 September became
 about 429,000 on 8 October. Four tables are per-sweep history that is no longer needed after the
 result is copied to its recurring search or board row. The fifth, `detail_work`, remains a small
 deduplication ledger and is deliberately retained.
 
-`registry_work_purge` now runs once a minute before the snapshot. Each pass deletes at most 500
-old terminal rows from each of the four sweep tables, only after two days and only when the parent
-sweep is terminal. Active-sweep rows are never touched; children go before parents; one short
-transaction drains the existing backlog gradually. Terminal-age indexes keep both draining and
-the steady-state no-op cheap. The snapshot also classifies dead scan pages as terminal instead of
+`registry_work_purge` now runs every six hours. It deletes in separately committed 500-row
+batches, stopping at 20,000 rows or five seconds, only after two days and only when the parent
+sweep is terminal. A disposable 400,000-row benchmark deleted 20,000 rows in 3.72 seconds.
+Active-sweep rows are never touched; children go before parents. Terminal-age indexes keep both
+draining and the steady-state no-op cheap. The exact snapshot now runs every five minutes and its
+stale threshold is 12 minutes. It also classifies dead scan pages as terminal instead of
 reporting them as waiting. Expected steady state is near the 28 September row count, when the
 snapshot took 2.7 seconds; production must prove that estimate.
 
