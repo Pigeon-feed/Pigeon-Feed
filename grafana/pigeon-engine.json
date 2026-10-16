@@ -118,6 +118,146 @@
         }
       }
     },
+    "panel-32": {
+      "kind": "Panel",
+      "spec": {
+        "id": 32,
+        "title": "Effective deploy switches",
+        "description": "The switches resolved by each live process at startup. OFF is often intentional; origin shows whether Vault, the container environment, or the code default set the value.",
+        "links": [],
+        "data": {
+          "kind": "QueryGroup",
+          "spec": {
+            "queries": [
+              {
+                "kind": "PanelQuery",
+                "spec": {
+                  "query": {
+                    "kind": "DataQuery",
+                    "group": "prometheus",
+                    "version": "v0",
+                    "datasource": {
+                      "name": "${prom}"
+                    },
+                    "spec": {
+                      "editorMode": "code",
+                      "expr": "feed_config_flag",
+                      "range": false,
+                      "instant": true,
+                      "format": "table"
+                    }
+                  },
+                  "refId": "A",
+                  "hidden": false
+                }
+              }
+            ],
+            "transformations": [
+              {
+                "id": "filterFieldsByName",
+                "options": {
+                  "include": {
+                    "pattern": "^(instance|flag|origin|Value)$"
+                  }
+                }
+              },
+              {
+                "id": "organize",
+                "options": {
+                  "excludeByName": {},
+                  "indexByName": {
+                    "instance": 0,
+                    "flag": 1,
+                    "origin": 2,
+                    "Value": 3
+                  },
+                  "renameByName": {
+                    "instance": "Instance",
+                    "flag": "Flag",
+                    "origin": "Origin",
+                    "Value": "State"
+                  }
+                }
+              }
+            ],
+            "queryOptions": {}
+          }
+        },
+        "vizConfig": {
+          "kind": "VizConfig",
+          "group": "table",
+          "version": "13.2.0-30537469096",
+          "spec": {
+            "options": {
+              "showHeader": true,
+              "cellHeight": "sm",
+              "footer": {
+                "show": false,
+                "reducer": [
+                  "sum"
+                ],
+                "countRows": false,
+                "fields": ""
+              }
+            },
+            "fieldConfig": {
+              "defaults": {
+                "unit": "none",
+                "color": {
+                  "mode": "palette-classic"
+                },
+                "thresholds": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "value": null,
+                      "color": "green"
+                    }
+                  ]
+                },
+                "decimals": 0
+              },
+              "overrides": [
+                {
+                  "matcher": {
+                    "id": "byName",
+                    "options": "State"
+                  },
+                  "properties": [
+                    {
+                      "id": "mappings",
+                      "value": [
+                        {
+                          "type": "value",
+                          "options": {
+                            "0": {
+                              "text": "OFF",
+                              "color": "red",
+                              "index": 0
+                            },
+                            "1": {
+                              "text": "ON",
+                              "color": "green",
+                              "index": 1
+                            }
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "id": "custom.cellOptions",
+                      "value": {
+                        "type": "color-text"
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
     "panel-27": {
       "kind": "Panel",
       "spec": {
@@ -3593,7 +3733,20 @@
                     "spec": {
                       "x": 8,
                       "y": 0,
-                      "width": 10,
+                      "width": 16,
+                      "height": 7,
+                      "element": {
+                        "kind": "ElementReference",
+                        "name": "panel-32"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "GridLayoutItem",
+                    "spec": {
+                      "x": 0,
+                      "y": 7,
+                      "width": 16,
                       "height": 7,
                       "element": {
                         "kind": "ElementReference",
@@ -3604,9 +3757,9 @@
                   {
                     "kind": "GridLayoutItem",
                     "spec": {
-                      "x": 18,
-                      "y": 0,
-                      "width": 6,
+                      "x": 16,
+                      "y": 7,
+                      "width": 8,
                       "height": 7,
                       "element": {
                         "kind": "ElementReference",
@@ -3618,7 +3771,7 @@
                     "kind": "GridLayoutItem",
                     "spec": {
                       "x": 0,
-                      "y": 9,
+                      "y": 16,
                       "width": 12,
                       "height": 9,
                       "element": {
@@ -3631,7 +3784,7 @@
                     "kind": "GridLayoutItem",
                     "spec": {
                       "x": 12,
-                      "y": 9,
+                      "y": 16,
                       "width": 12,
                       "height": 9,
                       "element": {
@@ -3644,7 +3797,7 @@
                     "kind": "GridLayoutItem",
                     "spec": {
                       "x": 0,
-                      "y": 16,
+                      "y": 23,
                       "width": 24,
                       "height": 7,
                       "element": {

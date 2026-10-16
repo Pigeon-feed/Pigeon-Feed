@@ -13,7 +13,11 @@ production and nothing said so. A constant cannot be silently overridden, and th
 one drifting back into `os.getenv`.
 """
 import io
+import os
+from pathlib import Path
 import re
+import subprocess
+import sys
 
 import pytest
 
@@ -76,16 +80,25 @@ class TestTuningValuesAreConstants:
     def test_still_exists_on_config(self, name):
         assert hasattr(Config, name)
 
-    def test_an_env_var_cannot_override_a_constant(self, monkeypatch):
-        """The actual guarantee: setting the old env name changes nothing."""
-        import importlib
-        monkeypatch.setenv("ATS_MAX_BOARDS_PER_RUN", "9999")
-        monkeypatch.setenv("MAX_DELIVER_AGE_HOURS", "9999")
-        import src.config as cfg
-        importlib.reload(cfg)
-        assert cfg.Config.ATS_MAX_BOARDS_PER_RUN == 80
-        assert cfg.Config.MAX_DELIVER_AGE_HOURS == 24
-        importlib.reload(cfg)      # restore for the rest of the session
+    def test_an_env_var_cannot_override_a_constant(self):
+        """The actual guarantee, checked without replacing Config in this pytest process."""
+        env = os.environ.copy()
+        env["ATS_MAX_BOARDS_PER_RUN"] = "9999"
+        env["MAX_DELIVER_AGE_HOURS"] = "9999"
+        code = (
+            "from src.config import Config\n"
+            "assert Config.ATS_MAX_BOARDS_PER_RUN == 80\n"
+            "assert Config.MAX_DELIVER_AGE_HOURS == 24\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=Path(__file__).resolve().parents[2],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
 
 
 class TestSwitchesStayInTheEnvironment:
