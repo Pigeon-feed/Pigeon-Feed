@@ -1,8 +1,10 @@
 import json
 from datetime import datetime, timezone
 
+import pytest
+
 from src.sources import indeed
-from src.sources.jobspy import BROKEN, OK, make_slug, native_fetcher_for
+from src.sources.jobspy import BLOCKED, BROKEN, OK, make_slug, native_fetcher_for
 
 
 NOW_MS = int(datetime(2026, 9, 5, 8, tzinfo=timezone.utc).timestamp() * 1000)
@@ -89,6 +91,16 @@ def test_graphql_shape_change_is_broken_not_empty():
         _target(), lambda hashes: set(hashes),
         http=lambda payload: (200, '{"data": {}}'), results=100)
     assert rows == [] and meta["verdict"] == BROKEN
+
+
+@pytest.mark.parametrize("status", [403, 406, 429, 503])
+def test_indeed_refusal_status_is_blocked_with_no_rows(status):
+    rows, meta = indeed.fetch_target(
+        _target(), lambda hashes: set(hashes),
+        http=lambda payload: (status, "request refused"), results=100)
+    assert rows == []
+    assert meta["verdict"] == BLOCKED
+    assert f"HTTP {status}" in meta["blocked_reason"]
 
 
 def test_failed_request_is_still_counted():

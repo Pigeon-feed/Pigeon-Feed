@@ -33,11 +33,14 @@ def build_overview():
            unit="none", mappings=UP_MAP, no_value="not scraped",
            thr=thresholds((None, RED), (1, GREEN)), text_size=36))
 
-    A(stat(3, "Memory", [q('process_resident_memory_bytes{job="feed"}', "rss")],
-           desc="Resident memory on the 2 GB ARM box. Amber at 1.4 GB, red at 1.7 GB - the "
-                "headroom that matters before the OOM killer takes the container.",
-           unit="bytes", graph="area",
-           thr=thresholds((None, GREEN), (1.4e9, AMBER), (1.7e9, RED))))
+    A(stat(3, "Host RAM used", [q(
+        '1 - node_memory_MemAvailable_bytes{job="integrations/unix"}'
+        ' / node_memory_MemTotal_bytes{job="integrations/unix"}', "{{instance}}")],
+        desc="Physical RAM pressure per host. The current feed host is a 0.93 GiB x86_64 "
+             "machine with 2 GiB swap. RAM and swap are not additive capacity; when this rises, "
+             "inspect queue lag and tick duration for the slowdown caused by memory pressure.",
+        unit="percentunit", decimals=1, mn=0, mx=1, graph="area",
+        thr=thresholds((None, GREEN), (0.75, AMBER), (0.90, RED))))
 
     A(stat(4, "Errors (1h)", [q("sum(increase(feed_errors_total[1h])) or vector(0)", "errors")],
            desc="`or vector(0)` on purpose: a counter that has never fired has NO series, so "
@@ -438,6 +441,30 @@ def build_engine():
              "metrics defect, never interpreted as an intentional off switch.",
         unit="short", decimals=0, mn=0, thr=thresholds((None, RED), (1, GREEN))))
 
+    A(table(32, "Effective deploy switches", [q(
+        "feed_config_flag", ref="A", instant=True, fmt="table")],
+        desc="The switches resolved by each live process at startup. OFF is often intentional; "
+             "origin shows whether Vault, the container environment, or the code default set "
+             "the value.",
+        unit="none", decimals=0,
+        transforms=[
+            {"id": "filterFieldsByName",
+             "options": {"include": {"pattern": "^(instance|flag|origin|Value)$"}}},
+            {"id": "organize", "options": {"excludeByName": {}, "indexByName": {
+                "instance": 0, "flag": 1, "origin": 2, "Value": 3},
+                "renameByName": {"instance": "Instance", "flag": "Flag",
+                                 "origin": "Origin", "Value": "State"}}},
+        ],
+        overrides=[
+            {"matcher": {"id": "byName", "options": "State"},
+             "properties": [
+                 {"id": "mappings", "value": [{"type": "value", "options": {
+                     "0": {"text": "OFF", "color": RED, "index": 0},
+                     "1": {"text": "ON", "color": GREEN, "index": 1}}}]},
+                 {"id": "custom.cellOptions", "value": {"type": "color-text"}},
+             ]},
+        ]))
+
     A(timeseries(27, "Exact durable queue state", [q(
         'sum by (provider, lane, state) (feed_queue_units)',
         "{{provider}} {{lane}} {{state}}")],
@@ -756,7 +783,8 @@ def build_engine():
 
     rows = [
         row("Provider-first operational state",
-            [("panel-26", 8, 7), ("panel-28", 10, 7), ("panel-31", 6, 7),
+            [("panel-26", 8, 7), ("panel-32", 16, 7),
+             ("panel-28", 16, 7), ("panel-31", 8, 7),
              ("panel-27", 12, 9), ("panel-29", 12, 9),
              ("panel-30", 24, 7)]),
         row("Registry: is the poller keeping up?",

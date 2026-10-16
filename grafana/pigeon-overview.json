@@ -240,8 +240,8 @@
       "kind": "Panel",
       "spec": {
         "id": 3,
-        "title": "Memory",
-        "description": "Resident memory on the 2 GB ARM box. Amber at 1.4 GB, red at 1.7 GB - the headroom that matters before the OOM killer takes the container.",
+        "title": "Host RAM used",
+        "description": "Physical RAM pressure per host. The current feed host is a 0.93 GiB x86_64 machine with 2 GiB swap. RAM and swap are not additive capacity; when this rises, inspect queue lag and tick duration for the slowdown caused by memory pressure.",
         "links": [],
         "data": {
           "kind": "QueryGroup",
@@ -259,9 +259,9 @@
                     },
                     "spec": {
                       "editorMode": "code",
-                      "expr": "process_resident_memory_bytes{job=\"feed\"}",
+                      "expr": "1 - node_memory_MemAvailable_bytes{job=\"integrations/unix\"} / node_memory_MemTotal_bytes{job=\"integrations/unix\"}",
                       "range": true,
-                      "legendFormat": "rss"
+                      "legendFormat": "{{instance}}"
                     }
                   },
                   "refId": "A",
@@ -297,7 +297,7 @@
             },
             "fieldConfig": {
               "defaults": {
-                "unit": "bytes",
+                "unit": "percentunit",
                 "color": {
                   "mode": "palette-classic"
                 },
@@ -309,15 +309,18 @@
                       "color": "green"
                     },
                     {
-                      "value": 1400000000.0,
+                      "value": 0.75,
                       "color": "orange"
                     },
                     {
-                      "value": 1700000000.0,
+                      "value": 0.9,
                       "color": "red"
                     }
                   ]
-                }
+                },
+                "decimals": 1,
+                "min": 0,
+                "max": 1
               },
               "overrides": []
             }
