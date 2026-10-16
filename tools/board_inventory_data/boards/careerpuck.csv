@@ -1,0 +1,12 @@
+board_id,platform,platform_code,production_supported,canonical_url,catalog_key,candidate_ref,company_name,first_seen,last_seen,validation_status,last_validated_at,total_jobs,india_jobs,fresh_india_jobs,requests_per_visit,bytes_per_visit,variant,confidence,promoted_at,metadata_json
+web:careerpuck:0053a02665cf152d380516e3,careerpuck,,False,https://app.careerpuck.com/job-board/ledgebrook,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:careerpuck:096bbdc869814feb3fa4dc91,careerpuck,,False,https://app.careerpuck.com/job-board/socotra,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:careerpuck:3585c4160ed2ff2a150b2309,careerpuck,,False,https://app.careerpuck.com/job-board/lyft,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:careerpuck:517167822e4ac299db069afb,careerpuck,,False,https://app.careerpuck.com/job-board/butterflymx,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:careerpuck:6913b68a39cb7251ba2f768d,careerpuck,,False,https://app.careerpuck.com/job-board/puck,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:careerpuck:8926f257174dbb31d196bf6f,careerpuck,,False,https://app.careerpuck.com/job-board/acme,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:careerpuck:8bacc61089fc08c307b2ce3c,careerpuck,,False,https://app.careerpuck.com/job-board/avalara,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:careerpuck:a00d6c57e8c0ff010fa9e84a,careerpuck,,False,https://app.careerpuck.com/job-board/prenuvo,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:careerpuck:d5a8f688408c31c4dc433f39,careerpuck,,False,https://app.careerpuck.com/job-board/academia,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:careerpuck:dbda4827186974c8a5b60768,careerpuck,,False,https://app.careerpuck.com/job-board/kinfolk,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:careerpuck:fda294fbfd85474227c46fe6,careerpuck,,False,https://app.careerpuck.com/job-board/gts,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}

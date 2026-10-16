@@ -8,13 +8,19 @@ stamps `registry_meta.<coll>_version`). See [registry-and-scheduler](./registry-
 None of this runs on the server. `src/sources/ats.py` is fetch-only — it reads the catalog and
 polls boards, nothing more.
 
-> **Goal: every ATS board on the 11 supported platforms, worldwide.** Discovery is deliberately
+Discovery evidence across supported and unsupported platforms is now retained first in the
+[local board inventory](./board-inventory.md). Its discovery inputs are replaceable and
+idempotent; only positively validated, supported boards are explicitly promoted to Mongo. The
+older tools below remain valid discovery/validation inputs to that inventory.
+
+> **Goal: every ATS board on every known platform, worldwide.** Discovery is deliberately
 > **geo-blind**. India is a *downstream job-level filter*, not a discovery filter — foreign
 > companies post India roles, and foreign users may be served later. (An earlier version of this
 > page said the goal was "boards that yield India-relevant jobs, NOT 100% coverage"; that was a
 > constraint adopted when discovery looked expensive, and it was never the product goal.)
 
-Catalog as of 2026-08-02: **37,863 boards** across 10 ATS platforms + 76 Workday.
+Production polling remains limited to platforms with a built adapter. Unsupported-platform
+candidates stay local until their value is measured and an adapter is deliberately added.
 
 ---
 
@@ -50,6 +56,12 @@ against a known-real *and* a known-fake slug before shipping.
 
 | Tool | What it does |
 |---|---|
+| [`board_inventory.py`](../tools/board_inventory.py) | Stable local pipeline: ingest any discovery result, canonicalize and retain provenance, merge validation/measurements, compare platforms, snapshot to Git, and explicitly promote validated supported boards. |
+| [`board_url_extract.py`](../tools/board_url_extract.py) | Shared ATS URL/fingerprint extractor for saved HTML, JavaScript, JSON, HAR, and job-link files, including strong custom-domain SuccessFactors evidence. |
+| [`urlscan_discover.py`](../tools/urlscan_discover.py) | Bounded, checkpointed URLScan search/network discovery for embedded boards. Anonymous search recovers direct URLs; result traces require `URLSCAN_API_KEY`. |
+| [`career_page_discover.py`](../tools/career_page_discover.py) | Bounded, robots-aware company-domain → career-page → ATS discovery. Accepts any ranked domain universe and checkpoints each domain. |
+| [`successfactors_validate.py`](../tools/successfactors_validate.py) | Offline validator for both classic and `unify` SuccessFactors candidate hosts; emits validation CSV only and never writes Mongo. |
+| [`builtwith_public_discover.py`](../tools/builtwith_public_discover.py) | Parses BuiltWith's free visible report sample or a browser-saved copy. It deliberately does not automate verification, login, pagination, or paid exports. |
 | [`refresh_boards.py`](../tools/refresh_boards.py) | **The monthly entry point.** Runs every stage below in order. |
 | [`cc_duckdb_import.py`](../tools/cc_duckdb_import.py) | Common Crawl columnar index → boards (writes directly) |
 | [`wayback_import.py`](../tools/wayback_import.py) | Internet Archive CDX → candidate slugs |

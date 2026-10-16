@@ -1,0 +1,17 @@
+board_id,platform,platform_code,production_supported,canonical_url,catalog_key,candidate_ref,company_name,first_seen,last_seen,validation_status,last_validated_at,total_jobs,india_jobs,fresh_india_jobs,requests_per_visit,bytes_per_visit,variant,confidence,promoted_at,metadata_json
+web:talexio:0a5a710c532370dd8dc51ffb,talexio,,False,https://fcp.talexio.com/jobs,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:talexio:0a73c7acc20002927e9fc9e2,talexio,,False,https://mga.talexio.com/jobs,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:talexio:0d0475d7d3c71d32886b5863,talexio,,False,https://titan.talexio.com/jobs,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:talexio:13b14d58d3d17d3714f4052c,talexio,,False,https://nuvio.talexio.com/jobs,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:talexio:25ae2e1d44af888bb05cafb8,talexio,,False,https://maxpro.talexio.com/jobs,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:talexio:393d5f5a8486726bbdd1a9bf,talexio,,False,https://dummy.talexio.com/jobs,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:talexio:46cf472ab421f3aeca65f6c6,talexio,,False,https://gsd.talexio.com/jobs,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:talexio:6f52382fc68d247d7e72af4f,talexio,,False,https://go.talexio.com/jobs,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:talexio:8274aaf9c270e011992fec1f,talexio,,False,https://bnf.talexio.com/jobs,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:talexio:926a52b77dd49c9f41473ed9,talexio,,False,https://foster.talexio.com/jobs,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:talexio:a43c297b5f0d5721c148b553,talexio,,False,https://recruit.talexio.com/jobs,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:talexio:b7a67d1d5d372a8e13cd3444,talexio,,False,https://aum.talexio.com/jobs,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:talexio:ced1b658a0656d4b83178a37,talexio,,False,https://marriott.talexio.com/jobs,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:talexio:d8bf73951f02fd1cc1142b7f,talexio,,False,https://demo.talexio.com/jobs,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:talexio:e13c0875f021e8376f539a3b,talexio,,False,https://momentum.talexio.com/jobs,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:talexio:faedd50b4736dbf70f8e7234,talexio,,False,https://knockknock.talexio.com/jobs,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}

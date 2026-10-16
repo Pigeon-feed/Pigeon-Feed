@@ -1,0 +1,4 @@
+board_id,platform,platform_code,production_supported,canonical_url,catalog_key,candidate_ref,company_name,first_seen,last_seen,validation_status,last_validated_at,total_jobs,india_jobs,fresh_india_jobs,requests_per_visit,bytes_per_visit,variant,confidence,promoted_at,metadata_json
+web:paradox:5825c41c93f0cc8d6db7d090,paradox,,False,https://darden.paradox.ai/,,,Darden Restaurants,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:paradox:5cd7f656608c76925291467c,paradox,,False,https://jobs.olivegarden.com/,,,Olive Garden,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:paradox:bf3de7f81617bbfa558706be,paradox,,False,https://careers.dunkindonuts.com/,,,Dunkin',2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}

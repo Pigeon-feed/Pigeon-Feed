@@ -1,0 +1,24 @@
+board_id,platform,platform_code,production_supported,canonical_url,catalog_key,candidate_ref,company_name,first_seen,last_seen,validation_status,last_validated_at,total_jobs,india_jobs,fresh_india_jobs,requests_per_visit,bytes_per_visit,variant,confidence,promoted_at,metadata_json
+web:avature:0ea0468a24266da6897bf26f,avature,,False,https://jobs.intuit.com/,,,Intuit,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:avature:11ca3899c5ea6bc7f1823f44,avature,,False,https://jobs.ea.com/,,,Electronic Arts,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:avature:1cbfc0a2573c06ff787d013f,avature,,False,https://jobs.totalenergies.com/,,,TotalEnergies,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:avature:1d663a74ff7bd70da1348eca,avature,,False,https://careers.cbre.com/,,,CBRE,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:avature:38c0defa959e287604da8ab9,avature,,False,https://careers.bain.com/,,,Bain & Company,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:avature:564ecb22e97f2c6cd4f9fafc,avature,,False,https://ally.avature.net/,,,Ally Financial,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:avature:65c776b53b7adb3a16597db3,avature,,False,https://careers.ibm.com/,,,IBM,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:avature:6da3d5ebc5c26b0b5ae2e42f,avature,,False,https://jobs.siemens.com/,,,Siemens,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:avature:7bfd66d8638abbd95fefd3a0,avature,,False,https://jobs.lenovo.com/,,,Lenovo,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:avature:84c0282f567ec184cfc7d21c,avature,,False,https://www.emiratesgroupcareers.com/,,,Emirates,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:avature:8c1f13902f01930a2d98cd0b,avature,,False,https://us-jobs.kpmg.com/,,,KPMG,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:avature:b8be86389c6fba2b6ba40295,avature,,False,https://careers.tsmc.com/,,,TSMC,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:avature:c3bf6afcded24b3859da7822,avature,,False,https://talent.innout.com/,,,In-N-Out Burger,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:avature:c63956530769195bc9f80d41,avature,,False,https://apply.deloitte.com/,,,Deloitte,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:avature:cf9c10a9903fae68f5185f6d,avature,,False,https://careers.loreal.com/,,,L'Oreal,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:avature:d59ba3714d16ddcbadd6fc95,avature,,False,https://traderjoes.avature.net/,,,Trader Joe's,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:avature:db30b7a3325b146056b43881,avature,,False,https://delta.avature.net/,,,Delta Air Lines,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:avature:dbb910d227e4df87d8e0765e,avature,,False,https://metlife.avature.net/,,,MetLife,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:avature:dd317944f99712b9ae6a2baa,avature,,False,https://ikea.avature.net/,,,IKEA,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:avature:decfdc26b951f94b7578b859,avature,,False,https://www.smurfitwestrock.com/,,,Smurfit Westrock,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:avature:e1ec0845ca610b6795620266,avature,,False,https://careers.twosigma.com/,,,Two Sigma,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:avature:eec65f1743f075b50992d65a,avature,,False,https://careers.dhl.com/,,,DHL,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:avature:f473ca6fdbed5bb188a25e89,avature,,False,https://epic.avature.net/,,,Epic Systems,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}

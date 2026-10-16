@@ -1,0 +1,14 @@
+board_id,platform,platform_code,production_supported,canonical_url,catalog_key,candidate_ref,company_name,first_seen,last_seen,validation_status,last_validated_at,total_jobs,india_jobs,fresh_india_jobs,requests_per_visit,bytes_per_visit,variant,confidence,promoted_at,metadata_json
+web:jobaps:0b87b6fbd7ddaa07734a56e3,jobaps,,False,https://www.jobapscloud.com/mil,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:jobaps:100765b62c6cc8bacb38bb94,jobaps,,False,https://www.jobapscloud.com/olt,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:jobaps:1e9c34ead0dd155cfc1b465b,jobaps,,False,https://www.jobapscloud.com/placer,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:jobaps:20aa2d39afb68e889ce9231d,jobaps,,False,https://www.jobapscloud.com/help,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:jobaps:2cca3518ff9a9bfaf6242709,jobaps,,False,https://www.jobapscloud.com/printersoil,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:jobaps:5da1e1edfd87b40da62db309,jobaps,,False,https://www.jobapscloud.com/ct,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:jobaps:673a547487b45ec4b4566fc9,jobaps,,False,https://www.jobapscloud.com/mgm,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:jobaps:70255b99d3f58f9449449bd8,jobaps,,False,https://www.jobapscloud.com/printersmerchandising,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:jobaps:937bbc30a6bf1800850705e4,jobaps,,False,https://www.jobapscloud.com/dsp,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:jobaps:a1b6189cc2a9c6015c7d4c45,jobaps,,False,https://www.jobapscloud.com/printers,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:jobaps:a57fef8da8e41e088d1e916a,jobaps,,False,https://www.jobapscloud.com/md,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:jobaps:bc8ba6b8bc82d1cd744c7e00,jobaps,,False,https://www.jobapscloud.com/printerssquare,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:jobaps:d3a4aabf8330487a84d62567,jobaps,,False,https://www.jobapscloud.com/newhaven,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}

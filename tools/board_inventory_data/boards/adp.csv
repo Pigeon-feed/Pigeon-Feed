@@ -1,0 +1,4 @@
+board_id,platform,platform_code,production_supported,canonical_url,catalog_key,candidate_ref,company_name,first_seen,last_seen,validation_status,last_validated_at,total_jobs,india_jobs,fresh_india_jobs,requests_per_visit,bytes_per_visit,variant,confidence,promoted_at,metadata_json
+web:adp:102a924d15a4c785bf66e936,adp,,False,https://workforcenow.adp.com/mascsr/default/mdf/recruitment/recruitment.html?ccId=19000101_000003&cid=3685db8c-def2-47cd-88d9-6ff855dc2ecc,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}
+web:adp:2685345a25f0aab6dae68657,adp,,False,https://myjobs.adp.com/,,,Keller Williams,2026-10-04T22:36:16+00:00,2026-10-04T22:36:16+00:00,unvalidated,,,,,,,,,,{}
+web:adp:b1f25ec168038f3cb7870bec,adp,,False,https://workforcenow.adp.com/mascsr/default/mdf/recruitment/recruitment.html?ccId=19000101_000001&cid=96b26409-4548-460a-bd89-ae9a8c54bc60,,,,2026-10-04T21:18:51+00:00,2026-10-04T21:18:51+00:00,unvalidated,,,,,,,,,,{}

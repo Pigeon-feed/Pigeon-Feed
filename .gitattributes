@@ -1,0 +1,3 @@
+tools/board_inventory_data/**/*.csv text eol=lf
+tools/board_inventory_data/*.csv text eol=lf
+tools/board_inventory_data/manifest.json text eol=lf
